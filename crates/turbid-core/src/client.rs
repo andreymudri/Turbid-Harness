@@ -1,38 +1,630 @@
 //! Socket client for the control protocol. Implemented by plan task T2.
+//!
+//! Each request uses its own short-lived connection: connect, `hello`, the request, then
+//! read lines until the response carrying the request's id. `subscribe` keeps its
+//! connection open and forwards events until the daemon hangs up.
 
-use crate::protocol::{Event, InferRequest, InferResponse, Inference, StatusReport, TraceRecord};
+use crate::protocol::{
+    Event, Hello, InferRequest, InferResponse, Inference, Method, PROTOCOL_VERSION, RpcErrorCode,
+    RpcRequest, RpcResponse, ServerMessage, StatusReport, TraceRecord,
+};
+use anyhow::Context as _;
+use serde::de::DeserializeOwned;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub struct ControlClient {
     pub socket: PathBuf,
+    client: String,
+    next_id: AtomicU64,
+}
+
+/// The uid this client runs as: the owner of its data directory, else of `$HOME`. `None`
+/// when neither exists.
+fn own_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    let data = crate::paths::Paths::resolve().ok().map(|p| p.data_dir);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    [data, home]
+        .into_iter()
+        .flatten()
+        .find_map(|d| std::fs::metadata(d).ok())
+        .map(|m| m.uid())
+}
+
+/// Refuses a socket that another user owns: talking to it would hand them every request.
+fn check_socket_owner(socket: &std::path::Path, owner: u32, me: Option<u32>) -> anyhow::Result<()> {
+    match me {
+        Some(me) if me != owner => anyhow::bail!(
+            "the socket {} belongs to another user (uid {owner}); refusing to connect. Stop whatever created it and start turbid again",
+            socket.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// One open, greeted connection to the daemon.
+struct Conn {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    writer: OwnedWriteHalf,
 }
 
 impl ControlClient {
     /// Connect and exchange `hello`. Errors if no daemon listens.
-    pub async fn connect(_socket: PathBuf, _client: &str) -> anyhow::Result<Self> {
-        todo!("plan task T2")
+    pub async fn connect(socket: PathBuf, client: &str) -> anyhow::Result<Self> {
+        let this = Self {
+            socket,
+            client: client.to_owned(),
+            next_id: AtomicU64::new(1),
+        };
+        this.open().await?;
+        Ok(this)
     }
     pub async fn status(&self) -> anyhow::Result<StatusReport> {
-        todo!("plan task T2")
+        self.call(Method::Status).await
     }
-    pub async fn recent_traces(&self, _limit: u32) -> anyhow::Result<Vec<TraceRecord>> {
-        todo!("plan task T2")
+    pub async fn recent_traces(&self, limit: u32) -> anyhow::Result<Vec<TraceRecord>> {
+        self.call(Method::RecentTraces { limit }).await
     }
-    pub async fn set_live(&self, _key: &str, _value: serde_json::Value) -> anyhow::Result<()> {
-        todo!("plan task T2")
+    pub async fn set_live(&self, key: &str, value: serde_json::Value) -> anyhow::Result<()> {
+        self.call_unit(Method::SetLive {
+            key: key.to_owned(),
+            value,
+        })
+        .await
     }
     /// Opens a second connection and yields events until it closes.
     pub async fn subscribe(&self) -> anyhow::Result<tokio::sync::mpsc::Receiver<Event>> {
-        todo!("plan task T2")
+        let mut conn = self.open().await?;
+        let id = self.send(&mut conn, Method::Subscribe).await?;
+        self.wait_for(&mut conn, id).await?;
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        tokio::spawn(async move {
+            loop {
+                match conn.lines.next_line().await {
+                    Ok(Some(line)) => match serde_json::from_str::<ServerMessage>(&line) {
+                        Ok(ServerMessage::Event(env)) => {
+                            if tx.send(env.event).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(ServerMessage::Response(_)) => {}
+                        Err(e) => tracing::warn!(error = %e, "skipping unreadable daemon event"),
+                    },
+                    Ok(None) => return,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "daemon event stream failed");
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(rx)
     }
     pub async fn shutdown(&self) -> anyhow::Result<()> {
-        todo!("plan task T2")
+        self.call_unit(Method::Shutdown).await
     }
+
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Connects and exchanges `hello`, checking the daemon's protocol version.
+    async fn open(&self) -> anyhow::Result<Conn> {
+        if let Ok(meta) = std::fs::metadata(&self.socket) {
+            use std::os::unix::fs::MetadataExt as _;
+            check_socket_owner(&self.socket, meta.uid(), own_uid())?;
+        }
+        let stream = UnixStream::connect(&self.socket).await.map_err(|_| {
+            anyhow::anyhow!(
+                "no turbid daemon on {}; start one with `turbid daemon` or `turbid run`",
+                self.socket.display()
+            )
+        })?;
+        let (r, w) = stream.into_split();
+        let mut conn = Conn {
+            lines: BufReader::new(r).lines(),
+            writer: w,
+        };
+        let id = self
+            .send(
+                &mut conn,
+                Method::Hello {
+                    client: self.client.clone(),
+                    protocol: PROTOCOL_VERSION,
+                },
+            )
+            .await?;
+        let hello: Hello = decode(self.wait_for(&mut conn, id).await?)?;
+        if hello.protocol != PROTOCOL_VERSION {
+            anyhow::bail!(
+                "daemon speaks protocol {}, this turbid speaks {}; restart the daemon",
+                hello.protocol,
+                PROTOCOL_VERSION
+            );
+        }
+        Ok(conn)
+    }
+
+    async fn send(&self, conn: &mut Conn, method: Method) -> anyhow::Result<u64> {
+        let id = self.next_id();
+        let mut line = serde_json::to_string(&RpcRequest { id, method })
+            .context("could not encode the request; this is a turbid bug, please report it")?;
+        line.push('\n');
+        conn.writer
+            .write_all(line.as_bytes())
+            .await
+            .with_context(|| self.lost())?;
+        Ok(id)
+    }
+
+    /// Reads lines until the response with `id`, skipping events and other responses.
+    async fn wait_for(&self, conn: &mut Conn, id: u64) -> anyhow::Result<serde_json::Value> {
+        loop {
+            let line = conn
+                .lines
+                .next_line()
+                .await
+                .with_context(|| self.lost())?
+                .ok_or_else(|| anyhow::anyhow!(self.lost()))?;
+            let msg: ServerMessage = serde_json::from_str(&line).with_context(|| {
+                format!(
+                    "daemon on {} sent an unreadable reply; restart the daemon",
+                    self.socket.display()
+                )
+            })?;
+            match msg {
+                ServerMessage::Response(RpcResponse {
+                    id: got,
+                    result,
+                    error,
+                }) if got == id => {
+                    if let Some(e) = error {
+                        return Err(anyhow::Error::new(RpcFailure {
+                            code: e.code,
+                            message: e.message,
+                        }));
+                    }
+                    return Ok(result.unwrap_or(serde_json::Value::Null));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn lost(&self) -> String {
+        format!(
+            "lost the connection to the turbid daemon on {}; check that it is still running",
+            self.socket.display()
+        )
+    }
+
+    async fn call<T: DeserializeOwned>(&self, method: Method) -> anyhow::Result<T> {
+        let mut conn = self.open().await?;
+        let id = self.send(&mut conn, method).await?;
+        decode(self.wait_for(&mut conn, id).await?)
+    }
+
+    async fn call_unit(&self, method: Method) -> anyhow::Result<()> {
+        let mut conn = self.open().await?;
+        let id = self.send(&mut conn, method).await?;
+        self.wait_for(&mut conn, id).await?;
+        Ok(())
+    }
+}
+
+fn decode<T: DeserializeOwned>(v: serde_json::Value) -> anyhow::Result<T> {
+    serde_json::from_value(v)
+        .context("the daemon's reply did not match this turbid's protocol; restart the daemon")
 }
 
 #[async_trait::async_trait]
 impl Inference for ControlClient {
-    async fn infer(&self, _req: InferRequest) -> anyhow::Result<InferResponse> {
-        todo!("plan task T2")
+    async fn infer(&self, req: InferRequest) -> anyhow::Result<InferResponse> {
+        self.call(Method::Infer(req)).await
+    }
+}
+
+/// The daemon answered a request with an [`crate::protocol::RpcError`]. It is the root cause
+/// of the `anyhow` error the client returns, so callers can `downcast_ref::<RpcFailure>()`
+/// and react to codes such as [`RpcErrorCode::Paused`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcFailure {
+    pub code: RpcErrorCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for RpcFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RpcFailure {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AuthMode, Features, Mode};
+    use crate::protocol::{
+        EventEnvelope, Hello, Method, PROTOCOL_VERSION, RpcError, RpcRequest, RpcResponse,
+        ServerMessage, Verdict,
+    };
+    use crate::types::{Priority, RequestClass};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    /// What the fake daemon does with one request: the messages it writes back, and whether
+    /// it then hangs up.
+    type Handler = Arc<dyn Fn(&RpcRequest) -> (Vec<ServerMessage>, bool) + Send + Sync>;
+
+    struct Fake {
+        _dir: tempfile::TempDir,
+        socket: PathBuf,
+        seen: Arc<Mutex<Vec<Method>>>,
+    }
+
+    fn ok(id: u64, v: serde_json::Value) -> ServerMessage {
+        ServerMessage::Response(RpcResponse {
+            id,
+            result: Some(v),
+            error: None,
+        })
+    }
+
+    /// A fake daemon on a temp socket speaking newline-delimited JSON. It answers `hello`
+    /// with `protocol` and hands every other request to `handler`.
+    fn fake(protocol: u32, handler: Handler) -> Fake {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let handler = handler.clone();
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: RpcRequest = serde_json::from_str(&line).unwrap();
+                        seen.lock().unwrap().push(req.method.clone());
+                        let (out, close) = match &req.method {
+                            Method::Hello { .. } => (
+                                vec![ok(
+                                    req.id,
+                                    serde_json::to_value(Hello {
+                                        daemon_version: "0.0.0-test".into(),
+                                        protocol,
+                                    })
+                                    .unwrap(),
+                                )],
+                                false,
+                            ),
+                            _ => handler(&req),
+                        };
+                        for m in out {
+                            let mut s = serde_json::to_string(&m).unwrap();
+                            s.push('\n');
+                            w.write_all(s.as_bytes()).await.unwrap();
+                        }
+                        if close {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Fake {
+            _dir: dir,
+            socket,
+            seen,
+        }
+    }
+
+    fn trace(id: &str) -> TraceRecord {
+        TraceRecord {
+            id: id.into(),
+            ts_ms: 1,
+            session: None,
+            class: RequestClass::Mcp,
+            agent_type: None,
+            origin: Some("local_ask".into()),
+            target: "local:qwen8b".into(),
+            rule: None,
+            reason: "test".into(),
+            tokens_in: 10,
+            tokens_out: 5,
+            ttft_ms: None,
+            duration_ms: 20,
+            verdict: Verdict::Ok,
+            detail: None,
+            escalated_to: None,
+            cost_avoided_usd: 0.0,
+        }
+    }
+
+    fn infer_req() -> InferRequest {
+        InferRequest {
+            backend: "qwen8b".into(),
+            priority: Priority::Interactive,
+            class: RequestClass::Mcp,
+            session: None,
+            origin: Some("local_ask".into()),
+            repo_dir: None,
+            body: serde_json::json!({"messages": []}),
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_fails_fast_without_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("nothing.sock");
+        let err = ControlClient::connect(socket.clone(), "test")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "no turbid daemon on {}; start one with `turbid daemon` or `turbid run`",
+                socket.display()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_owned_by_another_user_is_refused() {
+        let f = fake(PROTOCOL_VERSION, Arc::new(|_| (vec![], false)));
+        // Needs root to hand the socket to another uid; elsewhere there is nothing to test.
+        if std::os::unix::fs::chown(&f.socket, Some(65534), Some(65534)).is_err() {
+            eprintln!("skipped: cannot chown without root");
+            return;
+        }
+        let err = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .err()
+            .expect("a socket owned by another user must be refused")
+            .to_string();
+        assert!(err.contains("belongs to another user"), "{err}");
+        assert!(f.seen.lock().unwrap().is_empty(), "the client talked to it");
+    }
+
+    #[test]
+    fn owner_check_compares_uids() {
+        let p = std::path::Path::new("/run/turbid.sock");
+        assert!(check_socket_owner(p, 1000, Some(1000)).is_ok());
+        assert!(check_socket_owner(p, 1000, None).is_ok());
+        let err = check_socket_owner(p, 0, Some(1000))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("belongs to another user (uid 0)"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn hello_rejects_other_protocol_version() {
+        let f = fake(PROTOCOL_VERSION + 1, Arc::new(|_| (vec![], false)));
+        let err = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "daemon speaks protocol {}, this turbid speaks {}; restart the daemon",
+                PROTOCOL_VERSION + 1,
+                PROTOCOL_VERSION
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn hello_sends_client_name_and_protocol() {
+        let f = fake(PROTOCOL_VERSION, Arc::new(|_| (vec![], false)));
+        let c = ControlClient::connect(f.socket.clone(), "tui")
+            .await
+            .unwrap();
+        assert_eq!(c.socket, f.socket);
+        let seen = f.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.first(),
+            Some(&Method::Hello {
+                client: "tui".into(),
+                protocol: PROTOCOL_VERSION
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn status_round_trips() {
+        let report = StatusReport {
+            daemon_version: "0.0.0-test".into(),
+            uptime_s: 42,
+            mode: Mode::default(),
+            auth: AuthMode::default(),
+            features: Features::default(),
+            backends: vec![],
+            gpu_paused: None,
+            repo_file: None,
+        };
+        let r2 = report.clone();
+        let f = fake(
+            PROTOCOL_VERSION,
+            Arc::new(move |req| (vec![ok(req.id, serde_json::to_value(&r2).unwrap())], false)),
+        );
+        let c = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .unwrap();
+        assert_eq!(c.status().await.unwrap(), report);
+    }
+
+    #[tokio::test]
+    async fn recent_traces_passes_limit_and_skips_other_ids() {
+        let f = fake(
+            PROTOCOL_VERSION,
+            Arc::new(|req| {
+                let Method::RecentTraces { limit } = req.method else {
+                    panic!("unexpected {:?}", req.method)
+                };
+                let rows: Vec<TraceRecord> = (0..limit).map(|i| trace(&format!("t{i}"))).collect();
+                (
+                    vec![
+                        // An unrelated response and an event come first; the client must
+                        // wait for its own id.
+                        ok(req.id + 1000, serde_json::json!("noise")),
+                        ServerMessage::Event(EventEnvelope {
+                            event: Event::ConfigChanged,
+                        }),
+                        ok(req.id, serde_json::to_value(rows).unwrap()),
+                    ],
+                    false,
+                )
+            }),
+        );
+        let c = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .unwrap();
+        let rows = c.recent_traces(2).await.unwrap();
+        assert_eq!(rows, vec![trace("t0"), trace("t1")]);
+    }
+
+    #[tokio::test]
+    async fn set_live_sends_key_and_value() {
+        let f = fake(
+            PROTOCOL_VERSION,
+            Arc::new(|req| {
+                (
+                    vec![ServerMessage::Response(RpcResponse {
+                        id: req.id,
+                        result: None,
+                        error: None,
+                    })],
+                    false,
+                )
+            }),
+        );
+        let c = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .unwrap();
+        c.set_live("features.vault", serde_json::json!(true))
+            .await
+            .unwrap();
+        let seen = f.seen.lock().unwrap().clone();
+        assert!(seen.contains(&Method::SetLive {
+            key: "features.vault".into(),
+            value: serde_json::json!(true)
+        }));
+    }
+
+    #[tokio::test]
+    async fn shutdown_sends_shutdown() {
+        let f = fake(
+            PROTOCOL_VERSION,
+            Arc::new(|req| (vec![ok(req.id, serde_json::Value::Null)], false)),
+        );
+        let c = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .unwrap();
+        c.shutdown().await.unwrap();
+        assert!(f.seen.lock().unwrap().contains(&Method::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn infer_success_returns_body() {
+        let f = fake(
+            PROTOCOL_VERSION,
+            Arc::new(|req| {
+                let Method::Infer(r) = &req.method else {
+                    panic!("unexpected {:?}", req.method)
+                };
+                assert_eq!(r.backend, "qwen8b");
+                let resp = InferResponse {
+                    body: serde_json::json!({"content": [{"type": "text", "text": "hi"}]}),
+                    trace_id: "t-1".into(),
+                };
+                (vec![ok(req.id, serde_json::to_value(resp).unwrap())], false)
+            }),
+        );
+        let c = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .unwrap();
+        let resp = c.infer(infer_req()).await.unwrap();
+        assert_eq!(resp.trace_id, "t-1");
+        assert_eq!(resp.body["content"][0]["text"], "hi");
+    }
+
+    #[tokio::test]
+    async fn infer_error_maps_to_rpc_failure() {
+        let f = fake(
+            PROTOCOL_VERSION,
+            Arc::new(|req| {
+                (
+                    vec![ServerMessage::Response(RpcResponse {
+                        id: req.id,
+                        result: None,
+                        error: Some(RpcError {
+                            code: RpcErrorCode::Paused,
+                            message: "local work is paused while another process uses the GPU"
+                                .into(),
+                        }),
+                    })],
+                    false,
+                )
+            }),
+        );
+        let c = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .unwrap();
+        let err = c.infer(infer_req()).await.err().unwrap();
+        let failure = err.downcast_ref::<RpcFailure>().unwrap();
+        assert_eq!(failure.code, RpcErrorCode::Paused);
+        assert_eq!(
+            err.root_cause().to_string(),
+            "local work is paused while another process uses the GPU"
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_yields_events_then_closes() {
+        let f = fake(
+            PROTOCOL_VERSION,
+            Arc::new(|req| match req.method {
+                Method::Subscribe => (
+                    vec![
+                        ok(req.id, serde_json::Value::Null),
+                        ServerMessage::Event(EventEnvelope {
+                            event: Event::GpuPaused {
+                                reason: "blender".into(),
+                            },
+                        }),
+                        ServerMessage::Event(EventEnvelope {
+                            event: Event::GpuResumed,
+                        }),
+                    ],
+                    true,
+                ),
+                _ => panic!("unexpected {:?}", req.method),
+            }),
+        );
+        let c = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .unwrap();
+        let mut rx = c.subscribe().await.unwrap();
+        assert_eq!(
+            rx.recv().await,
+            Some(Event::GpuPaused {
+                reason: "blender".into()
+            })
+        );
+        assert_eq!(rx.recv().await, Some(Event::GpuResumed));
+        assert_eq!(rx.recv().await, None);
     }
 }

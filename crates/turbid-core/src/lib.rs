@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod config;
+pub mod fsutil;
 pub mod incident;
 pub mod paths;
 pub mod protocol;

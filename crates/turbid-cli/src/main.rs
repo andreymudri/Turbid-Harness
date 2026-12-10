@@ -1,5 +1,224 @@
-//! `turbid` binary. Plan task T11.
+//! `turbid`: the CLI and TUI of Turbid, a harness that lets Claude Code delegate work to
+//! local models (plan task T11).
 
-fn main() {
-    println!("turbid {}", env!("CARGO_PKG_VERSION"));
+mod commands;
+mod doctor;
+mod init;
+mod run;
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use turbid_core::paths::Paths;
+
+/// Local models as cheap, fast colleagues for Claude Code.
+///
+/// With no command, opens the dashboard. Start with `turbid init`, check the setup with
+/// `turbid doctor`, then use `turbid run` instead of `claude`.
+#[derive(Debug, Parser)]
+#[command(name = "turbid", version, propagate_version = true)]
+struct Cli {
+    /// Log debug detail to stderr (sets RUST_LOG=debug, also for a daemon `run` starts)
+    #[arg(long, short, global = true)]
+    verbose: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Start the daemon if needed and launch Claude Code with turbid's tools
+    Run(run::RunArgs),
+    /// Detect local model servers and write a starter config
+    Init(init::InitArgs),
+    /// Check servers, context, Claude Code settings and the daemon, and offer fixes
+    Doctor(doctor::DoctorArgs),
+    /// Check, explain or print the schema of the layered config
+    Config {
+        #[command(subcommand)]
+        action: commands::ConfigCmd,
+    },
+    /// List features or turn one on or off
+    Feature(commands::FeatureArgs),
+    /// Let a repo's .turbid.toml set tools, backends, agents, vault and plugins
+    Trust {
+        /// The .turbid.toml or its directory (default: found from here upwards)
+        path: Option<PathBuf>,
+    },
+    /// Revoke trust in a repo's .turbid.toml
+    Untrust {
+        /// The .turbid.toml or its directory (default: found from here upwards)
+        path: Option<PathBuf>,
+    },
+    /// Show recent local calls from the trace store
+    Traces(commands::TracesArgs),
+    /// Print the Claude Code status line (used by `turbid run`)
+    Statusline,
+    /// Run the daemon in the foreground, or stop it or show its status
+    Daemon {
+        #[command(subcommand)]
+        action: Option<DaemonCmd>,
+    },
+    /// Serve turbid's MCP tools on stdio (registered by `turbid run`)
+    Mcp,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCmd {
+    /// Ask the running daemon to finish its work and exit
+    Stop,
+    /// Show whether a daemon runs, and its backends
+    Status {
+        /// Print the full status as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Logs go to stderr only, so stdout stays clean for output and the MCP protocol.
+fn init_tracing(verbose: bool, default: &str) {
+    use tracing_subscriber::EnvFilter;
+    let filter = if verbose {
+        EnvFilter::new("debug")
+    } else {
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default))
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()) && !commands::no_color())
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
+/// Exit quietly when stdout is a closed pipe (`turbid traces | head`) instead of
+/// panicking; every other panic goes to the default hook.
+fn exit_on_broken_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if message.starts_with("failed printing to stdout") && message.contains("Broken pipe") {
+            std::process::exit(141);
+        }
+        default(info);
+    }));
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    exit_on_broken_pipe();
+    let cli = Cli::parse();
+    let default_level = match &cli.command {
+        // The TUI owns the terminal; log lines would tear it.
+        None => "off",
+        Some(Command::Daemon { action: None }) => "info",
+        Some(_) => "warn",
+    };
+    init_tracing(cli.verbose, default_level);
+    match dispatch(cli).await {
+        Ok(code) => code,
+        Err(e) => {
+            let code = if e.is::<turbid_daemon::AlreadyRunning>() {
+                turbid_daemon::ALREADY_RUNNING_EXIT
+            } else {
+                1
+            };
+            let message = format!("{e:#}");
+            let style = commands::Style {
+                fancy: std::io::IsTerminal::is_terminal(&std::io::stderr())
+                    && !commands::no_color(),
+            };
+            if style.fancy {
+                eprintln!("\x1b[38;2;230;80;80merror:\x1b[0m {message}");
+            } else {
+                eprintln!("error: {message}");
+            }
+            ExitCode::from(code)
+        }
+    }
+}
+
+async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
+    match cli.command {
+        None => {
+            let paths = Paths::resolve()?;
+            turbid_tui::run(turbid_tui::TuiOptions {
+                socket: paths.control_socket(),
+                compact: None,
+                no_color: commands::no_color(),
+            })
+            .await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Run(args)) => run::run(args, cli.verbose).await,
+        Some(Command::Init(args)) => init::run(args).await,
+        Some(Command::Doctor(args)) => doctor::run(args).await,
+        Some(Command::Config { action }) => commands::config(action),
+        Some(Command::Feature(args)) => commands::feature(args).await,
+        Some(Command::Trust { path }) => commands::trust(path),
+        Some(Command::Untrust { path }) => commands::untrust(path),
+        Some(Command::Traces(args)) => commands::traces(args).await,
+        Some(Command::Statusline) => commands::statusline().await,
+        Some(Command::Daemon { action: None }) => {
+            let paths = Paths::resolve()?;
+            let listener = turbid_daemon::listener_from_env()?;
+            turbid_daemon::run(turbid_daemon::DaemonOptions {
+                paths,
+                start_dir: commands::cwd()?,
+                listener,
+                gpu: None,
+                backends: None,
+                idle_exit: None,
+            })
+            .await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Daemon {
+            action: Some(DaemonCmd::Stop),
+        }) => commands::daemon_stop().await,
+        Some(Command::Daemon {
+            action: Some(DaemonCmd::Status { json }),
+        }) => commands::daemon_status(json).await,
+        Some(Command::Mcp) => {
+            let paths = Paths::resolve()?;
+            turbid_mcp::serve_stdio(turbid_mcp::McpOptions {
+                paths,
+                start_dir: commands::cwd()?,
+                session: None,
+            })
+            .await?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn run_passes_hyphenated_args_through() {
+        let cli = Cli::try_parse_from(["turbid", "run", "--dry-run", "--", "--version"]).unwrap();
+        let Some(Command::Run(args)) = cli.command else {
+            panic!("expected run");
+        };
+        assert!(args.dry_run);
+        assert_eq!(args.claude_args, ["--version"]);
+        let cli = Cli::try_parse_from(["turbid", "run", "--resume", "abc"]).unwrap();
+        let Some(Command::Run(args)) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(args.claude_args, ["--resume", "abc"]);
+    }
 }

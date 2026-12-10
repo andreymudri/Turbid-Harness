@@ -1,0 +1,761 @@
+//! `turbid doctor`: one line per check, the safe fix for each problem, and `--fix` to apply
+//! them after asking.
+
+use crate::commands::{self, Mark, Style};
+use crate::init::{self, Http};
+use clap::Args;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+use turbid_backends::gpu::GpuProbe as _;
+use turbid_core::config::{BackendConfig, BackendKind, Config, Layer, Resolved};
+use turbid_core::paths::Paths;
+use turbid_core::trust::TrustStore;
+
+/// Below this much served context, Claude-sized prompts get truncated.
+pub const MIN_CONTEXT: u32 = 16_384;
+const BACKEND_TIMEOUT: Duration = Duration::from_secs(5);
+const VAULT_TIMEOUT: Duration = Duration::from_secs(20);
+const FOREIGN_VRAM_MB: u64 = 512;
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Offer each safe fix and apply the ones you accept
+    #[arg(long)]
+    pub fix: bool,
+    /// With --fix, apply every safe fix without asking
+    #[arg(long, short, requires = "fix")]
+    pub yes: bool,
+}
+
+/// A change `--fix` can make. It never touches `~/.claude/settings.json`.
+#[derive(Debug, Clone, PartialEq)]
+enum Fix {
+    /// Write a starter config with `turbid init`.
+    WriteConfig,
+    /// Record the served context in the backend's user config.
+    SetContext { backend: String, context: u32 },
+    /// Trust the repo file, after showing it.
+    Trust(PathBuf),
+    /// Install the systemd user units.
+    InstallSystemd,
+}
+
+impl Fix {
+    fn describe(&self, user_config: &Path) -> String {
+        match self {
+            Fix::WriteConfig => "write a starter config with `turbid init`".to_owned(),
+            Fix::SetContext { backend, context } => format!(
+                "set backends.{backend}.context = {context} in {}",
+                user_config.display()
+            ),
+            Fix::Trust(file) => format!("trust {} after showing it", file.display()),
+            Fix::InstallSystemd => {
+                "install the systemd user units for socket activation".to_owned()
+            }
+        }
+    }
+}
+
+struct Finding {
+    mark: Mark,
+    text: String,
+    /// What to do by hand, when there is no automatic fix.
+    hint: Option<String>,
+    fix: Option<Fix>,
+}
+
+impl Finding {
+    fn ok(text: impl Into<String>) -> Self {
+        Self {
+            mark: Mark::Ok,
+            text: text.into(),
+            hint: None,
+            fix: None,
+        }
+    }
+    fn warn(text: impl Into<String>) -> Self {
+        Self {
+            mark: Mark::Warn,
+            ..Self::ok(text)
+        }
+    }
+    fn fail(text: impl Into<String>) -> Self {
+        Self {
+            mark: Mark::Fail,
+            ..Self::ok(text)
+        }
+    }
+    fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+    fn fix(mut self, fix: Fix) -> Self {
+        self.fix = Some(fix);
+        self
+    }
+}
+
+/// Prints each finding as soon as it is known.
+struct Report {
+    style: Style,
+    user_config: PathBuf,
+    findings: Vec<Finding>,
+}
+
+impl Report {
+    fn add(&mut self, f: Finding) {
+        self.style.line(f.mark, &f.text);
+        if f.mark != Mark::Ok {
+            let ind = self.style.indent();
+            if let Some(fix) = &f.fix {
+                println!(
+                    "{ind}fix: {} (`turbid doctor --fix`)",
+                    fix.describe(&self.user_config)
+                );
+            } else if let Some(hint) = &f.hint {
+                println!("{ind}fix: {hint}");
+            }
+        }
+        self.findings.push(f);
+    }
+}
+
+pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
+    let style = Style::detect();
+    let paths = Paths::resolve()?;
+    let cwd = commands::cwd()?;
+    let mut report = Report {
+        style,
+        user_config: paths.user_config(),
+        findings: Vec::new(),
+    };
+
+    let resolved = check_config(&mut report, &paths, &cwd);
+    if let Some(resolved) = &resolved {
+        check_repo(&mut report, resolved, &paths);
+        check_backends(&mut report, resolved).await;
+        check_gpu(&mut report, &resolved.config).await;
+    }
+    check_claude(&mut report).await;
+    check_claude_settings(&mut report);
+    if let Some(resolved) = &resolved {
+        check_vault(&mut report, &resolved.config).await;
+    }
+    check_daemon(&mut report, &paths).await;
+    if resolved
+        .as_ref()
+        .is_none_or(|r| r.config.features.socket_activation)
+    {
+        check_systemd(&mut report);
+    }
+
+    let failed = report.findings.iter().any(|f| f.mark == Mark::Fail);
+    let fixes: Vec<Fix> = report
+        .findings
+        .iter()
+        .filter_map(|f| f.fix.clone())
+        .collect();
+    if args.fix {
+        apply_fixes(&report, &fixes, args.yes).await;
+    } else if !fixes.is_empty() {
+        let (count, them) = match fixes.len() {
+            1 => ("1 safe fix is".to_owned(), "it"),
+            n => (format!("{n} safe fixes are"), "them"),
+        };
+        println!("\n{count} available; `turbid doctor --fix` applies {them} after asking");
+    }
+    Ok(if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn check_config(report: &mut Report, paths: &Paths, cwd: &Path) -> Option<Resolved> {
+    let user = paths.user_config();
+    let resolved = match commands::load_config(paths, cwd) {
+        Ok(r) => r,
+        Err(e) => {
+            report.add(
+                Finding::fail(format!("config: {e:#}"))
+                    .hint("fix the file, then run `turbid config check`"),
+            );
+            return None;
+        }
+    };
+    let problems = turbid_core::config::check(&resolved.config);
+    if !user.is_file() {
+        report.add(
+            Finding::warn(format!(
+                "config: no user config at {}, so there are no local backends",
+                user.display()
+            ))
+            .fix(Fix::WriteConfig),
+        );
+    } else if let Some(first) = problems.first() {
+        let more = match problems.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        };
+        report.add(
+            Finding::fail(format!("config: {first}{more}"))
+                .hint("run `turbid config check` for the full list and fix them"),
+        );
+    } else {
+        report.add(Finding::ok(format!("config: {} is valid", user.display())));
+    }
+    Some(resolved)
+}
+
+fn check_repo(report: &mut Report, resolved: &Resolved, paths: &Paths) {
+    let Some(file) = &resolved.repo_file else {
+        report.add(Finding::ok(
+            "repo: no .turbid.toml from here upwards; user config only",
+        ));
+        return;
+    };
+    let trusted = TrustStore::new(&paths.trust_store())
+        .is_trusted(file)
+        .unwrap_or(false);
+    if trusted {
+        report.add(Finding::ok(format!("repo: {} is trusted", file.display())));
+    } else if resolved.untrusted_ignored.is_empty() {
+        report.add(Finding::ok(format!(
+            "repo: {} applies (it only sets keys that need no trust)",
+            file.display()
+        )));
+    } else {
+        report.add(
+            Finding::warn(format!(
+                "repo: {} is not trusted, so its {} keys are ignored",
+                file.display(),
+                resolved.untrusted_ignored.join(", ")
+            ))
+            .fix(Fix::Trust(file.clone())),
+        );
+    }
+}
+
+async fn check_backends(report: &mut Report, resolved: &Resolved) {
+    let config = &resolved.config;
+    if config.backends.is_empty() {
+        if report.user_config.is_file() {
+            report.add(
+                Finding::warn("backends: none configured, so local tools have nothing to run on")
+                    .hint("add one with `turbid init --force` or by editing the config"),
+            );
+        }
+        return;
+    }
+    let http = Http::new().ok();
+    for (name, cfg) in &config.backends {
+        if !cfg.enabled {
+            report.add(Finding::ok(format!("backend {name}: disabled")));
+            continue;
+        }
+        let in_user_file =
+            resolved.provenance.get(&format!("backends.{name}.kind")) == Some(&Layer::User);
+        check_backend(report, http.as_ref(), name, cfg, in_user_file).await;
+    }
+}
+
+async fn check_backend(
+    report: &mut Report,
+    http: Option<&Http>,
+    name: &str,
+    cfg: &BackendConfig,
+    in_user_file: bool,
+) {
+    let label = match cfg.kind {
+        BackendKind::Ollama => "Ollama",
+        BackendKind::LlamaCpp => "llama.cpp",
+        _ => {
+            report.add(Finding::warn(format!(
+                "backend {name}: this kind arrives in a later milestone and is skipped"
+            )));
+            return;
+        }
+    };
+    let backend = match turbid_backends::backend::from_config(name, cfg) {
+        Ok(b) => b,
+        Err(e) => {
+            report.add(Finding::fail(format!("backend {name}: {e:#}")));
+            return;
+        }
+    };
+    let url = cfg.url.trim_end_matches('/');
+    match tokio::time::timeout(BACKEND_TIMEOUT, backend.health()).await {
+        Ok(Ok(h)) if h.ok => {
+            let version = h.version.map(|v| format!(" {v}")).unwrap_or_default();
+            report.add(Finding::ok(format!(
+                "backend {name}: healthy ({label}{version} at {url})"
+            )));
+        }
+        Ok(Ok(h)) => {
+            report.add(
+                Finding::fail(format!(
+                    "backend {name}: {label} at {url} is not ready ({})",
+                    h.detail.unwrap_or_else(|| "no detail".to_owned())
+                ))
+                .hint("wait for the model to load, then run `turbid doctor` again"),
+            );
+            return;
+        }
+        Ok(Err(e)) => {
+            report.add(
+                Finding::fail(format!("backend {name}: {label} at {url} failed ({e})"))
+                    .hint(format!("start the server or fix backends.{name}.url")),
+            );
+            return;
+        }
+        Err(_) => {
+            report.add(
+                Finding::fail(format!(
+                    "backend {name}: {label} at {url} did not answer within 5 s"
+                ))
+                .hint(format!("start the server or fix backends.{name}.url")),
+            );
+            return;
+        }
+    }
+
+    let models = match tokio::time::timeout(BACKEND_TIMEOUT, backend.list_models()).await {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => {
+            report.add(Finding::warn(format!(
+                "backend {name}: could not list models ({e})"
+            )));
+            Vec::new()
+        }
+        Err(_) => {
+            report.add(Finding::warn(format!(
+                "backend {name}: listing models took longer than 5 s"
+            )));
+            Vec::new()
+        }
+    };
+    let available: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+    match &cfg.model {
+        None => report.add(
+            Finding::warn(format!("backend {name}: no model configured")).hint(format!(
+                "set backends.{name}.model to one of: {}",
+                available.join(", ")
+            )),
+        ),
+        Some(model) => match models.iter().find(|m| &m.name == model) {
+            Some(m) => report.add(Finding::ok(format!(
+                "backend {name}: model {model} is available{}",
+                if m.loaded { " and loaded" } else { "" }
+            ))),
+            None if !models.is_empty() => {
+                let how = match cfg.kind {
+                    BackendKind::Ollama => format!("pull it with `ollama pull {model}`"),
+                    _ => "start llama-server with it".to_owned(),
+                };
+                report.add(
+                    Finding::fail(format!(
+                        "backend {name}: model {model} is not on the server"
+                    ))
+                    .hint(format!("{how}, or use one of: {}", available.join(", "))),
+                );
+            }
+            None => {}
+        },
+    }
+
+    if cfg.kind == BackendKind::Ollama {
+        check_ollama_context(report, http, name, cfg, url, in_user_file).await;
+        check_ollama_parallel(report, name, cfg);
+    }
+}
+
+async fn check_ollama_context(
+    report: &mut Report,
+    http: Option<&Http>,
+    name: &str,
+    cfg: &BackendConfig,
+    url: &str,
+    in_user_file: bool,
+) {
+    let served = match (http, &cfg.model) {
+        (Some(http), Some(model)) => init::ollama_loaded(http, url)
+            .await
+            .into_iter()
+            .find(|(n, _)| n == model)
+            .and_then(|(_, c)| c),
+        _ => None,
+    };
+    let fix = served
+        .filter(|s| in_user_file && cfg.context != Some(*s))
+        .map(|context| Fix::SetContext {
+            backend: name.to_owned(),
+            context,
+        });
+    match served.or(cfg.context) {
+        Some(ctx) if ctx < MIN_CONTEXT => {
+            let f = Finding::warn(format!(
+                "backend {name}: serves {ctx} tokens; Ollama defaults to 4k context below 24 GiB VRAM; set OLLAMA_CONTEXT_LENGTH or `context`"
+            ));
+            report.add(match fix {
+                Some(fix) => f.fix(fix),
+                None => f.hint(format!(
+                    "restart Ollama with OLLAMA_CONTEXT_LENGTH={MIN_CONTEXT} or more, then set backends.{name}.context to match"
+                )),
+            });
+        }
+        Some(ctx) => {
+            let f = Finding::ok(format!("backend {name}: context {ctx} tokens"));
+            report.add(match fix {
+                Some(fix) => Finding {
+                    mark: Mark::Warn,
+                    text: format!(
+                        "backend {name}: serves {ctx} tokens but backends.{name}.context says {}",
+                        cfg.context
+                            .map_or_else(|| "nothing".to_owned(), |c| c.to_string())
+                    ),
+                    ..f
+                }
+                .fix(fix),
+                None => f,
+            });
+        }
+        None => report.add(
+            Finding::warn(format!(
+                "backend {name}: served context is unknown until the model is loaded"
+            ))
+            .hint(format!(
+                "load the model (or set backends.{name}.context) and run `turbid doctor` again"
+            )),
+        ),
+    }
+}
+
+fn check_ollama_parallel(report: &mut Report, name: &str, cfg: &BackendConfig) {
+    let Some(raw) = std::env::var_os("OLLAMA_NUM_PARALLEL") else {
+        return;
+    };
+    let raw = raw.to_string_lossy().into_owned();
+    match raw.trim().parse::<u32>() {
+        Ok(n) if n == cfg.slots => report.add(Finding::ok(format!(
+            "backend {name}: slots {n} match OLLAMA_NUM_PARALLEL"
+        ))),
+        Ok(n) => report.add(
+            Finding::warn(format!(
+                "backend {name}: OLLAMA_NUM_PARALLEL is {n} but slots is {}",
+                cfg.slots
+            ))
+            .hint(format!("set backends.{name}.slots = {n}")),
+        ),
+        Err(_) => report.add(Finding::warn(format!(
+            "backend {name}: OLLAMA_NUM_PARALLEL=\"{raw}\" is not a number"
+        ))),
+    }
+}
+
+async fn check_gpu(report: &mut Report, config: &Config) {
+    let probe = turbid_backends::gpu::NvidiaSmi {
+        binary: "nvidia-smi".into(),
+    };
+    match probe.snapshot().await {
+        Ok(None) => report.add(Finding::ok(
+            "gpu: no NVIDIA GPU detected (nvidia-smi is not available), so nothing pauses local work",
+        )),
+        Ok(Some(snap)) => {
+            let gpu = snap.name.clone().unwrap_or_else(|| "NVIDIA GPU".to_owned());
+            report.add(Finding::ok(format!(
+                "gpu: {gpu}, {} of {} MiB free",
+                snap.free_mb, snap.total_mb
+            )));
+            let heavy: Vec<String> = snap
+                .foreign
+                .iter()
+                .filter(|(_, mb)| *mb >= FOREIGN_VRAM_MB)
+                .map(|(p, mb)| format!("{p} {mb} MiB"))
+                .collect();
+            if !heavy.is_empty() && config.features.gpu_scheduler {
+                report.add(
+                    Finding::warn(format!(
+                        "gpu: other programs hold VRAM ({}), so local work pauses while they run",
+                        heavy.join(", ")
+                    ))
+                    .hint("close them, or turn the scheduler off with `turbid feature gpu_scheduler off`"),
+                );
+            }
+        }
+        Err(e) => report.add(Finding::warn(format!("gpu: {e:#}"))),
+    }
+}
+
+async fn check_claude(report: &mut Report) {
+    let claude = match crate::run::find_claude() {
+        Ok(c) => c,
+        Err(e) => {
+            report.add(Finding::fail(format!("claude: {e:#}")).hint(
+                "install it with `npm install -g @anthropic-ai/claude-code`, then run `turbid doctor` again",
+            ));
+            return;
+        }
+    };
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new(&claude)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    match out {
+        Ok(Ok(o)) if o.status.success() => {
+            let version = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            report.add(Finding::ok(format!(
+                "claude: {} ({version})",
+                claude.display()
+            )));
+        }
+        _ => report.add(
+            Finding::warn(format!("claude: `{} --version` failed", claude.display()))
+                .hint("reinstall Claude Code or point TURBID_CLAUDE_BIN at a working binary"),
+        ),
+    }
+}
+
+fn check_claude_settings(report: &mut Report) {
+    let Ok(home) = init::home() else {
+        return;
+    };
+    let path = home.join(".claude").join("settings.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => {
+            report.add(Finding::ok(
+                "claude settings: no ~/.claude/settings.json, so nothing overrides turbid",
+            ));
+            return;
+        }
+    };
+    let settings: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            report.add(Finding::warn(format!(
+                "claude settings: {} is not valid JSON ({e})",
+                path.display()
+            )));
+            return;
+        }
+    };
+    match settings.pointer("/env/ANTHROPIC_BASE_URL") {
+        Some(url) => {
+            let line = format!("\"ANTHROPIC_BASE_URL\": {url}");
+            report.add(
+                Finding::warn(format!(
+                    "claude settings: {} sets ANTHROPIC_BASE_URL, which conflicts with subscription mode",
+                    path.display()
+                ))
+                .hint(format!(
+                    "remove this line from its \"env\" block yourself (turbid never edits it): {line}"
+                )),
+            );
+        }
+        None => report.add(Finding::ok(
+            "claude settings: no ANTHROPIC_BASE_URL override in ~/.claude/settings.json",
+        )),
+    }
+}
+
+async fn check_vault(report: &mut Report, config: &Config) {
+    if !config.features.vault {
+        report.add(Finding::ok("vault: off (features.vault)"));
+        return;
+    }
+    let command = config.vault.command.join(" ");
+    match tokio::time::timeout(
+        VAULT_TIMEOUT,
+        turbid_mcp::vault::Vault::connect(&config.vault),
+    )
+    .await
+    {
+        Ok(Ok(turbid_mcp::vault::Vault::Mcp(v))) => {
+            let tools = v.tools().await.map(|t| t.len()).unwrap_or(0);
+            report.add(Finding::ok(format!(
+                "vault: vault-mcp started ({tools} read-only tools)"
+            )));
+        }
+        Ok(Ok(turbid_mcp::vault::Vault::Direct(d))) => report.add(
+            Finding::warn(format!(
+                "vault: `{command}` did not start; searching {} directly instead",
+                d.root.display()
+            ))
+            .hint("install vault-mcp or fix vault.command"),
+        ),
+        Ok(Err(e)) => report.add(
+            Finding::warn(format!("vault: {e:#}"))
+                .hint("if you do not use a vault, turn it off with `turbid feature vault off`"),
+        ),
+        Err(_) => report.add(
+            Finding::warn(format!("vault: `{command}` did not start within 20 s"))
+                .hint("install vault-mcp or turn it off with `turbid feature vault off`"),
+        ),
+    }
+}
+
+async fn check_daemon(report: &mut Report, paths: &Paths) {
+    let socket = paths.control_socket();
+    let status = match commands::try_connect(paths, "turbid-doctor", Duration::from_secs(2)).await {
+        Some(c) => c.status().await.ok(),
+        None => None,
+    };
+    match status {
+        Some(s) => report.add(Finding::ok(format!(
+            "daemon: {} running on {} for {}",
+            s.daemon_version,
+            socket.display(),
+            commands::format_uptime(s.uptime_s)
+        ))),
+        None => report.add(
+            Finding::warn(format!("daemon: not running on {}", socket.display()))
+                .hint("`turbid run` starts it, or run `turbid daemon` in a terminal"),
+        ),
+    }
+}
+
+fn check_systemd(report: &mut Report) {
+    if which::which("systemctl").is_err() {
+        report.add(Finding::ok(
+            "systemd: not available; `turbid run` supervises the daemon itself",
+        ));
+        return;
+    }
+    let Ok(dir) = init::systemd_dir() else {
+        return;
+    };
+    if dir.join("turbid.socket").is_file() && dir.join("turbid.service").is_file() {
+        report.add(Finding::ok(format!(
+            "systemd: units installed in {}; enable them with `systemctl --user enable --now turbid.socket`",
+            dir.display()
+        )));
+    } else {
+        report.add(
+            Finding::warn(
+                "systemd: user units are not installed, so `turbid run` supervises the daemon itself",
+            )
+            .fix(Fix::InstallSystemd),
+        );
+    }
+}
+
+async fn apply_fixes(report: &Report, fixes: &[Fix], yes: bool) {
+    let style = report.style;
+    if fixes.is_empty() {
+        println!("\nnothing to fix automatically");
+        return;
+    }
+    for fix in fixes {
+        println!("\nfix: {}", fix.describe(&report.user_config));
+        if let Fix::Trust(file) = fix {
+            match std::fs::read_to_string(file) {
+                Ok(text) => {
+                    println!("{}", style.dim(&format!("--- {}", file.display())));
+                    for line in text.lines() {
+                        println!("{}", style.dim(&format!("  {line}")));
+                    }
+                    println!("{}", style.dim("---"));
+                }
+                Err(e) => {
+                    style.line(
+                        Mark::Fail,
+                        &format!("could not read {} ({e}); skipped", file.display()),
+                    );
+                    continue;
+                }
+            }
+        }
+        if !yes && !commands::confirm("apply it?") {
+            style.line(Mark::Warn, "skipped");
+            continue;
+        }
+        match apply(fix, &report.user_config).await {
+            Ok(done) => style.line(Mark::Ok, &done),
+            Err(e) => style.line(Mark::Fail, &format!("{e:#}")),
+        }
+    }
+}
+
+async fn apply(fix: &Fix, user_config: &Path) -> anyhow::Result<String> {
+    match fix {
+        Fix::WriteConfig => {
+            init::run(init::InitArgs {
+                yes: true,
+                ..init::InitArgs::default()
+            })
+            .await?;
+            Ok("starter config written".to_owned())
+        }
+        Fix::SetContext { backend, context } => {
+            let mut doc = commands::read_document(user_config)?;
+            set_backend_context(&mut doc, backend, *context, user_config)?;
+            commands::write_atomic(user_config, &doc.to_string())?;
+            Ok(format!(
+                "set backends.{backend}.context = {context} in {}",
+                user_config.display()
+            ))
+        }
+        Fix::Trust(file) => {
+            let paths = Paths::resolve()?;
+            TrustStore::new(&paths.trust_store()).trust(file)?;
+            Ok(format!("trusted {}", file.display()))
+        }
+        Fix::InstallSystemd => {
+            let dir = init::install_systemd()?;
+            Ok(format!(
+                "installed the units to {}; enable them with `systemctl --user enable --now turbid.socket`",
+                dir.display()
+            ))
+        }
+    }
+}
+
+fn set_backend_context(
+    doc: &mut toml_edit::DocumentMut,
+    backend: &str,
+    context: u32,
+    path: &Path,
+) -> anyhow::Result<()> {
+    let exists = doc
+        .get("backends")
+        .and_then(|b| b.get(backend))
+        .is_some_and(toml_edit::Item::is_table_like);
+    if !exists {
+        anyhow::bail!(
+            "{} has no [backends.{backend}] table; set its context by hand",
+            path.display()
+        );
+    }
+    commands::set_in_document(
+        doc,
+        &["backends", backend],
+        "context",
+        i64::from(context).into(),
+        path,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_fix_edits_only_an_existing_backend() {
+        let mut doc: toml_edit::DocumentMut = "# top\n[backends.qwen] # here\nkind = \"ollama\"\n"
+            .parse()
+            .unwrap();
+        set_backend_context(&mut doc, "qwen", 8192, Path::new("c")).unwrap();
+        assert_eq!(
+            doc.to_string(),
+            "# top\n[backends.qwen] # here\nkind = \"ollama\"\ncontext = 8192\n"
+        );
+        assert!(set_backend_context(&mut doc, "other", 1, Path::new("c")).is_err());
+    }
+}
