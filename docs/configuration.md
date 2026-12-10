@@ -1,0 +1,233 @@
+# Configuration
+
+> [Leia em português](configuration.pt-BR.md)
+
+Turbid reads its policy from four layers. Each one can be partial: it only needs the keys it
+changes.
+
+## The four layers
+
+Later layers win:
+
+| # | Layer | Where | Typical content |
+| --- | --- | --- | --- |
+| 1 | Default | built into the binary | every key below, with the default shown |
+| 2 | User | `~/.config/turbid/config.toml` (or `$TURBID_HOME/config/config.toml`) | backends, agents, tools, pricing |
+| 3 | Repo | `.turbid.toml`, found from the current directory upwards | routes, mode, features |
+| 4 | Live | set while running, from the TUI or `turbid feature ... --session-only` | a temporary toggle |
+
+How layers combine:
+
+- **Tables merge key by key.** A repo file that sets `[backends.qwen8b] url = "..."` changes only
+  that URL; the model and context from your user file stay.
+- **Arrays replace the whole array.** `routes`, `tools`, `match.class`, `privacy.local_only` and
+  every other list are taken whole from the last layer that sets them; they are never appended.
+- **Unknown keys are errors.** A typo such as `vualt = true` stops loading with a message naming
+  the key and the file, rather than being ignored.
+- **Syntax errors name the file and line.**
+
+`turbid config explain` prints the effective value of every key and the layer it came from.
+
+## Trust-gated keys
+
+A repo file may always set `mode`, `auth`, `features`, `routes`, `privacy`, `escalation` and
+`pricing`. The keys below can run code or open connections, so in a repo file they are ignored
+until you run `turbid trust` in that repo (ADR-017):
+
+- `backends`
+- `agents`
+- `tools`
+- `vault`
+- `plugins`
+
+Trust is recorded against the file's content: when the file changes, it needs trusting again.
+If you set
+`features.repo_trust = false` in your user config (or live), repo files are trusted without that
+step; a repo file cannot switch this off for itself.
+
+## Every key
+
+### Top level
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `"auto"` | `auto` (route rules), `pin` (one target for the session) or `prefer-local` |
+| `auth` | `"subscription"` | `subscription` (Claude Code logs in itself) or `api-key` (M2 proxy) |
+| `tools` | `[]` | Paths to tool manifests: a `.toml` file or a directory of them |
+
+### `[features]`
+
+Every capability is a toggle (ADR-015). A feature that is off costs nothing at runtime.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `local_agents` | `true` | `local_explore` / `local_review` and the delegation guidance |
+| `repo_trust` | `true` | Gate repo-file keys behind `turbid trust` |
+| `gpu_scheduler` | `true` | Priority queue per backend; pause while another process holds the GPU |
+| `privacy_routing` | `false` | Keep `privacy.local_only` content local (M2) |
+| `cache_sticky` | `true` | Prefer the backend that already holds the prompt cache |
+| `quota_routing` | `true` | Take subscription quota into account (M2) |
+| `tuner` | `true` | Propose routing changes as diffs, never apply them live |
+| `self_repair` | `"manual"` | `off`, `manual` or `scheduled` |
+| `vault` | `true` | Re-expose vault-mcp read-only and ground `local_ask` in it |
+| `socket_activation` | `true` | Allow systemd socket activation of the daemon |
+| `self_update` | `"notify"` | `off`, `notify` or `auto` |
+| `otel` | `false` | OpenTelemetry export (M3) |
+
+### `[backends.<name>]`
+
+No backends by default; `turbid init` writes one for the server it finds.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `kind` | required | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` or `anthropic` |
+| `url` | required | `http://` or `https://` base URL of the server |
+| `model` | none | Model name the server should use |
+| `context` | none | Context the server is configured to serve, in tokens |
+| `slots` | `1` | How many requests it runs at once (at least 1) |
+| `enabled` | `true` | Set `false` to keep a backend declared but unused |
+
+### `[[routes]]`
+
+No routes by default. The first matching route wins.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `match.class` | `[]` | One class or a list: `main`, `subagent`, `workflow`, `compaction`, `auxiliary`, `mcp` |
+| `match.agent_type` | none | Claude Code subagent type, such as `Explore` |
+| `to` | required | Ordered targets: `local:<backend>` or `claude:<alias>`; must not be empty |
+
+### `[agents.<name>]`
+
+Local agents exposed over MCP (ADR-016), such as `explore` and `review`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `backend` | required | Name of a key of `backends` |
+| `tools` | `["read", "grep", "glob"]` | Subset of `read`, `grep`, `glob`, `list`, `vault_search` |
+| `max_steps` | `12` | Step budget, 1 to 64 |
+
+### `[privacy]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `local_only` | `[]` | Globs, `vault:<glob>` or `tag:<name>` that must stay local (ADR-019) |
+
+### `[escalation]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_bad_tool_calls` | `2` | Bad tool calls a local agent may make before it stops |
+| `cooloff_turns` | `3` | Turns before a target that escalated is tried again (M3) |
+
+### `[plugins]`
+
+Hook commands (M3). All default to `[]`: `route`, `request`, `stream_end`, `event`.
+
+### `[vault]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `command` | `["npx", "-y", "@andreymudri/vault-mcp"]` | Starts vault-mcp over stdio |
+| `path` | none | Vault folder, for the read-only fallback search |
+| `learn_domain` | `"turbid"` | Domain used for vault notes about Turbid |
+
+### `[pricing]`
+
+What a local call would have cost on a Sonnet-class Claude model, used for the "cost avoided"
+figures. Adjust it to the model you compare against.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `reference_input_per_mtok` | `3.0` | USD per million input tokens |
+| `reference_output_per_mtok` | `15.0` | USD per million output tokens |
+
+## Checks
+
+Beyond the schema, a loaded config is checked for:
+
+- route targets that are empty, or that name a `local:<backend>` not in `backends`;
+- agents whose `backend` is not in `backends`;
+- `slots` of 0;
+- backend URLs that are not `http://` or `https://`;
+- `max_steps` outside 1 to 64;
+- agent tools outside `read`, `grep`, `glob`, `list`, `vault_search`.
+
+Each problem is reported on its own line, for example
+`routes[1].to[0]: unknown backend "spark2"`.
+
+## Example
+
+This repo file sends background work to an 8B model today and is ready for a second local
+backend later. Its `backends`, `agents` and `plugins` take effect only after `turbid trust`.
+
+```toml
+mode = "auto"                 # auto | pin | prefer-local
+
+[features]                    # ADR-015: every capability can be toggled
+local_agents = true
+repo_trust = true
+gpu_scheduler = true
+privacy_routing = true
+cache_sticky = true
+quota_routing = true
+tuner = true                  # proposals only, never live changes
+self_repair = "manual"        # off | manual | scheduled
+vault = true
+otel = false
+
+[backends.qwen8b]
+kind = "ollama"
+url = "http://127.0.0.1:11434"
+model = "richardyoung/qwen3-8b-abliterated:Q4_K_M"
+context = 32768
+slots = 1
+
+[backends.spark]              # future DGX Spark, disabled until it exists
+kind = "vllm"
+url = "http://spark.lan:8000"
+model = "qwen3.6-27b"
+slots = 4
+enabled = false
+
+[[routes]]
+match = { class = ["auxiliary", "compaction"] }
+to = ["local:qwen8b", "claude:haiku"]
+
+[[routes]]
+match = { class = "subagent", agent_type = "Explore" }
+to = ["local:spark", "claude:sonnet"]
+
+[[routes]]
+match = { class = "main" }
+to = ["claude:opus"]
+
+[agents.explore]              # ADR-016, a local agent exposed over MCP
+backend = "qwen8b"
+tools = ["read", "grep", "glob", "vault_search"]
+max_steps = 12
+
+[privacy]                     # ADR-019
+local_only = ["secrets/**", "vault:01-raw/**", "tag:private"]
+
+[escalation]
+max_bad_tool_calls = 2
+cooloff_turns = 3
+
+[plugins]                     # ignored until `turbid trust` (ADR-017)
+route = ["~/.config/turbid/plugins/office-hours"]
+```
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `turbid config check` | Loads every layer and prints each problem; exits 1 when there is one |
+| `turbid config explain` | Prints the effective value of each key and the layer it came from |
+| `turbid config schema` | Prints the JSON Schema, for editor completion (for example with taplo) |
+
+To get completion in `.turbid.toml`, save the schema and point taplo at it:
+
+```sh
+turbid config schema > ~/.config/turbid/schema.json
+```
