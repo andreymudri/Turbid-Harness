@@ -8,6 +8,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+axum.workspace = true
+bytes.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
 listenfd.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
