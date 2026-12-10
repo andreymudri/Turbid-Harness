@@ -21,7 +21,7 @@ use turbid_agents::{AgentSpec, ExternalTool};
 use turbid_core::client::RpcFailure;
 use turbid_core::config::{Layer, Resolved};
 use turbid_core::incident::{IncidentKind, IncidentLog, Versions, redact};
-use turbid_core::protocol::{InferRequest, Inference, RpcErrorCode};
+use turbid_core::protocol::{InferRequest, InferResponse, Inference, RpcErrorCode};
 use turbid_core::types::{Priority, RequestClass};
 
 /// Steps an agent gets when `agents.<name>.max_steps` is not configured.
@@ -60,6 +60,24 @@ pub struct TurbidMcp {
     session: Option<String>,
     manifests: Vec<Manifest>,
     incidents: Incidents,
+    /// Whether tools that read files under `root` may run.
+    file_tools: bool,
+}
+
+/// Fills `repo_dir` on every request that has none.
+struct RepoScoped {
+    inner: Arc<dyn Inference>,
+    repo_dir: String,
+}
+
+#[async_trait::async_trait]
+impl Inference for RepoScoped {
+    async fn infer(&self, mut req: InferRequest) -> anyhow::Result<InferResponse> {
+        if req.repo_dir.is_none() {
+            req.repo_dir = Some(self.repo_dir.clone());
+        }
+        self.inner.infer(req).await
+    }
 }
 
 impl TurbidMcp {
@@ -80,7 +98,34 @@ impl TurbidMcp {
             session,
             manifests: Vec::new(),
             incidents: Incidents(None),
+            file_tools: true,
         }
+    }
+
+    /// Tag every request to the daemon (agent steps included) with `dir`, so the daemon
+    /// resolves backend names with this repo's config.
+    pub fn with_repo_dir(mut self, dir: &Path) -> Self {
+        self.inference = Arc::new(RepoScoped {
+            inner: self.inference,
+            repo_dir: dir.display().to_string(),
+        });
+        self
+    }
+
+    /// Refuse every tool that reads files (the sandbox root is the home directory or `/`).
+    pub fn without_file_tools(mut self) -> Self {
+        self.file_tools = false;
+        self
+    }
+
+    fn check_file_tools(&self) -> anyhow::Result<()> {
+        if self.file_tools {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "turbid's file tools are off because Claude Code was started in {} (your home directory or /), not in a project; start Claude Code inside a project to use them",
+            self.root.display()
+        )
     }
 
     /// Offer these user tool manifests as tools.
@@ -200,6 +245,7 @@ impl TurbidMcp {
         explicit_backend: Option<&str>,
         task: String,
     ) -> anyhow::Result<String> {
+        self.check_file_tools()?;
         let config = &self.resolved.config;
         let backend = self.backend_for(name, explicit_backend)?;
         let agent_cfg = config.agents.get(name);
@@ -281,6 +327,7 @@ impl TurbidMcp {
             content.push_str(&format!("Focus on: {focus}\n\n"));
         }
         if let Some(path) = path {
+            self.check_file_tools()?;
             let sandbox = turbid_agents::tools::Sandbox::new(&self.root)?;
             let input = json!({"path": path});
             let read = tokio::task::spawn_blocking(move || sandbox.call("read", &input))

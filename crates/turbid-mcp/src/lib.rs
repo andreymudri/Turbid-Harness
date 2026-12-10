@@ -5,7 +5,7 @@ pub mod manifest;
 pub mod server;
 pub mod vault;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use turbid_core::client::ControlClient;
 use turbid_core::config::{self, Sources};
@@ -16,9 +16,33 @@ use turbid_core::trust::TrustStore;
 
 pub struct McpOptions {
     pub paths: Paths,
-    /// Repo root the agents are sandboxed to (cwd of the Claude Code session).
+    /// Working directory of the Claude Code session; the sandbox root is found from here
+    /// with [`sandbox_root`].
     pub start_dir: PathBuf,
     pub session: Option<String>,
+}
+
+/// The repo the agents are sandboxed to, and whether file tools may run there: the first
+/// directory from `cwd` upwards that contains `.git` or `.turbid.toml`. Without one it is
+/// `cwd` itself, and file tools are refused when that is `home` or `/`.
+pub fn sandbox_root(cwd: &Path, home: Option<&Path>) -> (PathBuf, bool) {
+    let marked = cwd
+        .ancestors()
+        .find(|d| d.join(".git").exists() || d.join(turbid_core::paths::REPO_CONFIG).is_file());
+    match marked {
+        Some(root) => (root.to_path_buf(), true),
+        None => {
+            let exposed = cwd.parent().is_none() || home.is_some_and(|h| same_dir(h, cwd));
+            (cwd.to_path_buf(), !exposed)
+        }
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// What every local call answers when no daemon listened at startup.
@@ -40,7 +64,12 @@ impl Inference for NoDaemon {
 pub async fn serve_stdio(opts: McpOptions) -> anyhow::Result<()> {
     use rmcp::ServiceExt;
 
-    let repo_file = config::find_repo_file(&opts.start_dir);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (root, file_tools) = sandbox_root(&opts.start_dir, home.as_deref());
+    if !file_tools {
+        tracing::warn!(dir = %root.display(), "not inside a project; file tools are off");
+    }
+    let repo_file = config::find_repo_file(&root);
     let repo_trusted = match &repo_file {
         Some(file) => TrustStore::new(&opts.paths.trust_store())
             .is_trusted(file)
@@ -52,7 +81,7 @@ pub async fn serve_stdio(opts: McpOptions) -> anyhow::Result<()> {
     };
     let resolved = config::load(&Sources {
         user_file: Some(opts.paths.user_config()),
-        start_dir: Some(opts.start_dir.clone()),
+        start_dir: Some(root.clone()),
         live: Default::default(),
         repo_trusted,
     })?;
@@ -89,9 +118,13 @@ pub async fn serve_stdio(opts: McpOptions) -> anyhow::Result<()> {
         tracing::warn!("tool manifest skipped: {e}");
     }
 
-    let server = server::TurbidMcp::new(inference, resolved, vault, opts.start_dir, opts.session)
+    let mut server = server::TurbidMcp::new(inference, resolved, vault, root.clone(), opts.session)
+        .with_repo_dir(&root)
         .with_manifests(manifests)
         .with_incidents(incidents);
+    if !file_tools {
+        server = server.without_file_tools();
+    }
 
     let running = server
         .serve(rmcp::transport::stdio())
