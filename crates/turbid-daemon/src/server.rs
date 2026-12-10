@@ -50,10 +50,10 @@ pub(crate) fn bind(path: &Path) -> anyhow::Result<UnixListener> {
     }
     if std::fs::symlink_metadata(path).is_ok() {
         if std::os::unix::net::UnixStream::connect(path).is_ok() {
-            anyhow::bail!(
-                "a turbid daemon is already running on {}; stop it with `turbid daemon stop` first",
-                path.display()
-            );
+            return Err(crate::AlreadyRunning {
+                socket: path.to_path_buf(),
+            }
+            .into());
         }
         std::fs::remove_file(path).with_context(|| {
             format!(

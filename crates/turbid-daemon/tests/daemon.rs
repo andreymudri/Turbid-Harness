@@ -1118,3 +1118,61 @@ async fn socket_dir_owned_by_another_user_is_refused() {
     assert!(err.contains("belongs to another user"), "{err}");
     assert!(!paths.control_socket().exists());
 }
+
+/// Counts every snapshot call; reports an idle GPU.
+struct CountingGpu {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl GpuProbe for CountingGpu {
+    async fn snapshot(&self) -> anyhow::Result<Option<GpuSnapshot>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gpu_scheduler_off_never_probes_the_gpu() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe: Arc<dyn GpuProbe> = Arc::new(CountingGpu {
+        calls: calls.clone(),
+    });
+    let home = tempfile::tempdir().unwrap();
+    write_config(home.path(), false);
+    let opts = options(home.path(), vec![fake(|| Ok(canned()))], Some(probe), None);
+    let paths = opts.paths.clone();
+    let handle = tokio::spawn(run(opts));
+    wait_for_socket(&paths.control_socket()).await;
+    let d = Daemon {
+        home,
+        paths,
+        handle,
+    };
+    // More than one 3 s watcher interval, with a status call and an infer in between.
+    let mut c = d.conn().await;
+    c.hello().await;
+    c.call(json!({"method": "status"})).await;
+    let r = c.call(infer_method("fake")).await;
+    assert!(r.get("result").is_some(), "{r}");
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the GPU was probed while off"
+    );
+    d.stop().await;
+
+    // Control: with the toggle on, the same probe is called.
+    let calls_on = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe: Arc<dyn GpuProbe> = Arc::new(CountingGpu {
+        calls: calls_on.clone(),
+    });
+    let d = start_with(vec![fake(|| Ok(canned()))], Some(probe), None).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        calls_on.load(Ordering::SeqCst) > 0,
+        "control probe never ran"
+    );
+    d.stop().await;
+}

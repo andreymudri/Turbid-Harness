@@ -32,6 +32,28 @@ pub struct DaemonOptions {
     pub idle_exit: Option<Duration>,
 }
 
+/// `run` failed because another daemon already answers on the control socket. The CLI maps
+/// it to [`ALREADY_RUNNING_EXIT`] so `turbid run` can tell a lost start race from a crash.
+#[derive(Debug)]
+pub struct AlreadyRunning {
+    pub socket: PathBuf,
+}
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a turbid daemon is already running on {}; stop it with `turbid daemon stop` first",
+            self.socket.display()
+        )
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
+/// Exit code of `turbid daemon` when another daemon already runs.
+pub const ALREADY_RUNNING_EXIT: u8 = 3;
+
 const GPU_POLL: Duration = Duration::from_secs(3);
 const HEALTH_POLL: Duration = Duration::from_secs(10);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -64,6 +86,7 @@ pub async fn run(opts: DaemonOptions) -> anyhow::Result<()> {
         Some(SocketFile::bound(socket.clone())?)
     };
 
+    let _pid_guard = PidFile::write(paths.pid_file());
     let shared = Shared::new(paths, &start_dir, backends, gpu)?;
     let _panic_guard = PanicRegistration::new(&shared.paths.incidents_dir());
     tracing::info!(socket = %socket.display(), "turbid daemon listening");
@@ -130,6 +153,50 @@ impl Drop for SocketFile {
             tracing::warn!(socket = %self.path.display(), error = %e, "could not remove the socket file");
         }
     }
+}
+
+/// `<runtime_dir>/turbid.pid` (mode 0600) holding this process id while the daemon runs.
+/// Removed on drop only while it still holds this process id, so a daemon that replaced
+/// this one keeps its record.
+struct PidFile {
+    path: PathBuf,
+    pid: String,
+}
+
+impl PidFile {
+    /// Best effort: a daemon that cannot write its pid file still serves.
+    fn write(path: PathBuf) -> Option<Self> {
+        let pid = std::process::id().to_string();
+        match turbid_core::fsutil::write_atomic(
+            &path,
+            format!("{pid}\n").as_bytes(),
+            turbid_core::fsutil::PRIVATE_FILE,
+        )
+        .and_then(|()| turbid_core::fsutil::set_mode(&path, turbid_core::fsutil::PRIVATE_FILE))
+        {
+            Ok(()) => Some(Self { path, pid }),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not write the pid file");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for PidFile {
+    fn drop(&mut self) {
+        let ours = std::fs::read_to_string(&self.path).is_ok_and(|t| t.trim() == self.pid);
+        if ours {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The pid recorded in `<runtime_dir>/turbid.pid`, if the file exists and parses.
+pub fn read_pid_file(paths: &Paths) -> Option<u32> {
+    std::fs::read_to_string(paths.pid_file())
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
 }
 
 fn spawn_task<F>(shared: &Shared, fut: F)

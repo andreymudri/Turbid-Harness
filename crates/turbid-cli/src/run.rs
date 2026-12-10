@@ -178,7 +178,14 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let daemon = ensure_daemon(&paths, &exe, &cwd, verbose).await?;
+    let daemon = ensure_daemon(
+        &paths,
+        &exe,
+        &cwd,
+        resolved.config.features.socket_activation,
+        verbose,
+    )
+    .await?;
     launch.write_files(&paths.runtime_dir)?;
 
     let supervisor = daemon.map(|child| {
@@ -247,19 +254,27 @@ async fn answers(socket: &Path) -> bool {
         .is_ok()
 }
 
-/// Makes sure a daemon answers. Returns the child when this call started it, so it can be
-/// supervised; `None` when one was already running or systemd owns it.
+/// True when `status` is `turbid daemon` refusing to start because another daemon runs.
+fn lost_start_race(status: ExitStatus) -> bool {
+    status.code() == Some(i32::from(turbid_daemon::ALREADY_RUNNING_EXIT))
+}
+
+/// Makes sure a daemon answers. Returns the child when this call started it and that child
+/// is the daemon answering, so it can be supervised; `None` when one was already running,
+/// another launch won the start race, or systemd owns it. systemd is only asked (`systemctl
+/// --user is-active`) when `socket_activation` is on.
 async fn ensure_daemon(
     paths: &Paths,
     exe: &Path,
     cwd: &Path,
+    socket_activation: bool,
     verbose: bool,
 ) -> anyhow::Result<Option<tokio::process::Child>> {
     let socket = paths.control_socket();
     if answers(&socket).await {
         return Ok(None);
     }
-    if systemd_socket_active().await {
+    if socket_activation && systemd_socket_active().await {
         // Connecting is what makes systemd start the service.
         let deadline = Instant::now() + START_TIMEOUT;
         while Instant::now() < deadline {
@@ -275,16 +290,31 @@ async fn ensure_daemon(
     let mut child = spawn_daemon(paths, exe, cwd, verbose)?;
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
+        let exited = child.try_wait().ok().flatten();
         if answers(&socket).await {
-            return Ok(Some(child));
-        }
-        if let Ok(Some(status)) = child.try_wait() {
+            // Ours once it has recorded its pid; a child that exited lost the start race
+            // to the daemon that answers, which is not ours to supervise.
+            if exited.is_some() {
+                return Ok(None);
+            }
+            if child.id().is_some() && turbid_daemon::read_pid_file(paths) == child.id() {
+                return Ok(Some(child));
+            }
+        } else if let Some(status) = exited {
+            if lost_start_race(status) && answers(&socket).await {
+                return Ok(None);
+            }
             anyhow::bail!(
                 "the turbid daemon exited while starting ({status}); see {}",
                 daemon_log(paths).display()
             );
         }
         if Instant::now() >= deadline {
+            if answers(&socket).await {
+                // A daemon answers but never showed as ours (no pid file): use it unsupervised
+                // rather than kill a working daemon.
+                return Ok(None);
+            }
             let _ = child.start_kill();
             anyhow::bail!(
                 "the turbid daemon did not answer within 5 s; see {}",
@@ -359,6 +389,10 @@ async fn supervise(
         };
         if status.success() {
             tracing::info!("daemon stopped cleanly; not restarting it");
+            return;
+        }
+        if lost_start_race(status) {
+            tracing::info!("another daemon is running; leaving it to its owner");
             return;
         }
         let fixture = json!({

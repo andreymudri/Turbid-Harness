@@ -792,6 +792,231 @@ async fn run_starts_a_daemon_when_none_answers() {
     );
 }
 
+/// Absolute path of a system tool for fake scripts, whose `PATH` is only the temp `bin`.
+fn system_tool(name: &str) -> String {
+    for dir in ["/usr/bin", "/bin"] {
+        let p = std::path::Path::new(dir).join(name);
+        if p.is_file() {
+            return p.display().to_string();
+        }
+    }
+    panic!("{name} not found in /usr/bin or /bin");
+}
+
+#[tokio::test]
+async fn run_never_runs_systemctl_with_socket_activation_off() {
+    for (activation, expect_probe) in [(false, false), (true, true)] {
+        let env = Env::new();
+        env.write_user_config(&format!(
+            "[features]\nvault = false\ngpu_scheduler = false\nsocket_activation = {activation}\n"
+        ));
+        let log = env.dir.path().join("systemctl.log");
+        env.script(
+            "systemctl",
+            &format!("echo \"$@\" >> '{}'\nexit 3", log.display()),
+        );
+        env.script("claude", "exit 0");
+        let _stop = StopDaemon(&env);
+        let out = run_async(env.cmd(&["run", "--", "-p", "hi"])).await;
+        out.ok();
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        if expect_probe {
+            assert!(
+                logged.contains("--user is-active"),
+                "socket_activation on: expected an is-active probe, got {logged:?}"
+            );
+        } else {
+            assert!(
+                logged.is_empty(),
+                "socket_activation off: systemctl ran with {logged:?}"
+            );
+        }
+    }
+}
+
+fn panic_incidents(env: &Env) -> Vec<String> {
+    let dir = env.paths().incidents_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .filter(|text| text.contains("\"panic\""))
+        .collect()
+}
+
+#[tokio::test]
+async fn concurrent_runs_do_not_supervise_a_daemon_they_do_not_own() {
+    // Several rounds: the bind race needs both launches to find no daemon at once.
+    for _ in 0..3 {
+        let env = Env::new();
+        env.quiet_config();
+        env.script("claude", &format!("{} 2\nexit 4", system_tool("sleep")));
+        let _stop = StopDaemon(&env);
+        let a = run_async(env.cmd(&["run", "--", "-p", "a"]));
+        let b = run_async(env.cmd(&["run", "--", "-p", "b"]));
+        let (a, b) = tokio::join!(a, b);
+        assert_eq!(a.code(), 4, "first run: {}", a.stderr());
+        assert_eq!(b.code(), 4, "second run: {}", b.stderr());
+        let incidents = panic_incidents(&env);
+        assert!(
+            incidents.is_empty(),
+            "a run recorded a crash for a daemon it did not own: {incidents:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn daemon_status_json_reports_the_pid() {
+    let env = Env::new();
+    env.quiet_config();
+    let daemon = env.daemon().await;
+    let json = run_async(env.cmd(&["daemon", "status", "--json"]))
+        .await
+        .ok();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["pid"], json!(daemon.child.id()), "{json}");
+    let pidfile = env.paths().runtime_dir.join("turbid.pid");
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(&pidfile).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    drop(daemon);
+}
+
+#[tokio::test]
+async fn second_daemon_exits_with_the_already_running_code() {
+    let env = Env::new();
+    env.quiet_config();
+    let daemon = env.daemon().await;
+    let out = run_async(env.cmd(&["daemon"])).await;
+    assert_eq!(out.code(), 3, "{}", out.stderr());
+    assert!(
+        out.stderr().contains("a turbid daemon is already running"),
+        "{}",
+        out.stderr()
+    );
+    // The loser leaves the winner's pid file alone.
+    let json = run_async(env.cmd(&["daemon", "status", "--json"]))
+        .await
+        .ok();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["pid"], json!(daemon.child.id()), "{json}");
+    drop(daemon);
+}
+
+#[tokio::test]
+async fn run_restarts_its_daemon_when_it_dies() {
+    let env = Env::new();
+    env.quiet_config();
+    let sed = system_tool("sed");
+    let sleep = system_tool("sleep");
+    let pids = env.dir.path().join("pids");
+    env.script(
+        "claude",
+        &format!(
+            "pid_of() {{ '{BIN}' daemon status --json | {sed} -n 's/^  \"pid\": \\([0-9]*\\).*/\\1/p'; }}\n\
+             old=$(pid_of)\n\
+             [ -n \"$old\" ] || exit 90\n\
+             kill -9 \"$old\"\n\
+             i=0\n\
+             while [ $i -lt 100 ]; do\n\
+               new=$(pid_of)\n\
+               if [ -n \"$new\" ] && [ \"$new\" != \"$old\" ]; then\n\
+                 echo \"$old $new\" > '{}'\n\
+                 exit 6\n\
+               fi\n\
+               {sleep} 0.1\n\
+               i=$((i+1))\n\
+             done\n\
+             exit 91",
+            pids.display()
+        ),
+    );
+    let _stop = StopDaemon(&env);
+    let out = run_async(env.cmd(&["run", "--", "-p", "hi"])).await;
+    assert_eq!(out.code(), 6, "stderr: {}", out.stderr());
+    let pids = std::fs::read_to_string(&pids).unwrap();
+    assert_eq!(pids.split_whitespace().count(), 2, "{pids}");
+    let incidents = panic_incidents(&env);
+    assert_eq!(incidents.len(), 1, "{incidents:?}");
+    assert!(incidents[0].contains("daemon exit"), "{}", incidents[0]);
+}
+
+#[tokio::test]
+async fn run_leaves_the_user_claude_settings_untouched() {
+    let env = Env::new();
+    env.quiet_config();
+    let settings = env.home().join(".claude").join("settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let original = b"{\n  \"model\": \"opus\",\n  \"statusLine\": {\"type\": \"command\", \"command\": \"mine\"}\n}  \n";
+    std::fs::write(&settings, original).unwrap();
+    env.script("claude", "exit 0");
+    let _stop = StopDaemon(&env);
+    run_async(env.cmd(&["run", "--", "-p", "hi"])).await.ok();
+    assert_eq!(std::fs::read(&settings).unwrap(), original);
+}
+
+/// Runs `turbid mcp` through initialize and tools/list, then closes stdin.
+fn mcp_session(env: &Env) -> String {
+    use std::io::{BufRead as _, Write as _};
+    let mut child = env
+        .cmd(&["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ];
+    for r in requests {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    stdin.flush().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut seen = String::new();
+    for line in lines.by_ref() {
+        let line = line.unwrap();
+        seen.push_str(&line);
+        seen.push('\n');
+        if line.contains("\"id\":2") {
+            break;
+        }
+    }
+    drop(stdin);
+    let _ = child.wait();
+    seen
+}
+
+#[test]
+fn mcp_with_vault_off_never_starts_the_vault_command() {
+    for (vault, expect_started) in [(false, false), (true, true)] {
+        let env = Env::new();
+        let marker = env.dir.path().join("vault-started");
+        let script = env.script("fake-vault", &format!(": > '{}'", marker.display()));
+        env.write_user_config(&format!(
+            "[features]\nvault = {vault}\ngpu_scheduler = false\n\n\
+             [vault]\ncommand = [\"{}\"]\n",
+            script.display()
+        ));
+        let out = mcp_session(&env);
+        assert!(out.contains("\"tools\""), "no tools/list reply: {out}");
+        assert_eq!(
+            marker.exists(),
+            expect_started,
+            "features.vault = {vault}: vault command started = {}",
+            marker.exists()
+        );
+    }
+}
+
 // ---- init ----
 
 async fn ollama_mock() -> MockServer {

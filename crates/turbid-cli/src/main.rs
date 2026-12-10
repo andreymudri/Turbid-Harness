@@ -123,6 +123,11 @@ async fn main() -> ExitCode {
     match dispatch(cli).await {
         Ok(code) => code,
         Err(e) => {
+            let code = if e.is::<turbid_daemon::AlreadyRunning>() {
+                turbid_daemon::ALREADY_RUNNING_EXIT
+            } else {
+                1
+            };
             let message = format!("{e:#}");
             let style = commands::Style {
                 fancy: std::io::IsTerminal::is_terminal(&std::io::stderr())
@@ -133,7 +138,7 @@ async fn main() -> ExitCode {
             } else {
                 eprintln!("error: {message}");
             }
-            ExitCode::from(1)
+            ExitCode::from(code)
         }
     }
 }

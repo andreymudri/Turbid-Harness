@@ -40,6 +40,10 @@ impl Paths {
     pub fn control_socket(&self) -> PathBuf {
         self.runtime_dir.join("turbid.sock")
     }
+    /// The running daemon's process id, written by the daemon itself (mode 0600).
+    pub fn pid_file(&self) -> PathBuf {
+        self.runtime_dir.join("turbid.pid")
+    }
     pub fn traces_db(&self) -> PathBuf {
         self.data_dir.join("traces.db")
     }
