@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::oneshot;
 use turbid_core::types::Priority;
 
+/// Most sessions whose last grant is remembered for round-robin.
+pub const MAX_SESSIONS: usize = 64;
+
 /// Hands out a fixed number of slots on one backend.
 pub struct Scheduler {
     state: Mutex<State>,
@@ -79,29 +82,23 @@ impl State {
             .map(|(i, _)| i)
     }
 
-    /// Forgets sessions that no longer wait and would not be ordered behind any waiter,
-    /// so the map stays bounded by the sessions that matter.
+    /// Keeps the round-robin history bounded: past [`MAX_SESSIONS`] entries, forgets the
+    /// least recently served sessions that are not waiting. History survives an empty
+    /// queue, so a session that was just served still yields to one that was not.
     fn prune_sessions(&mut self) {
-        let waiting: HashMap<&Option<String>, u64> = self
-            .waiters
-            .iter()
-            .map(|w| {
-                let t = self.last_served.get(&w.session).copied().unwrap_or(0);
-                (&w.session, t)
-            })
-            .collect();
-        let Some(min_waiting) = waiting.values().copied().min() else {
-            self.last_served.clear();
-            return;
-        };
-        let keep: Vec<Option<String>> = self
-            .last_served
-            .iter()
-            .filter(|(sess, t)| waiting.contains_key(sess) || **t > min_waiting)
-            .map(|(sess, _)| sess.clone())
-            .collect();
-        if keep.len() != self.last_served.len() {
-            self.last_served.retain(|sess, _| keep.contains(sess));
+        while self.last_served.len() > MAX_SESSIONS {
+            let oldest = self
+                .last_served
+                .iter()
+                .filter(|(sess, _)| !self.waiters.iter().any(|w| &w.session == *sess))
+                .min_by_key(|(_, t)| **t)
+                .map(|(sess, _)| sess.clone());
+            match oldest {
+                Some(sess) => {
+                    self.last_served.remove(&sess);
+                }
+                None => return,
+            }
         }
     }
 }
@@ -365,6 +362,37 @@ mod tests {
             *log.lock().unwrap(),
             vec!["a1", "b1", "n1", "a2", "b2", "a3"]
         );
+    }
+
+    #[tokio::test]
+    async fn round_robin_history_survives_an_empty_queue() {
+        // A takes the slot with nobody waiting; while A holds it, A queues again and then
+        // B queues. B has never been served, so B goes before A's second request.
+        let s = Scheduler::new(1);
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let a1 = waiter(&s, Priority::Interactive, Some("a"), "A1", &log);
+        settle().await;
+        assert_eq!(s.busy(), 1);
+        let a2 = waiter(&s, Priority::Interactive, Some("a"), "A2", &log);
+        settle().await;
+        let b1 = waiter(&s, Priority::Interactive, Some("b"), "B1", &log);
+        settle().await;
+        release_in_grant_order(vec![a1, a2, b1]).await;
+        assert_eq!(*log.lock().unwrap(), vec!["A1", "B1", "A2"]);
+    }
+
+    #[tokio::test]
+    async fn round_robin_history_is_bounded() {
+        let s = Scheduler::new(1);
+        for i in 0..(MAX_SESSIONS + 40) {
+            let session = format!("s{i}");
+            drop(
+                s.acquire(Priority::Interactive, Some(&session))
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(s.lock().last_served.len() <= MAX_SESSIONS);
     }
 
     #[tokio::test]
