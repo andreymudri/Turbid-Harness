@@ -98,3 +98,76 @@ jobs:
             e2e-artifacts/
             ${{ runner.temp }}/ollama.log
           if-no-files-found: warn
+  delegation-check:
+    # Assumption check for M1: does Claude Code, launched by `turbid run`, delegate to the local
+    # tools on its own? Manual and opt-in: it spends API tokens and needs an ANTHROPIC_API_KEY
+    # repository secret. Without the secret it skips.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      TURBID_MODEL: qwen3:0.6b
+    steps:
+      # The repo uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Checkout (sha256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - name: Skip without a key
+        id: key
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "No ANTHROPIC_API_KEY secret; skipping the delegation check." >> "$GITHUB_STEP_SUMMARY"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.key.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - if: steps.key.outputs.run == 'true'
+        uses: Swatinem/rust-cache@v2
+      - name: Install turbid, Claude Code and Ollama
+        if: steps.key.outputs.run == 'true'
+        run: |
+          cargo install --path crates/turbid-cli --locked
+          npm install -g @anthropic-ai/claude-code
+          curl -fsSL https://ollama.com/install.sh | sh
+          nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:11434/api/version && break; sleep 1; done
+          ollama pull "$TURBID_MODEL"
+          turbid init --yes
+      - name: Ask Claude a broad codebase question
+        if: steps.key.outputs.run == 'true'
+        run: |
+          turbid run -- -p "In this repository, trace how the daemon decides where its control socket lives, from the CLI down to the bind call, and list every file involved." \
+            --output-format stream-json --verbose --max-turns 12 \
+            --allowedTools "mcp__turbid__local_explore,mcp__turbid__local_review,mcp__turbid__local_ask,mcp__turbid__local_summarize,Read,Grep,Glob" \
+            > "$RUNNER_TEMP/claude.jsonl"
+          calls=$(grep -o '"name":"mcp__turbid__local_[a-z]*"' "$RUNNER_TEMP/claude.jsonl" | sort | uniq -c || true)
+          {
+            echo "### Delegation check"
+            echo
+            echo '```'
+            echo "${calls:-no turbid tool calls}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          turbid traces --json --limit 50 > "$RUNNER_TEMP/traces.json" || true
+          test -n "$calls"
+      - name: Upload transcript
+        if: always() && steps.key.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: delegation-check
+          path: |
+            ${{ runner.temp }}/claude.jsonl
+            ${{ runner.temp }}/traces.json
+            ${{ runner.temp }}/ollama.log
+          if-no-files-found: warn
