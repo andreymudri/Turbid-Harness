@@ -1,1 +1,742 @@
 //! rmcp `ServerHandler` exposing local_* tools. Plan task T9.
+//!
+//! Tools: `local_ask`, `local_summarize`, `local_explore`, `local_review`, one tool per user
+//! manifest, and the vault's read-only tools under their own names. With
+//! `features.local_agents` off only `local_ask` and `local_summarize` are offered.
+
+use crate::manifest::{Manifest, load_all};
+use crate::vault::{READ_TOOLS, Vault};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
+use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use turbid_agents::{AgentSpec, ExternalTool};
+use turbid_core::client::RpcFailure;
+use turbid_core::config::{Layer, Resolved};
+use turbid_core::incident::{IncidentKind, IncidentLog, Versions, redact};
+use turbid_core::protocol::{InferRequest, InferResponse, Inference, RpcErrorCode};
+use turbid_core::types::{Priority, RequestClass};
+
+/// Steps an agent gets when `agents.<name>.max_steps` is not configured.
+pub const DEFAULT_MAX_STEPS: u32 = 12;
+
+/// Most tokens a single local call may produce.
+const MAX_TOKENS: u32 = 4096;
+
+/// Vault hits prepended to a `local_ask` prompt.
+const GROUNDING_HITS: u32 = 5;
+
+/// Sent to Claude as the server's `instructions`.
+pub const INSTRUCTIONS: &str = "Turbid runs these tools on a local model on this machine, \
+outside your context window: local_ask answers a self-contained question, local_summarize \
+condenses a file or text, local_explore investigates the codebase with read-only tools and \
+cites path:line, and local_review gives a first-pass review of a diff or files; vault_* tools, \
+when present, read the user's knowledge vault. They are cheaper than doing the work yourself \
+for broad searches, reading many files and first-pass reviews, so delegate those and verify \
+the cited lines that matter; if a tool says the local model is paused or unavailable, do that \
+step yourself.";
+
+const SUMMARIZE_SYSTEM: &str = "Summarize the given text faithfully and concisely. Keep \
+names, numbers and path:line references exact, and do not invent details that are not in the \
+text.";
+
+const GROUNDED_SYSTEM: &str = "Answer the question. Notes from the user's knowledge vault \
+are given before it; when you use one, cite it as path:line, and say so when the notes do not \
+answer the question.";
+
+/// Turbid's MCP server.
+pub struct TurbidMcp {
+    inference: Arc<dyn Inference>,
+    resolved: Resolved,
+    vault: Option<Arc<Vault>>,
+    root: PathBuf,
+    session: Option<String>,
+    manifests: Vec<Manifest>,
+    incidents: Incidents,
+    /// Whether tools that read files under `root` may run.
+    file_tools: bool,
+}
+
+/// Fills `repo_dir` on every request that has none.
+struct RepoScoped {
+    inner: Arc<dyn Inference>,
+    repo_dir: String,
+}
+
+#[async_trait::async_trait]
+impl Inference for RepoScoped {
+    async fn infer(&self, mut req: InferRequest) -> anyhow::Result<InferResponse> {
+        if req.repo_dir.is_none() {
+            req.repo_dir = Some(self.repo_dir.clone());
+        }
+        self.inner.infer(req).await
+    }
+}
+
+impl TurbidMcp {
+    /// `root` is the repo the agents are sandboxed to; `vault` is used only while
+    /// `features.vault` is on.
+    pub fn new(
+        inference: Arc<dyn Inference>,
+        resolved: Resolved,
+        vault: Option<Arc<Vault>>,
+        root: PathBuf,
+        session: Option<String>,
+    ) -> Self {
+        Self {
+            inference,
+            resolved,
+            vault,
+            root,
+            session,
+            manifests: Vec::new(),
+            incidents: Incidents(None),
+            file_tools: true,
+        }
+    }
+
+    /// Tag every request to the daemon (agent steps included) with `dir`, so the daemon
+    /// resolves backend names with this repo's config.
+    pub fn with_repo_dir(mut self, dir: &Path) -> Self {
+        self.inference = Arc::new(RepoScoped {
+            inner: self.inference,
+            repo_dir: dir.display().to_string(),
+        });
+        self
+    }
+
+    /// Refuse every tool that reads files (the sandbox root is the home directory or `/`).
+    pub fn without_file_tools(mut self) -> Self {
+        self.file_tools = false;
+        self
+    }
+
+    fn check_file_tools(&self) -> anyhow::Result<()> {
+        if self.file_tools {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "turbid's file tools are off because Claude Code was started in {} (your home directory or /), not in a project; start Claude Code inside a project to use them",
+            self.root.display()
+        )
+    }
+
+    /// Offer these user tool manifests as tools.
+    pub fn with_manifests(mut self, manifests: Vec<Manifest>) -> Self {
+        self.manifests = manifests;
+        self
+    }
+
+    /// Record failed vault calls as `vault_error` incidents in this log.
+    pub fn with_incidents(mut self, log: IncidentLog) -> Self {
+        self.incidents = Incidents(Some(Arc::new(log)));
+        self
+    }
+
+    fn agents_on(&self) -> bool {
+        self.resolved.config.features.local_agents
+    }
+
+    fn vault(&self) -> Option<&Arc<Vault>> {
+        if self.resolved.config.features.vault {
+            self.vault.as_ref()
+        } else {
+            None
+        }
+    }
+
+    async fn tools(&self) -> Vec<Tool> {
+        let mut tools = vec![ask_tool(), summarize_tool()];
+        if !self.agents_on() {
+            return tools;
+        }
+        tools.push(explore_tool());
+        tools.push(review_tool());
+        for m in &self.manifests {
+            tools.push(
+                Tool::new(m.name.clone(), m.description.clone(), m.input_schema())
+                    .annotate(read_only()),
+            );
+        }
+        if let Some(vault) = self.vault() {
+            tools.extend(vault.tools().await);
+        }
+        tools
+    }
+
+    /// `explicit`, else `agents.<key>.backend`, else the first enabled backend.
+    fn backend_for(&self, key: &str, explicit: Option<&str>) -> anyhow::Result<String> {
+        if let Some(b) = explicit {
+            return Ok(b.to_owned());
+        }
+        let config = &self.resolved.config;
+        if let Some(agent) = config.agents.get(key) {
+            return Ok(agent.backend.clone());
+        }
+        config
+            .backends
+            .iter()
+            .find(|(_, b)| b.enabled)
+            .map(|(name, _)| name.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no local backend is enabled; add one with `turbid init` or enable one in the config"
+                )
+            })
+    }
+
+    /// One non-agent call; returns the reply text.
+    async fn complete(
+        &self,
+        backend: String,
+        origin: &str,
+        system: Option<&str>,
+        content: String,
+    ) -> anyhow::Result<String> {
+        let mut body = json!({
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": MAX_TOKENS,
+        });
+        if let Some(system) = system {
+            body["system"] = json!(system);
+        }
+        let resp = self
+            .inference
+            .infer(InferRequest {
+                backend,
+                priority: Priority::Interactive,
+                class: RequestClass::Mcp,
+                session: self.session.clone(),
+                origin: Some(origin.to_owned()),
+                repo_dir: None,
+                body,
+            })
+            .await?;
+        let text = resp.body["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|b| b["type"] == "text")
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            anyhow::bail!("the local model returned no text; retry or do this step yourself");
+        }
+        Ok(text)
+    }
+
+    /// Run the agent loop and append `— local:<backend>, <steps> steps, <ms> ms`, with
+    /// `, <n> repaired` after the steps when tool calls were recovered from the model's text.
+    async fn agent(
+        &self,
+        name: &str,
+        system: &str,
+        default_tools: Vec<String>,
+        explicit_backend: Option<&str>,
+        task: String,
+    ) -> anyhow::Result<String> {
+        self.check_file_tools()?;
+        let config = &self.resolved.config;
+        let backend = self.backend_for(name, explicit_backend)?;
+        let agent_cfg = config.agents.get(name);
+        let vault = self.vault();
+        let tools = match agent_cfg {
+            Some(a) => a.tools.clone(),
+            None => {
+                let mut t = default_tools;
+                if vault.is_some() && !t.iter().any(|n| n == "vault_search") {
+                    t.push("vault_search".to_owned());
+                }
+                t
+            }
+        };
+        let spec = AgentSpec {
+            name: name.to_owned(),
+            backend: backend.clone(),
+            system: system.to_owned(),
+            tools,
+            max_steps: agent_cfg.map_or(DEFAULT_MAX_STEPS, |a| a.max_steps),
+            root: self.root.clone(),
+            max_bad_tool_calls: config.escalation.max_bad_tool_calls,
+            session: self.session.clone(),
+        };
+        let external: Vec<Arc<dyn ExternalTool>> = match vault {
+            Some(v) => vec![Arc::new(VaultSearch {
+                vault: v.clone(),
+                incidents: self.incidents.clone(),
+            })],
+            None => Vec::new(),
+        };
+        let started = Instant::now();
+        let outcome = turbid_agents::run(self.inference.as_ref(), &spec, &task, &external).await?;
+        let repaired = if outcome.repaired > 0 {
+            format!(", {} repaired", outcome.repaired)
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "{}\n\n— local:{backend}, {} steps{repaired}, {} ms",
+            outcome.text,
+            outcome.steps,
+            started.elapsed().as_millis()
+        ))
+    }
+
+    async fn local_ask(&self, args: &Map<String, Value>) -> anyhow::Result<String> {
+        let prompt = required_str(args, "local_ask", "prompt")?;
+        let backend = self.backend_for("ask", optional_str(args, "backend").as_deref())?;
+        let hits = match self.vault() {
+            Some(v) => match v.search(&prompt, GROUNDING_HITS).await {
+                Ok(hits) => hits,
+                Err(e) => {
+                    self.incidents
+                        .vault_failed("vault_search", &e, &json!({"query": prompt}));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        if hits.is_empty() {
+            return self.complete(backend, "local_ask", None, prompt).await;
+        }
+        let notes = hits
+            .iter()
+            .map(|h| format!("- {}:{}: {}", h.path, h.line, h.snippet))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = format!(
+            "Notes from the knowledge vault (cite as path:line):\n{notes}\n\nQuestion:\n{prompt}"
+        );
+        self.complete(backend, "local_ask", Some(GROUNDED_SYSTEM), content)
+            .await
+    }
+
+    async fn local_summarize(&self, args: &Map<String, Value>) -> anyhow::Result<String> {
+        let text = optional_str(args, "text");
+        let path = optional_str(args, "path");
+        if text.is_none() && path.is_none() {
+            anyhow::bail!("local_summarize needs a \"text\" or a \"path\" argument; pass one");
+        }
+        let mut content = String::new();
+        if let Some(focus) = optional_str(args, "focus") {
+            content.push_str(&format!("Focus on: {focus}\n\n"));
+        }
+        if let Some(path) = path {
+            self.check_file_tools()?;
+            let sandbox = turbid_agents::tools::Sandbox::new(&self.root)?;
+            let input = json!({"path": path});
+            let read = tokio::task::spawn_blocking(move || sandbox.call("read", &input))
+                .await?
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            content.push_str(&format!("File {path}:\n{read}\n"));
+        }
+        if let Some(text) = text {
+            content.push_str(&text);
+        }
+        let backend = self.backend_for("summarize", None)?;
+        self.complete(backend, "local_summarize", Some(SUMMARIZE_SYSTEM), content)
+            .await
+    }
+
+    async fn local_explore(&self, args: &Map<String, Value>) -> anyhow::Result<String> {
+        let question = required_str(args, "local_explore", "question")?;
+        let (system, tools) = builtin("explore")?;
+        self.agent("explore", system, tools, None, question).await
+    }
+
+    async fn local_review(&self, args: &Map<String, Value>) -> anyhow::Result<String> {
+        let diff = optional_str(args, "diff");
+        let paths: Vec<String> = match args.get("paths") {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if diff.is_none() && paths.is_empty() {
+            anyhow::bail!("local_review needs a \"diff\" or \"paths\" argument; pass one");
+        }
+        let mut task = String::from("Review the following change.\n");
+        if let Some(diff) = diff {
+            task.push_str(&format!("\nDiff:\n```diff\n{diff}\n```\n"));
+        }
+        if !paths.is_empty() {
+            task.push_str(&format!(
+                "\nFiles to review (read them with the read tool): {}\n",
+                paths.join(", ")
+            ));
+        }
+        if let Some(checklist) = optional_str(args, "checklist") {
+            task.push_str(&format!("\nAlso check: {checklist}\n"));
+        }
+        let (system, tools) = builtin("review")?;
+        self.agent("review", system, tools, None, task).await
+    }
+
+    async fn manifest_tool(
+        &self,
+        m: &Manifest,
+        args: &Map<String, Value>,
+    ) -> anyhow::Result<String> {
+        let prompt = m.render(args)?;
+        if m.agent {
+            let (system, defaults) = builtin("explore")?;
+            let system = m.system.as_deref().unwrap_or(system);
+            let tools = if m.tools.is_empty() {
+                defaults
+            } else {
+                m.tools.clone()
+            };
+            self.agent(&m.name, system, tools, m.backend.as_deref(), prompt)
+                .await
+        } else {
+            let backend = self.backend_for(&m.name, m.backend.as_deref())?;
+            self.complete(backend, &m.name, m.system.as_deref(), prompt)
+                .await
+        }
+    }
+
+    async fn vault_tool(&self, name: &str, args: Map<String, Value>) -> anyhow::Result<String> {
+        let Some(vault) = self.vault() else {
+            anyhow::bail!("the vault is off; turn on features.vault to use {name}");
+        };
+        let args = Value::Object(args);
+        match vault.call(name, args.clone()).await {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                self.incidents.vault_failed(name, &e, &args);
+                Err(e)
+            }
+        }
+    }
+
+    async fn dispatch(&self, name: &str, args: Map<String, Value>) -> anyhow::Result<String> {
+        match name {
+            "local_ask" => return self.local_ask(&args).await,
+            "local_summarize" => return self.local_summarize(&args).await,
+            _ => {}
+        }
+        let known = matches!(name, "local_explore" | "local_review")
+            || self.manifests.iter().any(|m| m.name == name)
+            || (READ_TOOLS.contains(&name) && self.vault().is_some());
+        if !known {
+            anyhow::bail!("unknown tool {name}; list the tools again to see what turbid offers");
+        }
+        if !self.agents_on() {
+            anyhow::bail!(
+                "{name} is off because features.local_agents is off; turn it on with `turbid feature local_agents on`"
+            );
+        }
+        match name {
+            "local_explore" => self.local_explore(&args).await,
+            "local_review" => self.local_review(&args).await,
+            _ => {
+                if let Some(m) = self.manifests.iter().find(|m| m.name == name) {
+                    self.manifest_tool(m, &args).await
+                } else {
+                    self.vault_tool(name, args).await
+                }
+            }
+        }
+    }
+}
+
+impl ServerHandler for TurbidMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("turbid", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(self.tools().await))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let args = request.arguments.unwrap_or_default();
+        let result = match self.dispatch(request.name.as_ref(), args).await {
+            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(error_text(&e))]),
+        };
+        Ok(result.into())
+    }
+}
+
+/// The text Claude sees for a failed tool call. A paused GPU tells Claude to do the work.
+pub fn error_text(e: &anyhow::Error) -> String {
+    let paused = e
+        .chain()
+        .filter_map(|c| c.downcast_ref::<RpcFailure>())
+        .find(|f| f.code == RpcErrorCode::Paused);
+    match paused {
+        Some(f) => format!(
+            "local model is paused ({}); do this step yourself",
+            f.message
+        ),
+        None => format!("{e:#}"),
+    }
+}
+
+/// The manifests to offer: every `tools` entry of the config plus `<config_dir>/tools` when it
+/// exists. Relative entries resolve against the repo file's directory when the repo layer set
+/// `tools`, else against `config_dir`; a leading `~/` means `$HOME`.
+pub fn manifests_for(resolved: &Resolved, config_dir: &Path) -> (Vec<Manifest>, Vec<String>) {
+    let repo_dir = match resolved.provenance.get("tools") {
+        Some(Layer::Repo) => resolved
+            .repo_file
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf),
+        _ => None,
+    };
+    let base = repo_dir.unwrap_or_else(|| config_dir.to_path_buf());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut paths = Vec::new();
+    let user_dir = config_dir.join("tools");
+    if user_dir.is_dir() {
+        paths.push(user_dir);
+    }
+    for entry in &resolved.config.tools {
+        let path = match (entry.strip_prefix("~/"), &home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => base.join(entry),
+        };
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    load_all(&paths)
+}
+
+fn builtin(name: &str) -> anyhow::Result<(&'static str, Vec<String>)> {
+    turbid_agents::builtin(name)
+        .ok_or_else(|| anyhow::anyhow!("built-in agent {name} is missing; reinstall turbid"))
+}
+
+fn optional_str(args: &Map<String, Value>, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
+fn required_str(args: &Map<String, Value>, tool: &str, key: &str) -> anyhow::Result<String> {
+    optional_str(args, key).ok_or_else(|| {
+        anyhow::anyhow!("{tool} needs a non-empty string \"{key}\" argument; pass it and retry")
+    })
+}
+
+fn read_only() -> ToolAnnotations {
+    ToolAnnotations::new().read_only(true)
+}
+
+fn schema(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+fn ask_tool() -> Tool {
+    Tool::new(
+        "local_ask",
+        "Ask a local model a self-contained question and get its answer. With the vault on, \
+         the answer is grounded in cited vault notes.",
+        schema(json!({
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "The full question, with any context the model needs."},
+                "backend": {"type": "string", "description": "Local backend name from the turbid config; defaults to the configured one."}
+            },
+            "required": ["prompt"]
+        })),
+    )
+    .annotate(read_only())
+}
+
+fn summarize_tool() -> Tool {
+    Tool::new(
+        "local_summarize",
+        "Summarize a text or a repository file on a local model.",
+        schema(json!({
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Text to summarize."},
+                "path": {"type": "string", "description": "File to summarize, relative to the repository root."},
+                "focus": {"type": "string", "description": "What the summary should concentrate on."}
+            }
+        })),
+    )
+    .annotate(read_only())
+}
+
+fn explore_tool() -> Tool {
+    Tool::new(
+        "local_explore",
+        "Investigate a question about this codebase with a local agent that can read, grep, \
+         glob and list files (read-only). Answers cite path:line.",
+        schema(json!({
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "What to find out about the codebase."}
+            },
+            "required": ["question"]
+        })),
+    )
+    .annotate(read_only())
+}
+
+fn review_tool() -> Tool {
+    Tool::new(
+        "local_review",
+        "First-pass review of a diff or files by a local agent: correctness, error handling, \
+         security, tests and naming, as `severity path:line — issue — suggestion` findings.",
+        schema(json!({
+            "type": "object",
+            "properties": {
+                "diff": {"type": "string", "description": "Unified diff to review."},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Files to review, relative to the repository root."},
+                "checklist": {"type": "string", "description": "Extra points to check."}
+            }
+        })),
+    )
+    .annotate(read_only())
+}
+
+/// Records failed vault calls as incidents (metadata and redacted arguments only).
+#[derive(Clone)]
+struct Incidents(Option<Arc<IncidentLog>>);
+
+impl Incidents {
+    fn vault_failed(&self, tool: &str, error: &anyhow::Error, args: &Value) {
+        let kind = vault_error_kind(error);
+        tracing::warn!(tool, kind, "vault call failed");
+        let Some(log) = &self.0 else { return };
+        let versions = Versions {
+            turbid: env!("CARGO_PKG_VERSION").to_owned(),
+            ..Versions::default()
+        };
+        let fixture = redact(&json!({"input": args}));
+        if let Err(e) = log.record(
+            IncidentKind::VaultError,
+            &format!("{tool}:{kind}"),
+            &format!("vault tool {tool} failed ({kind})"),
+            versions,
+            Some(fixture),
+        ) {
+            tracing::warn!(error = %e, "could not record the vault incident");
+        }
+    }
+}
+
+/// A coarse, content-free classification of a vault error for incident signatures.
+pub fn vault_error_kind(error: &anyhow::Error) -> &'static str {
+    let msg = format!("{error:#}").to_lowercase();
+    if msg.contains("read-only") {
+        "refused"
+    } else if msg.contains("did not answer") || msg.contains("timed out") {
+        "timeout"
+    } else if msg.contains("could not start") {
+        "spawn"
+    } else if msg.contains("handshake") {
+        "handshake"
+    } else if msg.contains("does not exist") || msg.contains("not found") {
+        "not_found"
+    } else if msg.contains("needs") || msg.contains("must be") {
+        "bad_arguments"
+    } else {
+        "error"
+    }
+}
+
+/// `vault_search` offered to local agents.
+struct VaultSearch {
+    vault: Arc<Vault>,
+    incidents: Incidents,
+}
+
+#[async_trait::async_trait]
+impl ExternalTool for VaultSearch {
+    fn name(&self) -> &str {
+        "vault_search"
+    }
+    fn description(&self) -> &str {
+        "Search the user's knowledge vault; returns `path:line: snippet` hits, best first."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1}
+            },
+            "required": ["query"]
+        })
+    }
+    async fn call(&self, input: Value) -> anyhow::Result<String> {
+        match self.vault.call("vault_search", input.clone()).await {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                self.incidents.vault_failed("vault_search", &e, &input);
+                Err(e)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paused_failures_become_do_it_yourself_text() {
+        let e = anyhow::Error::new(RpcFailure {
+            code: RpcErrorCode::Paused,
+            message: "steam holds the GPU".into(),
+        })
+        .context("local_explore failed");
+        assert_eq!(
+            error_text(&e),
+            "local model is paused (steam holds the GPU); do this step yourself"
+        );
+        let other = anyhow::Error::new(RpcFailure {
+            code: RpcErrorCode::BackendUnavailable,
+            message: "ollama is down".into(),
+        });
+        assert_eq!(error_text(&other), "ollama is down");
+    }
+
+    #[test]
+    fn vault_error_kinds() {
+        let k = |m: &str| vault_error_kind(&anyhow::anyhow!(m.to_owned()));
+        assert_eq!(
+            k("x is not allowed: vault is read-only in turbid"),
+            "refused"
+        );
+        assert_eq!(k("vault-mcp (npx) did not answer within 20s"), "timeout");
+        assert_eq!(k("could not start vault-mcp (npx): nope"), "spawn");
+        assert_eq!(k("note a.md does not exist; find it"), "not_found");
+        assert_eq!(k("vault_search needs a string query"), "bad_arguments");
+        assert_eq!(k("boom"), "error");
+    }
+}

@@ -132,6 +132,10 @@ pub struct InferRequest {
     /// Which tool or agent asked, e.g. `local_explore`; recorded in the trace.
     #[serde(default)]
     pub origin: Option<String>,
+    /// Root of the repo the request comes from. The daemon resolves the config (and so the
+    /// meaning of `backend`) for this directory; `None` uses the daemon's own config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_dir: Option<String>,
     /// Anthropic Messages API body (`model` may be omitted; the backend's model is used).
     pub body: Value,
 }
@@ -209,5 +213,17 @@ mod tests {
         );
         let back: RpcRequest = serde_json::from_str(&s).unwrap();
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn infer_repo_dir_is_optional_on_the_wire() {
+        let old = r#"{"backend":"b","priority":"interactive","class":"mcp","body":{}}"#;
+        let req: InferRequest = serde_json::from_str(old).unwrap();
+        assert_eq!(req.repo_dir, None);
+        assert!(!serde_json::to_string(&req).unwrap().contains("repo_dir"));
+        let new =
+            r#"{"backend":"b","priority":"interactive","class":"mcp","repo_dir":"/r","body":{}}"#;
+        let req: InferRequest = serde_json::from_str(new).unwrap();
+        assert_eq!(req.repo_dir.as_deref(), Some("/r"));
     }
 }
