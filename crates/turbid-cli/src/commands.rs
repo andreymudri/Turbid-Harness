@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use turbid_core::client::ControlClient;
 use turbid_core::config::{self, Layer, Resolved, Sources, TRUST_GATED_KEYS};
+use turbid_core::fsutil;
 use turbid_core::paths::{Paths, REPO_CONFIG};
 use turbid_core::protocol::{StatusReport, TraceRecord, Verdict};
 use turbid_core::trust::TrustStore;
@@ -143,8 +144,21 @@ pub fn read_document(path: &Path) -> anyhow::Result<toml_edit::DocumentMut> {
     })
 }
 
-/// Writes `contents` through a temp file and a rename, creating the parent directory.
+/// Writes `contents` through a fresh temp file and a rename, creating the parent directory.
+/// An existing file keeps its mode; a new one gets 0644 (minus the umask).
 pub fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o777);
+    write_with_mode(path, contents, mode)
+}
+
+/// Like [`write_atomic`], but the file is always 0600.
+pub fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
+    write_with_mode(path, contents, fsutil::PRIVATE_FILE)?;
+    fsutil::set_mode(path, fsutil::PRIVATE_FILE)
+}
+
+fn write_with_mode(path: &Path, contents: &str, mode: u32) -> anyhow::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -155,19 +169,7 @@ pub fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
             parent.display()
         )
     })?;
-    let name = path
-        .file_name()
-        .map_or_else(|| "turbid".into(), |n| n.to_string_lossy().into_owned());
-    let tmp = parent.join(format!(".{name}.tmp"));
-    std::fs::write(&tmp, contents)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            anyhow::anyhow!(
-                "could not write {} ({e}); check that it is writable",
-                path.display()
-            )
-        })
+    fsutil::write_atomic(path, contents.as_bytes(), mode)
 }
 
 /// Sets `table.key = value` in a document, keeping the comments around an existing value.
@@ -1137,6 +1139,56 @@ mod tests {
         assert!(parse_since("h").is_err());
         assert!(parse_since("3x").is_err());
         assert!(parse_since("").is_err());
+    }
+
+    #[test]
+    fn write_atomic_never_follows_a_planted_temp_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim_bashrc");
+        std::fs::write(&victim, "export SAFE=1\n").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("..turbid.toml.tmp")).unwrap();
+        let target = dir.path().join(".turbid.toml");
+        write_atomic(&target, "mode = \"auto\"\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "export SAFE=1\n");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "mode = \"auto\"\n"
+        );
+        assert!(!std::fs::symlink_metadata(&target).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn concurrent_write_atomic_calls_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("mcp.json");
+        let handles: Vec<_> = (0..16)
+            .map(|n| {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    (0..20)
+                        .map(|_| write_atomic(&target, &format!("{n}")))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in handles {
+            for r in h.join().unwrap() {
+                r.unwrap();
+            }
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn write_atomic_keeps_the_mode_of_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+        std::fs::write(&target, "a").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomic(&target, "b").unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
     }
 
     #[test]

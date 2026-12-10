@@ -71,12 +71,7 @@ impl TrustStore {
 
     fn save(&self, map: &TrustMap) -> anyhow::Result<()> {
         if let Some(parent) = self.file.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "could not create {}; check that the directory is writable",
-                    parent.display()
-                )
-            })?;
+            crate::fsutil::create_private_dir(parent)?;
         }
         let mut text = serde_json::to_string_pretty(map)?;
         text.push('\n');
@@ -165,6 +160,19 @@ mod tests {
             std::fs::read_dir(dir.path().join("state")).unwrap().count(),
             1
         );
+    }
+
+    #[test]
+    fn trust_store_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrustStore::new(&dir.path().join("data/trust.json"));
+        let file = dir.path().join(".turbid.toml");
+        std::fs::write(&file, "x").unwrap();
+        store.trust(&file).unwrap();
+        assert_eq!(mode(&store.file), 0o600);
+        assert_eq!(mode(&dir.path().join("data")), 0o700);
     }
 
     #[test]

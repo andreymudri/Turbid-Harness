@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use turbid_core::client::ControlClient;
+use turbid_core::fsutil;
 use turbid_core::incident::{IncidentKind, IncidentLog, Versions};
 use turbid_core::paths::Paths;
 
@@ -127,22 +128,15 @@ impl Launch {
     }
 
     fn write_files(&self, runtime_dir: &Path) -> anyhow::Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::create_dir_all(runtime_dir).with_context(|| {
+        fsutil::create_private_dir(runtime_dir)?;
+        fsutil::set_mode(runtime_dir, fsutil::PRIVATE_DIR).with_context(|| {
             format!(
-                "could not create {}; check that it is writable",
+                "could not restrict {} to your user; check its owner",
                 runtime_dir.display()
             )
         })?;
-        std::fs::set_permissions(runtime_dir, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| {
-                format!(
-                    "could not restrict {} to your user; check its owner",
-                    runtime_dir.display()
-                )
-            })?;
         for (path, text) in self.files()? {
-            commands::write_atomic(path, &format!("{text}\n"))?;
+            commands::write_private(path, &format!("{text}\n"))?;
         }
         Ok(())
     }
@@ -313,12 +307,7 @@ fn spawn_daemon(
     cwd: &Path,
     verbose: bool,
 ) -> anyhow::Result<tokio::process::Child> {
-    std::fs::create_dir_all(&paths.data_dir).with_context(|| {
-        format!(
-            "could not create {}; check that it is writable",
-            paths.data_dir.display()
-        )
-    })?;
+    fsutil::create_private_dir(&paths.data_dir)?;
     let log_path = daemon_log(paths);
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -416,6 +405,25 @@ mod tests {
         assert_eq!(shell_quote("hi there"), "'hi there'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn launch_files_and_runtime_dir_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().to_path_buf());
+        let launch = Launch::new(
+            &paths,
+            Path::new("/bin/turbid"),
+            "claude".into(),
+            false,
+            &[],
+        );
+        launch.write_files(&paths.runtime_dir).unwrap();
+        assert_eq!(mode(&paths.runtime_dir), 0o700);
+        assert_eq!(mode(&launch.mcp_path), 0o600);
+        assert_eq!(mode(&launch.settings_path), 0o600);
     }
 
     #[test]
