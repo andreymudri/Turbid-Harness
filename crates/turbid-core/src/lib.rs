@@ -1,0 +1,14 @@
+//! Shared types, configuration, control protocol and stores for Turbid.
+//!
+//! Contracts in `types`, `config` (the structs), `protocol` and `paths` are fixed by the
+//! architecture (docs/specs/2026-12-10-turbid-architecture.md). Behaviour lives in the
+//! modules each plan task owns.
+
+pub mod client;
+pub mod config;
+pub mod incident;
+pub mod paths;
+pub mod protocol;
+pub mod trace;
+pub mod trust;
+pub mod types;
