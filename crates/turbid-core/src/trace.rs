@@ -1,32 +1,207 @@
 //! SQLite trace store (ADR-009). Implemented by plan task T3.
+//!
+//! Metadata only: one row per [`TraceRecord`], never prompt or response text. The store is
+//! `Send` but not `Sync`; callers share it behind a `Mutex`.
 
-use crate::protocol::TraceRecord;
+use crate::protocol::{TraceRecord, Verdict};
+use crate::types::RequestClass;
+use anyhow::Context as _;
+use rusqlite::{OptionalExtension as _, Row, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::path::Path;
 
+const COLUMNS: &str = "id, ts_ms, session, class, agent_type, origin, target, rule, reason, \
+    tokens_in, tokens_out, ttft_ms, duration_ms, verdict, detail, escalated_to, cost_avoided_usd";
+
 pub struct TraceStore {
-    _conn: rusqlite::Connection,
+    conn: rusqlite::Connection,
 }
 
 impl TraceStore {
     /// Open or create the database and run migrations.
-    pub fn open(_path: &Path) -> anyhow::Result<Self> {
-        todo!("plan task T3")
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "could not create {}; check that the directory is writable",
+                    parent.display()
+                )
+            })?;
+        }
+        let conn = rusqlite::Connection::open(path).with_context(|| {
+            format!(
+                "could not open the trace database {}; check its permissions or move it aside",
+                path.display()
+            )
+        })?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let store = Self { conn };
+        store.migrate().with_context(|| {
+            format!(
+                "could not prepare the trace database {}; move it aside and restart",
+                path.display()
+            )
+        })?;
+        Ok(store)
     }
-    pub fn insert(&self, _record: &TraceRecord) -> anyhow::Result<()> {
-        todo!("plan task T3")
+
+    fn migrate(&self) -> anyhow::Result<()> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            self.conn.execute_batch(
+                "BEGIN;
+                CREATE TABLE IF NOT EXISTS traces (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    ts_ms INTEGER NOT NULL,
+                    session TEXT,
+                    class TEXT NOT NULL,
+                    agent_type TEXT,
+                    origin TEXT,
+                    target TEXT NOT NULL,
+                    rule TEXT,
+                    reason TEXT NOT NULL,
+                    tokens_in INTEGER NOT NULL,
+                    tokens_out INTEGER NOT NULL,
+                    ttft_ms INTEGER,
+                    duration_ms INTEGER NOT NULL,
+                    verdict TEXT NOT NULL,
+                    detail TEXT,
+                    escalated_to TEXT,
+                    cost_avoided_usd REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS traces_ts_ms ON traces (ts_ms);
+                PRAGMA user_version = 1;
+                COMMIT;",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn insert(&self, r: &TraceRecord) -> anyhow::Result<()> {
+        self.conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO traces ({COLUMNS}) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+            ),
+            params![
+                r.id,
+                r.ts_ms,
+                r.session,
+                enum_str(&r.class)?,
+                r.agent_type,
+                r.origin,
+                r.target,
+                r.rule,
+                r.reason,
+                r.tokens_in,
+                r.tokens_out,
+                r.ttft_ms,
+                r.duration_ms,
+                enum_str(&r.verdict)?,
+                r.detail,
+                r.escalated_to,
+                r.cost_avoided_usd,
+            ],
+        )?;
+        Ok(())
     }
     /// Newest first.
-    pub fn recent(&self, _limit: u32) -> anyhow::Result<Vec<TraceRecord>> {
-        todo!("plan task T3")
+    pub fn recent(&self, limit: u32) -> anyhow::Result<Vec<TraceRecord>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM traces ORDER BY ts_ms DESC, rowid DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([limit], from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
     /// Delete rows older than `days`; returns how many were removed.
-    pub fn prune(&self, _days: u32) -> anyhow::Result<usize> {
-        todo!("plan task T3")
+    pub fn prune(&self, days: u32) -> anyhow::Result<usize> {
+        let cutoff = now_ms() - i64::from(days) * 86_400_000;
+        Ok(self
+            .conn
+            .execute("DELETE FROM traces WHERE ts_ms < ?1", [cutoff])?)
     }
     /// Totals since `since_ms`, for the TUI "Today" panel.
-    pub fn totals(&self, _since_ms: i64) -> anyhow::Result<Totals> {
-        todo!("plan task T3")
+    pub fn totals(&self, since_ms: i64) -> anyhow::Result<Totals> {
+        let t = self.conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(target LIKE 'local:%'), 0),
+                COALESCE(SUM(CASE WHEN target LIKE 'local:%' THEN tokens_in + tokens_out ELSE 0 END), 0),
+                COALESCE(SUM(cost_avoided_usd), 0.0),
+                COALESCE(SUM(verdict = 'escalated'), 0),
+                COALESCE(SUM(verdict = 'repaired'), 0)
+             FROM traces WHERE ts_ms >= ?1",
+            [since_ms],
+            |r| {
+                Ok(Totals {
+                    requests: r.get::<_, i64>(0)? as u64,
+                    local_requests: r.get::<_, i64>(1)? as u64,
+                    local_tokens: r.get::<_, i64>(2)? as u64,
+                    cost_avoided_usd: r.get(3)?,
+                    escalations: r.get::<_, i64>(4)? as u64,
+                    repaired: r.get::<_, i64>(5)? as u64,
+                })
+            },
+        )?;
+        Ok(t)
     }
+    pub fn by_id(&self, id: &str) -> anyhow::Result<Option<TraceRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM traces WHERE id = ?1"),
+                [id],
+                from_row,
+            )
+            .optional()?)
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// The serde (snake_case) name of a unit enum variant.
+fn enum_str<T: Serialize>(v: &T) -> anyhow::Result<String> {
+    match serde_json::to_value(v)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => anyhow::bail!("expected a string enum, got {other}"),
+    }
+}
+
+fn enum_from<T: DeserializeOwned>(row: &Row<'_>, idx: usize) -> rusqlite::Result<T> {
+    let s: String = row.get(idx)?;
+    serde_json::from_value(serde_json::Value::String(s)).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn from_row(row: &Row<'_>) -> rusqlite::Result<TraceRecord> {
+    Ok(TraceRecord {
+        id: row.get(0)?,
+        ts_ms: row.get(1)?,
+        session: row.get(2)?,
+        class: enum_from::<RequestClass>(row, 3)?,
+        agent_type: row.get(4)?,
+        origin: row.get(5)?,
+        target: row.get(6)?,
+        rule: row.get(7)?,
+        reason: row.get(8)?,
+        tokens_in: row.get(9)?,
+        tokens_out: row.get(10)?,
+        ttft_ms: row.get(11)?,
+        duration_ms: row.get(12)?,
+        verdict: enum_from::<Verdict>(row, 13)?,
+        detail: row.get(14)?,
+        escalated_to: row.get(15)?,
+        cost_avoided_usd: row.get(16)?,
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -37,4 +212,153 @@ pub struct Totals {
     pub cost_avoided_usd: f64,
     pub escalations: u64,
     pub repaired: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Verdict;
+    use crate::types::RequestClass;
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    fn rec(id: &str, ts_ms: i64, target: &str, verdict: Verdict) -> TraceRecord {
+        TraceRecord {
+            id: id.into(),
+            ts_ms,
+            session: Some("s1".into()),
+            class: RequestClass::Subagent,
+            agent_type: Some("Explore".into()),
+            origin: None,
+            target: target.into(),
+            rule: Some("routes[0]".into()),
+            reason: "matched".into(),
+            tokens_in: 100,
+            tokens_out: 20,
+            ttft_ms: Some(30),
+            duration_ms: 400,
+            verdict,
+            detail: None,
+            escalated_to: None,
+            cost_avoided_usd: 0.5,
+        }
+    }
+
+    fn assert_send<T: Send>() {}
+
+    #[test]
+    fn store_is_send() {
+        assert_send::<TraceStore>();
+    }
+
+    #[test]
+    fn open_creates_parent_dirs_and_sets_wal_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a/b/traces.db");
+        let store = TraceStore::open(&path).unwrap();
+        assert!(path.exists());
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let v: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 1);
+        drop(store);
+        // Reopening an existing database is fine.
+        TraceStore::open(&path).unwrap();
+    }
+
+    #[test]
+    fn insert_round_trips_every_field_and_enums_as_snake_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TraceStore::open(&dir.path().join("t.db")).unwrap();
+        let mut r = rec("a", 10, "local:qwen8b", Verdict::Escalated);
+        r.detail = Some("context exceeded".into());
+        r.escalated_to = Some("claude:sonnet".into());
+        r.origin = Some("local_explore".into());
+        store.insert(&r).unwrap();
+        assert_eq!(store.by_id("a").unwrap(), Some(r));
+        assert_eq!(store.by_id("missing").unwrap(), None);
+        let (class, verdict): (String, String) = store
+            .conn
+            .query_row(
+                "SELECT class, verdict FROM traces WHERE id='a'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (class.as_str(), verdict.as_str()),
+            ("subagent", "escalated")
+        );
+    }
+
+    #[test]
+    fn recent_is_newest_first_and_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TraceStore::open(&dir.path().join("t.db")).unwrap();
+        for (i, ts) in [5, 30, 10].iter().enumerate() {
+            store
+                .insert(&rec(&format!("r{i}"), *ts, "local:x", Verdict::Ok))
+                .unwrap();
+        }
+        let ids: Vec<String> = store.recent(2).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec!["r1", "r2"]);
+    }
+
+    #[test]
+    fn prune_removes_rows_older_than_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TraceStore::open(&dir.path().join("t.db")).unwrap();
+        let day = 86_400_000;
+        store
+            .insert(&rec("old", now_ms() - 10 * day, "local:x", Verdict::Ok))
+            .unwrap();
+        store
+            .insert(&rec("new", now_ms() - day, "local:x", Verdict::Ok))
+            .unwrap();
+        assert_eq!(store.prune(7).unwrap(), 1);
+        assert!(store.by_id("old").unwrap().is_none());
+        assert!(store.by_id("new").unwrap().is_some());
+    }
+
+    #[test]
+    fn totals_counts_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TraceStore::open(&dir.path().join("t.db")).unwrap();
+        store
+            .insert(&rec("before", 50, "local:x", Verdict::Ok))
+            .unwrap();
+        store
+            .insert(&rec("a", 100, "local:x", Verdict::Ok))
+            .unwrap();
+        store
+            .insert(&rec("b", 110, "local:y", Verdict::Repaired))
+            .unwrap();
+        store
+            .insert(&rec("c", 120, "claude:sonnet", Verdict::Escalated))
+            .unwrap();
+        let t = store.totals(100).unwrap();
+        assert_eq!(
+            t,
+            Totals {
+                requests: 3,
+                local_requests: 2,
+                local_tokens: 240,
+                cost_avoided_usd: 1.5,
+                escalations: 1,
+                repaired: 1,
+            }
+        );
+        assert_eq!(store.totals(1000).unwrap(), Totals::default());
+    }
 }
