@@ -1,0 +1,1016 @@
+//! End-to-end tests of the `turbid` binary. Every test runs the built binary with
+//! `TURBID_HOME`, `HOME` and `XDG_CONFIG_HOME` inside a temp dir and `PATH` limited to a temp
+//! `bin` folder, so nothing touches the real `~/.claude`, `~/.config`, systemd or a GPU.
+//! Daemons started here are killed when their guard drops.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+use turbid_core::client::ControlClient;
+use turbid_core::paths::Paths;
+use turbid_core::protocol::{TraceRecord, Verdict};
+use turbid_core::types::RequestClass;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const BIN: &str = env!("CARGO_BIN_EXE_turbid");
+
+struct Env {
+    dir: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        let env = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        for d in [env.home(), env.work(), env.bin(), env.turbid_home()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        env
+    }
+    fn turbid_home(&self) -> PathBuf {
+        self.dir.path().join("t")
+    }
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+    fn work(&self) -> PathBuf {
+        self.dir.path().join("work")
+    }
+    fn bin(&self) -> PathBuf {
+        self.dir.path().join("bin")
+    }
+    fn paths(&self) -> Paths {
+        Paths::under(self.turbid_home())
+    }
+    fn user_config(&self) -> PathBuf {
+        self.paths().user_config()
+    }
+    fn write_user_config(&self, text: &str) {
+        let p = self.user_config();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    /// A config with no network-dependent features.
+    fn quiet_config(&self) {
+        self.write_user_config("[features]\nvault = false\ngpu_scheduler = false\n");
+    }
+    /// Writes an executable shell script into the private `bin` folder on PATH.
+    fn script(&self, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = self.bin().join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(BIN);
+        c.args(args)
+            .current_dir(self.work())
+            .env("TURBID_HOME", self.turbid_home())
+            .env("HOME", self.home())
+            .env("XDG_CONFIG_HOME", self.home().join(".config"))
+            .env("PATH", self.bin())
+            .env("NO_COLOR", "1")
+            .env_remove("RUST_LOG")
+            .env_remove("TURBID_CLAUDE_BIN")
+            .env_remove("OLLAMA_NUM_PARALLEL")
+            .stdin(Stdio::null());
+        c
+    }
+    fn run(&self, args: &[&str]) -> Out {
+        Out(self.cmd(args).output().unwrap())
+    }
+    /// Starts `turbid daemon` and waits for its socket to answer.
+    async fn daemon(&self) -> Daemon {
+        let log = std::fs::File::create(self.dir.path().join("daemon.log")).unwrap();
+        let child = self
+            .cmd(&["daemon"])
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let guard = Daemon { child };
+        let socket = self.paths().control_socket();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if ControlClient::connect(socket.clone(), "test").await.is_ok() {
+                return guard;
+            }
+            assert!(Instant::now() < deadline, "daemon did not start");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    async fn client(&self) -> ControlClient {
+        ControlClient::connect(self.paths().control_socket(), "test")
+            .await
+            .unwrap()
+    }
+}
+
+/// Kills the daemon when dropped, so a failing test never leaves one running.
+struct Daemon {
+    child: Child,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Out(Output);
+
+impl Out {
+    fn code(&self) -> i32 {
+        self.0.status.code().unwrap_or(-1)
+    }
+    fn stdout(&self) -> String {
+        String::from_utf8_lossy(&self.0.stdout).into_owned()
+    }
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.0.stderr).into_owned()
+    }
+    fn ok(&self) -> String {
+        assert_eq!(
+            self.code(),
+            0,
+            "stdout:\n{}\nstderr:\n{}",
+            self.stdout(),
+            self.stderr()
+        );
+        self.stdout()
+    }
+}
+
+/// Runs a blocking command from async tests without stalling the runtime.
+async fn run_async(mut cmd: Command) -> Out {
+    tokio::task::spawn_blocking(move || Out(cmd.output().unwrap()))
+        .await
+        .unwrap()
+}
+
+// ---- help and global behaviour ----
+
+#[test]
+fn help_lists_every_command() {
+    let env = Env::new();
+    let out = env.run(&["--help"]).ok();
+    for cmd in [
+        "run",
+        "init",
+        "doctor",
+        "config",
+        "feature",
+        "trust",
+        "untrust",
+        "traces",
+        "statusline",
+        "daemon",
+        "mcp",
+    ] {
+        assert!(
+            out.contains(&format!("  {cmd} ")),
+            "{cmd} missing in:\n{out}"
+        );
+    }
+    assert!(out.contains("--verbose"));
+}
+
+// ---- config ----
+
+#[test]
+fn config_check_passes_a_good_config() {
+    let env = Env::new();
+    env.write_user_config(
+        "[backends.qwen]\nkind = \"ollama\"\nurl = \"http://127.0.0.1:11434\"\n\
+         [agents.explore]\nbackend = \"qwen\"\n",
+    );
+    let out = env.run(&["config", "check"]).ok();
+    assert!(out.contains("ok"), "{out}");
+    assert!(out.contains("config.toml"), "{out}");
+}
+
+#[test]
+fn config_check_fails_on_problems() {
+    let env = Env::new();
+    env.write_user_config("[agents.explore]\nbackend = \"spark2\"\nmax_steps = 99\n");
+    let out = env.run(&["config", "check"]);
+    assert_eq!(out.code(), 1);
+    let text = out.stdout();
+    assert!(
+        text.contains("agents.explore.backend: unknown backend \"spark2\""),
+        "{text}"
+    );
+    assert!(text.contains("agents.explore.max_steps"), "{text}");
+    assert!(out.stderr().contains("2 problems"), "{}", out.stderr());
+}
+
+#[test]
+fn config_check_fails_on_syntax_and_unknown_keys() {
+    let env = Env::new();
+    env.write_user_config("[features\n");
+    let out = env.run(&["config", "check"]);
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("config.toml"), "{}", out.stderr());
+
+    env.write_user_config("[features]\nwarp_drive = true\n");
+    let out = env.run(&["config", "check"]);
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("warp_drive"), "{}", out.stderr());
+}
+
+#[test]
+fn config_check_accepts_explicit_files() {
+    let env = Env::new();
+    let good = env.work().join("good.toml");
+    std::fs::write(&good, "mode = \"pin\"\n").unwrap();
+    let bad = env.work().join("bad.toml");
+    std::fs::write(&bad, "[[routes]]\nmatch = {}\nto = [\"local:nope\"]\n").unwrap();
+    env.run(&["config", "check", good.to_str().unwrap()]).ok();
+    let out = env.run(&[
+        "config",
+        "check",
+        good.to_str().unwrap(),
+        bad.to_str().unwrap(),
+    ]);
+    assert_eq!(out.code(), 1);
+    assert!(out.stdout().contains("routes[0].to[0]"), "{}", out.stdout());
+}
+
+#[test]
+fn config_explain_shows_layers() {
+    let env = Env::new();
+    env.write_user_config("[features]\nvault = false\n");
+    std::fs::write(env.work().join(".turbid.toml"), "mode = \"pin\"\n").unwrap();
+    let out = env.run(&["config", "explain"]).ok();
+    let line = |key: &str| {
+        out.lines()
+            .find(|l| l.starts_with(&format!("{key} ")))
+            .unwrap_or_else(|| panic!("{key} missing in:\n{out}"))
+            .to_owned()
+    };
+    assert!(line("features.vault").contains("false"));
+    assert!(line("features.vault").ends_with("user"));
+    assert!(line("mode").contains("\"pin\""));
+    assert!(line("mode").ends_with("repo"));
+    assert!(line("features.local_agents").ends_with("default"));
+    assert!(out.contains("untrusted"), "{out}");
+}
+
+#[test]
+fn config_schema_prints_json_schema() {
+    let env = Env::new();
+    let out = env.run(&["config", "schema"]).ok();
+    let schema: Value = serde_json::from_str(&out).unwrap();
+    assert!(schema["$schema"].as_str().unwrap().contains("json-schema"));
+    assert!(schema["properties"]["features"].is_object());
+}
+
+// ---- feature ----
+
+#[test]
+fn feature_list_shows_values_and_layers() {
+    let env = Env::new();
+    env.write_user_config("[features]\nvault = false\n");
+    let out = env.run(&["feature", "list"]).ok();
+    let vault = out.lines().find(|l| l.contains("vault")).unwrap();
+    assert!(vault.contains("off") && vault.contains("user"), "{vault}");
+    let agents = out.lines().find(|l| l.contains("local_agents")).unwrap();
+    assert!(
+        agents.contains("on") && agents.contains("default"),
+        "{agents}"
+    );
+    assert_eq!(env.run(&["feature"]).ok(), out);
+}
+
+#[test]
+fn feature_off_edits_the_file_keeping_comments() {
+    let env = Env::new();
+    env.write_user_config(
+        "# my notes\nmode = \"auto\" # inline\n\n[features]\n# keep this too\ngpu_scheduler = false\n",
+    );
+    let out = env.run(&["feature", "vault", "off"]).ok();
+    assert!(out.contains("vault"), "{out}");
+    let text = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(text.contains("# my notes"), "{text}");
+    assert!(text.contains("mode = \"auto\" # inline"), "{text}");
+    assert!(text.contains("# keep this too"), "{text}");
+    assert!(text.contains("gpu_scheduler = false"), "{text}");
+    assert!(text.contains("vault = false"), "{text}");
+    // And the result is still a valid config.
+    env.run(&["config", "check"]).ok();
+}
+
+#[test]
+fn feature_creates_the_user_config_when_missing() {
+    let env = Env::new();
+    env.run(&["feature", "tuner", "off"]).ok();
+    let text = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(
+        text.contains("[features]") && text.contains("tuner = false"),
+        "{text}"
+    );
+}
+
+#[test]
+fn feature_rejects_unknown_names_and_states() {
+    let env = Env::new();
+    let out = env.run(&["feature", "warp_drive", "on"]);
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("warp_drive"), "{}", out.stderr());
+    let out = env.run(&["feature", "vault", "maybe"]);
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("on or off"), "{}", out.stderr());
+    let out = env.run(&["feature", "self_repair", "scheduled"]);
+    assert_eq!(out.code(), 0, "{}", out.stderr());
+    let text = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(text.contains("self_repair = \"scheduled\""), "{text}");
+    assert!(!env.user_config().with_extension("toml.tmp").exists());
+}
+
+#[test]
+fn feature_session_only_needs_a_daemon() {
+    let env = Env::new();
+    let out = env.run(&["feature", "vault", "off", "--session-only"]);
+    assert_eq!(out.code(), 1);
+    assert!(
+        out.stderr().contains("no turbid daemon"),
+        "{}",
+        out.stderr()
+    );
+    assert!(!env.user_config().exists());
+}
+
+#[tokio::test]
+async fn feature_is_set_live_when_a_daemon_answers() {
+    let env = Env::new();
+    env.write_user_config("[features]\ngpu_scheduler = false\nvault = true\n");
+    let _daemon = env.daemon().await;
+    assert!(env.client().await.status().await.unwrap().features.vault);
+
+    let out = run_async(env.cmd(&["feature", "vault", "off"])).await;
+    assert!(out.ok().contains("live"), "{}", out.stdout());
+    assert!(!env.client().await.status().await.unwrap().features.vault);
+    let text = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(text.contains("vault = false"), "{text}");
+
+    let before = std::fs::read_to_string(env.user_config()).unwrap();
+    let out = run_async(env.cmd(&["feature", "vault", "on", "--session-only"])).await;
+    out.ok();
+    assert!(env.client().await.status().await.unwrap().features.vault);
+    assert_eq!(std::fs::read_to_string(env.user_config()).unwrap(), before);
+}
+
+// ---- trust ----
+
+#[test]
+fn trust_and_untrust_a_repo() {
+    let env = Env::new();
+    let repo = env.work().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let file = repo.join(".turbid.toml");
+    std::fs::write(&file, "tools = [\"./tools\"]\n").unwrap();
+    let store = turbid_core::trust::TrustStore::new(&env.paths().trust_store());
+
+    // From a subdirectory, with no argument: finds the file upwards.
+    let out = env.cmd(&["trust"]).current_dir(repo.join("src")).output();
+    let out = Out(out.unwrap());
+    assert!(out.ok().contains(".turbid.toml"), "{}", out.stdout());
+    assert!(store.is_trusted(&file).unwrap());
+
+    let out = env.run(&["untrust", repo.to_str().unwrap()]);
+    out.ok();
+    assert!(!store.is_trusted(&file).unwrap());
+
+    // A file path works too.
+    env.run(&["trust", file.to_str().unwrap()]).ok();
+    assert!(store.is_trusted(&file).unwrap());
+}
+
+#[test]
+fn trust_without_a_repo_file_fails() {
+    let env = Env::new();
+    let out = env.run(&["trust"]);
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains(".turbid.toml"), "{}", out.stderr());
+}
+
+// ---- statusline ----
+
+#[test]
+fn statusline_without_daemon() {
+    let env = Env::new();
+    let mut child = env
+        .cmd(&["statusline"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(br#"{"session_id":"x"}"#).unwrap();
+    }
+    let out = Out(child.wait_with_output().unwrap());
+    assert_eq!(out.ok(), "turbid: no daemon\n");
+}
+
+#[tokio::test]
+async fn statusline_with_daemon_reports_today() {
+    let env = Env::new();
+    env.quiet_config();
+    insert_traces(&env, &sample_traces());
+    let _daemon = env.daemon().await;
+    let out = run_async(env.cmd(&["statusline"])).await;
+    let line = out.ok();
+    assert!(line.starts_with("turbid ● "), "{line}");
+    assert!(line.contains("local today"), "{line}");
+    assert!(line.contains("saved"), "{line}");
+    assert_eq!(line.lines().count(), 1);
+}
+
+// ---- traces and daemon ----
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+fn trace(id: &str, age_ms: i64, origin: &str, target: &str, verdict: Verdict) -> TraceRecord {
+    TraceRecord {
+        id: id.into(),
+        ts_ms: now_ms() - age_ms,
+        session: None,
+        class: RequestClass::Mcp,
+        agent_type: None,
+        origin: Some(origin.into()),
+        target: target.into(),
+        rule: None,
+        reason: format!("requested by {origin}"),
+        tokens_in: 1200,
+        tokens_out: 300,
+        ttft_ms: None,
+        duration_ms: 850,
+        verdict,
+        detail: None,
+        escalated_to: None,
+        cost_avoided_usd: 0.0081,
+    }
+}
+
+fn sample_traces() -> Vec<TraceRecord> {
+    vec![
+        trace("t1", 1_000, "local_explore", "local:qwen", Verdict::Ok),
+        trace("t2", 2_000, "local_review", "local:qwen", Verdict::Failed),
+        trace("t3", 3_000, "local_explore", "local:spark", Verdict::Ok),
+        trace(
+            "t4",
+            3 * 86_400_000,
+            "local_explore",
+            "local:qwen",
+            Verdict::Ok,
+        ),
+    ]
+}
+
+fn insert_traces(env: &Env, traces: &[TraceRecord]) {
+    let paths = env.paths();
+    std::fs::create_dir_all(&paths.data_dir).unwrap();
+    let store = turbid_core::trace::TraceStore::open(&paths.traces_db()).unwrap();
+    for t in traces {
+        store.insert(t).unwrap();
+    }
+}
+
+fn ids(out: &str) -> Vec<String> {
+    let v: Vec<Value> = serde_json::from_str(out).unwrap();
+    v.iter()
+        .map(|t| t["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn traces_filters_client_side() {
+    let env = Env::new();
+    env.quiet_config();
+    insert_traces(&env, &sample_traces());
+    let _daemon = env.daemon().await;
+
+    let all = run_async(env.cmd(&["traces", "--json"])).await.ok();
+    assert_eq!(ids(&all), ["t1", "t2", "t3", "t4"]);
+    let q = |args: &'static [&'static str]| {
+        let mut full = vec!["traces", "--json"];
+        full.extend_from_slice(args);
+        run_async(env.cmd(&full))
+    };
+    assert_eq!(
+        ids(&q(&["--origin", "local_explore"]).await.ok()),
+        ["t1", "t3", "t4"]
+    );
+    assert_eq!(ids(&q(&["--target", "local:spark"]).await.ok()), ["t3"]);
+    assert_eq!(ids(&q(&["--verdict", "failed"]).await.ok()), ["t2"]);
+    assert_eq!(ids(&q(&["--since", "1h"]).await.ok()), ["t1", "t2", "t3"]);
+    assert_eq!(
+        ids(&q(&["--since", "4d", "--limit", "2"]).await.ok()),
+        ["t1", "t2"]
+    );
+    let since = (now_ms() - 1_500).to_string();
+    let mut cmd = env.cmd(&["traces", "--json", "--since", &since]);
+    cmd.stdin(Stdio::null());
+    assert_eq!(ids(&run_async(cmd).await.ok()), ["t1"]);
+
+    let table = run_async(env.cmd(&["traces"])).await.ok();
+    assert!(table.lines().next().unwrap().contains("ORIGIN"), "{table}");
+    assert!(
+        table.contains("local_review") && table.contains("failed"),
+        "{table}"
+    );
+
+    let bad = run_async(env.cmd(&["traces", "--since", "yesterday"])).await;
+    assert_eq!(bad.code(), 2, "{}", bad.stderr());
+    let bad = run_async(env.cmd(&["traces", "--verdict", "great"])).await;
+    assert_eq!(bad.code(), 2, "{}", bad.stderr());
+}
+
+#[test]
+fn traces_without_daemon_fails_clearly() {
+    let env = Env::new();
+    let out = env.run(&["traces"]);
+    assert_eq!(out.code(), 1);
+    assert!(
+        out.stderr().contains("no turbid daemon"),
+        "{}",
+        out.stderr()
+    );
+    assert_eq!(out.stderr().lines().count(), 1, "{}", out.stderr());
+}
+
+#[tokio::test]
+async fn daemon_status_and_stop() {
+    let env = Env::new();
+    env.quiet_config();
+    let mut daemon = env.daemon().await;
+    let out = run_async(env.cmd(&["daemon", "status"])).await.ok();
+    assert!(out.contains("running"), "{out}");
+    let json = run_async(env.cmd(&["daemon", "status", "--json"]))
+        .await
+        .ok();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["mode"], "auto");
+
+    let out = run_async(env.cmd(&["daemon", "stop"])).await.ok();
+    assert!(out.contains("stopped"), "{out}");
+    let status = tokio::task::spawn_blocking(move || {
+        let s = daemon.child.wait().unwrap();
+        (s, daemon)
+    })
+    .await
+    .unwrap()
+    .0;
+    assert!(status.success());
+
+    let out = run_async(env.cmd(&["daemon", "status"])).await;
+    assert_eq!(out.code(), 1);
+    assert!(out.stdout().contains("not running"), "{}", out.stdout());
+    let out = run_async(env.cmd(&["daemon", "stop"])).await.ok();
+    assert!(out.contains("not running"), "{out}");
+}
+
+// ---- run ----
+
+#[test]
+fn run_dry_run_prints_argv_and_files() {
+    let env = Env::new();
+    env.quiet_config();
+    let claude = env.script("claude", "exit 0");
+    let out = env.run(&["run", "--dry-run", "--", "--version"]).ok();
+    let runtime = env.paths().runtime_dir;
+    let mcp = runtime.join("mcp.json");
+    let settings = runtime.join("settings.json");
+    let first = out.lines().next().unwrap();
+    assert!(
+        first.starts_with(&format!(
+            "{} --mcp-config {} --settings {} --append-system-prompt '",
+            claude.display(),
+            mcp.display(),
+            settings.display()
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains("Delegating to local models with turbid"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("name: turbid-delegate"),
+        "frontmatter kept:\n{out}"
+    );
+    assert!(out.contains("' --version\n"), "{out}");
+    // Generated files are shown, not written.
+    assert!(out.contains(&format!("{}:", mcp.display())), "{out}");
+    assert!(out.contains("\"mcpServers\""), "{out}");
+    assert!(out.contains("\"statusLine\""), "{out}");
+    assert!(!mcp.exists() && !settings.exists());
+    assert!(!env.paths().control_socket().exists());
+}
+
+#[test]
+fn run_dry_run_skips_the_skill_without_local_agents() {
+    let env = Env::new();
+    env.write_user_config("[features]\nlocal_agents = false\nvault = false\n");
+    env.script("claude", "exit 0");
+    let out = env.run(&["run", "--dry-run", "--", "-p", "hi there"]).ok();
+    let first = out.lines().next().unwrap();
+    assert!(!first.contains("--append-system-prompt"), "{first}");
+    assert!(first.ends_with(" -p 'hi there'"), "{first}");
+}
+
+#[test]
+fn run_honours_turbid_claude_bin_and_reports_a_missing_claude() {
+    let env = Env::new();
+    env.quiet_config();
+    let out = env.run(&["run", "--dry-run"]);
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("claude"), "{}", out.stderr());
+    assert!(
+        out.stderr().contains("TURBID_CLAUDE_BIN"),
+        "{}",
+        out.stderr()
+    );
+
+    let other = env.dir.path().join("my-claude");
+    std::fs::write(&other, "").unwrap();
+    let out = Out(env
+        .cmd(&["run", "--dry-run"])
+        .env("TURBID_CLAUDE_BIN", &other)
+        .output()
+        .unwrap());
+    assert!(out.ok().starts_with(&other.display().to_string()));
+
+    let out = Out(env
+        .cmd(&["run", "--dry-run"])
+        .env("TURBID_CLAUDE_BIN", env.dir.path().join("missing"))
+        .output()
+        .unwrap());
+    assert_eq!(out.code(), 1);
+    assert!(
+        out.stderr().contains("TURBID_CLAUDE_BIN"),
+        "{}",
+        out.stderr()
+    );
+}
+
+#[tokio::test]
+async fn run_uses_a_running_daemon_and_propagates_the_exit_code() {
+    let env = Env::new();
+    env.quiet_config();
+    let _daemon = env.daemon().await;
+    let argv_file = env.dir.path().join("argv");
+    env.script(
+        "claude",
+        &format!(
+            "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\nexit 7",
+            argv_file.display()
+        ),
+    );
+    let out = run_async(env.cmd(&["run", "--", "--resume", "abc"])).await;
+    assert_eq!(out.code(), 7, "{}", out.stderr());
+    let argv = std::fs::read_to_string(&argv_file).unwrap();
+    let lines: Vec<&str> = argv.lines().collect();
+    assert_eq!(lines[0], "--mcp-config");
+    let mcp: Value = serde_json::from_str(&std::fs::read_to_string(lines[1]).unwrap()).unwrap();
+    assert_eq!(
+        mcp,
+        json!({"mcpServers": {"turbid": {"command": BIN, "args": ["mcp"]}}})
+    );
+    assert_eq!(lines[2], "--settings");
+    let settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(lines[3]).unwrap()).unwrap();
+    assert_eq!(
+        settings,
+        json!({"statusLine": {"type": "command", "command": format!("{BIN} statusline")}})
+    );
+    assert_eq!(lines[4], "--append-system-prompt");
+    assert_eq!(&lines[lines.len() - 2..], ["--resume", "abc"]);
+}
+
+/// Stops whatever daemon answers in `env` when dropped (for daemons `turbid run` starts).
+struct StopDaemon<'a>(&'a Env);
+
+impl Drop for StopDaemon<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.cmd(&["daemon", "stop"]).output();
+    }
+}
+
+#[tokio::test]
+async fn run_starts_a_daemon_when_none_answers() {
+    let env = Env::new();
+    env.quiet_config();
+    env.script("claude", "exit 0");
+    let _stop = StopDaemon(&env);
+    let out = run_async(env.cmd(&["run", "--", "-p", "hi"])).await;
+    out.ok();
+    // The daemon outlives the claude session and logs to <data_dir>/daemon.log.
+    let status = env.client().await.status().await.unwrap();
+    assert!(!status.daemon_version.is_empty());
+    assert!(env.paths().data_dir.join("daemon.log").is_file());
+    run_async(env.cmd(&["daemon", "stop"])).await.ok();
+    assert!(
+        ControlClient::connect(env.paths().control_socket(), "test")
+            .await
+            .is_err()
+    );
+}
+
+// ---- init ----
+
+async fn ollama_mock() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/tags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+            {"name": "qwen3:8b", "size": 5_000_000_000u64},
+            {"name": "qwen3:32b", "size": 20_000_000_000u64},
+            {"name": "tiny:1b", "size": 800_000_000u64}
+        ]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": []})))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn init_writes_a_config_with_the_detected_model() {
+    let env = Env::new();
+    let server = ollama_mock().await;
+    let url = server.uri();
+    let out = run_async(env.cmd(&["init", "--yes", "--detect-url", &url])).await;
+    let text = out.ok();
+    assert!(text.contains("qwen3:32b"), "{text}");
+    let config = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(config.contains("model = \"qwen3:32b\""), "{config}");
+    assert!(config.contains(&format!("url = \"{url}\"")), "{config}");
+    assert!(config.contains("kind = \"ollama\""), "{config}");
+    assert!(config.contains("[agents.explore]") && config.contains("[agents.review]"));
+    assert!(config.contains("\n# "), "comments expected:\n{config}");
+    run_async(env.cmd(&["config", "check"])).await.ok();
+
+    // Refuses to overwrite without --force.
+    let again = run_async(env.cmd(&["init", "--yes", "--detect-url", &url])).await;
+    assert_eq!(again.code(), 1);
+    assert!(again.stderr().contains("--force"), "{}", again.stderr());
+    run_async(env.cmd(&["init", "--yes", "--force", "--detect-url", &url]))
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn init_prefers_a_loaded_model_and_detects_llama_cpp() {
+    let env = Env::new();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "ok"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {"id": "gemma-3-27b", "meta": {"size": 1000}}
+        ]})))
+        .mount(&server)
+        .await;
+    run_async(env.cmd(&["init", "--yes", "--detect-url", &server.uri()]))
+        .await
+        .ok();
+    let config = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(config.contains("kind = \"llama-cpp\""), "{config}");
+    assert!(config.contains("model = \"gemma-3-27b\""), "{config}");
+
+    let env = Env::new();
+    let server = ollama_mock().await;
+    Mock::given(method("GET"))
+        .and(path("/api/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+            {"name": "qwen3:8b", "context_length": 32768}
+        ]})))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    run_async(env.cmd(&["init", "--yes", "--detect-url", &server.uri()]))
+        .await
+        .ok();
+    let config = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(config.contains("model = \"qwen3:8b\""), "{config}");
+    assert!(config.contains("context = 32768"), "{config}");
+}
+
+#[test]
+fn init_fails_clearly_when_nothing_answers() {
+    let env = Env::new();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    drop(l);
+    let out = env.run(&["init", "--yes", "--detect-url", &url]);
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains(&url), "{}", out.stderr());
+    assert_eq!(out.stderr().lines().count(), 1, "{}", out.stderr());
+    assert!(!env.user_config().exists());
+}
+
+#[tokio::test]
+async fn init_extras_write_repo_file_skill_and_units() {
+    let env = Env::new();
+    let server = ollama_mock().await;
+    let out = run_async(env.cmd(&[
+        "init",
+        "--yes",
+        "--detect-url",
+        &server.uri(),
+        "--repo",
+        "--install-skill",
+        "--systemd",
+    ]))
+    .await
+    .ok();
+    let repo = std::fs::read_to_string(env.work().join(".turbid.toml")).unwrap();
+    assert!(repo.contains("[[routes]]"), "{repo}");
+    for gated in ["backends", "agents", "tools", "vault", "plugins"] {
+        assert!(!repo.contains(&format!("[{gated}")), "{repo}");
+    }
+    let skill = env.home().join(".claude/skills/turbid-delegate/SKILL.md");
+    let skill = std::fs::read_to_string(skill).unwrap();
+    assert!(skill.starts_with("---\nname: turbid-delegate"));
+    let units = env.home().join(".config/systemd/user");
+    let service = std::fs::read_to_string(units.join("turbid.service")).unwrap();
+    assert!(
+        service.contains(&format!("ExecStart={BIN} daemon")),
+        "{service}"
+    );
+    assert!(units.join("turbid.socket").is_file());
+    assert!(
+        out.contains("systemctl --user enable --now turbid.socket"),
+        "{out}"
+    );
+    // The repo routes resolve against the new user config.
+    run_async(env.cmd(&["config", "check"])).await.ok();
+}
+
+// ---- doctor ----
+
+fn ollama_config(url: &str) -> String {
+    format!(
+        "[features]\nvault = false\ngpu_scheduler = false\n\n\
+         # the local server\n[backends.qwen]\nkind = \"ollama\"\nurl = \"{url}\"\nmodel = \"qwen3:8b\"\n"
+    )
+}
+
+async fn doctor_mock(context: u32) -> MockServer {
+    let server = ollama_mock().await;
+    Mock::given(method("GET"))
+        .and(path("/api/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version": "0.13.0"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+            {"name": "qwen3:8b", "context_length": context}
+        ]})))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn doctor_reports_pass_warn_and_fail_lines() {
+    let env = Env::new();
+    let server = doctor_mock(4096).await;
+    env.write_user_config(&ollama_config(&server.uri()));
+    std::fs::create_dir_all(env.home().join(".claude")).unwrap();
+    std::fs::write(
+        env.home().join(".claude/settings.json"),
+        r#"{"env": {"ANTHROPIC_BASE_URL": "http://localhost:9999"}}"#,
+    )
+    .unwrap();
+
+    let out = run_async(env.cmd(&["doctor"])).await;
+    assert_eq!(out.code(), 1, "claude is missing, so doctor fails");
+    let text = out.stdout();
+    let line = |needle: &str| {
+        text.lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no line with {needle:?} in:\n{text}"))
+            .to_owned()
+    };
+    assert!(line("config").starts_with("ok "), "{text}");
+    assert!(line("backend qwen: healthy").starts_with("ok "), "{text}");
+    assert!(line("qwen3:8b").starts_with("ok "), "{text}");
+    assert!(line("4k context").starts_with("warn "), "{text}");
+    assert!(text.contains("OLLAMA_CONTEXT_LENGTH"), "{text}");
+    assert!(line("claude").starts_with("FAIL "), "{text}");
+    assert!(line("ANTHROPIC_BASE_URL").starts_with("warn "), "{text}");
+    assert!(
+        text.contains(r#""ANTHROPIC_BASE_URL": "http://localhost:9999""#),
+        "the exact line to remove is printed:\n{text}"
+    );
+    assert!(line("daemon").starts_with("warn "), "{text}");
+    assert!(text.contains("fix:"), "{text}");
+    // Never edits Claude Code's settings.
+    let settings = std::fs::read_to_string(env.home().join(".claude/settings.json")).unwrap();
+    assert!(settings.contains("ANTHROPIC_BASE_URL"));
+}
+
+#[tokio::test]
+async fn doctor_passes_when_everything_is_healthy() {
+    let env = Env::new();
+    let server = doctor_mock(32768).await;
+    env.write_user_config(&ollama_config(&server.uri()));
+    env.script("claude", "echo '2.1.0 (Claude Code)'");
+    let _daemon = env.daemon().await;
+    let out = run_async(env.cmd(&["doctor"])).await;
+    let text = out.ok();
+    assert!(!text.contains("FAIL"), "{text}");
+    assert!(text.contains("2.1.0 (Claude Code)"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("ok ") && l.contains("daemon")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_fails_on_an_unhealthy_backend_and_missing_model() {
+    let env = Env::new();
+    let server = ollama_mock().await; // no /api/version
+    env.write_user_config(&ollama_config(&server.uri()).replace("qwen3:8b", "llama4:400b"));
+    env.script("claude", "echo 2.1.0");
+    let out = run_async(env.cmd(&["doctor"])).await;
+    assert_eq!(out.code(), 1);
+    let text = out.stdout();
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("FAIL ") && l.contains("backend qwen")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_fix_sets_context_and_writes_a_starter_config() {
+    let env = Env::new();
+    let server = doctor_mock(4096).await;
+    env.write_user_config(&ollama_config(&server.uri()));
+    env.script("claude", "echo 2.1.0");
+    let out = run_async(env.cmd(&["doctor", "--fix", "--yes"])).await;
+    let text = out.stdout();
+    assert!(text.contains("context = 4096"), "{text}");
+    let config = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(config.contains("context = 4096"), "{config}");
+    assert!(config.contains("# the local server"), "{config}");
+
+    // Without --yes and with no answer on stdin, nothing is applied.
+    let env = Env::new();
+    env.write_user_config(&ollama_config(&server.uri()));
+    let before = std::fs::read_to_string(env.user_config()).unwrap();
+    let out = run_async(env.cmd(&["doctor", "--fix"])).await;
+    assert!(out.stdout().contains("[y/N]"), "{}", out.stdout());
+    assert_eq!(std::fs::read_to_string(env.user_config()).unwrap(), before);
+}
+
+#[tokio::test]
+async fn doctor_fix_trusts_a_repo_file_after_showing_it() {
+    let env = Env::new();
+    let server = doctor_mock(32768).await;
+    env.write_user_config(&ollama_config(&server.uri()));
+    let file = env.work().join(".turbid.toml");
+    std::fs::write(&file, "tools = [\"./my-tools\"]\n").unwrap();
+    let out = run_async(env.cmd(&["doctor", "--fix", "--yes"])).await;
+    let text = out.stdout();
+    assert!(text.contains("tools = [\"./my-tools\"]"), "{text}");
+    let store = turbid_core::trust::TrustStore::new(&env.paths().trust_store());
+    assert!(store.is_trusted(&file).unwrap());
+}
+
+#[test]
+fn doctor_without_config_offers_init() {
+    let env = Env::new();
+    let out = env.run(&["doctor"]);
+    let text = out.stdout();
+    let config = text.lines().find(|l| l.contains("config")).unwrap();
+    assert!(config.starts_with("warn "), "{text}");
+    assert!(text.contains("turbid init"), "{text}");
+}
