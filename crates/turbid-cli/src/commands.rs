@@ -1091,6 +1091,14 @@ pub async fn daemon_status(json: bool) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Device and inode of the socket file, if it exists.
+fn socket_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
+}
+
 pub async fn daemon_stop() -> anyhow::Result<ExitCode> {
     let style = Style::detect();
     let paths = Paths::resolve()?;
@@ -1102,6 +1110,7 @@ pub async fn daemon_stop() -> anyhow::Result<ExitCode> {
         );
         return Ok(ExitCode::SUCCESS);
     };
+    let bound = socket_id(&socket);
     client.shutdown().await?;
     if crate::run::systemd_socket_active().await {
         style.line(
@@ -1110,8 +1119,12 @@ pub async fn daemon_stop() -> anyhow::Result<ExitCode> {
         );
         return Ok(ExitCode::SUCCESS);
     }
+    // The daemon stops listening at once but exits only after its in-flight work, removing
+    // the socket file it bound as it goes. Wait for both.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+    while std::os::unix::net::UnixStream::connect(&socket).is_ok()
+        || (bound.is_some() && socket_id(&socket) == bound)
+    {
         if Instant::now() >= deadline {
             anyhow::bail!(
                 "the daemon accepted the stop request but is still finishing in-flight work; check `turbid daemon status` in a moment"
