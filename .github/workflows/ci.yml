@@ -1,4 +1,6 @@
 name: ci
+permissions:
+  contents: read
 on:
   push:
     branches: [main]
@@ -11,7 +13,16 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # The repo uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Checkout (sha256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97"
@@ -23,7 +34,16 @@ jobs:
   deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # The repo uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Checkout (sha256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
       - uses: EmbarkStudios/cargo-deny-action@v2
   e2e-ollama:
     # Real-model end to end: daemon + MCP + local_ask and local_explore against Ollama.
@@ -35,7 +55,16 @@ jobs:
       TURBID_E2E_MODEL: qwen3:0.6b
       TURBID_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-artifacts
     steps:
-      - uses: actions/checkout@v4
+      # The repo uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Checkout (sha256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97"
