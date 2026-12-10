@@ -705,7 +705,7 @@ async fn user_tools_dir_is_loaded_without_a_repo() {
 #[tokio::test]
 async fn requests_carry_the_repo_dir_including_agent_steps() {
     let dir = repo();
-    let fake = Fake::new(vec![text("an answer"), text("explored")]);
+    let fake = Fake::new(vec![text("an answer"), text("explored"), text("explored")]);
     let server = TurbidMcp::new(
         fake.clone(),
         resolved(),
@@ -721,7 +721,8 @@ async fn requests_carry_the_repo_dir_including_agent_steps() {
     assert_ne!(r.is_error, Some(true), "{}", result_text(&r));
     let want = dir.path().display().to_string();
     let reqs = fake.requests();
-    assert_eq!(reqs.len(), 2);
+    // ask, then explore: an answer and the one look-before-answering retry
+    assert_eq!(reqs.len(), 3);
     for req in reqs {
         assert_eq!(req.repo_dir.as_deref(), Some(want.as_str()));
     }

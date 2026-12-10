@@ -71,6 +71,10 @@ pub fn builtin(name: &str) -> Option<(&'static str, Vec<String>)> {
 
 /// Most tokens the model may produce per step.
 const MAX_TOKENS: u32 = 4096;
+/// Low temperature: agents need reliable tool calls more than varied prose.
+const TEMPERATURE: f64 = 0.2;
+/// Sent once when the model answers before using any tool.
+const NUDGE: &str = "You have not looked at the repository yet. Use the tools to check before you answer, then answer with path:line citations.";
 
 /// Run the tool loop until the model answers without tool calls or a budget runs out.
 pub async fn run(
@@ -110,6 +114,7 @@ pub async fn run(
     let mut partial = String::new();
     let mut repaired = 0u32;
     let mut repair_ids = 0u32;
+    let mut nudged = false;
 
     loop {
         if steps >= spec.max_steps {
@@ -130,6 +135,7 @@ pub async fn run(
             "system": spec.system,
             "messages": messages,
             "max_tokens": MAX_TOKENS,
+            "temperature": TEMPERATURE,
         });
         if !definitions.is_empty() {
             body["tools"] = Value::Array(definitions.clone());
@@ -209,6 +215,16 @@ pub async fn run(
                     messages.push(json!({"role": "assistant", "content": content}));
                 }
                 messages.push(json!({"role": "user", "content": "continue"}));
+                continue;
+            }
+            // Small models often answer from imagination without looking. When tools are
+            // offered and none ran yet, ask once to look before answering.
+            if tool_calls == 0 && !definitions.is_empty() && !nudged && steps < spec.max_steps {
+                nudged = true;
+                if !content.is_empty() {
+                    messages.push(json!({"role": "assistant", "content": content}));
+                }
+                messages.push(json!({"role": "user", "content": NUDGE}));
                 continue;
             }
             return Ok(AgentOutcome {
@@ -558,12 +574,14 @@ mod tests {
         let inf = Scripted::new(vec![
             json!({"role": "assistant", "content": [], "stop_reason": "max_tokens"}),
             text("finished"),
+            text("finished"),
         ]);
         let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
         assert_eq!(out.stopped, StopReason::Done);
         assert_eq!(out.text, "finished");
-        assert_eq!(out.steps, 2);
-        assert_eq!(out.trace_ids, vec!["t1", "t2"]);
+        // continue, then one look-before-answering nudge
+        assert_eq!(out.steps, 3);
+        assert_eq!(out.trace_ids, vec!["t1", "t2", "t3"]);
         let msg = last_message(&inf.requests()[1]);
         assert_eq!(msg["role"], "user");
         assert_eq!(msg["content"], "continue");
@@ -573,11 +591,13 @@ mod tests {
     async fn max_tokens_retry_happens_only_once() {
         let dir = repo();
         let empty = json!({"role": "assistant", "content": [], "stop_reason": "max_tokens"});
-        let inf = Scripted::new(vec![empty.clone(), empty, text("never reached")]);
+        let inf = Scripted::new(vec![empty.clone(), empty, text("after nudge")]);
         let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
         assert_eq!(out.stopped, StopReason::Done);
-        assert_eq!(out.steps, 2);
-        assert_eq!(inf.requests().len(), 2);
+        assert_eq!(out.steps, 3);
+        // the second empty reply is not retried with "continue" again; the nudge follows
+        let third = last_message(&inf.requests()[2]);
+        assert_eq!(third["content"], NUDGE);
     }
 
     struct Echo(&'static str);
@@ -737,12 +757,43 @@ mod tests {
     async fn embedded_calls_to_unknown_tools_are_a_plain_answer() {
         let dir = repo();
         let answer = "<tools>{\"name\": \"write\", \"arguments\": {}}</tools>";
-        let inf = Scripted::new(vec![text(answer)]);
+        let inf = Scripted::new(vec![text(answer), text(answer)]);
         let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
         assert_eq!(out.stopped, StopReason::Done);
         assert_eq!(out.text, answer);
         assert_eq!(out.repaired, 0);
-        assert_eq!(out.steps, 1);
+        assert_eq!(out.steps, 2);
+    }
+
+    #[tokio::test]
+    async fn an_answer_before_any_tool_gets_one_nudge_to_look() {
+        let dir = repo();
+        let inf = Scripted::new(vec![
+            text("main is probably in lib.rs"),
+            tool_use("tu_1", "read", json!({"path": "src/main.rs"})),
+            text("main is in src/main.rs:1"),
+        ]);
+        let out = run(&inf, &spec(dir.path()), "where is main?", &[])
+            .await
+            .unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        assert_eq!(out.tool_calls, 1);
+        assert_eq!(out.steps, 3);
+        assert_eq!(out.text, "main is in src/main.rs:1");
+        assert_eq!(last_message(&inf.requests()[1])["content"], NUDGE);
+        assert_eq!(inf.requests()[0].body["temperature"], TEMPERATURE);
+    }
+
+    #[tokio::test]
+    async fn the_nudge_is_sent_only_once() {
+        let dir = repo();
+        let inf = Scripted::new(vec![text("guess"), text("still a guess")]);
+        let out = run(&inf, &spec(dir.path()), "where is main?", &[])
+            .await
+            .unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        assert_eq!(out.steps, 2);
+        assert_eq!(out.text, "still a guess");
     }
 
     #[tokio::test]
