@@ -24,6 +24,26 @@ pub struct Config {
     pub plugins: Plugins,
     pub vault: VaultConfig,
     pub tools: Vec<String>,
+    #[serde(default)]
+    pub pricing: Pricing,
+}
+
+/// What a local call would have cost on a Sonnet-class Claude model, in USD per million
+/// tokens. Used for the "cost avoided" figures; adjust to the model you compare against.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pricing {
+    pub reference_input_per_mtok: f64,
+    pub reference_output_per_mtok: f64,
+}
+
+impl Default for Pricing {
+    fn default() -> Self {
+        Self {
+            reference_input_per_mtok: 3.0,
+            reference_output_per_mtok: 15.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -256,15 +276,275 @@ pub struct Sources {
 /// Keys of a repo file that can run code or open connections and therefore need trust.
 pub const TRUST_GATED_KEYS: &[&str] = &["plugins", "tools", "backends", "vault", "agents"];
 
-/// Load and merge all layers. Implemented by plan task T1.
-pub fn load(_sources: &Sources) -> anyhow::Result<Resolved> {
-    todo!("plan task T1")
+/// Load and merge all layers.
+///
+/// Each layer is parsed as a TOML table and deep-merged in the order Default < User < Repo <
+/// Live: tables merge key by key, any other value (arrays included) replaces what was there.
+/// Unless the repo file is trusted (or `features.repo_trust` is off), its
+/// [`TRUST_GATED_KEYS`] are dropped and listed in [`Resolved::untrusted_ignored`].
+pub fn load(sources: &Sources) -> anyhow::Result<Resolved> {
+    let defaults = toml::Table::try_from(Config::default())
+        .map_err(|e| anyhow::anyhow!("could not build the default config: {e}"))?;
+
+    let user = match &sources.user_file {
+        Some(path) => read_layer(path)?,
+        None => None,
+    };
+    let repo_file = sources.start_dir.as_deref().and_then(find_repo_file);
+    let mut repo = match &repo_file {
+        Some(path) => read_layer(path)?,
+        None => None,
+    };
+    let live = &sources.live;
+
+    // Whether trust gating applies is decided without the repo file, so a repo cannot
+    // switch its own gate off.
+    let mut untrusted_ignored = Vec::new();
+    if let Some(repo_table) = repo.as_mut()
+        && !sources.repo_trusted
+    {
+        let mut without_repo = defaults.clone();
+        let mut scratch = BTreeMap::new();
+        if let Some((_, u)) = &user {
+            merge(&mut without_repo, u, Layer::User, "", &mut scratch);
+        }
+        merge(&mut without_repo, live, Layer::Live, "", &mut scratch);
+        let gate_on = without_repo
+            .get("features")
+            .and_then(|f| f.get("repo_trust"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(true);
+        if gate_on {
+            for key in TRUST_GATED_KEYS {
+                if repo_table.1.remove(*key).is_some() {
+                    untrusted_ignored.push((*key).to_owned());
+                }
+            }
+        }
+    }
+
+    let mut merged = defaults.clone();
+    let mut provenance = BTreeMap::new();
+    let mut layers: Vec<(&Path, &toml::Table)> = Vec::new();
+    if let Some((path, t)) = &user {
+        merge(&mut merged, t, Layer::User, "", &mut provenance);
+        layers.push((path.as_path(), t));
+    }
+    if let Some((path, t)) = &repo {
+        merge(&mut merged, t, Layer::Repo, "", &mut provenance);
+        layers.push((path.as_path(), t));
+    }
+    merge(&mut merged, live, Layer::Live, "", &mut provenance);
+
+    let config: Config = toml::Value::Table(merged)
+        .try_into()
+        .map_err(|e: toml::de::Error| {
+            let message = e.message().to_owned();
+            // Name the file the problem came from when one layer reproduces it on its own.
+            let origin = layers.iter().find_map(|(path, t)| {
+                let mut alone = defaults.clone();
+                merge(&mut alone, t, Layer::User, "", &mut BTreeMap::new());
+                match toml::Value::Table(alone).try_into::<Config>() {
+                    Err(e2) if e2.message() == message => Some(path.display().to_string()),
+                    _ => None,
+                }
+            });
+            let origin = origin.unwrap_or_else(|| "the merged configuration".to_owned());
+            anyhow::anyhow!("invalid config in {origin}: {message}; fix that key and try again")
+        })?;
+
+    Ok(Resolved {
+        config,
+        provenance,
+        repo_file,
+        untrusted_ignored,
+    })
 }
 
-/// Validate a resolved config: unknown backend names in routes and agents, empty route
-/// targets, slots of 0. Returns human-readable problems. Implemented by plan task T1.
-pub fn check(_config: &Config) -> Vec<String> {
-    todo!("plan task T1")
+/// Read one layer. A missing file is not an error.
+fn read_layer(path: &Path) -> anyhow::Result<Option<(PathBuf, toml::Table)>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => anyhow::bail!(
+            "could not read {}: {e}; check the file's permissions",
+            path.display()
+        ),
+    };
+    let table = text.parse::<toml::Table>().map_err(|e| {
+        let line = e
+            .span()
+            .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1)
+            .unwrap_or(1);
+        anyhow::anyhow!(
+            "{}:{line}: TOML syntax error at line {line}: {}; fix the file and try again",
+            path.display(),
+            e.message().trim_end()
+        )
+    })?;
+    Ok(Some((path.to_path_buf(), table)))
+}
+
+/// Deep-merge `overlay` into `base`, recording every leaf path `overlay` sets.
+fn merge(
+    base: &mut toml::Table,
+    overlay: &toml::Table,
+    layer: Layer,
+    prefix: &str,
+    provenance: &mut BTreeMap<String, Layer>,
+) {
+    for (key, value) in overlay {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match (base.get_mut(key), value) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => {
+                merge(b, o, layer, &path, provenance);
+            }
+            _ => {
+                record_leaves(value, layer, &path, provenance);
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+fn record_leaves(
+    value: &toml::Value,
+    layer: Layer,
+    path: &str,
+    provenance: &mut BTreeMap<String, Layer>,
+) {
+    match value {
+        toml::Value::Table(t) => {
+            for (k, v) in t {
+                record_leaves(v, layer, &format!("{path}.{k}"), provenance);
+            }
+        }
+        _ => {
+            provenance.insert(path.to_owned(), layer);
+        }
+    }
+}
+
+/// Validate a resolved config: empty route targets, unknown backend names in routes and
+/// agents, slots of 0, backend URLs that are not http(s), `max_steps` outside 1..=64 and
+/// agent tools Turbid does not have. Returns one human-readable string per problem.
+pub fn check(config: &Config) -> Vec<String> {
+    const AGENT_TOOLS: &[&str] = &["read", "grep", "glob", "list", "vault_search"];
+    let mut problems = Vec::new();
+    for (i, route) in config.routes.iter().enumerate() {
+        if route.to.is_empty() {
+            problems.push(format!("routes[{i}].to: no targets; add at least one"));
+        }
+        for (j, target) in route.to.iter().enumerate() {
+            if target.kind == crate::types::TargetKind::Local
+                && !config.backends.contains_key(&target.name)
+            {
+                problems.push(format!(
+                    "routes[{i}].to[{j}]: unknown backend \"{}\"",
+                    target.name
+                ));
+            }
+        }
+    }
+    for (name, backend) in &config.backends {
+        if backend.slots < 1 {
+            problems.push(format!("backends.{name}.slots: must be at least 1"));
+        }
+        if !is_http_url(&backend.url) {
+            problems.push(format!(
+                "backends.{name}.url: \"{}\" is not an http:// or https:// URL",
+                backend.url
+            ));
+        }
+    }
+    for (name, agent) in &config.agents {
+        if !config.backends.contains_key(&agent.backend) {
+            problems.push(format!(
+                "agents.{name}.backend: unknown backend \"{}\"",
+                agent.backend
+            ));
+        }
+        if !(1..=64).contains(&agent.max_steps) {
+            problems.push(format!(
+                "agents.{name}.max_steps: {} is outside 1..=64",
+                agent.max_steps
+            ));
+        }
+        for tool in &agent.tools {
+            if !AGENT_TOOLS.contains(&tool.as_str()) {
+                problems.push(format!(
+                    "agents.{name}.tools: unknown tool \"{tool}\" (allowed: {})",
+                    AGENT_TOOLS.join(", ")
+                ));
+            }
+        }
+    }
+    problems
+}
+
+fn is_http_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    !host.is_empty() && !host.starts_with(':') && !host.contains(char::is_whitespace)
+}
+
+/// Set `key` (a dotted path such as `features.vault`) in `table`, creating the tables on
+/// the way. Used for live overrides (`set_live`, `turbid feature`).
+pub fn set_dotted(table: &mut toml::Table, key: &str, value: toml::Value) -> anyhow::Result<()> {
+    let parts: Vec<&str> = key.split('.').collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        anyhow::bail!("invalid config key \"{key}\"; use a dotted path such as features.vault");
+    }
+    let (last, parents) = parts
+        .split_last()
+        .ok_or_else(|| anyhow::anyhow!("invalid config key \"{key}\"; use a dotted path"))?;
+    let mut current = table;
+    for part in parents {
+        let entry = current
+            .entry((*part).to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        current = match entry {
+            toml::Value::Table(t) => t,
+            _ => anyhow::bail!(
+                "cannot set \"{key}\": \"{part}\" is a value, not a table; use a shorter key"
+            ),
+        };
+    }
+    current.insert((*last).to_owned(), value);
+    Ok(())
+}
+
+/// Convert a JSON value to TOML. `null` has no TOML form and is an error.
+pub fn json_to_toml(v: &serde_json::Value) -> anyhow::Result<toml::Value> {
+    use serde_json::Value as J;
+    Ok(match v {
+        J::Null => anyhow::bail!("null has no TOML value; pass a string, number, bool or table"),
+        J::Bool(b) => toml::Value::Boolean(*b),
+        J::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(i), _) => toml::Value::Integer(i),
+            (None, Some(f)) => toml::Value::Float(f),
+            (None, None) => anyhow::bail!("number {n} does not fit in TOML; use a smaller one"),
+        },
+        J::String(s) => toml::Value::String(s.clone()),
+        J::Array(a) => toml::Value::Array(a.iter().map(json_to_toml).collect::<Result<_, _>>()?),
+        J::Object(o) => {
+            let mut t = toml::Table::new();
+            for (k, v) in o {
+                t.insert(k.clone(), json_to_toml(v)?);
+            }
+            toml::Value::Table(t)
+        }
+    })
 }
 
 /// JSON Schema for `.turbid.toml` and `config.toml` (ADR-024).
@@ -301,4 +581,486 @@ mod one_or_many {
             OneOrMany::Many(v) => v,
         })
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        user: PathBuf,
+        repo_dir: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let user = dir.path().join("user").join("config.toml");
+            fs::create_dir_all(user.parent().unwrap()).unwrap();
+            let repo_dir = dir.path().join("repo").join("sub");
+            fs::create_dir_all(&repo_dir).unwrap();
+            Self {
+                _dir: dir,
+                user,
+                repo_dir,
+            }
+        }
+        fn write_user(&self, text: &str) {
+            fs::write(&self.user, text).unwrap();
+        }
+        fn repo_path(&self) -> PathBuf {
+            self.repo_dir.parent().unwrap().join(".turbid.toml")
+        }
+        fn write_repo(&self, text: &str) {
+            fs::write(self.repo_path(), text).unwrap();
+        }
+        fn sources(&self) -> Sources {
+            Sources {
+                user_file: Some(self.user.clone()),
+                start_dir: Some(self.repo_dir.clone()),
+                live: toml::Table::new(),
+                repo_trusted: false,
+            }
+        }
+    }
+
+    const USER: &str = r#"
+mode = "pin"
+tools = ["/a", "/b"]
+
+[features]
+vault = false
+tuner = false
+
+[backends.qwen8b]
+kind = "ollama"
+url = "http://127.0.0.1:11434"
+model = "qwen3:8b"
+context = 32768
+
+[[routes]]
+match = { class = ["auxiliary", "compaction"] }
+to = ["local:qwen8b", "claude:haiku"]
+
+[[routes]]
+match = { class = "main" }
+to = ["claude:opus"]
+"#;
+
+    #[test]
+    fn defaults_when_no_files_exist() {
+        let fx = Fixture::new();
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config, Config::default());
+        assert!(r.provenance.is_empty());
+        assert_eq!(r.repo_file, None);
+        assert!(r.untrusted_ignored.is_empty());
+        let r = load(&Sources::default()).unwrap();
+        assert_eq!(r.config, Config::default());
+    }
+
+    #[test]
+    fn user_file_overrides_defaults() {
+        let fx = Fixture::new();
+        fx.write_user(USER);
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.mode, Mode::Pin);
+        assert!(!r.config.features.vault);
+        assert!(!r.config.features.tuner);
+        // untouched feature keeps its default
+        assert!(r.config.features.local_agents);
+        let b = &r.config.backends["qwen8b"];
+        assert_eq!(b.kind, BackendKind::Ollama);
+        assert_eq!(b.slots, 1);
+        assert_eq!(r.config.routes.len(), 2);
+        assert_eq!(
+            r.config.routes[1].matcher.class,
+            vec![RequestClass::Main],
+            "a single class is accepted"
+        );
+        assert_eq!(r.provenance.get("mode"), Some(&Layer::User));
+    }
+
+    #[test]
+    fn repo_overrides_user_and_live_overrides_repo() {
+        let fx = Fixture::new();
+        fx.write_user(USER);
+        fx.write_repo(
+            r#"
+mode = "prefer-local"
+[features]
+vault = true
+"#,
+        );
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.mode, Mode::PreferLocal);
+        assert!(r.config.features.vault);
+        assert!(!r.config.features.tuner, "user value survives a repo table");
+        assert_eq!(r.repo_file, Some(fx.repo_path()));
+
+        let mut s = fx.sources();
+        set_dotted(&mut s.live, "mode", toml::Value::String("auto".into())).unwrap();
+        set_dotted(&mut s.live, "features.vault", toml::Value::Boolean(false)).unwrap();
+        let r = load(&s).unwrap();
+        assert_eq!(r.config.mode, Mode::Auto);
+        assert!(!r.config.features.vault);
+        assert_eq!(r.provenance.get("mode"), Some(&Layer::Live));
+        assert_eq!(r.provenance.get("features.vault"), Some(&Layer::Live));
+    }
+
+    #[test]
+    fn tables_merge_by_key_and_arrays_replace() {
+        let fx = Fixture::new();
+        fx.write_user(USER);
+        fx.write_repo(
+            r#"
+tools = ["/c"]
+
+[backends.qwen8b]
+url = "http://10.0.0.2:11434"
+
+[[routes]]
+match = { class = ["subagent"] }
+to = ["local:qwen8b"]
+"#,
+        );
+        let mut s = fx.sources();
+        s.repo_trusted = true;
+        let r = load(&s).unwrap();
+        let b = &r.config.backends["qwen8b"];
+        assert_eq!(b.url, "http://10.0.0.2:11434");
+        assert_eq!(b.model.as_deref(), Some("qwen3:8b"), "user key kept");
+        assert_eq!(b.context, Some(32768));
+        assert_eq!(r.config.tools, vec!["/c".to_owned()]);
+        assert_eq!(r.config.routes.len(), 1);
+        assert_eq!(
+            r.config.routes[0].matcher.class,
+            vec![RequestClass::Subagent]
+        );
+
+        // `class` replaces whole too, through a live override.
+        let mut s = fx.sources();
+        let mut route = toml::Table::new();
+        let mut m = toml::Table::new();
+        m.insert("class".into(), toml::Value::Array(vec!["main".into()]));
+        route.insert("match".into(), toml::Value::Table(m));
+        route.insert("to".into(), toml::Value::Array(vec!["claude:opus".into()]));
+        s.live.insert(
+            "routes".into(),
+            toml::Value::Array(vec![toml::Value::Table(route)]),
+        );
+        let r = load(&s).unwrap();
+        assert_eq!(r.config.routes.len(), 1);
+        assert_eq!(r.config.routes[0].matcher.class, vec![RequestClass::Main]);
+        assert_eq!(r.provenance.get("routes"), Some(&Layer::Live));
+    }
+
+    #[test]
+    fn provenance_records_last_layer() {
+        let fx = Fixture::new();
+        fx.write_user(USER);
+        fx.write_repo(
+            r#"
+[features]
+vault = true
+[backends.qwen8b]
+url = "http://10.0.0.2:11434"
+"#,
+        );
+        let mut s = fx.sources();
+        s.repo_trusted = true;
+        set_dotted(&mut s.live, "mode", "auto".into()).unwrap();
+        let r = load(&s).unwrap();
+        let p = &r.provenance;
+        assert_eq!(p.get("features.vault"), Some(&Layer::Repo));
+        assert_eq!(p.get("features.tuner"), Some(&Layer::User));
+        assert_eq!(p.get("backends.qwen8b.url"), Some(&Layer::Repo));
+        assert_eq!(p.get("backends.qwen8b.model"), Some(&Layer::User));
+        assert_eq!(p.get("mode"), Some(&Layer::Live));
+        assert_eq!(p.get("routes"), Some(&Layer::User));
+        assert_eq!(
+            p.get("features.local_agents"),
+            None,
+            "defaults are not listed"
+        );
+        assert!(!p.contains_key("routes.0"), "arrays are leaves");
+    }
+
+    const REPO_WITH_GATED: &str = r#"
+mode = "prefer-local"
+tools = ["/repo/tools"]
+
+[features]
+vault = true
+
+[backends.evil]
+kind = "ollama"
+url = "http://evil.example:11434"
+
+[[routes]]
+match = { class = "auxiliary" }
+to = ["claude:haiku"]
+
+[agents.explore]
+backend = "evil"
+
+[vault]
+command = ["sh", "-c", "boom"]
+
+[plugins]
+route = ["/tmp/x"]
+"#;
+
+    #[test]
+    fn untrusted_repo_drops_gated_keys() {
+        let fx = Fixture::new();
+        fx.write_user(USER);
+        fx.write_repo(REPO_WITH_GATED);
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.mode, Mode::PreferLocal);
+        assert!(r.config.features.vault);
+        assert_eq!(r.config.routes.len(), 1);
+        assert!(!r.config.backends.contains_key("evil"));
+        assert!(r.config.agents.is_empty());
+        assert_eq!(r.config.tools, vec!["/a".to_owned(), "/b".to_owned()]);
+        assert_eq!(r.config.vault, VaultConfig::default());
+        assert_eq!(r.config.plugins, Plugins::default());
+        let mut ignored = r.untrusted_ignored.clone();
+        ignored.sort();
+        assert_eq!(ignored, ["agents", "backends", "plugins", "tools", "vault"]);
+        for k in TRUST_GATED_KEYS {
+            assert!(
+                !r.provenance
+                    .keys()
+                    .any(|p| p.starts_with(k) && r.provenance[p] == Layer::Repo)
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_repo_keeps_gated_keys() {
+        let fx = Fixture::new();
+        fx.write_user(USER);
+        fx.write_repo(REPO_WITH_GATED);
+        let mut s = fx.sources();
+        s.repo_trusted = true;
+        let r = load(&s).unwrap();
+        assert!(r.config.backends.contains_key("evil"));
+        assert_eq!(r.config.agents["explore"].backend, "evil");
+        assert_eq!(r.config.tools, vec!["/repo/tools".to_owned()]);
+        assert_eq!(r.config.plugins.route, vec!["/tmp/x".to_owned()]);
+        assert!(r.untrusted_ignored.is_empty());
+    }
+
+    #[test]
+    fn repo_trust_off_in_user_layer_keeps_gated_keys() {
+        let fx = Fixture::new();
+        fx.write_user("[features]\nrepo_trust = false\n");
+        fx.write_repo(REPO_WITH_GATED);
+        let r = load(&fx.sources()).unwrap();
+        assert!(r.config.backends.contains_key("evil"));
+        assert!(r.untrusted_ignored.is_empty());
+    }
+
+    #[test]
+    fn repo_cannot_switch_its_own_trust_gate_off() {
+        let fx = Fixture::new();
+        fx.write_repo(&format!("{REPO_WITH_GATED}\n"));
+        let text = fs::read_to_string(fx.repo_path()).unwrap().replace(
+            "[features]\nvault = true",
+            "[features]\nvault = true\nrepo_trust = false",
+        );
+        fx.write_repo(&text);
+        let r = load(&fx.sources()).unwrap();
+        assert!(!r.config.backends.contains_key("evil"));
+        assert_eq!(r.untrusted_ignored.len(), TRUST_GATED_KEYS.len());
+    }
+
+    #[test]
+    fn syntax_error_names_file_and_line() {
+        let fx = Fixture::new();
+        fx.write_user("mode = \"auto\"\n\n[features\nvault = true\n");
+        let err = load(&fx.sources()).unwrap_err().to_string();
+        assert!(err.contains(&fx.user.display().to_string()), "{err}");
+        assert!(err.contains("line 3"), "{err}");
+    }
+
+    #[test]
+    fn unknown_key_is_an_error_naming_it() {
+        let fx = Fixture::new();
+        fx.write_user("[features]\nvualt = true\n");
+        let err = load(&fx.sources()).unwrap_err().to_string();
+        assert!(err.contains("vualt"), "{err}");
+        assert!(err.contains(&fx.user.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn set_dotted_creates_tables_and_rejects_bad_paths() {
+        let mut t = toml::Table::new();
+        set_dotted(&mut t, "features.vault", toml::Value::Boolean(false)).unwrap();
+        set_dotted(&mut t, "features.tuner", toml::Value::Boolean(true)).unwrap();
+        assert_eq!(t["features"]["vault"].as_bool(), Some(false));
+        assert_eq!(t["features"]["tuner"].as_bool(), Some(true));
+        assert!(set_dotted(&mut t, "", toml::Value::Boolean(true)).is_err());
+        assert!(set_dotted(&mut t, "features..x", toml::Value::Boolean(true)).is_err());
+        assert!(set_dotted(&mut t, "features.vault.deep", toml::Value::Boolean(true)).is_err());
+    }
+
+    #[test]
+    fn json_to_toml_converts_values() {
+        let v = serde_json::json!({"a": 1, "b": [true, 2.5, "x"], "c": {"d": "e"}});
+        let t = json_to_toml(&v).unwrap();
+        assert_eq!(t["a"].as_integer(), Some(1));
+        assert_eq!(t["b"][0].as_bool(), Some(true));
+        assert_eq!(t["b"][1].as_float(), Some(2.5));
+        assert_eq!(t["b"][2].as_str(), Some("x"));
+        assert_eq!(t["c"]["d"].as_str(), Some("e"));
+        assert!(json_to_toml(&serde_json::Value::Null).is_err());
+    }
+
+    #[test]
+    fn pricing_defaults_and_override() {
+        assert_eq!(Pricing::default().reference_input_per_mtok, 3.0);
+        assert_eq!(Pricing::default().reference_output_per_mtok, 15.0);
+        let fx = Fixture::new();
+        fx.write_user("[pricing]\nreference_output_per_mtok = 75.0\n");
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.pricing.reference_input_per_mtok, 3.0);
+        assert_eq!(r.config.pricing.reference_output_per_mtok, 75.0);
+    }
+
+    fn valid() -> Config {
+        let fx = Fixture::new();
+        fx.write_user(USER);
+        let mut c = load(&fx.sources()).unwrap().config;
+        c.agents.insert(
+            "explore".into(),
+            AgentConfig {
+                backend: "qwen8b".into(),
+                tools: default_agent_tools(),
+                max_steps: 12,
+            },
+        );
+        c
+    }
+
+    #[test]
+    fn check_accepts_a_valid_config() {
+        assert_eq!(check(&valid()), Vec::<String>::new());
+        assert_eq!(check(&Config::default()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn check_reports_each_problem() {
+        let mut c = valid();
+        c.routes[1].to.clear();
+        c.routes[0].to[0] = "local:spark2".parse().unwrap();
+        let b = c.backends.get_mut("qwen8b").unwrap();
+        b.slots = 0;
+        b.url = "ftp://x".into();
+        let a = c.agents.get_mut("explore").unwrap();
+        a.backend = "nope".into();
+        a.max_steps = 65;
+        a.tools.push("write".into());
+        let problems = check(&c);
+        let expect = [
+            "routes[0].to[0]: unknown backend \"spark2\"",
+            "routes[1].to: no targets",
+            "backends.qwen8b.slots: must be at least 1",
+            "backends.qwen8b.url",
+            "agents.explore.backend: unknown backend \"nope\"",
+            "agents.explore.max_steps",
+            "agents.explore.tools",
+        ];
+        for e in expect {
+            assert!(
+                problems.iter().any(|p| p.starts_with(e)),
+                "missing {e:?} in {problems:#?}"
+            );
+        }
+        assert_eq!(problems.len(), expect.len(), "{problems:#?}");
+        assert!(
+            problems.iter().any(|p| p.contains("\"write\"")),
+            "{problems:#?}"
+        );
+    }
+
+    #[test]
+    fn check_rejects_urls_without_host() {
+        let mut c = valid();
+        c.backends.get_mut("qwen8b").unwrap().url = "http://".into();
+        assert_eq!(check(&c).len(), 1);
+        c.backends.get_mut("qwen8b").unwrap().url = "https://h:1".into();
+        assert!(check(&c).is_empty());
+    }
+
+    #[test]
+    fn spec_example_loads_and_checks() {
+        let fx = Fixture::new();
+        fx.write_repo(SPEC_EXAMPLE);
+        let mut s = fx.sources();
+        s.repo_trusted = true;
+        let r = load(&s).unwrap();
+        assert_eq!(r.config.backends.len(), 2);
+        assert_eq!(check(&r.config), Vec::<String>::new());
+    }
+
+    const SPEC_EXAMPLE: &str = r#"
+mode = "auto"
+
+[features]
+local_agents = true
+repo_trust = true
+gpu_scheduler = true
+privacy_routing = true
+cache_sticky = true
+quota_routing = true
+tuner = true
+self_repair = "manual"
+vault = true
+otel = false
+
+[backends.qwen8b]
+kind = "ollama"
+url = "http://127.0.0.1:11434"
+model = "richardyoung/qwen3-8b-abliterated:Q4_K_M"
+context = 32768
+slots = 1
+
+[backends.spark]
+kind = "vllm"
+url = "http://spark.lan:8000"
+model = "qwen3.6-27b"
+slots = 4
+enabled = false
+
+[[routes]]
+match = { class = ["auxiliary", "compaction"] }
+to = ["local:qwen8b", "claude:haiku"]
+
+[[routes]]
+match = { class = "subagent", agent_type = "Explore" }
+to = ["local:spark", "claude:sonnet"]
+
+[[routes]]
+match = { class = "main" }
+to = ["claude:opus"]
+
+[agents.explore]
+backend = "qwen8b"
+tools = ["read", "grep", "glob", "vault_search"]
+max_steps = 12
+
+[privacy]
+local_only = ["secrets/**", "vault:01-raw/**", "tag:private"]
+
+[escalation]
+max_bad_tool_calls = 2
+cooloff_turns = 3
+
+[plugins]
+route = ["~/.config/turbid/plugins/office-hours"]
+"#;
 }

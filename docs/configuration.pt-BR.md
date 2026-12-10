@@ -1,0 +1,236 @@
+# Configuração
+
+> [Read in English](configuration.md)
+
+O Turbid lê sua política de quatro camadas. Cada uma pode ser parcial: só precisa das chaves que
+muda.
+
+## As quatro camadas
+
+A camada posterior vence:
+
+| # | Camada | Onde | Conteúdo típico |
+| --- | --- | --- | --- |
+| 1 | Padrão | embutida no binário | todas as chaves abaixo, com o padrão indicado |
+| 2 | Usuário | `~/.config/turbid/config.toml` (ou `$TURBID_HOME/config/config.toml`) | backends, agentes, ferramentas, preços |
+| 3 | Repositório | `.turbid.toml`, procurado do diretório atual para cima | rotas, modo, features |
+| 4 | Ao vivo | definida em execução, pela TUI ou por `turbid feature ... --session-only` | um ajuste temporário |
+
+Como as camadas se combinam:
+
+- **Tabelas se mesclam chave a chave.** Um arquivo de repositório que define
+  `[backends.qwen8b] url = "..."` muda só essa URL; o modelo e o contexto do seu arquivo de
+  usuário continuam valendo.
+- **Arrays substituem o array inteiro.** `routes`, `tools`, `match.class`, `privacy.local_only` e
+  qualquer outra lista vêm inteiras da última camada que as define; nunca são concatenadas.
+- **Chaves desconhecidas são erro.** Um erro de digitação como `vualt = true` interrompe o
+  carregamento com uma mensagem que nomeia a chave e o arquivo, em vez de ser ignorado.
+- **Erros de sintaxe nomeiam o arquivo e a linha.**
+
+`turbid config explain` mostra o valor efetivo de cada chave e a camada de onde ele veio.
+
+## Chaves que exigem confiança
+
+Um arquivo de repositório sempre pode definir `mode`, `auth`, `features`, `routes`, `privacy`,
+`escalation` e `pricing`. As chaves abaixo podem executar código ou abrir conexões; por isso, num
+arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nesse repositório
+(ADR-017):
+
+- `backends`
+- `agents`
+- `tools`
+- `vault`
+- `plugins`
+
+A confiança é registrada sobre o conteúdo do arquivo: quando ele muda, precisa ser confiado de
+novo. Se você definir `features.repo_trust = false` na configuração de usuário (ou ao vivo), os
+arquivos de repositório passam a valer sem esse passo; um arquivo de repositório não consegue
+desligar isso para si mesmo.
+
+## Todas as chaves
+
+### Nível superior
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `mode` | `"auto"` | `auto` (regras de rota), `pin` (um alvo para a sessão) ou `prefer-local` |
+| `auth` | `"subscription"` | `subscription` (o Claude Code faz o próprio login) ou `api-key` (proxy do M2) |
+| `tools` | `[]` | Caminhos de manifestos de ferramentas: um arquivo `.toml` ou um diretório deles |
+
+### `[features]`
+
+Toda capacidade é um toggle (ADR-015). Uma feature desligada não custa nada em execução.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `local_agents` | `true` | `local_explore` / `local_review` e a orientação de delegação |
+| `repo_trust` | `true` | Exige `turbid trust` para as chaves restritas do repositório |
+| `gpu_scheduler` | `true` | Fila por prioridade em cada backend; pausa enquanto outro processo usa a GPU |
+| `privacy_routing` | `false` | Mantém local o conteúdo de `privacy.local_only` (M2) |
+| `cache_sticky` | `true` | Prefere o backend que já tem o cache do prompt |
+| `quota_routing` | `true` | Leva em conta a cota da assinatura (M2) |
+| `tuner` | `true` | Propõe mudanças de rota como diffs, nunca as aplica ao vivo |
+| `self_repair` | `"manual"` | `off`, `manual` ou `scheduled` |
+| `vault` | `true` | Reexpõe o vault-mcp só para leitura e embasa o `local_ask` nele |
+| `socket_activation` | `true` | Permite ativação do daemon por socket do systemd |
+| `self_update` | `"notify"` | `off`, `notify` ou `auto` |
+| `otel` | `false` | Exportação OpenTelemetry (M3) |
+
+### `[backends.<nome>]`
+
+Nenhum backend por padrão; `turbid init` escreve um para o servidor que encontrar.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `kind` | obrigatório | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` ou `anthropic` |
+| `url` | obrigatório | URL base `http://` ou `https://` do servidor |
+| `model` | nenhum | Nome do modelo que o servidor deve usar |
+| `context` | nenhum | Contexto que o servidor está configurado para servir, em tokens |
+| `slots` | `1` | Quantas requisições ele roda ao mesmo tempo (no mínimo 1) |
+| `enabled` | `true` | Use `false` para manter um backend declarado mas sem uso |
+
+### `[[routes]]`
+
+Nenhuma rota por padrão. A primeira rota que casar vence.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `match.class` | `[]` | Uma classe ou uma lista: `main`, `subagent`, `workflow`, `compaction`, `auxiliary`, `mcp` |
+| `match.agent_type` | nenhum | Tipo de subagente do Claude Code, como `Explore` |
+| `to` | obrigatório | Alvos em ordem: `local:<backend>` ou `claude:<alias>`; não pode ser vazio |
+
+### `[agents.<nome>]`
+
+Agentes locais expostos por MCP (ADR-016), como `explore` e `review`.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `backend` | obrigatório | Nome de uma chave de `backends` |
+| `tools` | `["read", "grep", "glob"]` | Subconjunto de `read`, `grep`, `glob`, `list`, `vault_search` |
+| `max_steps` | `12` | Orçamento de passos, de 1 a 64 |
+
+### `[privacy]`
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `local_only` | `[]` | Globs, `vault:<glob>` ou `tag:<nome>` que devem ficar locais (ADR-019) |
+
+### `[escalation]`
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `max_bad_tool_calls` | `2` | Chamadas de ferramenta inválidas que um agente local pode fazer antes de parar |
+| `cooloff_turns` | `3` | Turnos até um alvo que escalou ser tentado de novo (M3) |
+
+### `[plugins]`
+
+Comandos de hook (M3). Todos têm padrão `[]`: `route`, `request`, `stream_end`, `event`.
+
+### `[vault]`
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `command` | `["npx", "-y", "@andreymudri/vault-mcp"]` | Inicia o vault-mcp por stdio |
+| `path` | nenhum | Pasta do vault, para a busca de reserva só de leitura |
+| `learn_domain` | `"turbid"` | Domínio usado para as notas do vault sobre o Turbid |
+
+### `[pricing]`
+
+Quanto uma chamada local teria custado num modelo Claude da classe Sonnet, usado nos números de
+"custo evitado". Ajuste para o modelo com que você compara.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `reference_input_per_mtok` | `3.0` | USD por milhão de tokens de entrada |
+| `reference_output_per_mtok` | `15.0` | USD por milhão de tokens de saída |
+
+## Verificações
+
+Além do schema, uma configuração carregada é verificada quanto a:
+
+- alvos de rota vazios, ou que citam um `local:<backend>` que não está em `backends`;
+- agentes cujo `backend` não está em `backends`;
+- `slots` igual a 0;
+- URLs de backend que não são `http://` nem `https://`;
+- `max_steps` fora de 1 a 64;
+- ferramentas de agente fora de `read`, `grep`, `glob`, `list`, `vault_search`.
+
+Cada problema aparece numa linha própria, por exemplo
+`routes[1].to[0]: unknown backend "spark2"`.
+
+## Exemplo
+
+Este arquivo de repositório manda o trabalho de fundo para um modelo de 8B hoje e já está pronto
+para um segundo backend local depois. Seus `backends`, `agents` e `plugins` só valem depois de
+`turbid trust`.
+
+```toml
+mode = "auto"                 # auto | pin | prefer-local
+
+[features]                    # ADR-015: every capability can be toggled
+local_agents = true
+repo_trust = true
+gpu_scheduler = true
+privacy_routing = true
+cache_sticky = true
+quota_routing = true
+tuner = true                  # proposals only, never live changes
+self_repair = "manual"        # off | manual | scheduled
+vault = true
+otel = false
+
+[backends.qwen8b]
+kind = "ollama"
+url = "http://127.0.0.1:11434"
+model = "richardyoung/qwen3-8b-abliterated:Q4_K_M"
+context = 32768
+slots = 1
+
+[backends.spark]              # future DGX Spark, disabled until it exists
+kind = "vllm"
+url = "http://spark.lan:8000"
+model = "qwen3.6-27b"
+slots = 4
+enabled = false
+
+[[routes]]
+match = { class = ["auxiliary", "compaction"] }
+to = ["local:qwen8b", "claude:haiku"]
+
+[[routes]]
+match = { class = "subagent", agent_type = "Explore" }
+to = ["local:spark", "claude:sonnet"]
+
+[[routes]]
+match = { class = "main" }
+to = ["claude:opus"]
+
+[agents.explore]              # ADR-016, a local agent exposed over MCP
+backend = "qwen8b"
+tools = ["read", "grep", "glob", "vault_search"]
+max_steps = 12
+
+[privacy]                     # ADR-019
+local_only = ["secrets/**", "vault:01-raw/**", "tag:private"]
+
+[escalation]
+max_bad_tool_calls = 2
+cooloff_turns = 3
+
+[plugins]                     # ignored until `turbid trust` (ADR-017)
+route = ["~/.config/turbid/plugins/office-hours"]
+```
+
+## Comandos
+
+| Comando | O que faz |
+| --- | --- |
+| `turbid config check` | Carrega todas as camadas e mostra cada problema; sai com 1 quando há algum |
+| `turbid config explain` | Mostra o valor efetivo de cada chave e a camada de onde ele veio |
+| `turbid config schema` | Imprime o JSON Schema, para autocompletar no editor (por exemplo com o taplo) |
+
+Para ter autocompletar no `.turbid.toml`, salve o schema e aponte o taplo para ele:
+
+```sh
+turbid config schema > ~/.config/turbid/schema.json
+```
