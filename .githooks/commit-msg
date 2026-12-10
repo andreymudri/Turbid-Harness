@@ -1,0 +1,6 @@
+#!/bin/sh
+# Rejects AI attribution in commit messages (project rule).
+if grep -qiE 'co-authored-by:.*claude|claude-session|anthropic\.com|generated with.*claude' "$1"; then
+  echo "commit-msg: AI attribution trailers are not allowed in this repo; remove them." >&2
+  exit 1
+fi
