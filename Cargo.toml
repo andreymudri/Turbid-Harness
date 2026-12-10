@@ -18,6 +18,11 @@ turbid-mcp = { path = "crates/turbid-mcp" }
 turbid-tui = { path = "crates/turbid-tui" }
 
 anyhow = "1.0.105"
+ignore = "0.4.35"
+listenfd = "1.0.2"
+regex = "1.13.2"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+which = "8.0.7"
 async-trait = "0.1"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
