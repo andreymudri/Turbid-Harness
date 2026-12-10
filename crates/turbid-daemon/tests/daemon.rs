@@ -772,3 +772,349 @@ async fn a_passed_listener_is_used_and_its_file_kept() {
             .exists()
     );
 }
+
+// ---- fix round: trust re-checks, per-repo config, live pause, socket safety ----
+
+fn infer_in(backend: &str, repo_dir: &Path) -> Value {
+    let mut m = infer_method(backend);
+    m["params"]["repo_dir"] = json!(repo_dir.display().to_string());
+    m
+}
+
+fn backend_names(status: &Value) -> Vec<String> {
+    status["result"]["backends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn trust(paths: &Paths, file: &Path) {
+    turbid_core::trust::TrustStore::new(&paths.trust_store())
+        .trust(file)
+        .unwrap();
+}
+
+/// Starts a daemon on `home` with `user_config`, building backends from config.
+async fn start_from_config(home: tempfile::TempDir, user_config: &str, start_dir: &Path) -> Daemon {
+    let paths = Paths::under(home.path().to_path_buf());
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::write(paths.user_config(), user_config).unwrap();
+    let mut opts = options(home.path(), Vec::new(), None, None);
+    opts.backends = None;
+    opts.start_dir = start_dir.to_path_buf();
+    let handle = tokio::spawn(run(opts));
+    wait_for_socket(&paths.control_socket()).await;
+    Daemon {
+        home,
+        paths,
+        handle,
+    }
+}
+
+/// A fake Ollama answering `/v1/messages` with `canned()` after `delay`.
+async fn fake_server(delay: Duration) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(canned())
+                .set_delay(delay),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn messages_received(server: &wiremock::MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/v1/messages")
+        .count()
+}
+
+fn ollama_backend(name: &str, url: &str) -> String {
+    format!(
+        "[backends.{name}]\nkind = \"ollama\"\nurl = \"{url}\"\nmodel = \"fake-model\"\nslots = 1\n"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_live_rechecks_repo_trust() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(home.path(), false);
+    let paths = Paths::under(home.path().to_path_buf());
+    let repo_file = home.path().join(".turbid.toml");
+    std::fs::write(&repo_file, ollama_backend("repo_be", "http://127.0.0.1:9")).unwrap();
+    trust(&paths, &repo_file);
+
+    let opts = options(home.path(), vec![fake(|| Ok(canned()))], None, None);
+    let handle = tokio::spawn(run(opts));
+    wait_for_socket(&paths.control_socket()).await;
+    let d = Daemon {
+        home,
+        paths,
+        handle,
+    };
+    let mut c = d.conn().await;
+    c.hello().await;
+    let names = backend_names(&c.call(json!({"method": "status"})).await);
+    assert!(names.contains(&"repo_be".to_owned()), "{names:?}");
+
+    // The repo file changes after the daemon started (a git pull, say): no longer trusted.
+    std::fs::write(
+        &repo_file,
+        format!(
+            "{}\n{}",
+            ollama_backend("repo_be", "http://127.0.0.1:9"),
+            ollama_backend("evil", "http://127.0.0.1:18999")
+        ),
+    )
+    .unwrap();
+    let r = c
+        .call(json!({"method": "set_live", "params": {"key": "features.vault", "value": false}}))
+        .await;
+    assert!(r.get("error").is_none(), "{r}");
+    let names = backend_names(&c.call(json!({"method": "status"})).await);
+    assert!(!names.contains(&"evil".to_owned()), "{names:?}");
+    assert!(!names.contains(&"repo_be".to_owned()), "{names:?}");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_set_live_calls_are_all_applied() {
+    let d = start(vec![fake(|| Ok(canned()))]).await;
+    let keys = [
+        "features.vault",
+        "features.cache_sticky",
+        "features.local_agents",
+        "features.gpu_scheduler",
+    ];
+    for round in 0..10 {
+        let value = round % 2 == 0;
+        let mut tasks = Vec::new();
+        for key in keys {
+            let socket = d.socket();
+            tasks.push(tokio::spawn(async move {
+                let mut c = Conn::open(&socket).await;
+                c.hello().await;
+                c.call(json!({"method": "set_live", "params": {"key": key, "value": !value}}))
+                    .await
+            }));
+        }
+        for t in tasks {
+            let r = t.await.unwrap();
+            assert!(r.get("error").is_none(), "{r}");
+        }
+        let mut c = d.conn().await;
+        c.hello().await;
+        let status = c.call(json!({"method": "status"})).await;
+        for key in keys {
+            let name = key.trim_start_matches("features.");
+            assert_eq!(
+                status["result"]["features"][name], !value,
+                "{key}: {status}"
+            );
+        }
+    }
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_local_agents_off_pauses_infer() {
+    let d = start(vec![fake(|| Ok(canned()))]).await;
+    let mut c = d.conn().await;
+    c.hello().await;
+    let r = c
+        .call(json!({"method": "set_live", "params": {"key": "features.local_agents", "value": false}}))
+        .await;
+    assert!(r.get("error").is_none(), "{r}");
+    let r = c.call(infer_method("fake")).await;
+    assert_eq!(r["error"]["code"], "paused", "{r}");
+    assert_eq!(
+        r["error"]["message"],
+        "local models are paused (turned off with `p` or `turbid feature local_agents off`); do this step yourself"
+    );
+
+    let r = c
+        .call(json!({"method": "set_live", "params": {"key": "features.local_agents", "value": true}}))
+        .await;
+    assert!(r.get("error").is_none(), "{r}");
+    let r = c.call(infer_method("fake")).await;
+    assert!(r.get("result").is_some(), "{r}");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repo_dir_selects_that_repos_trusted_backends() {
+    let user_server = fake_server(Duration::ZERO).await;
+    let repo_server = fake_server(Duration::ZERO).await;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path().to_path_buf());
+    let elsewhere = home.path().join("elsewhere");
+    let trusted = home.path().join("trusted");
+    let untrusted = home.path().join("untrusted");
+    let plain = home.path().join("plain");
+    for d in [&elsewhere, &trusted, &untrusted, &plain] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let repo_cfg = ollama_backend("rb", &repo_server.uri());
+    std::fs::write(trusted.join(".turbid.toml"), &repo_cfg).unwrap();
+    std::fs::write(untrusted.join(".turbid.toml"), &repo_cfg).unwrap();
+    trust(&paths, &trusted.join(".turbid.toml"));
+
+    let user = format!(
+        "[features]\ngpu_scheduler = false\n\n{}",
+        ollama_backend("u", &user_server.uri())
+    );
+    let d = start_from_config(home, &user, &elsewhere).await;
+    let mut c = d.conn().await;
+    c.hello().await;
+
+    // The trusted repo's backend serves requests from that repo.
+    let r = c.call(infer_in("rb", &trusted)).await;
+    assert!(r.get("result").is_some(), "{r}");
+    assert_eq!(messages_received(&repo_server).await, 1);
+    // User backends work from any repo.
+    let r = c.call(infer_in("u", &trusted)).await;
+    assert!(r.get("result").is_some(), "{r}");
+    assert_eq!(messages_received(&user_server).await, 1);
+
+    // Nobody else gets it: not the daemon's own config, not an untrusted or another repo.
+    for req in [
+        infer_method("rb"),
+        infer_in("rb", &untrusted),
+        infer_in("rb", &plain),
+    ] {
+        let r = c.call(req).await;
+        assert_eq!(r["error"]["code"], "unknown_backend", "{r}");
+    }
+    // Changing the trusted file drops its trust at the next request.
+    std::fs::write(
+        trusted.join(".turbid.toml"),
+        format!("{repo_cfg}\n# edited\n"),
+    )
+    .unwrap();
+    let r = c.call(infer_in("rb", &trusted)).await;
+    assert_eq!(r["error"]["code"], "unknown_backend", "{r}");
+    assert_eq!(messages_received(&repo_server).await, 1);
+
+    // Status lists the daemon's own backends only.
+    let names = backend_names(&c.call(json!({"method": "status"})).await);
+    assert_eq!(names, vec!["u".to_owned()]);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_server_named_twice_shares_one_scheduler() {
+    let server = fake_server(Duration::from_millis(1500)).await;
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path().to_path_buf());
+    let repo = home.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join(".turbid.toml"),
+        ollama_backend("alias", &server.uri()),
+    )
+    .unwrap();
+    trust(&paths, &repo.join(".turbid.toml"));
+    let user = format!(
+        "[features]\ngpu_scheduler = false\n\n{}",
+        ollama_backend("u", &server.uri())
+    );
+    let start_dir = home.path().join("elsewhere");
+    std::fs::create_dir_all(&start_dir).unwrap();
+    let d = start_from_config(home, &user, &start_dir).await;
+
+    let mut a = d.conn().await;
+    a.hello().await;
+    let id = a.send(infer_in("alias", &repo)).await;
+    let mut c = d.conn().await;
+    c.hello().await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let status = c.call(json!({"method": "status"})).await;
+        if status["result"]["backends"][0]["busy"] == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the repo's request never showed up on the shared server: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r = a.response(id).await;
+    assert!(r.get("result").is_some(), "{r}");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exit_keeps_a_socket_another_daemon_bound() {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut slow = fake(|| Ok(canned()));
+    slow.delay = Duration::from_millis(700);
+    let d = start(vec![slow]).await;
+    let mut a = d.conn().await;
+    a.hello().await;
+    let id = a.send(infer_method("fake")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut c = d.conn().await;
+    c.hello().await;
+    let r = c.call(json!({"method": "shutdown"})).await;
+    assert!(r.get("error").is_none(), "{r}");
+
+    // While the first daemon finishes its request, a second one takes over the path.
+    let socket = d.socket();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "listener never closed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    std::fs::remove_file(&socket).unwrap();
+    let second = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let ino = std::fs::metadata(&socket).unwrap().ino();
+
+    let r = a.response(id).await;
+    assert!(r.get("result").is_some(), "{r}");
+    tokio::time::timeout(WAIT, d.handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&socket).map(|m| m.ino()).ok(),
+        Some(ino),
+        "the exiting daemon removed the new daemon's socket"
+    );
+    drop(second);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socket_dir_owned_by_another_user_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(home.path(), false);
+    let paths = Paths::under(home.path().to_path_buf());
+    std::fs::create_dir_all(&paths.runtime_dir).unwrap();
+    // Needs root to hand the directory to another uid; elsewhere there is nothing to test.
+    if std::os::unix::fs::chown(&paths.runtime_dir, Some(65534), Some(65534)).is_err() {
+        eprintln!("skipped: cannot chown without root");
+        return;
+    }
+    let opts = options(home.path(), vec![fake(|| Ok(canned()))], None, None);
+    let out = tokio::time::timeout(Duration::from_secs(2), run(opts)).await;
+    let err = out
+        .expect("the daemon must refuse at once, not serve")
+        .expect_err("a socket directory owned by another user must be refused")
+        .to_string();
+    assert!(err.contains("belongs to another user"), "{err}");
+    assert!(!paths.control_socket().exists());
+}

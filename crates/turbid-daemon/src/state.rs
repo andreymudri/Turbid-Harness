@@ -1,7 +1,7 @@
 //! State shared by every connection and background task of one daemon.
 
-use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
@@ -16,19 +16,33 @@ use turbid_core::incident::{IncidentKind, IncidentLog, Versions};
 use turbid_core::paths::Paths;
 use turbid_core::protocol::{BackendStatus, Event, IncidentSummary, StatusReport};
 use turbid_core::trace::TraceStore;
-use turbid_core::trust::TrustStore;
+use turbid_core::trust::{self, TrustStore};
 
 /// Capacity of the event channel; slower subscribers get a `ConfigChanged` resync.
 const EVENT_CAPACITY: usize = 256;
 
+/// Most per-repo configs kept; the cache is emptied when it grows past this.
+const REPO_CONFIGS: usize = 64;
+
+/// Identifies a resolved per-repo config: the repo file (canonical path), its trust
+/// fingerprint, and whether that fingerprint was trusted when resolved.
+type RepoKey = (Option<PathBuf>, Option<String>, bool);
+
 pub(crate) struct Shared {
     pub paths: Paths,
     pub resolved: RwLock<Resolved>,
-    /// Config inputs; `live` changes through `set_live`.
+    /// Config inputs; `live` changes through `set_live`. Held for the whole of a reload, so
+    /// reloads apply in the order they were asked for.
     pub sources: Mutex<Sources>,
+    /// The daemon's own config's backends, by name (status and health checks).
     pub backends: RwLock<BTreeMap<String, Arc<dyn Backend>>>,
-    /// One scheduler per backend, created on first use.
+    /// Backend instances by server identity ([`server_key`]), shared by every config that
+    /// names the same server.
+    pub instances: Mutex<BTreeMap<String, Arc<dyn Backend>>>,
+    /// One scheduler per server identity, created on first use.
     pub schedulers: Mutex<BTreeMap<String, Arc<Scheduler>>>,
+    /// Configs resolved for the repos requests came from (`InferRequest::repo_dir`).
+    pub repo_configs: Mutex<HashMap<RepoKey, Arc<Resolved>>>,
     pub traces: Mutex<TraceStore>,
     pub incidents: IncidentLog,
     pub events: broadcast::Sender<Event>,
@@ -82,10 +96,15 @@ pub(crate) fn versions() -> Versions {
 
 /// Whether the repo file found from `start_dir` is trusted in its current content.
 fn repo_trusted(paths: &Paths, start_dir: &Path) -> bool {
-    let Some(file) = config::find_repo_file(start_dir) else {
-        return false;
-    };
-    match TrustStore::new(&paths.trust_store()).is_trusted(&file) {
+    match config::find_repo_file(start_dir) {
+        Some(file) => is_trusted(paths, &file),
+        None => false,
+    }
+}
+
+/// Whether `file`'s current fingerprint is trusted; an unreadable store means no.
+fn is_trusted(paths: &Paths, file: &Path) -> bool {
+    match TrustStore::new(&paths.trust_store()).is_trusted(file) {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!(error = %e, "could not read the trust store; treating the repo file as untrusted");
@@ -94,34 +113,23 @@ fn repo_trusted(paths: &Paths, start_dir: &Path) -> bool {
     }
 }
 
-/// Builds every enabled backend; failures are returned as health details.
-fn build_backends(
-    cfg: &config::Config,
-) -> (BTreeMap<String, Arc<dyn Backend>>, BTreeMap<String, Health>) {
-    let mut built = BTreeMap::new();
-    let mut failed = BTreeMap::new();
-    for (name, b) in &cfg.backends {
-        if !b.enabled {
-            continue;
+/// The physical server a backend config points at: kind, URL and model. Injected test
+/// backends are identified by name.
+pub(crate) fn server_key(injected: bool, name: &str, cfg: Option<&BackendConfig>) -> String {
+    match cfg {
+        Some(b) if !injected => {
+            let kind = serde_json::to_value(b.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{:?}", b.kind));
+            format!(
+                "{kind}|{}|{}",
+                b.url.trim_end_matches('/'),
+                b.model.as_deref().unwrap_or("")
+            )
         }
-        match turbid_backends::backend::from_config(name, b) {
-            Ok(backend) => {
-                built.insert(name.clone(), backend);
-            }
-            Err(e) => {
-                tracing::warn!(backend = %name, error = %e, "backend not started");
-                failed.insert(
-                    name.clone(),
-                    Health {
-                        ok: false,
-                        version: None,
-                        detail: Some(e.to_string()),
-                    },
-                );
-            }
-        }
+        _ => format!("injected|{name}"),
     }
-    (built, failed)
 }
 
 impl Shared {
@@ -139,10 +147,6 @@ impl Shared {
         };
         let resolved = config::load(&sources)?;
         let is_injected = injected.is_some();
-        let (backends, health) = match injected {
-            Some(map) => (map, BTreeMap::new()),
-            None => build_backends(&resolved.config),
-        };
         let traces = TraceStore::open(&paths.traces_db()).with_context(|| {
             format!(
                 "could not open the trace store {}; check that the data directory is writable",
@@ -156,20 +160,22 @@ impl Shared {
         });
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (stop, _) = watch::channel(false);
-        Ok(Arc::new(Self {
+        let built_from_config = injected.is_none();
+        let this = Arc::new(Self {
             incidents: IncidentLog::new(&paths.incidents_dir()),
             paths,
-            resolved: RwLock::new(resolved),
             sources: Mutex::new(sources),
-            backends: RwLock::new(backends),
+            backends: RwLock::new(injected.unwrap_or_default()),
+            instances: Mutex::new(BTreeMap::new()),
             schedulers: Mutex::new(BTreeMap::new()),
+            repo_configs: Mutex::new(HashMap::new()),
             traces: Mutex::new(traces),
             events,
             started: Instant::now(),
             inflight: AtomicU32::new(0),
             clients: AtomicU32::new(0),
             last_active: Mutex::new(Instant::now()),
-            health: Mutex::new(health),
+            health: Mutex::new(BTreeMap::new()),
             gpu_paused: Mutex::new(None),
             gpu_probe,
             gpu_watcher_running: AtomicBool::new(false),
@@ -177,7 +183,106 @@ impl Shared {
             seen_unknown_fields: Mutex::new(HashSet::new()),
             stop,
             tasks: Mutex::new(Vec::new()),
-        }))
+            resolved: RwLock::new(Resolved::default()),
+        });
+        if built_from_config {
+            this.install_backends(&resolved.config);
+        }
+        *write(&this.resolved) = resolved;
+        Ok(this)
+    }
+
+    /// The instance serving backend `name` as `cfg` describes it, built on first use and
+    /// shared with every other config naming the same server.
+    pub fn instance(&self, name: &str, cfg: &BackendConfig) -> anyhow::Result<Arc<dyn Backend>> {
+        let key = server_key(false, name, Some(cfg));
+        let mut pool = lock(&self.instances);
+        if let Some(b) = pool.get(&key) {
+            return Ok(b.clone());
+        }
+        let b = turbid_backends::backend::from_config(name, cfg)?;
+        pool.insert(key, b.clone());
+        Ok(b)
+    }
+
+    /// Points the daemon's own backends at the instances for `cfg` (enabled ones only);
+    /// build failures become health details.
+    fn install_backends(&self, cfg: &config::Config) {
+        let mut built = BTreeMap::new();
+        let mut failed = BTreeMap::new();
+        for (name, b) in &cfg.backends {
+            if !b.enabled {
+                continue;
+            }
+            match self.instance(name, b) {
+                Ok(backend) => {
+                    built.insert(name.clone(), backend);
+                }
+                Err(e) => {
+                    tracing::warn!(backend = %name, error = %e, "backend not started");
+                    failed.insert(
+                        name.clone(),
+                        Health {
+                            ok: false,
+                            version: None,
+                            detail: Some(e.to_string()),
+                        },
+                    );
+                }
+            }
+        }
+        *write(&self.backends) = built;
+        let mut health = lock(&self.health);
+        for (name, h) in failed {
+            health.insert(name, h);
+        }
+    }
+
+    /// The config a request from `repo_dir` sees: user file, that repo's file (its gated
+    /// keys only when its current fingerprint is trusted, checked now) and the daemon's live
+    /// layer. `None` is the daemon's own config.
+    pub fn config_for(&self, repo_dir: Option<&str>) -> anyhow::Result<Arc<Resolved>> {
+        let Some(dir) = repo_dir else {
+            return Ok(Arc::new(read(&self.resolved).clone()));
+        };
+        let dir = PathBuf::from(dir);
+        let repo_file = config::find_repo_file(&dir);
+        let (file, fingerprint, trusted) = match &repo_file {
+            Some(f) => {
+                let fp = trust::fingerprint(f).ok();
+                let trusted = fp.is_some() && is_trusted(&self.paths, f);
+                (
+                    Some(std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())),
+                    fp,
+                    trusted,
+                )
+            }
+            None => (None, None, false),
+        };
+        let key: RepoKey = (file, fingerprint, trusted);
+        let sources = lock(&self.sources);
+        if let Some(r) = lock(&self.repo_configs).get(&key) {
+            return Ok(r.clone());
+        }
+        let resolved = Arc::new(config::load(&Sources {
+            user_file: sources.user_file.clone(),
+            start_dir: Some(dir.clone()),
+            live: sources.live.clone(),
+            repo_trusted: trusted,
+        })?);
+        drop(sources);
+        // The file must not have changed between the trust check and the load.
+        if let Some(f) = &repo_file
+            && trust::fingerprint(f).ok() != key.1
+        {
+            anyhow::bail!("{} changed while it was being read; retry", f.display());
+        }
+        let mut cache = lock(&self.repo_configs);
+        if cache.len() >= REPO_CONFIGS {
+            cache.clear();
+        }
+        cache.insert(key, resolved.clone());
+        Ok(resolved)
     }
 
     pub fn config(&self) -> config::Config {
@@ -197,24 +302,18 @@ impl Shared {
         let _ = self.events.send(event);
     }
 
-    /// The scheduler for `name`, created with the configured slots (or the backend's own
-    /// count) and the current GPU pause applied.
-    pub fn scheduler(&self, name: &str, backend: &dyn Backend) -> Arc<Scheduler> {
+    /// The scheduler for the server identified by `key`, created with `slots` and the
+    /// current GPU pause applied.
+    pub fn scheduler(&self, key: &str, slots: u32) -> Arc<Scheduler> {
         let mut map = lock(&self.schedulers);
-        if let Some(s) = map.get(name) {
+        if let Some(s) = map.get(key) {
             return s.clone();
         }
-        let slots = read(&self.resolved)
-            .config
-            .backends
-            .get(name)
-            .map(|b| b.slots)
-            .unwrap_or_else(|| backend.capabilities().slots);
         let s = Scheduler::new(slots);
         if let Some(reason) = lock(&self.gpu_paused).clone() {
             s.pause(reason);
         }
-        map.insert(name.to_owned(), s.clone());
+        map.insert(key.to_owned(), s.clone());
         s
     }
 
@@ -247,7 +346,8 @@ impl Shared {
 
     pub fn backend_status(&self, name: &str, cfg: &BackendConfig) -> BackendStatus {
         let health = lock(&self.health).get(name).cloned();
-        let sched = lock(&self.schedulers).get(name).cloned();
+        let key = server_key(self.injected, name, Some(cfg));
+        let sched = lock(&self.schedulers).get(&key).cloned();
         let (healthy, detail) = match (&health, cfg.enabled) {
             (_, false) => (false, Some("disabled in config".to_owned())),
             (Some(h), true) => (h.ok, h.detail.clone()),
@@ -307,24 +407,26 @@ impl Shared {
         }
     }
 
-    /// Sets a live-layer key and reloads the config. On error nothing changes.
+    /// Sets a live-layer key and reloads the config, re-checking the repo file's trust.
+    /// The config lock is held until everything is stored, so concurrent calls apply in
+    /// order. On error nothing changes.
     pub fn set_live(&self, key: &str, value: &serde_json::Value) -> anyhow::Result<()> {
         let v = config::json_to_toml(value)?;
         let mut sources = lock(&self.sources);
         let mut next = sources.clone();
         config::set_dotted(&mut next.live, key, v)?;
+        next.repo_trusted = next
+            .start_dir
+            .as_deref()
+            .is_some_and(|d| repo_trusted(&self.paths, d));
         let resolved = config::load(&next)?;
         *sources = next;
-        drop(sources);
         if !self.injected {
-            let (built, failed) = build_backends(&resolved.config);
-            *write(&self.backends) = built;
-            let mut health = lock(&self.health);
-            for (name, h) in failed {
-                health.insert(name, h);
-            }
+            self.install_backends(&resolved.config);
         }
         *write(&self.resolved) = resolved;
+        lock(&self.repo_configs).clear();
+        drop(sources);
         self.broadcast(Event::ConfigChanged);
         Ok(())
     }

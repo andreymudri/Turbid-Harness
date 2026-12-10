@@ -170,6 +170,7 @@ impl TurbidMcp {
                 class: RequestClass::Mcp,
                 session: self.session.clone(),
                 origin: Some(origin.to_owned()),
+                repo_dir: None,
                 body,
             })
             .await?;

@@ -56,8 +56,13 @@ pub async fn run(opts: DaemonOptions) -> anyhow::Result<()> {
         Some(l) => server::adopt(l)?,
         None => server::bind(&socket)?,
     };
-    // Remove the socket file on every exit path once it is ours (not systemd's).
-    let _socket_guard = (!from_systemd).then(|| SocketFile(socket.clone()));
+    // Remove the socket file on every exit path once it is ours (not systemd's), and only
+    // while it is still the file this daemon bound.
+    let _socket_guard = if from_systemd {
+        None
+    } else {
+        Some(SocketFile::bound(socket.clone())?)
+    };
 
     let shared = Shared::new(paths, &start_dir, backends, gpu)?;
     let _panic_guard = PanicRegistration::new(&shared.paths.incidents_dir());
@@ -83,15 +88,46 @@ pub fn listener_from_env() -> anyhow::Result<Option<std::os::unix::net::UnixList
     })
 }
 
-/// Deletes the control socket file when dropped.
-struct SocketFile(PathBuf);
+/// Deletes the control socket file when dropped, unless another daemon has replaced it
+/// since (compared by device and inode recorded at bind time).
+struct SocketFile {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl SocketFile {
+    fn bound(path: PathBuf) -> anyhow::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+            anyhow::anyhow!(
+                "could not read the socket {} just bound ({e}); check the runtime directory",
+                path.display()
+            )
+        })?;
+        Ok(Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
 
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_file(&self.0)
+        use std::os::unix::fs::MetadataExt as _;
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(m) if m.dev() == self.dev && m.ino() == self.ino => {}
+            Ok(_) => {
+                tracing::info!(socket = %self.path.display(), "socket now belongs to another daemon; leaving it");
+                return;
+            }
+            Err(_) => return,
+        }
+        if let Err(e) = std::fs::remove_file(&self.path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(socket = %self.0.display(), error = %e, "could not remove the socket file");
+            tracing::warn!(socket = %self.path.display(), error = %e, "could not remove the socket file");
         }
     }
 }
