@@ -236,7 +236,8 @@ impl TurbidMcp {
         Ok(text)
     }
 
-    /// Run the agent loop and append `— local:<backend>, <steps> steps, <ms> ms`.
+    /// Run the agent loop and append `— local:<backend>, <steps> steps, <ms> ms`, with
+    /// `, <n> repaired` after the steps when tool calls were recovered from the model's text.
     async fn agent(
         &self,
         name: &str,
@@ -279,8 +280,13 @@ impl TurbidMcp {
         };
         let started = Instant::now();
         let outcome = turbid_agents::run(self.inference.as_ref(), &spec, &task, &external).await?;
+        let repaired = if outcome.repaired > 0 {
+            format!(", {} repaired", outcome.repaired)
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "{}\n\n— local:{backend}, {} steps, {} ms",
+            "{}\n\n— local:{backend}, {} steps{repaired}, {} ms",
             outcome.text,
             outcome.steps,
             started.elapsed().as_millis()

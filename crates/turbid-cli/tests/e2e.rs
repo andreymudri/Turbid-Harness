@@ -434,8 +434,9 @@ impl Drop for Artifacts<'_> {
 
 /// The real-model flow: `turbid daemon` in front of a real Ollama, `turbid mcp` over stdio,
 /// then `local_ask` and `local_explore`, and their traces. A tiny model's answers are judged
-/// by structure only (non-empty text, the agent footer, one trace per model call); a protocol
-/// or transport error fails the test. Run it as
+/// by structure only (non-empty text, the agent footer, one trace per model call), except that
+/// `local_explore` must run at least one tool and leave no tool-call markup in its answer; a
+/// protocol or transport error fails the test. Run it as
 /// `TURBID_E2E_OLLAMA=http://127.0.0.1:11434 TURBID_E2E_MODEL=qwen3:0.6b cargo test -p turbid-cli --test e2e -- --ignored`.
 #[tokio::test]
 #[ignore = "needs a real Ollama at TURBID_E2E_OLLAMA"]
@@ -493,10 +494,25 @@ async fn local_tools_against_a_real_ollama() {
     eprintln!("local_explore answer:\n{answer}");
     assert_ne!(r.is_error, Some(true), "local_explore failed: {answer}");
     assert!(!answer.trim().is_empty(), "local_explore returned no text");
-    assert!(
-        answer.contains("— local:local, "),
-        "no agent footer: {answer}"
-    );
+    let footer = answer
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("— local:local, "))
+        .unwrap_or_else(|| panic!("no agent footer: {answer}"));
+    // The agent must have run at least one tool (a `tool_use` block or a call repaired from
+    // text), so it took at least two steps; the answer's wording is not judged.
+    let steps: u32 = footer
+        .strip_prefix("— local:local, ")
+        .and_then(|rest| rest.split(" steps").next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no step count in footer: {footer}"));
+    assert!(steps >= 2, "local_explore ran no tool: {answer}");
+    for markup in ["<tools>", "<tool_call>"] {
+        assert!(
+            !answer.contains(markup),
+            "tool call markup left in the answer: {answer}"
+        );
+    }
     client.cancel().await.unwrap();
 
     for origin in ["local_ask", "local_explore"] {

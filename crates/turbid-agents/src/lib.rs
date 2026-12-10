@@ -1,6 +1,7 @@
 //! Local agents with read-only tools, sandboxed to the repo (ADR-016). Plan task T7.
 
 pub mod prompts;
+pub mod repair;
 pub mod tools;
 
 use serde_json::{Value, json};
@@ -39,6 +40,8 @@ pub struct AgentOutcome {
     pub tool_calls: u32,
     pub trace_ids: Vec<String>,
     pub stopped: StopReason,
+    /// Tool calls recovered from the model's text (see [`repair`]) and executed.
+    pub repaired: u32,
 }
 
 /// A tool the agent can call that lives outside this crate, e.g. `vault_search` (T9 wraps
@@ -105,6 +108,8 @@ pub async fn run(
     let mut bad_streak = 0u32;
     let mut retried_max_tokens = false;
     let mut partial = String::new();
+    let mut repaired = 0u32;
+    let mut repair_ids = 0u32;
 
     loop {
         if steps >= spec.max_steps {
@@ -118,6 +123,7 @@ pub async fn run(
                 steps,
                 tool_calls,
                 trace_ids,
+                repaired,
             ));
         }
         let mut body = json!({
@@ -149,12 +155,53 @@ pub async fn run(
             .filter_map(|b| b["text"].as_str())
             .collect::<Vec<_>>()
             .join("");
-        let uses: Vec<&Value> = content.iter().filter(|b| b["type"] == "tool_use").collect();
-        if !text.trim().is_empty() {
-            partial = text.clone();
+        let mut uses: Vec<Value> = content
+            .iter()
+            .filter(|b| b["type"] == "tool_use")
+            .cloned()
+            .collect();
+        let mut assistant = content.clone();
+        let mut malformed = Vec::new();
+        let mut repaired_now = 0u32;
+        let mut prose = text.clone();
+
+        // Tool calls written as text instead of `tool_use` blocks are repaired into blocks.
+        if uses.is_empty() {
+            let offered: Vec<&str> = definitions
+                .iter()
+                .filter_map(|d| d["name"].as_str())
+                .collect();
+            let found = repair::extract(&text, &offered);
+            if !found.is_empty() {
+                let mut blocks = Vec::new();
+                if !found.prose.is_empty() {
+                    blocks.push(json!({"type": "text", "text": found.prose}));
+                }
+                for call in found.calls {
+                    repair_ids += 1;
+                    let block = json!({
+                        "type": "tool_use",
+                        "id": format!("toolu_repair_{repair_ids}"),
+                        "name": call.name,
+                        "input": call.input,
+                    });
+                    blocks.push(block.clone());
+                    uses.push(block);
+                    repaired_now += 1;
+                }
+                if blocks.is_empty() {
+                    blocks.push(json!({"type": "text", "text": text}));
+                }
+                assistant = blocks;
+                malformed = found.malformed;
+                prose = found.prose;
+            }
+        }
+        if !prose.trim().is_empty() {
+            partial = prose;
         }
 
-        if uses.is_empty() {
+        if uses.is_empty() && malformed.is_empty() {
             let truncated = resp.body["stop_reason"] == "max_tokens";
             if truncated && text.trim().is_empty() && !retried_max_tokens {
                 retried_max_tokens = true;
@@ -170,6 +217,7 @@ pub async fn run(
                 tool_calls,
                 trace_ids,
                 stopped: StopReason::Done,
+                repaired,
             });
         }
 
@@ -177,8 +225,12 @@ pub async fn run(
             continue; // the budget check at the top of the loop stops here
         }
 
+        repaired += repaired_now;
+        // An embedded call that could not be parsed is a bad tool call.
+        bad_streak += u32::try_from(malformed.len()).unwrap_or(u32::MAX);
+
         let mut results = Vec::new();
-        for call in uses {
+        for call in &uses {
             tool_calls += 1;
             let id = call["id"].as_str().unwrap_or_default().to_owned();
             let name = call["name"].as_str().unwrap_or_default();
@@ -221,7 +273,15 @@ pub async fn run(
                 "is_error": is_error,
             }));
         }
-        messages.push(json!({"role": "assistant", "content": content}));
+        for e in &malformed {
+            results.push(json!({
+                "type": "text",
+                "text": format!(
+                    "{e}. Call tools with tool_use blocks, or answer without a tool call."
+                ),
+            }));
+        }
+        messages.push(json!({"role": "assistant", "content": assistant}));
         messages.push(json!({"role": "user", "content": results}));
 
         if bad_streak >= spec.max_bad_tool_calls.max(1) {
@@ -232,6 +292,7 @@ pub async fn run(
                 steps,
                 tool_calls,
                 trace_ids,
+                repaired,
             ));
         }
     }
@@ -244,6 +305,7 @@ fn stopped(
     steps: u32,
     tool_calls: u32,
     trace_ids: Vec<String>,
+    repaired: u32,
 ) -> AgentOutcome {
     let text = if partial.trim().is_empty() {
         format!("[{note}]")
@@ -256,6 +318,7 @@ fn stopped(
         tool_calls,
         trace_ids,
         stopped: reason,
+        repaired,
     }
 }
 
@@ -577,6 +640,123 @@ mod tests {
         let r = &last_message(&inf.requests()[1])["content"][0];
         assert_eq!(r["is_error"], true);
         assert!(r["content"].as_str().unwrap().contains("query is required"));
+    }
+
+    #[tokio::test]
+    async fn text_embedded_tool_calls_are_repaired_and_executed() {
+        let dir = repo();
+        let inf = Scripted::new(vec![
+            text(
+                "I will read it.\n<tools>\n{\"name\": \"read\", \"arguments\": {\"path\": \"src/main.rs\"}}\n</tools>",
+            ),
+            text("main is in src/main.rs:1"),
+        ]);
+        let out = run(&inf, &spec(dir.path()), "where is main?", &[])
+            .await
+            .unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        assert_eq!(out.text, "main is in src/main.rs:1");
+        assert_eq!(out.steps, 2);
+        assert_eq!(out.tool_calls, 1);
+        assert_eq!(out.repaired, 1);
+
+        let reqs = inf.requests();
+        assert_eq!(reqs.len(), 2);
+        let assistant = &reqs[1].body["messages"][1];
+        assert_eq!(assistant["role"], "assistant");
+        assert_eq!(
+            assistant["content"],
+            json!([
+                {"type": "text", "text": "I will read it."},
+                {"type": "tool_use", "id": "toolu_repair_1", "name": "read",
+                 "input": {"path": "src/main.rs"}},
+            ])
+        );
+        let msg = last_message(&reqs[1]);
+        assert_eq!(msg["role"], "user");
+        let result = &msg["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["tool_use_id"], "toolu_repair_1");
+        assert_eq!(result["is_error"], false);
+        assert!(result["content"].as_str().unwrap().contains("fn main"));
+    }
+
+    #[tokio::test]
+    async fn repaired_ids_keep_counting_across_steps() {
+        let dir = repo();
+        let inf = Scripted::new(vec![
+            text("```json\n{\"name\": \"list\", \"input\": {}}\n```"),
+            text(
+                "<tool_call>{\"name\": \"glob\", \"arguments\": {\"pattern\": \"**/*.rs\"}}</tool_call>",
+            ),
+            text("done"),
+        ]);
+        let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        assert_eq!(out.text, "done");
+        assert_eq!(out.repaired, 2);
+        assert_eq!(out.steps, 3);
+        let reqs = inf.requests();
+        assert_eq!(
+            last_message(&reqs[1])["content"][0]["tool_use_id"],
+            "toolu_repair_1"
+        );
+        let r2 = &last_message(&reqs[2])["content"][0];
+        assert_eq!(r2["tool_use_id"], "toolu_repair_2");
+        assert!(
+            r2["content"].as_str().unwrap().contains("src/main.rs"),
+            "{r2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_embedded_calls_count_as_bad_calls() {
+        let dir = repo();
+        let inf = Scripted::new(vec![
+            text("<tool_call>{\"name\": \"read\", \"arguments\": {"),
+            text("<tools>not json</tools>"),
+            text("never reached"),
+        ]);
+        let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
+        assert_eq!(out.stopped, StopReason::BadToolCalls);
+        assert_eq!(out.steps, 2);
+        assert_eq!(out.repaired, 0);
+        assert_eq!(inf.requests().len(), 2);
+        let msg = last_message(&inf.requests()[1]);
+        assert_eq!(msg["role"], "user");
+        assert!(
+            msg["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("tool_use"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_calls_to_unknown_tools_are_a_plain_answer() {
+        let dir = repo();
+        let answer = "<tools>{\"name\": \"write\", \"arguments\": {}}</tools>";
+        let inf = Scripted::new(vec![text(answer)]);
+        let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        assert_eq!(out.text, answer);
+        assert_eq!(out.repaired, 0);
+        assert_eq!(out.steps, 1);
+    }
+
+    #[tokio::test]
+    async fn real_tool_use_blocks_are_not_repaired() {
+        let dir = repo();
+        let mut both = tool_use("tu_1", "list", json!({}));
+        both["content"].as_array_mut().unwrap().insert(
+            0,
+            json!({"type": "text", "text": "<tools>{\"name\": \"read\", \"arguments\": {\"path\": \"x\"}}</tools>"}),
+        );
+        let inf = Scripted::new(vec![both, text("done")]);
+        let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
+        assert_eq!(out.repaired, 0);
+        assert_eq!(out.tool_calls, 1);
     }
 
     #[tokio::test]
