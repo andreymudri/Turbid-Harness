@@ -1,2 +1,431 @@
 //! Ollama adapter: `/v1/messages`, `/api/tags`, `/api/ps`, `/api/generate` keep_alive,
 //! `/api/version`. Implemented by plan task T4.
+
+use crate::backend::{
+    ANTHROPIC_VERSION, Backend, BackendError, Capabilities, Health, ModelInfo, prepare_messages,
+    read_json, send,
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+pub struct OllamaBackend {
+    pub name: String,
+    pub url: String,
+    pub model: Option<String>,
+    pub context: Option<u32>,
+    pub slots: u32,
+    pub http: reqwest::Client,
+}
+
+impl OllamaBackend {
+    pub fn new(
+        name: &str,
+        url: &str,
+        model: Option<String>,
+        context: Option<u32>,
+        slots: u32,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            name: name.to_owned(),
+            url: crate::backend::trim_url(url).to_owned(),
+            model,
+            context,
+            slots,
+            http: crate::backend::http_client()?,
+        })
+    }
+
+    fn endpoint(&self, path: &str) -> String {
+        format!("{}{path}", self.url)
+    }
+
+    async fn get(&self, path: &str) -> Result<Value, BackendError> {
+        let url = self.endpoint(path);
+        let resp = send(self.http.get(&url), &self.name, &url).await?;
+        read_json(resp, self.context).await
+    }
+
+    /// POST `/api/generate` with an empty prompt: loads the model, or unloads it with
+    /// `keep_alive: 0`.
+    async fn generate(&self, keep_alive: Option<Value>) -> Result<(), BackendError> {
+        let model = self.model.as_deref().ok_or_else(|| {
+            BackendError::Invalid(format!(
+                "backend {} has no model configured; set backends.{}.model",
+                self.name, self.name
+            ))
+        })?;
+        let mut body = json!({"model": model, "prompt": "", "stream": false});
+        if let Some(k) = keep_alive {
+            body["keep_alive"] = k;
+        }
+        if let Some(ctx) = self.context {
+            body["options"] = json!({"num_ctx": ctx});
+        }
+        let url = self.endpoint("/api/generate");
+        let resp = send(self.http.post(&url).json(&body), &self.name, &url).await?;
+        read_json(resp, self.context).await?;
+        Ok(())
+    }
+}
+
+fn models(v: &Value) -> Result<&Vec<Value>, BackendError> {
+    v.get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| BackendError::Invalid("expected a `models` array".to_owned()))
+}
+
+#[async_trait::async_trait]
+impl Backend for OllamaBackend {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            count_tokens: false,
+            tool_choice: false,
+            cache_control: false,
+            thinking: true,
+            max_context: self.context,
+            slots: self.slots,
+        }
+    }
+    async fn health(&self) -> Result<Health, BackendError> {
+        let v = self.get("/api/version").await?;
+        Ok(Health {
+            ok: true,
+            version: v.get("version").and_then(Value::as_str).map(str::to_owned),
+            detail: None,
+        })
+    }
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, BackendError> {
+        let tags = self.get("/api/tags").await?;
+        let ps = self.get("/api/ps").await?;
+        let loaded: Vec<&str> = models(&ps)?
+            .iter()
+            .filter_map(|m| m.get("name").and_then(Value::as_str))
+            .collect();
+        models(&tags)?
+            .iter()
+            .map(|m| {
+                let name = m
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| BackendError::Invalid("a model has no `name`".to_owned()))?;
+                Ok(ModelInfo {
+                    name: name.to_owned(),
+                    size_bytes: m.get("size").and_then(Value::as_u64),
+                    loaded: loaded.contains(&name),
+                })
+            })
+            .collect()
+    }
+    async fn messages(&self, body: Value) -> Result<Value, BackendError> {
+        let body = prepare_messages(
+            body,
+            self.model.as_deref(),
+            Some(4096),
+            &self.capabilities(),
+        )?;
+        let url = self.endpoint("/v1/messages");
+        let req = self
+            .http
+            .post(&url)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&body);
+        read_json(send(req, &self.name, &url).await?, self.context).await
+    }
+    async fn load(&self, keep_alive: Option<Duration>) -> Result<(), BackendError> {
+        self.generate(keep_alive.map(|d| Value::String(format!("{}s", d.as_secs()))))
+            .await
+    }
+    async fn unload(&self) -> Result<(), BackendError> {
+        self.generate(Some(json!(0))).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn backend(url: &str) -> OllamaBackend {
+        OllamaBackend::new("qwen8b", url, Some("qwen3:8b".into()), Some(8192), 1).unwrap()
+    }
+
+    /// A local URL nothing listens on: bind an ephemeral port, then release it.
+    fn dead_url() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn messages_fills_defaults_strips_and_posts() {
+        let server = MockServer::start().await;
+        let reply = json!({"type": "message", "content": [{"type": "text", "text": "ok"}]});
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("anthropic-version", "2023-06-01"))
+            .and(body_json(json!({
+                "model": "qwen3:8b",
+                "max_tokens": 4096,
+                "stream": false,
+                "thinking": {"type": "enabled", "budget_tokens": 10},
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&reply))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let out = backend(&server.uri())
+            .messages(json!({
+                "stream": true,
+                "tool_choice": {"type": "any"},
+                "thinking": {"type": "enabled", "budget_tokens": 10},
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
+                ]}]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(out, reply);
+    }
+
+    #[tokio::test]
+    async fn messages_keeps_given_model_and_max_tokens() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(body_json(
+                json!({"model": "other", "max_tokens": 10, "stream": false, "messages": []}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        backend(&server.uri())
+            .messages(json!({"model": "other", "max_tokens": 10, "messages": []}))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn messages_maps_failures() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": "input length exceeds context length"}
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+            .mount(&server)
+            .await;
+        let b = backend(&server.uri());
+        let body = json!({"messages": []});
+        match b.messages(body.clone()).await {
+            Err(BackendError::Status { status: 500, body }) => assert_eq!(body, "boom"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            b.messages(body.clone()).await,
+            Err(BackendError::ContextExceeded {
+                tokens: 0,
+                limit: 8192
+            })
+        ));
+        assert!(matches!(
+            b.messages(body).await,
+            Err(BackendError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn connection_refused_is_unreachable_on_every_endpoint() {
+        let b = backend(&dead_url());
+        assert!(matches!(
+            b.health().await,
+            Err(BackendError::Unreachable(_))
+        ));
+        assert!(matches!(
+            b.list_models().await,
+            Err(BackendError::Unreachable(_))
+        ));
+        assert!(matches!(
+            b.messages(json!({"messages": []})).await,
+            Err(BackendError::Unreachable(_))
+        ));
+        assert!(matches!(
+            b.load(None).await,
+            Err(BackendError::Unreachable(_))
+        ));
+        assert!(matches!(
+            b.unload().await,
+            Err(BackendError::Unreachable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn health_reads_version() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version": "0.12.3"})))
+            .mount(&server)
+            .await;
+        let h = backend(&format!("{}/", server.uri()))
+            .health()
+            .await
+            .unwrap();
+        assert_eq!(
+            h,
+            Health {
+                ok: true,
+                version: Some("0.12.3".into()),
+                detail: None
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn health_maps_status_and_invalid() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/version"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("bad gateway"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("nope"))
+            .mount(&server)
+            .await;
+        let b = backend(&server.uri());
+        assert!(matches!(
+            b.health().await,
+            Err(BackendError::Status { status: 502, .. })
+        ));
+        assert!(matches!(b.health().await, Err(BackendError::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn list_models_merges_tags_and_ps() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+                {"name": "qwen3:8b", "size": 5200000000u64},
+                {"name": "llama3.2:3b", "size": 2000000000u64}
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+                {"name": "qwen3:8b", "size": 6000000000u64}
+            ]})))
+            .mount(&server)
+            .await;
+        let models = backend(&server.uri()).list_models().await.unwrap();
+        assert_eq!(
+            models,
+            vec![
+                ModelInfo {
+                    name: "qwen3:8b".into(),
+                    size_bytes: Some(5200000000),
+                    loaded: true
+                },
+                ModelInfo {
+                    name: "llama3.2:3b".into(),
+                    size_bytes: Some(2000000000),
+                    loaded: false
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_maps_failures() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("x"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("x"))
+            .mount(&server)
+            .await;
+        let b = backend(&server.uri());
+        assert!(matches!(
+            b.list_models().await,
+            Err(BackendError::Status { status: 500, .. })
+        ));
+        assert!(matches!(
+            b.list_models().await,
+            Err(BackendError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn load_and_unload_post_generate_with_keep_alive() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .and(body_json(json!({
+                "model": "qwen3:8b", "prompt": "", "stream": false,
+                "keep_alive": "300s", "options": {"num_ctx": 8192}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .and(body_json(json!({
+                "model": "qwen3:8b", "prompt": "", "stream": false,
+                "options": {"num_ctx": 8192}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .and(body_json(json!({
+                "model": "qwen3:8b", "prompt": "", "stream": false,
+                "keep_alive": 0, "options": {"num_ctx": 8192}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let b = backend(&server.uri());
+        b.load(Some(Duration::from_secs(300))).await.unwrap();
+        b.load(None).await.unwrap();
+        b.unload().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn load_maps_status() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/generate"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("model not found"))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            backend(&server.uri()).load(None).await,
+            Err(BackendError::Status { status: 404, .. })
+        ));
+    }
+}
