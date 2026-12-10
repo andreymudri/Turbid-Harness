@@ -1,0 +1,14 @@
+[Unit]
+Description=Turbid daemon (local LLM harness for Claude Code)
+Documentation=https://github.com/andreymudri/Turbid-Harness
+Requires=turbid.socket
+After=turbid.socket
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/turbid daemon
+Restart=on-failure
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target

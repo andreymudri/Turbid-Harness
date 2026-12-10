@@ -1,0 +1,11 @@
+[Unit]
+Description=Turbid control socket
+Documentation=https://github.com/andreymudri/Turbid-Harness
+
+[Socket]
+ListenStream=%t/turbid/turbid.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target
