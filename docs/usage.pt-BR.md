@@ -134,6 +134,16 @@ O `local_explore` e o `local_review` terminam a resposta com uma linha como
 ligado. Com `features.vault` ligado, as ferramentas de leitura do vault também aparecem, com os
 próprios nomes.
 
+Modelos locais pequenos às vezes escrevem uma chamada de ferramenta como texto em vez de uma
+chamada de verdade, por exemplo `<tools>{"name": "glob", "arguments": {...}}</tools>`,
+`<tool_call>...</tool_call>` ou um bloco `json` cercado com `{"name": ..., "arguments": ...}`.
+O agente conserta essas chamadas (só para as ferramentas que ofereceu), executa e segue; o
+rodapé então fica `— local:qwen3-8b, 3 steps, 1 repaired, 1200 ms`, onde `1 repaired` é
+quantas chamadas de ferramenta foram recuperadas do texto. Uma chamada embutida que não é JSON
+válido conta como chamada de ferramenta ruim (`escalation.max_bad_tool_calls`). O conserto
+acontece dentro do agente, então não muda os traces: cada chamada ao modelo mantém o próprio
+trace e veredito.
+
 Quando o daemon não está rodando, toda ferramenta responde
 ``turbid daemon is not running; start it with `turbid run` ``. Quando o trabalho local está
 pausado, a resposta pede para o Claude fazer aquela etapa ele mesmo.

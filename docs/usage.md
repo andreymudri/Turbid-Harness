@@ -129,6 +129,15 @@ Run `turbid` with no command to open the TUI. It has two screens, Overview and T
 `— local:qwen3-8b, 2 steps, 840 ms`. They are offered only while `features.local_agents` is on.
 With `features.vault` on, the vault's read-only tools are offered too, under their own names.
 
+Small local models sometimes write a tool call as text instead of a real tool call, for example
+`<tools>{"name": "glob", "arguments": {...}}</tools>`, `<tool_call>...</tool_call>` or a fenced
+`json` block holding `{"name": ..., "arguments": ...}`. The agent repairs such calls (only for
+the tools it offered), runs them and carries on; the footer then reads
+`— local:qwen3-8b, 3 steps, 1 repaired, 1200 ms`, where `1 repaired` is how many tool calls
+were recovered from text. An embedded call that is not valid JSON counts as a bad tool call
+(`escalation.max_bad_tool_calls`). Repairs happen inside the agent, so they do not change the
+traces: each model call keeps its own trace and verdict.
+
 When the daemon is not running, every tool answers
 ``turbid daemon is not running; start it with `turbid run` ``. When local work is paused, the
 answer tells Claude to do that step itself.

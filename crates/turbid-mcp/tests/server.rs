@@ -379,6 +379,7 @@ async fn local_explore_runs_the_agent_and_adds_a_footer() {
     assert!(out.starts_with("main is at src/main.rs:1"), "{out}");
     let footer = out.lines().last().unwrap();
     assert!(footer.starts_with("— local:qwen, 2 steps, "), "{footer}");
+    assert!(!footer.contains("repaired"), "{footer}");
     assert!(footer.ends_with(" ms"), "{footer}");
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 2);
@@ -392,6 +393,39 @@ async fn local_explore_runs_the_agent_and_adds_a_footer() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert_eq!(tools, vec!["read", "grep", "glob", "list"]);
+}
+
+#[tokio::test]
+async fn local_explore_footer_counts_repaired_tool_calls() {
+    let root = repo();
+    let fake = Fake::new(vec![
+        text("<tools>\n{\"name\": \"read\", \"arguments\": {\"path\": \"src/main.rs\"}}\n</tools>"),
+        text("main is at src/main.rs:1"),
+    ]);
+    let server = TurbidMcp::new(
+        fake.clone(),
+        resolved(),
+        None,
+        root.path().to_path_buf(),
+        None,
+    );
+    let client = connect(server).await;
+    let r = call(
+        &client,
+        "local_explore",
+        json!({"question": "where is main?"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(false), "{}", result_text(&r));
+    let out = result_text(&r);
+    assert!(out.starts_with("main is at src/main.rs:1"), "{out}");
+    assert!(!out.contains("<tools>"), "{out}");
+    let footer = out.lines().last().unwrap();
+    assert!(
+        footer.starts_with("— local:qwen, 2 steps, 1 repaired, "),
+        "{footer}"
+    );
+    assert!(footer.ends_with(" ms"), "{footer}");
 }
 
 #[tokio::test]

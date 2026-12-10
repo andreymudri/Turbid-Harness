@@ -44,7 +44,13 @@ jobs:
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
           git -c http.extraheader="$auth" fetch -q --depth=1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check
   e2e-ollama:
     # Real-model end to end: daemon + MCP + local_ask and local_explore against Ollama.
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
