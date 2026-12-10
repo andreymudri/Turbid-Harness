@@ -1,7 +1,12 @@
 //! Local agents with read-only tools, sandboxed to the repo (ADR-016). Plan task T7.
 
+pub mod prompts;
+pub mod tools;
+
+use serde_json::{Value, json};
 use std::path::PathBuf;
-use turbid_core::protocol::Inference;
+use turbid_core::protocol::{InferRequest, Inference};
+use turbid_core::types::{Priority, RequestClass};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentSpec {
@@ -48,16 +53,538 @@ pub trait ExternalTool: Send + Sync {
 }
 
 /// Built-in agents: `explore` and `review`. Returns (system prompt, default tools).
-pub fn builtin(_name: &str) -> Option<(&'static str, Vec<String>)> {
-    todo!("plan task T7")
+pub fn builtin(name: &str) -> Option<(&'static str, Vec<String>)> {
+    let system = match name {
+        "explore" => prompts::EXPLORE,
+        "review" => prompts::REVIEW,
+        _ => return None,
+    };
+    let tools = tools::BUILTIN_TOOLS
+        .iter()
+        .map(|t| (*t).to_owned())
+        .collect();
+    Some((system, tools))
 }
+
+/// Most tokens the model may produce per step.
+const MAX_TOKENS: u32 = 4096;
 
 /// Run the tool loop until the model answers without tool calls or a budget runs out.
 pub async fn run(
-    _inference: &dyn Inference,
-    _spec: &AgentSpec,
-    _task: &str,
-    _external: &[std::sync::Arc<dyn ExternalTool>],
+    inference: &dyn Inference,
+    spec: &AgentSpec,
+    task: &str,
+    external: &[std::sync::Arc<dyn ExternalTool>],
 ) -> anyhow::Result<AgentOutcome> {
-    todo!("plan task T7")
+    let sandbox = tools::Sandbox::new(&spec.root)?;
+
+    let mut definitions = Vec::new();
+    for name in tools::BUILTIN_TOOLS {
+        if spec.tools.iter().any(|t| t == name)
+            && let Some(def) = tools::definition(name)
+        {
+            definitions.push(def);
+        }
+    }
+    let externals: Vec<&std::sync::Arc<dyn ExternalTool>> = external
+        .iter()
+        .filter(|t| spec.tools.iter().any(|n| n == t.name()))
+        .collect();
+    for t in &externals {
+        definitions.push(json!({
+            "name": t.name(),
+            "description": t.description(),
+            "input_schema": t.input_schema(),
+        }));
+    }
+
+    let mut messages = vec![json!({"role": "user", "content": task})];
+    let mut steps = 0u32;
+    let mut tool_calls = 0u32;
+    let mut trace_ids = Vec::new();
+    let mut bad_streak = 0u32;
+    let mut retried_max_tokens = false;
+    let mut partial = String::new();
+
+    loop {
+        if steps >= spec.max_steps {
+            return Ok(stopped(
+                partial,
+                format!(
+                    "stopped: step budget of {} reached before a final answer",
+                    spec.max_steps
+                ),
+                StopReason::StepBudget,
+                steps,
+                tool_calls,
+                trace_ids,
+            ));
+        }
+        let mut body = json!({
+            "system": spec.system,
+            "messages": messages,
+            "max_tokens": MAX_TOKENS,
+        });
+        if !definitions.is_empty() {
+            body["tools"] = Value::Array(definitions.clone());
+        }
+        let resp = inference
+            .infer(InferRequest {
+                backend: spec.backend.clone(),
+                priority: Priority::Interactive,
+                class: RequestClass::Mcp,
+                session: spec.session.clone(),
+                origin: Some(format!("local_{}", spec.name)),
+                body,
+            })
+            .await?;
+        steps += 1;
+        trace_ids.push(resp.trace_id);
+
+        let content = resp.body["content"].as_array().cloned().unwrap_or_default();
+        let text = content
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        let uses: Vec<&Value> = content.iter().filter(|b| b["type"] == "tool_use").collect();
+        if !text.trim().is_empty() {
+            partial = text.clone();
+        }
+
+        if uses.is_empty() {
+            let truncated = resp.body["stop_reason"] == "max_tokens";
+            if truncated && text.trim().is_empty() && !retried_max_tokens {
+                retried_max_tokens = true;
+                if !content.is_empty() {
+                    messages.push(json!({"role": "assistant", "content": content}));
+                }
+                messages.push(json!({"role": "user", "content": "continue"}));
+                continue;
+            }
+            return Ok(AgentOutcome {
+                text,
+                steps,
+                tool_calls,
+                trace_ids,
+                stopped: StopReason::Done,
+            });
+        }
+
+        if steps >= spec.max_steps {
+            continue; // the budget check at the top of the loop stops here
+        }
+
+        let mut results = Vec::new();
+        for call in uses {
+            tool_calls += 1;
+            let id = call["id"].as_str().unwrap_or_default().to_owned();
+            let name = call["name"].as_str().unwrap_or_default();
+            let input = call.get("input").cloned().unwrap_or(Value::Null);
+            let result = if let Some(ext) = externals.iter().find(|t| t.name() == name) {
+                ext.call(input).await.map_err(|e| format!("{e:#}"))
+            } else if definitions.iter().any(|d| d["name"] == name)
+                && tools::BUILTIN_TOOLS.contains(&name)
+            {
+                let sb = sandbox.clone();
+                let name = name.to_owned();
+                tokio::task::spawn_blocking(move || sb.call(&name, &input))
+                    .await
+                    .map_err(|e| format!("tool {e}"))
+                    .and_then(|r| r.map_err(|e| e.0))
+            } else {
+                Err(format!(
+                    "unknown tool {name:?}; available tools are {}",
+                    definitions
+                        .iter()
+                        .filter_map(|d| d["name"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            };
+            let (output, is_error) = match result {
+                Ok(out) => {
+                    bad_streak = 0;
+                    (out, false)
+                }
+                Err(e) => {
+                    bad_streak += 1;
+                    (e, true)
+                }
+            };
+            results.push(json!({
+                "type": "tool_result",
+                "tool_use_id": id,
+                "content": output,
+                "is_error": is_error,
+            }));
+        }
+        messages.push(json!({"role": "assistant", "content": content}));
+        messages.push(json!({"role": "user", "content": results}));
+
+        if bad_streak >= spec.max_bad_tool_calls.max(1) {
+            return Ok(stopped(
+                partial,
+                format!("stopped: {bad_streak} malformed or failing tool calls in a row"),
+                StopReason::BadToolCalls,
+                steps,
+                tool_calls,
+                trace_ids,
+            ));
+        }
+    }
+}
+
+fn stopped(
+    partial: String,
+    note: String,
+    reason: StopReason,
+    steps: u32,
+    tool_calls: u32,
+    trace_ids: Vec<String>,
+) -> AgentOutcome {
+    let text = if partial.trim().is_empty() {
+        format!("[{note}]")
+    } else {
+        format!("{partial}\n\n[{note}]")
+    };
+    AgentOutcome {
+        text,
+        steps,
+        tool_calls,
+        trace_ids,
+        stopped: reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use turbid_core::protocol::{InferRequest, InferResponse};
+    use turbid_core::types::{Priority, RequestClass};
+
+    /// Returns scripted Anthropic responses in order and records every request.
+    struct Scripted {
+        replies: Mutex<VecDeque<Value>>,
+        seen: Mutex<Vec<InferRequest>>,
+    }
+
+    impl Scripted {
+        fn new(replies: Vec<Value>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+        fn requests(&self) -> Vec<InferRequest> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Inference for Scripted {
+        async fn infer(&self, req: InferRequest) -> anyhow::Result<InferResponse> {
+            let n = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(req);
+                seen.len()
+            };
+            let body = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| anyhow::anyhow!("script ran out"))?;
+            Ok(InferResponse {
+                body,
+                trace_id: format!("t{n}"),
+            })
+        }
+    }
+
+    fn tool_use(id: &str, name: &str, input: Value) -> Value {
+        json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": id, "name": name, "input": input}],
+            "stop_reason": "tool_use"
+        })
+    }
+
+    fn text(t: &str) -> Value {
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": t}],
+            "stop_reason": "end_turn"
+        })
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        dir
+    }
+
+    fn spec(root: &std::path::Path) -> AgentSpec {
+        let (system, tools) = builtin("explore").unwrap();
+        AgentSpec {
+            name: "explore".into(),
+            backend: "qwen".into(),
+            system: system.into(),
+            tools,
+            max_steps: 8,
+            root: root.to_path_buf(),
+            max_bad_tool_calls: 2,
+            session: Some("s1".into()),
+        }
+    }
+
+    fn last_message(req: &InferRequest) -> Value {
+        req.body["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone()
+    }
+
+    fn tool_names(req: &InferRequest) -> Vec<String> {
+        req.body["tools"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|t| t["name"].as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn builtins_offer_read_only_tools() {
+        for name in ["explore", "review"] {
+            let (system, tools) = builtin(name).unwrap();
+            assert!(!system.is_empty());
+            assert_eq!(tools, vec!["read", "grep", "glob", "list"]);
+        }
+        assert!(builtin("write").is_none());
+        assert!(builtin("explore").unwrap().0.contains("path:line"));
+    }
+
+    #[tokio::test]
+    async fn tool_results_go_back_with_matching_id() {
+        let dir = repo();
+        let inf = Scripted::new(vec![
+            tool_use("tu_1", "read", json!({"path": "src/main.rs"})),
+            text("main is in src/main.rs:1"),
+        ]);
+        let out = run(&inf, &spec(dir.path()), "where is main?", &[])
+            .await
+            .unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        assert_eq!(out.text, "main is in src/main.rs:1");
+        assert_eq!(out.steps, 2);
+        assert_eq!(out.tool_calls, 1);
+        assert_eq!(out.trace_ids, vec!["t1", "t2"]);
+
+        let reqs = inf.requests();
+        let first = &reqs[0];
+        assert_eq!(first.backend, "qwen");
+        assert_eq!(first.priority, Priority::Interactive);
+        assert_eq!(first.class, RequestClass::Mcp);
+        assert_eq!(first.session.as_deref(), Some("s1"));
+        assert_eq!(first.origin.as_deref(), Some("local_explore"));
+        assert_eq!(first.body["max_tokens"], 4096);
+        assert!(first.body["system"].as_str().unwrap().contains("path:line"));
+        assert_eq!(first.body["messages"][0]["role"], "user");
+        assert_eq!(first.body["messages"][0]["content"], "where is main?");
+        assert_eq!(tool_names(first), vec!["read", "grep", "glob", "list"]);
+
+        let msg = last_message(&reqs[1]);
+        assert_eq!(msg["role"], "user");
+        let result = &msg["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["tool_use_id"], "tu_1");
+        assert_eq!(result["is_error"], false);
+        assert!(result["content"].as_str().unwrap().contains("fn main"));
+        let assistant = &reqs[1].body["messages"][1];
+        assert_eq!(assistant["role"], "assistant");
+        assert_eq!(assistant["content"][0]["id"], "tu_1");
+    }
+
+    #[tokio::test]
+    async fn step_budget_returns_partial_answer_with_note() {
+        let dir = repo();
+        let mut partial = tool_use("tu_1", "list", json!({}));
+        partial["content"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"type": "text", "text": "partial finding"}));
+        let inf = Scripted::new(vec![
+            partial,
+            tool_use("tu_2", "list", json!({})),
+            text("never reached"),
+        ]);
+        let mut s = spec(dir.path());
+        s.max_steps = 2;
+        let out = run(&inf, &s, "explore", &[]).await.unwrap();
+        assert_eq!(out.stopped, StopReason::StepBudget);
+        assert_eq!(out.steps, 2);
+        assert!(out.text.contains("partial finding"), "{}", out.text);
+        assert!(out.text.contains("step budget"), "{}", out.text);
+        assert_eq!(inf.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn two_bad_calls_in_a_row_stop_the_agent() {
+        let dir = repo();
+        let inf = Scripted::new(vec![
+            tool_use("tu_1", "write", json!({"path": "x"})),
+            tool_use("tu_2", "read", json!({"path": "../../etc/passwd"})),
+            text("never reached"),
+        ]);
+        let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
+        assert_eq!(out.stopped, StopReason::BadToolCalls);
+        assert_eq!(out.steps, 2);
+        assert!(out.text.contains("tool calls"), "{}", out.text);
+        let msg = last_message(&inf.requests()[1]);
+        assert_eq!(msg["content"][0]["is_error"], true);
+        assert_eq!(msg["content"][0]["tool_use_id"], "tu_1");
+        assert!(
+            msg["content"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("unknown tool")
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_input_json_counts_as_a_bad_call() {
+        let dir = repo();
+        let inf = Scripted::new(vec![
+            tool_use("tu_1", "read", json!({"nope": 1})),
+            tool_use("tu_2", "grep", json!("not an object")),
+            text("never reached"),
+        ]);
+        let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
+        assert_eq!(out.stopped, StopReason::BadToolCalls);
+    }
+
+    #[tokio::test]
+    async fn a_good_call_resets_the_bad_streak() {
+        let dir = repo();
+        let inf = Scripted::new(vec![
+            tool_use("tu_1", "write", json!({})),
+            tool_use("tu_2", "list", json!({})),
+            tool_use("tu_3", "write", json!({})),
+            text("done"),
+        ]);
+        let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        assert_eq!(out.tool_calls, 3);
+        assert_eq!(out.steps, 4);
+    }
+
+    #[tokio::test]
+    async fn max_tokens_without_text_is_retried_once_with_continue() {
+        let dir = repo();
+        let inf = Scripted::new(vec![
+            json!({"role": "assistant", "content": [], "stop_reason": "max_tokens"}),
+            text("finished"),
+        ]);
+        let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        assert_eq!(out.text, "finished");
+        assert_eq!(out.steps, 2);
+        assert_eq!(out.trace_ids, vec!["t1", "t2"]);
+        let msg = last_message(&inf.requests()[1]);
+        assert_eq!(msg["role"], "user");
+        assert_eq!(msg["content"], "continue");
+    }
+
+    #[tokio::test]
+    async fn max_tokens_retry_happens_only_once() {
+        let dir = repo();
+        let empty = json!({"role": "assistant", "content": [], "stop_reason": "max_tokens"});
+        let inf = Scripted::new(vec![empty.clone(), empty, text("never reached")]);
+        let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        assert_eq!(out.steps, 2);
+        assert_eq!(inf.requests().len(), 2);
+    }
+
+    struct Echo(&'static str);
+
+    #[async_trait::async_trait]
+    impl ExternalTool for Echo {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "echoes its query"
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object", "properties": {"query": {"type": "string"}}})
+        }
+        async fn call(&self, input: Value) -> anyhow::Result<String> {
+            match input["query"].as_str() {
+                Some(q) => Ok(format!("hit for {q}")),
+                None => anyhow::bail!("query is required"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_are_filtered_by_spec_and_externals_are_called() {
+        let dir = repo();
+        let inf = Scripted::new(vec![
+            tool_use("tu_1", "vault_search", json!({"query": "adr"})),
+            tool_use("tu_2", "grep", json!({"pattern": "main"})),
+            text("done"),
+        ]);
+        let mut s = spec(dir.path());
+        s.tools = vec!["read".into(), "vault_search".into()];
+        let external: Vec<Arc<dyn ExternalTool>> =
+            vec![Arc::new(Echo("vault_search")), Arc::new(Echo("other"))];
+        let out = run(&inf, &s, "explore", &external).await.unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        let reqs = inf.requests();
+        assert_eq!(tool_names(&reqs[0]), vec!["read", "vault_search"]);
+        let r1 = &last_message(&reqs[1])["content"][0];
+        assert_eq!(r1["is_error"], false);
+        assert_eq!(r1["content"], "hit for adr");
+        let r2 = &last_message(&reqs[2])["content"][0];
+        assert_eq!(r2["is_error"], true);
+        assert_eq!(r2["tool_use_id"], "tu_2");
+    }
+
+    #[tokio::test]
+    async fn external_tool_failure_is_an_error_result() {
+        let dir = repo();
+        let inf = Scripted::new(vec![
+            tool_use("tu_1", "vault_search", json!({})),
+            text("done"),
+        ]);
+        let mut s = spec(dir.path());
+        s.tools.push("vault_search".into());
+        let external: Vec<Arc<dyn ExternalTool>> = vec![Arc::new(Echo("vault_search"))];
+        let out = run(&inf, &s, "explore", &external).await.unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        let r = &last_message(&inf.requests()[1])["content"][0];
+        assert_eq!(r["is_error"], true);
+        assert!(r["content"].as_str().unwrap().contains("query is required"));
+    }
+
+    #[tokio::test]
+    async fn inference_errors_propagate() {
+        let dir = repo();
+        let inf = Scripted::new(vec![]);
+        let e = run(&inf, &spec(dir.path()), "explore", &[])
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("script ran out"));
+    }
 }
