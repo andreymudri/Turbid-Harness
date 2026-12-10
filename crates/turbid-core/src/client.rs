@@ -22,6 +22,30 @@ pub struct ControlClient {
     next_id: AtomicU64,
 }
 
+/// The uid this client runs as: the owner of its data directory, else of `$HOME`. `None`
+/// when neither exists.
+fn own_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    let data = crate::paths::Paths::resolve().ok().map(|p| p.data_dir);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    [data, home]
+        .into_iter()
+        .flatten()
+        .find_map(|d| std::fs::metadata(d).ok())
+        .map(|m| m.uid())
+}
+
+/// Refuses a socket that another user owns: talking to it would hand them every request.
+fn check_socket_owner(socket: &std::path::Path, owner: u32, me: Option<u32>) -> anyhow::Result<()> {
+    match me {
+        Some(me) if me != owner => anyhow::bail!(
+            "the socket {} belongs to another user (uid {owner}); refusing to connect. Stop whatever created it and start turbid again",
+            socket.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// One open, greeted connection to the daemon.
 struct Conn {
     lines: Lines<BufReader<OwnedReadHalf>>,
@@ -90,6 +114,10 @@ impl ControlClient {
 
     /// Connects and exchanges `hello`, checking the daemon's protocol version.
     async fn open(&self) -> anyhow::Result<Conn> {
+        if let Ok(meta) = std::fs::metadata(&self.socket) {
+            use std::os::unix::fs::MetadataExt as _;
+            check_socket_owner(&self.socket, meta.uid(), own_uid())?;
+        }
         let stream = UnixStream::connect(&self.socket).await.map_err(|_| {
             anyhow::anyhow!(
                 "no turbid daemon on {}; start one with `turbid daemon` or `turbid run`",
@@ -331,6 +359,7 @@ mod tests {
             class: RequestClass::Mcp,
             session: None,
             origin: Some("local_ask".into()),
+            repo_dir: None,
             body: serde_json::json!({"messages": []}),
         }
     }
@@ -350,6 +379,34 @@ mod tests {
                 socket.display()
             )
         );
+    }
+
+    #[tokio::test]
+    async fn socket_owned_by_another_user_is_refused() {
+        let f = fake(PROTOCOL_VERSION, Arc::new(|_| (vec![], false)));
+        // Needs root to hand the socket to another uid; elsewhere there is nothing to test.
+        if std::os::unix::fs::chown(&f.socket, Some(65534), Some(65534)).is_err() {
+            eprintln!("skipped: cannot chown without root");
+            return;
+        }
+        let err = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .err()
+            .expect("a socket owned by another user must be refused")
+            .to_string();
+        assert!(err.contains("belongs to another user"), "{err}");
+        assert!(f.seen.lock().unwrap().is_empty(), "the client talked to it");
+    }
+
+    #[test]
+    fn owner_check_compares_uids() {
+        let p = std::path::Path::new("/run/turbid.sock");
+        assert!(check_socket_owner(p, 1000, Some(1000)).is_ok());
+        assert!(check_socket_owner(p, 1000, None).is_ok());
+        let err = check_socket_owner(p, 0, Some(1000))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("belongs to another user (uid 0)"), "{err}");
     }
 
     #[tokio::test]

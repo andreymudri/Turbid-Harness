@@ -83,9 +83,14 @@ impl Env {
     }
     /// Starts `turbid daemon` and waits for its socket to answer.
     async fn daemon(&self) -> Daemon {
+        self.daemon_in(&self.repo()).await
+    }
+    /// Starts `turbid daemon` with `dir` as its working directory.
+    async fn daemon_in(&self, dir: &std::path::Path) -> Daemon {
         let log = std::fs::File::create(self.dir.path().join("daemon.log")).unwrap();
         let child = self
             .cmd(&["daemon"])
+            .current_dir(dir)
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
@@ -101,9 +106,16 @@ impl Env {
     }
     /// Spawns `turbid mcp` and completes the MCP handshake over its stdio.
     async fn mcp(&self) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+        self.mcp_in(&self.repo()).await
+    }
+    /// Spawns `turbid mcp` with `dir` as its working directory.
+    async fn mcp_in(
+        &self,
+        dir: &std::path::Path,
+    ) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
         let mut cmd = tokio::process::Command::new(BIN);
         cmd.arg("mcp")
-            .current_dir(self.repo())
+            .current_dir(dir)
             .env("TURBID_HOME", self.dir.path().join("t"))
             .env("HOME", self.home())
             .env("XDG_CONFIG_HOME", self.home().join(".config"))
@@ -280,6 +292,124 @@ async fn local_explore_runs_through_daemon_and_mcp_and_is_traced() {
         assert_eq!(t["origin"], "local_explore", "{t}");
         assert_eq!(t["verdict"], "ok", "{t}");
     }
+
+    env.stop_daemon(daemon).await;
+}
+
+/// A fake Ollama whose `/v1/messages` always answers `answer`.
+async fn answering_ollama(answer: &str) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "m",
+            "content": [{"type": "text", "text": answer}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn call(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    tool: &str,
+    args: Value,
+) -> CallToolResult {
+    let Value::Object(args) = args else {
+        panic!("arguments must be an object")
+    };
+    client
+        .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(args))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn repo_backends_work_when_the_daemon_started_elsewhere() {
+    let server = answering_ollama("from the repo backend").await;
+    let env = Env::new("[features]\nvault = false\ngpu_scheduler = false\n");
+    std::fs::write(
+        env.repo().join(".turbid.toml"),
+        format!(
+            "[backends.rb]\nkind = \"ollama\"\nurl = \"{}\"\nmodel = \"m\"\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let out = env.output(&["trust"]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let elsewhere = env.dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let daemon = env.daemon_in(&elsewhere).await;
+
+    // From a subdirectory of the repo: the repo root is found and its backend used.
+    let client = env.mcp_in(&env.repo().join("src")).await;
+    let r = call(&client, "local_ask", json!({"prompt": "hello?"})).await;
+    let t = text_of(&r);
+    assert_ne!(r.is_error, Some(true), "{t}");
+    assert!(t.contains("from the repo backend"), "{t}");
+    // Reading a file at the repo root works from the subdirectory too.
+    std::fs::write(env.repo().join("README.md"), "# readme\n").unwrap();
+    let r = call(&client, "local_summarize", json!({"path": "README.md"})).await;
+    assert_ne!(r.is_error, Some(true), "{}", text_of(&r));
+    client.cancel().await.unwrap();
+
+    env.stop_daemon(daemon).await;
+}
+
+#[tokio::test]
+async fn live_pause_reaches_the_mcp_tools() {
+    let server = answering_ollama("local answer").await;
+    let env = Env::new(&config(&server.uri(), "m"));
+    let daemon = env.daemon().await;
+    let client = env.mcp().await;
+
+    let out = env
+        .output(&["feature", "local_agents", "off", "--session-only"])
+        .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (tool, args) in [
+        ("local_ask", json!({"prompt": "hi"})),
+        ("local_explore", json!({"question": "where?"})),
+    ] {
+        let r = call(&client, tool, args).await;
+        let t = text_of(&r);
+        assert_eq!(r.is_error, Some(true), "{tool}: {t}");
+        assert!(t.contains("do this step yourself"), "{tool}: {t}");
+    }
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/v1/messages")
+            .count(),
+        0
+    );
+
+    let out = env
+        .output(&["feature", "local_agents", "on", "--session-only"])
+        .await;
+    assert!(out.status.success());
+    let r = call(&client, "local_ask", json!({"prompt": "hi"})).await;
+    let t = text_of(&r);
+    assert_ne!(r.is_error, Some(true), "{t}");
+    assert!(t.contains("local answer"), "{t}");
+    client.cancel().await.unwrap();
 
     env.stop_daemon(daemon).await;
 }

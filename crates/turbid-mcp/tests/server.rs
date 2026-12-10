@@ -667,3 +667,92 @@ async fn user_tools_dir_is_loaded_without_a_repo() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].name, "commit_msg");
 }
+
+#[tokio::test]
+async fn requests_carry_the_repo_dir_including_agent_steps() {
+    let dir = repo();
+    let fake = Fake::new(vec![text("an answer"), text("explored")]);
+    let server = TurbidMcp::new(
+        fake.clone(),
+        resolved(),
+        None,
+        dir.path().to_path_buf(),
+        None,
+    )
+    .with_repo_dir(dir.path());
+    let client = connect(server).await;
+    let r = call(&client, "local_ask", json!({"prompt": "why?"})).await;
+    assert_ne!(r.is_error, Some(true), "{}", result_text(&r));
+    let r = call(&client, "local_explore", json!({"question": "where?"})).await;
+    assert_ne!(r.is_error, Some(true), "{}", result_text(&r));
+    let want = dir.path().display().to_string();
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    for req in reqs {
+        assert_eq!(req.repo_dir.as_deref(), Some(want.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn file_tools_are_refused_outside_a_project() {
+    let fake = Fake::new(vec![text("never")]);
+    let server =
+        TurbidMcp::new(fake.clone(), resolved(), None, "/".into(), None).without_file_tools();
+    let client = connect(server).await;
+    for (tool, args) in [
+        ("local_summarize", json!({"path": "etc/passwd"})),
+        ("local_explore", json!({"question": "what is here?"})),
+        ("local_review", json!({"paths": ["etc/passwd"]})),
+    ] {
+        let r = call(&client, tool, args).await;
+        assert_eq!(r.is_error, Some(true), "{tool}");
+        let t = result_text(&r);
+        assert!(
+            t.contains("start Claude Code inside a project"),
+            "{tool}: {t}"
+        );
+    }
+    // Tools that read no files still work.
+    let fake2 = Fake::new(vec![text("fine")]);
+    let server = TurbidMcp::new(fake2, resolved(), None, "/".into(), None).without_file_tools();
+    let client = connect(server).await;
+    let r = call(&client, "local_ask", json!({"prompt": "hi"})).await;
+    assert_ne!(r.is_error, Some(true), "{}", result_text(&r));
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn sandbox_root_is_the_repo_root_found_upwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let sub = repo.join("src/deep");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    assert_eq!(turbid_mcp::sandbox_root(&sub, None), (repo.clone(), true));
+    assert_eq!(turbid_mcp::sandbox_root(&repo, None), (repo.clone(), true));
+
+    // A .turbid.toml marks a root too, and the nearest marker wins.
+    let inner = repo.join("pkg");
+    fs::create_dir_all(inner.join("x")).unwrap();
+    fs::write(inner.join(".turbid.toml"), "").unwrap();
+    assert_eq!(
+        turbid_mcp::sandbox_root(&inner.join("x"), None),
+        (inner.clone(), true)
+    );
+
+    // No marker: the cwd, with files allowed unless it is $HOME or /.
+    let loose = dir.path().join("loose");
+    fs::create_dir_all(&loose).unwrap();
+    assert_eq!(
+        turbid_mcp::sandbox_root(&loose, Some(dir.path())),
+        (loose.clone(), true)
+    );
+    assert_eq!(
+        turbid_mcp::sandbox_root(&loose, Some(&loose)),
+        (loose.clone(), false)
+    );
+    assert_eq!(
+        turbid_mcp::sandbox_root(Path::new("/"), None),
+        (Path::new("/").to_path_buf(), false)
+    );
+}

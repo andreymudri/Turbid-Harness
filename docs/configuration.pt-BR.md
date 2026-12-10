@@ -42,8 +42,11 @@ arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nes
 - `vault`
 - `plugins`
 
-A confiança é registrada sobre o conteúdo do arquivo: quando ele muda, precisa ser confiado de
-novo. Se você definir `features.repo_trust = false` na configuração de usuário (ou ao vivo), os
+A confiança é registrada sobre o conteúdo do arquivo e de cada manifesto de ferramenta que as
+entradas de `tools` trazem do repositório (um arquivo listado, ou os `*.toml` de uma pasta
+listada): quando o arquivo ou um desses manifestos muda, ou um manifesto é adicionado, ele
+precisa ser confiado de novo. O daemon confere isso toda vez que carrega a config de um
+repositório, então uma edição feita com ele rodando também é pega. Se você definir `features.repo_trust = false` na configuração de usuário (ou ao vivo), os
 arquivos de repositório passam a valer sem esse passo; um arquivo de repositório não consegue
 desligar isso para si mesmo.
 

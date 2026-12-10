@@ -22,12 +22,23 @@ impl TraceStore {
     /// Open or create the database and run migrations.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "could not create {}; check that the directory is writable",
-                    parent.display()
-                )
-            })?;
+            crate::fsutil::create_private_dir(parent)?;
+        }
+        // Create the file 0600 before SQLite opens it; its -wal and -shm files copy that mode.
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(crate::fsutil::PRIVATE_FILE)
+                .open(path)
+                .with_context(|| {
+                    format!(
+                        "could not create the trace database {}; check that the directory is writable",
+                        path.display()
+                    )
+                })?;
+            crate::fsutil::set_mode(path, crate::fsutil::PRIVATE_FILE)?;
         }
         let conn = rusqlite::Connection::open(path).with_context(|| {
             format!(
@@ -254,6 +265,23 @@ mod tests {
     #[test]
     fn store_is_send() {
         assert_send::<TraceStore>();
+    }
+
+    #[test]
+    fn database_and_new_data_dir_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let path = data.join("traces.db");
+        let store = TraceStore::open(&path).unwrap();
+        assert_eq!(mode(&data), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        drop(store);
+        // An existing database is tightened on open.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        TraceStore::open(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[test]

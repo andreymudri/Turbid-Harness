@@ -219,7 +219,7 @@ socket is active, `turbid daemon stop` stops the daemon until the next connectio
 | User config | `~/.config/turbid/config.toml` |
 | Tool manifests | `~/.config/turbid/tools/` |
 | Traces, trust store, incidents, daemon log | `~/.local/share/turbid/` |
-| Control socket | `$XDG_RUNTIME_DIR/turbid/turbid.sock` |
+| Control socket | `$XDG_RUNTIME_DIR/turbid/turbid.sock`, or `~/.local/share/turbid/run/turbid.sock` when `XDG_RUNTIME_DIR` is unset |
 
 Set `TURBID_HOME` to put all of them under one folder instead.
 

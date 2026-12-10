@@ -21,7 +21,8 @@ pub trait GpuProbe: Send + Sync {
     async fn snapshot(&self) -> anyhow::Result<Option<GpuSnapshot>>;
 }
 
-/// Inference servers whose VRAM use is expected, matched against the process basename.
+/// Inference servers whose VRAM use is expected. The process basename is matched by
+/// [`is_known_server`], which also accepts names that start with these (runner binaries).
 pub const KNOWN_SERVERS: &[&str] = &[
     "ollama",
     "llama-server",
@@ -78,7 +79,7 @@ impl GpuProbe for NvidiaSmi {
         let foreign = parse_apps(&apps_csv)
             .into_iter()
             .map(|(proc_name, mb)| (basename(&proc_name).to_string(), mb))
-            .filter(|(base, _)| !KNOWN_SERVERS.contains(&base.as_str()))
+            .filter(|(base, _)| !is_known_server(base))
             .collect();
         Ok(Some(GpuSnapshot {
             name: Some(name),
@@ -87,6 +88,18 @@ impl GpuProbe for NvidiaSmi {
             foreign,
         }))
     }
+}
+
+/// Whether a GPU process basename is a known inference server. Matched loosely so runner
+/// processes count too: `ollama*`, `llama*` (llama-server and friends), `vllm*`, `sglang*`,
+/// `lms`, and anything containing `LM Studio`.
+pub fn is_known_server(base: &str) -> bool {
+    let lower = base.to_lowercase();
+    ["ollama", "llama", "vllm", "sglang"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        || lower == "lms"
+        || lower.contains("lm studio")
 }
 
 fn basename(process: &str) -> &str {
@@ -210,6 +223,30 @@ mod tests {
         assert_eq!(pause_reason(&snapshot_with(vec![]), 0), None);
     }
 
+    #[test]
+    fn known_servers_match_by_prefix_and_runner_names() {
+        for name in [
+            "ollama",
+            "ollama_llama_server",
+            "ollama runner",
+            "llama-server",
+            "llama-server-cuda",
+            "llama-cli",
+            "vllm",
+            "vllm-worker",
+            "sglang",
+            "sglang_router",
+            "lms",
+            "LM Studio",
+            "LM Studio Helper",
+        ] {
+            assert!(is_known_server(name), "{name} should be a known server");
+        }
+        for name in ["blender", "game.bin", "python3", "lmsx", "Xorg"] {
+            assert!(!is_known_server(name), "{name} should be foreign");
+        }
+    }
+
     fn write_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -230,7 +267,7 @@ mod tests {
             "smi-ok",
             r#"case "$1" in
   --query-gpu=name,memory.total,memory.free) echo "NVIDIA GeForce RTX 4090, 24564, 2000" ;;
-  --query-compute-apps=process_name,used_memory) printf '/usr/bin/ollama, 18000\n/opt/game/game.bin, 4000\n/usr/local/bin/llama-server, 100\n' ;;
+  --query-compute-apps=process_name,used_memory) printf '/usr/bin/ollama, 18000\n/opt/game/game.bin, 4000\n/usr/local/bin/llama-server, 100\n/tmp/ollama2481/runners/cuda_v12/ollama_llama_server, 9800\n' ;;
   *) exit 9 ;;
 esac"#,
         );

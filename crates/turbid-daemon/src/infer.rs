@@ -11,7 +11,10 @@ use turbid_core::protocol::{
     Event, InferRequest, InferResponse, RpcError, RpcErrorCode, TraceRecord, Verdict,
 };
 
-use crate::state::{Shared, lock, now_ms, read};
+use crate::state::{Shared, lock, now_ms, read, server_key};
+
+/// What a request gets while `features.local_agents` is off.
+const LOCAL_OFF: &str = "local models are paused (turned off with `p` or `turbid feature local_agents off`); do this step yourself";
 
 /// Top-level fields of an Anthropic Messages response that the adapters understand.
 const KNOWN_RESPONSE_FIELDS: &[&str] = &[
@@ -41,29 +44,62 @@ pub(crate) async fn infer(
     req: InferRequest,
     client: &str,
 ) -> Result<InferResponse, RpcError> {
+    let started = Instant::now();
     let name = req.backend.clone();
-    let backend = read(&shared.backends).get(&name).cloned();
-    let Some(backend) = backend else {
-        let disabled = read(&shared.resolved)
-            .config
-            .backends
+    let resolved = shared
+        .config_for(req.repo_dir.as_deref())
+        .map_err(|e| {
+            rpc_error(
+                RpcErrorCode::BadRequest,
+                format!(
+                    "could not load the turbid config for this repo ({e:#}); run `turbid config check` there"
+                ),
+            )
+        })?;
+    let config = &resolved.config;
+    if !config.features.local_agents {
+        record_trace(
+            shared,
+            &req,
+            client,
+            started,
+            None,
+            Verdict::Paused,
+            Some("features.local_agents is off".into()),
+        );
+        return Err(rpc_error(RpcErrorCode::Paused, LOCAL_OFF));
+    }
+    let backend_cfg = config.backends.get(&name);
+    if backend_cfg.is_some_and(|b| !b.enabled) {
+        return Err(rpc_error(
+            RpcErrorCode::BackendUnavailable,
+            format!("backend {name} is disabled; enable it in the turbid config"),
+        ));
+    }
+    let unknown = || {
+        rpc_error(
+            RpcErrorCode::UnknownBackend,
+            format!("no backend named {name}; check `backends` in the turbid config"),
+        )
+    };
+    let backend = if shared.injected {
+        read(&shared.backends)
             .get(&name)
-            .is_some_and(|b| !b.enabled);
-        return Err(if disabled {
+            .cloned()
+            .ok_or_else(unknown)?
+    } else {
+        let cfg = backend_cfg.ok_or_else(unknown)?;
+        shared.instance(&name, cfg).map_err(|e| {
             rpc_error(
                 RpcErrorCode::BackendUnavailable,
-                format!("backend {name} is disabled; enable it in the turbid config"),
+                format!("backend {name} could not be started: {e}"),
             )
-        } else {
-            rpc_error(
-                RpcErrorCode::UnknownBackend,
-                format!("no backend named {name}; check `backends` in the turbid config"),
-            )
-        });
+        })?
     };
+    let key = server_key(shared.injected, &name, backend_cfg);
+    let slots = backend_cfg.map_or_else(|| backend.capabilities().slots, |b| b.slots);
 
-    let started = Instant::now();
-    let scheduler = shared.scheduler(&name, backend.as_ref());
+    let scheduler = shared.scheduler(&key, slots);
     let permit = match scheduler
         .acquire(req.priority, req.session.as_deref())
         .await

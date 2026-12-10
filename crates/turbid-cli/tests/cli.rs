@@ -584,6 +584,67 @@ async fn daemon_status_and_stop() {
     assert!(out.contains("not running"), "{out}");
 }
 
+#[tokio::test]
+async fn daemon_stop_waits_until_the_daemon_has_exited() {
+    use turbid_core::protocol::{InferRequest, Inference as _};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({
+                    "id": "m", "type": "message", "role": "assistant", "model": "m",
+                    "content": [{"type": "text", "text": "slow"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }))
+                .set_delay(Duration::from_millis(2000)),
+        )
+        .mount(&server)
+        .await;
+    let env = Env::new();
+    env.write_user_config(&format!(
+        "[features]\nvault = false\ngpu_scheduler = false\n\n\
+         [backends.slow]\nkind = \"ollama\"\nurl = \"{}\"\nmodel = \"m\"\n",
+        server.uri()
+    ));
+    let mut daemon = env.daemon().await;
+    let client = env.client().await;
+    let inflight = tokio::spawn(async move {
+        client
+            .infer(InferRequest {
+                backend: "slow".into(),
+                priority: turbid_core::types::Priority::Interactive,
+                class: RequestClass::Mcp,
+                session: None,
+                origin: None,
+                repo_dir: None,
+                body: json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 5}),
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let out = run_async(env.cmd(&["daemon", "stop"])).await.ok();
+    assert!(out.contains("stopped"), "{out}");
+    // Allow for process teardown after the socket is gone, far less than the 1.7 s of
+    // in-flight work left when `stop` was sent.
+    let mut exited = None;
+    for _ in 0..10 {
+        exited = daemon.child.try_wait().unwrap();
+        if exited.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        exited.is_some(),
+        "`daemon stop` said stopped while the daemon was still running"
+    );
+    assert!(!env.paths().control_socket().exists());
+    inflight.await.unwrap().unwrap();
+}
+
 // ---- run ----
 
 #[test]

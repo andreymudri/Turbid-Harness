@@ -145,7 +145,7 @@ impl IncidentLog {
     }
 
     fn write(&self, incident: &Incident) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.dir).with_context(|| {
+        crate::fsutil::create_private_dir(&self.dir).with_context(|| {
             format!(
                 "could not create the incidents folder {}; check that it is writable",
                 self.dir.display()
@@ -183,20 +183,9 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Writes `bytes` to a temp file next to `path`, then renames it over `path`.
+/// Writes `bytes` privately (0600) through a fresh temp file and a rename.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
-    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result.with_context(|| {
-        format!(
-            "could not write {}; check that its folder is writable",
-            path.display()
-        )
-    })
+    crate::fsutil::write_atomic(path, bytes, crate::fsutil::PRIVATE_FILE)
 }
 
 const REDACTED_KEYS: [&str; 4] = ["text", "input", "system", "thinking"];
@@ -308,6 +297,65 @@ mod tests {
         assert_eq!(b.fixture, Some(json!({"n": 1})));
         assert_eq!(log.list().unwrap(), vec![b]);
         // No temp files are left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn incident_files_and_folder_are_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let incidents = dir.path().join("data/incidents");
+        let log = IncidentLog::new(&incidents);
+        let i = log
+            .record(IncidentKind::Panic, "p", "t", v("0.1"), None)
+            .unwrap();
+        assert_eq!(mode(&incidents), 0o700);
+        assert_eq!(mode(&incidents.join(format!("{}.json", i.id))), 0o600);
+    }
+
+    #[test]
+    fn write_atomic_never_follows_a_planted_temp_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        let target = dir.path().join("x.json");
+        // Every temp name the old scheme could pick.
+        for name in [
+            format!(".x.json.tmp-{}", std::process::id()),
+            ".x.json.tmp".to_owned(),
+        ] {
+            std::os::unix::fs::symlink(&victim, dir.path().join(name)).unwrap();
+        }
+        write_atomic(&target, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        assert!(!std::fs::symlink_metadata(&target).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn concurrent_write_atomic_calls_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("same.json");
+        let handles: Vec<_> = (0..16)
+            .map(|n| {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    (0..20)
+                        .map(|_| write_atomic(&target, format!("{n}").as_bytes()))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in handles {
+            for r in h.join().unwrap() {
+                r.unwrap();
+            }
+        }
+        // Only the target remains: no temp files are left behind.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 

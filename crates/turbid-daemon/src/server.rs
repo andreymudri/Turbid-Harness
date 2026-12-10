@@ -42,19 +42,11 @@ pub(crate) fn adopt(listener: std::os::unix::net::UnixListener) -> anyhow::Resul
         .context("could not use the socket passed by systemd; restart turbid.socket")
 }
 
-/// Binds `path` (parent 0700, socket 0600), replacing a stale socket file and refusing to
-/// touch one a daemon still answers on.
+/// Binds `path` (parent 0700 and owned by this user, socket 0600), replacing a stale socket
+/// file and refusing to touch one a daemon still answers on.
 pub(crate) fn bind(path: &Path) -> anyhow::Result<UnixListener> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "could not create {}; check that the runtime directory is writable",
-                parent.display()
-            )
-        })?;
-        if let Err(e) = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)) {
-            tracing::warn!(dir = %parent.display(), error = %e, "could not restrict the socket directory");
-        }
+        private_socket_dir(parent)?;
     }
     if std::fs::symlink_metadata(path).is_ok() {
         if std::os::unix::net::UnixStream::connect(path).is_ok() {
@@ -83,6 +75,65 @@ pub(crate) fn bind(path: &Path) -> anyhow::Result<UnixListener> {
         )
     })?;
     Ok(listener)
+}
+
+/// Makes sure `dir` is a real directory (not a symlink) owned by this user and mode 0700,
+/// creating it if needed. Anything else is fatal: another user could swap the socket.
+fn private_socket_dir(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    turbid_core::fsutil::create_private_dir(dir).with_context(|| {
+        format!(
+            "could not create {}; check that the runtime directory is writable",
+            dir.display()
+        )
+    })?;
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("could not inspect {}; check its permissions", dir.display()))?;
+    if !meta.is_dir() {
+        anyhow::bail!(
+            "the socket directory {} is not a plain directory; remove it and start again",
+            dir.display()
+        );
+    }
+    // Our uid is the owner of a file we just created.
+    let probe = dir.join(format!(
+        ".turbid-owner-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)
+        .and_then(|f| f.metadata());
+    let _ = std::fs::remove_file(&probe);
+    let me = created
+        .with_context(|| {
+            format!(
+                "could not create a file in {}; check that the runtime directory is writable",
+                dir.display()
+            )
+        })?
+        .uid();
+    check_owner(dir, meta.uid(), me)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).with_context(|| {
+        format!(
+            "could not restrict the socket directory {} to your user; fix its owner or permissions",
+            dir.display()
+        )
+    })
+}
+
+/// Refuses a socket directory whose owner is not `me`.
+fn check_owner(dir: &Path, owner: u32, me: u32) -> anyhow::Result<()> {
+    if owner != me {
+        anyhow::bail!(
+            "the socket directory {} belongs to another user (uid {owner}); remove it or set XDG_RUNTIME_DIR to a private directory",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// Resolves once the daemon has been idle for `idle`, never when `idle` is `None`.

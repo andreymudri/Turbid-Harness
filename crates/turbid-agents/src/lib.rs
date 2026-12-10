@@ -135,6 +135,7 @@ pub async fn run(
                 class: RequestClass::Mcp,
                 session: spec.session.clone(),
                 origin: Some(format!("local_{}", spec.name)),
+                repo_dir: None,
                 body,
             })
             .await?;
