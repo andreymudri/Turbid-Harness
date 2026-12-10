@@ -1,0 +1,17 @@
+{
+  "maxParallel": 4,
+  "lens": ["correctness", "security", "tests"],
+  "phases": {
+    "default": {
+      "fixRounds": 2,
+      "checks": [
+        { "name": "fmt", "kind": "command", "run": "cargo fmt --all -- --check" },
+        { "name": "clippy", "kind": "command", "run": "cargo clippy --workspace --all-targets -- -D warnings" },
+        { "name": "test", "kind": "command", "run": "cargo test --workspace" },
+        { "name": "fileset", "kind": "fileset" },
+        { "name": "ownership", "kind": "ownership" },
+        { "name": "review", "kind": "agent", "agent": "tm-reviewer", "scope": "run", "blockOn": ["high"] }
+      ]
+    }
+  }
+}
