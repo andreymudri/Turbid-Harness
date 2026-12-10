@@ -224,7 +224,7 @@ Com o socket ativo, o `turbid daemon stop` derruba o daemon só até a próxima 
 | Config do usuário | `~/.config/turbid/config.toml` |
 | Manifestos de ferramentas | `~/.config/turbid/tools/` |
 | Traces, confianças, incidentes, log do daemon | `~/.local/share/turbid/` |
-| Socket de controle | `$XDG_RUNTIME_DIR/turbid/turbid.sock` |
+| Socket de controle | `$XDG_RUNTIME_DIR/turbid/turbid.sock`, ou `~/.local/share/turbid/run/turbid.sock` quando `XDG_RUNTIME_DIR` não está definido |
 
 Defina `TURBID_HOME` para colocar tudo isso dentro de uma pasta só.
 

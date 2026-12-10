@@ -40,8 +40,10 @@ until you run `turbid trust` in that repo (ADR-017):
 - `vault`
 - `plugins`
 
-Trust is recorded against the file's content: when the file changes, it needs trusting again.
-If you set
+Trust is recorded against the file's content plus every tool manifest its `tools` entries pull
+in from the repo (a listed file, or the `*.toml` files of a listed folder): when the file or one
+of those manifests changes, or a manifest is added, it needs trusting again. The daemon checks
+this each time it loads a repo's config, so an edit made while it runs is caught too. If you set
 `features.repo_trust = false` in your user config (or live), repo files are trusted without that
 step; a repo file cannot switch this off for itself.
 
