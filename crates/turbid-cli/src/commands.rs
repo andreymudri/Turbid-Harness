@@ -1037,7 +1037,15 @@ pub async fn daemon_status(json: bool) -> anyhow::Result<ExitCode> {
     };
     let status = client.status().await?;
     if json {
-        let text = serde_json::to_string_pretty(&status)
+        let mut value = serde_json::to_value(&status)
+            .context("could not encode the status; this is a turbid bug, please report it")?;
+        if let Value::Object(map) = &mut value {
+            map.insert(
+                "pid".to_owned(),
+                turbid_daemon::read_pid_file(&paths).map_or(Value::Null, Value::from),
+            );
+        }
+        let text = serde_json::to_string_pretty(&value)
             .context("could not encode the status; this is a turbid bug, please report it")?;
         println!("{text}");
         return Ok(ExitCode::SUCCESS);

@@ -213,8 +213,11 @@ turbid init --systemd                       # ou `turbid doctor --fix`
 systemctl --user enable --now turbid.socket
 ```
 
-O turbid instala as units e mostra esse comando; ele nunca roda o `systemctl` por conta própria.
-Com o socket ativo, o `turbid daemon stop` derruba o daemon só até a próxima conexão; o
+O turbid instala as units e mostra esse comando; ele nunca habilita, sobe nem para uma unit.
+Com `features.socket_activation` ligada (o padrão), o `turbid run` pergunta ao
+`systemctl --user is-active turbid.socket` se o socket está ativo antes de subir um daemon
+próprio; com `turbid feature socket_activation off` ele nunca roda o `systemctl`. Com o socket
+ativo, o `turbid daemon stop` derruba o daemon só até a próxima conexão; o
 `systemctl --user stop turbid.socket` mantém ele parado.
 
 ## Arquivos
@@ -225,6 +228,7 @@ Com o socket ativo, o `turbid daemon stop` derruba o daemon só até a próxima 
 | Manifestos de ferramentas | `~/.config/turbid/tools/` |
 | Traces, confianças, incidentes, log do daemon | `~/.local/share/turbid/` |
 | Socket de controle | `$XDG_RUNTIME_DIR/turbid/turbid.sock`, ou `~/.local/share/turbid/run/turbid.sock` quando `XDG_RUNTIME_DIR` não está definido |
+| Arquivo de pid do daemon (`pid` no `turbid daemon status --json`) | `turbid.pid` ao lado do socket de controle |
 
 Defina `TURBID_HOME` para colocar tudo isso dentro de uma pasta só.
 

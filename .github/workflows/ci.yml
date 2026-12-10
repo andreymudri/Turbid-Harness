@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -24,3 +25,41 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+  e2e-ollama:
+    # Real-model end to end: daemon + MCP + local_ask and local_explore against Ollama.
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TURBID_E2E_OLLAMA: http://127.0.0.1:11434
+      TURBID_E2E_MODEL: qwen3:0.6b
+      TURBID_E2E_ARTIFACTS: ${{ github.workspace }}/e2e-artifacts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Ollama
+        run: curl -fsSL https://ollama.com/install.sh | sh
+      - name: Start Ollama
+        run: |
+          nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:11434/api/version && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:11434/api/version
+      - name: Pull the model
+        run: ollama pull "$TURBID_E2E_MODEL"
+      - name: Real-model e2e
+        run: cargo test -p turbid-cli --test e2e -- --ignored --nocapture
+      - name: Upload daemon log and traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-ollama-logs
+          path: |
+            e2e-artifacts/
+            ${{ runner.temp }}/ollama.log
+          if-no-files-found: warn

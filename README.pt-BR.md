@@ -2,17 +2,26 @@
 
 > [Read in English](README.md)
 
-O `turbid` conecta o Claude Code a LLMs locais (Ollama, llama.cpp, vLLM, SGLang, LM Studio), com
-uma interface de terminal no mesmo espírito do próprio Claude Code.
+O `turbid` conecta o Claude Code a LLMs locais, com uma interface de terminal no mesmo espírito
+do próprio Claude Code.
 
-Ele funciona em dois modos:
+O que ele faz hoje (marco M1):
 
-- **Modo assinatura** (padrão): o Claude Code continua falando com a Anthropic nativamente. O
-  Turbid adiciona um servidor MCP cujas ferramentas (`local_ask`, `local_summarize`,
-  `local_explore`, `local_review` e as suas próprias) rodam em modelos locais.
-- **Modo API key**: o Turbid vira um gateway fino em `ANTHROPIC_BASE_URL` e roteia cada requisição
-  para um backend local ou para o Claude, por classe de requisição, com probes, stream guard e
-  escalonamento.
+- **Modo assinatura**: o Claude Code continua falando com a Anthropic nativamente, com o próprio
+  login. O `turbid run` abre o Claude Code com um servidor MCP cujas ferramentas (`local_ask`,
+  `local_summarize`, `local_explore`, `local_review` e as suas próprias) rodam em modelos locais
+  servidos pelo **Ollama** ou pelo **llama.cpp**.
+- Um daemon que enfileira o trabalho por backend, pausa o trabalho local enquanto outro programa
+  ocupa a GPU e grava traces e incidentes; um painel (`turbid`), `init`, `doctor`, `.turbid.toml`
+  por repositório com confiança, e features liga/desliga.
+
+Planejado, ainda não disponível:
+
+- **Modo API key** (M2): o Turbid como gateway fino em `ANTHROPIC_BASE_URL`, roteando cada
+  requisição para um backend local ou para o Claude por classe de requisição, com probes.
+- **Stream guard e escalonamento** (M3).
+- Backends **vLLM, SGLang e LM Studio** (M3). Por enquanto um backend desses tipos não é
+  iniciado; o `turbid daemon status` mostra ele como unhealthy, "arrives in a later milestone".
 
 Status: pré-lançamento, em desenvolvimento ativo. Nada foi publicado ainda.
 

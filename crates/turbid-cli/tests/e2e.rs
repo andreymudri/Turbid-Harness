@@ -414,23 +414,107 @@ async fn live_pause_reaches_the_mcp_tools() {
     env.stop_daemon(daemon).await;
 }
 
-/// Same flow against a real Ollama, e.g.
-/// `TURBID_E2E_OLLAMA=http://127.0.0.1:11434 TURBID_E2E_MODEL=qwen3:8b cargo test -p turbid-cli --test e2e -- --ignored`.
+/// Copies `daemon.log` and `turbid traces --json` into `$TURBID_E2E_ARTIFACTS` (when set) on
+/// drop, so CI can upload them after a failure. Drop it while the daemon still runs.
+struct Artifacts<'a>(&'a Env);
+
+impl Drop for Artifacts<'_> {
+    fn drop(&mut self) {
+        let Some(dir) = std::env::var_os("TURBID_E2E_ARTIFACTS").map(PathBuf::from) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::copy(self.0.dir.path().join("daemon.log"), dir.join("daemon.log"));
+        if let Ok(out) = self.0.cmd(&["traces", "--json"]).output() {
+            let _ = std::fs::write(dir.join("traces.json"), &out.stdout);
+            let _ = std::fs::write(dir.join("traces.stderr"), &out.stderr);
+        }
+    }
+}
+
+/// The real-model flow: `turbid daemon` in front of a real Ollama, `turbid mcp` over stdio,
+/// then `local_ask` and `local_explore`, and their traces. A tiny model's answers are judged
+/// by structure only (non-empty text, the agent footer, one trace per model call); a protocol
+/// or transport error fails the test. Run it as
+/// `TURBID_E2E_OLLAMA=http://127.0.0.1:11434 TURBID_E2E_MODEL=qwen3:0.6b cargo test -p turbid-cli --test e2e -- --ignored`.
 #[tokio::test]
 #[ignore = "needs a real Ollama at TURBID_E2E_OLLAMA"]
-async fn local_explore_against_a_real_ollama() {
+async fn local_tools_against_a_real_ollama() {
     let url = std::env::var("TURBID_E2E_OLLAMA").expect("set TURBID_E2E_OLLAMA to an Ollama URL");
     let model = std::env::var("TURBID_E2E_MODEL").expect("set TURBID_E2E_MODEL to a model name");
     let env = Env::new(&config(&url, &model));
     let daemon = env.daemon().await;
+    let artifacts = Artifacts(&env);
 
-    let result = explore(&env, "Which function does src/lib.rs define?").await;
-    let answer = text_of(&result);
-    assert_ne!(result.is_error, Some(true), "{answer}");
-    assert!(!answer.trim().is_empty());
+    // The daemon sees the real server as a healthy backend.
+    let status = ControlClient::connect(env.paths().control_socket(), "e2e")
+        .await
+        .unwrap()
+        .status()
+        .await
+        .unwrap();
+    assert!(
+        status.backends.iter().any(|b| b.name == "local"),
+        "{status:?}"
+    );
 
-    let traces = explore_traces(&env).await;
-    assert!(!traces.is_empty(), "no local_explore traces");
+    let client = env.mcp().await;
+    let tools: Vec<String> = client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    for tool in ["local_ask", "local_explore"] {
+        assert!(tools.iter().any(|t| t == tool), "{tool} missing: {tools:?}");
+    }
 
+    // `call` unwraps the MCP result, so a protocol error fails here.
+    let r = call(
+        &client,
+        "local_ask",
+        json!({"prompt": "Reply with one short sentence: what is 2 + 2? /no_think"}),
+    )
+    .await;
+    let answer = text_of(&r);
+    eprintln!("local_ask answer:\n{answer}");
+    assert_ne!(r.is_error, Some(true), "local_ask failed: {answer}");
+    assert!(!answer.trim().is_empty(), "local_ask returned no text");
+
+    let r = call(
+        &client,
+        "local_explore",
+        json!({"question": "Which function does src/lib.rs define? /no_think"}),
+    )
+    .await;
+    let answer = text_of(&r);
+    eprintln!("local_explore answer:\n{answer}");
+    assert_ne!(r.is_error, Some(true), "local_explore failed: {answer}");
+    assert!(!answer.trim().is_empty(), "local_explore returned no text");
+    assert!(
+        answer.contains("— local:local, "),
+        "no agent footer: {answer}"
+    );
+    client.cancel().await.unwrap();
+
+    for origin in ["local_ask", "local_explore"] {
+        let out = env.output(&["traces", "--json", "--origin", origin]).await;
+        assert!(
+            out.status.success(),
+            "traces failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!rows.is_empty(), "no {origin} traces");
+        for t in &rows {
+            assert_eq!(t["origin"], origin, "{t}");
+            assert_eq!(t["target"], "local:local", "{t}");
+            assert!(t["verdict"].is_string(), "{t}");
+        }
+    }
+
+    drop(artifacts);
     env.stop_daemon(daemon).await;
 }
