@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+listenfd.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
 turbid-core.workspace = true
 turbid-backends.workspace = true
 anyhow.workspace = true

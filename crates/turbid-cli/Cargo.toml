@@ -11,6 +11,8 @@ name = "turbid"
 path = "src/main.rs"
 
 [dependencies]
+which.workspace = true
+turbid-agents.workspace = true
 turbid-core.workspace = true
 turbid-backends.workspace = true
 turbid-daemon.workspace = true
