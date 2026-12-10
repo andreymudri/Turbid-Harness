@@ -1,0 +1,306 @@
+//! End-to-end: the `turbid daemon` binary in front of a fake Ollama (wiremock), the
+//! `turbid mcp` binary as a child process spoken to over stdio with rmcp's client, one
+//! `local_explore` call, then `turbid traces --json` and `turbid daemon stop`.
+//!
+//! Every process runs with `TURBID_HOME`, `HOME` and `XDG_CONFIG_HOME` inside a temp dir and
+//! `PATH` limited to an empty temp folder, so nothing touches the real user files or systemd.
+//! The daemon is killed by a guard if a test fails before `turbid daemon stop`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::transport::TokioChildProcess;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+use turbid_core::client::ControlClient;
+use turbid_core::paths::Paths;
+use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const BIN: &str = env!("CARGO_BIN_EXE_turbid");
+
+/// The temp layout: `t` is `TURBID_HOME`, `home` is `HOME`, `repo` is the cwd of every
+/// process (the repo the agent is sandboxed to), `bin` is the whole `PATH`.
+struct Env {
+    dir: tempfile::TempDir,
+}
+
+impl Env {
+    fn new(config: &str) -> Self {
+        let env = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        for d in [env.home(), env.repo().join("src"), env.bin()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            env.repo().join("src/lib.rs"),
+            "pub fn configure_widgets() {}\n",
+        )
+        .unwrap();
+        let cfg = env.paths().user_config();
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(cfg, config).unwrap();
+        env
+    }
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+    fn repo(&self) -> PathBuf {
+        self.dir.path().join("repo")
+    }
+    fn bin(&self) -> PathBuf {
+        self.dir.path().join("bin")
+    }
+    fn paths(&self) -> Paths {
+        Paths::under(self.dir.path().join("t"))
+    }
+    fn apply(&self, c: &mut Command) {
+        c.current_dir(self.repo())
+            .env("TURBID_HOME", self.dir.path().join("t"))
+            .env("HOME", self.home())
+            .env("XDG_CONFIG_HOME", self.home().join(".config"))
+            .env("PATH", self.bin())
+            .env("NO_COLOR", "1")
+            .env_remove("RUST_LOG")
+            .env_remove("TURBID_CLAUDE_BIN")
+            .stdin(Stdio::null());
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(BIN);
+        c.args(args);
+        self.apply(&mut c);
+        c
+    }
+    async fn output(&self, args: &[&str]) -> Output {
+        let mut cmd = self.cmd(args);
+        tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap()
+    }
+    /// Starts `turbid daemon` and waits for its socket to answer.
+    async fn daemon(&self) -> Daemon {
+        let log = std::fs::File::create(self.dir.path().join("daemon.log")).unwrap();
+        let child = self
+            .cmd(&["daemon"])
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let guard = Daemon { child };
+        let socket = self.paths().control_socket();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ControlClient::connect(socket.clone(), "e2e").await.is_err() {
+            assert!(Instant::now() < deadline, "daemon did not start");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        guard
+    }
+    /// Spawns `turbid mcp` and completes the MCP handshake over its stdio.
+    async fn mcp(&self) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+        let mut cmd = tokio::process::Command::new(BIN);
+        cmd.arg("mcp")
+            .current_dir(self.repo())
+            .env("TURBID_HOME", self.dir.path().join("t"))
+            .env("HOME", self.home())
+            .env("XDG_CONFIG_HOME", self.home().join(".config"))
+            .env("PATH", self.bin())
+            .env_remove("RUST_LOG");
+        let (transport, _) = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        ().serve(transport).await.unwrap()
+    }
+    async fn stop_daemon(&self, mut daemon: Daemon) {
+        let out = self.output(&["daemon", "stop"]).await;
+        assert!(
+            out.status.success(),
+            "daemon stop failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let status = daemon.child.wait().unwrap();
+        assert!(status.success(), "daemon exited with {status}");
+        assert!(!self.paths().control_socket().exists());
+    }
+}
+
+/// Kills the daemon when dropped, so a failing test never leaves one running.
+struct Daemon {
+    child: Child,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn config(url: &str, model: &str) -> String {
+    format!(
+        "[features]\nvault = false\ngpu_scheduler = false\n\n\
+         [backends.local]\nkind = \"ollama\"\nurl = \"{url}\"\nmodel = \"{model}\"\n\n\
+         [agents.explore]\nbackend = \"local\"\n"
+    )
+}
+
+fn text_of(r: &CallToolResult) -> String {
+    r.content
+        .iter()
+        .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+async fn explore(env: &Env, question: &str) -> CallToolResult {
+    let client = env.mcp().await;
+    let tools: Vec<String> = client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(tools.iter().any(|t| t == "local_explore"), "{tools:?}");
+    let mut args = serde_json::Map::new();
+    args.insert("question".into(), json!(question));
+    let result = client
+        .call_tool(CallToolRequestParams::new("local_explore").with_arguments(args))
+        .await
+        .unwrap();
+    client.cancel().await.unwrap();
+    result
+}
+
+/// The `local_explore` traces `turbid traces --json` lists.
+async fn explore_traces(env: &Env) -> Vec<Value> {
+    let out = env
+        .output(&["traces", "--json", "--origin", "local_explore"])
+        .await;
+    assert!(
+        out.status.success(),
+        "traces failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    rows
+}
+
+async fn fake_ollama() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version": "0.13.0"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/tags"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"models": [{"name": "qwen3:8b", "size": 5_000_000_000u64}]})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": []})))
+        .mount(&server)
+        .await;
+    // Second step: the request carries the grep result, so the model answers.
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_string_contains("tool_result"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_2",
+            "type": "message",
+            "role": "assistant",
+            "model": "qwen3:8b",
+            "content": [{"type": "text", "text": "Answer: widgets are configured in src/lib.rs:1."}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 200, "output_tokens": 20}
+        })))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    // First step: the model asks to grep.
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "qwen3:8b",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "grep",
+                "input": {"pattern": "configure_widgets"}
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 100, "output_tokens": 10}
+        })))
+        .with_priority(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn local_explore_runs_through_daemon_and_mcp_and_is_traced() {
+    let server = fake_ollama().await;
+    let env = Env::new(&config(&server.uri(), "qwen3:8b"));
+    let daemon = env.daemon().await;
+
+    let result = explore(&env, "Where are widgets configured?").await;
+    let answer = text_of(&result);
+    assert_ne!(result.is_error, Some(true), "{answer}");
+    assert!(answer.contains("src/lib.rs:1"), "{answer}");
+    assert!(answer.contains("local:local, 2 steps"), "{answer}");
+
+    // The grep tool really ran in the sandbox: its output reached the second request.
+    let requests = server.received_requests().await.unwrap();
+    let second = requests
+        .iter()
+        .filter(|r| r.url.path() == "/v1/messages")
+        .nth(1)
+        .unwrap();
+    let body = String::from_utf8_lossy(&second.body);
+    assert!(body.contains("src/lib.rs:1"), "{body}");
+
+    let traces = explore_traces(&env).await;
+    assert_eq!(traces.len(), 2, "{traces:#?}");
+    for t in &traces {
+        assert_eq!(t["origin"], "local_explore", "{t}");
+        assert_eq!(t["verdict"], "ok", "{t}");
+    }
+
+    env.stop_daemon(daemon).await;
+}
+
+/// Same flow against a real Ollama, e.g.
+/// `TURBID_E2E_OLLAMA=http://127.0.0.1:11434 TURBID_E2E_MODEL=qwen3:8b cargo test -p turbid-cli --test e2e -- --ignored`.
+#[tokio::test]
+#[ignore = "needs a real Ollama at TURBID_E2E_OLLAMA"]
+async fn local_explore_against_a_real_ollama() {
+    let url = std::env::var("TURBID_E2E_OLLAMA").expect("set TURBID_E2E_OLLAMA to an Ollama URL");
+    let model = std::env::var("TURBID_E2E_MODEL").expect("set TURBID_E2E_MODEL to a model name");
+    let env = Env::new(&config(&url, &model));
+    let daemon = env.daemon().await;
+
+    let result = explore(&env, "Which function does src/lib.rs define?").await;
+    let answer = text_of(&result);
+    assert_ne!(result.is_error, Some(true), "{answer}");
+    assert!(!answer.trim().is_empty());
+
+    let traces = explore_traces(&env).await;
+    assert!(!traces.is_empty(), "no local_explore traces");
+
+    env.stop_daemon(daemon).await;
+}

@@ -17,15 +17,23 @@ Status: pre-release, under active development. Nothing is published yet.
 
 ## Quick start
 
+You need Linux, a Rust toolchain, a local model server (Ollama or llama.cpp) with a model pulled,
+and Claude Code logged in with your subscription.
+
 ```sh
 cargo install --path crates/turbid-cli   # builds the `turbid` binary
-turbid init                               # writes ~/.config/turbid/config.toml
-turbid doctor                             # checks backends, GPU, Claude Code
-turbid run -- claude                      # launches Claude Code with Turbid wired in
-turbid                                    # opens the TUI
+turbid init                               # detects your server, writes ~/.config/turbid/config.toml
+turbid doctor                             # checks backends, context, GPU, Claude Code, daemon
+turbid run                                # starts Claude Code with turbid's tools wired in
+turbid                                    # opens the dashboard (TUI)
 ```
 
-Repo-level overrides live in `.turbid.toml`; see [docs/configuration.md](docs/configuration.md).
+Use `turbid run` wherever you would type `claude`; arguments after `--` go to `claude`
+unchanged, as in `turbid run -- --resume <session-id>`.
+
+The full guide, with the TUI keys, the MCP tools, trust, features, systemd and troubleshooting,
+is in [docs/usage.md](docs/usage.md). Every config key is in
+[docs/configuration.md](docs/configuration.md); repo-level overrides live in `.turbid.toml`.
 
 ## License
 
