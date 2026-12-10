@@ -1,0 +1,6 @@
+#!/bin/sh
+# Rejects commits not authored as the repo owner (project rule).
+name=$(git config user.name); email=$(git config user.email)
+case "$name $email" in
+  *[Cc]laude*|*anthropic*) echo "pre-commit: commit as the repo owner, not as Claude (git config user.name/user.email)." >&2; exit 1;;
+esac
