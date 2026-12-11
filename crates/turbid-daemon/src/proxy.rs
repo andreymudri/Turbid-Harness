@@ -48,7 +48,7 @@ use turbid_core::router::{self, Decision, RouteError, RouteInput};
 use turbid_core::types::{RequestClass, Target, TargetKind};
 
 use crate::plugins::PluginHost;
-use crate::routing::{ESCALATION_RULE, local_backend, priority, session_id};
+use crate::routing::{ESCALATION_RULE, RunToken, local_backend, priority, session_id};
 use crate::state::{InflightGuard, Shared, lock, now_ms};
 
 /// Silence on a local stream after which a `ping` frame is sent.
@@ -245,15 +245,15 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// `None` unless the request carries a registered per-run token; else the directory that
-/// run started in, whose config the request gets.
-fn authorized(shared: &Shared, headers: &[(String, String)]) -> Option<Option<String>> {
+/// `None` unless the request carries a registered per-run token; else what that run
+/// registered (its directory, whose config the request gets, and whether it is local-only).
+fn authorized(shared: &Shared, headers: &[(String, String)]) -> Option<RunToken> {
     let bearer = header(headers, "authorization").and_then(|v| {
         v.strip_prefix("Bearer ")
             .or_else(|| v.strip_prefix("bearer "))
     });
     let token = bearer.or_else(|| header(headers, "x-api-key"))?;
-    shared.routing.token_repo(token.trim())
+    shared.routing.token_run(token.trim())
 }
 
 fn class_of(headers: &[(String, String)]) -> RequestClass {
@@ -356,11 +356,13 @@ struct Parsed {
     model: String,
     private: bool,
     cfg: Config,
+    /// The run is local-only (`turbid run --local`): this target, and never Anthropic.
+    local_only: Option<Target>,
 }
 
 fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box<Response<Body>>> {
     let headers = header_pairs(headers);
-    let Some(repo_dir) = authorized(shared, &headers) else {
+    let Some(run) = authorized(shared, &headers) else {
         return Err(Box::new(error_response(
             401,
             "authentication_error",
@@ -382,7 +384,7 @@ fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box
         )));
     }
     // The config of the repo the run started in: its routes, mode, pin and privacy.
-    let resolved = shared.config_for(repo_dir.as_deref()).map_err(|e| {
+    let resolved = shared.config_for(run.repo_dir.as_deref()).map_err(|e| {
         tracing::warn!(error = %e, "could not load the run's config");
         Box::new(error_response(
             500,
@@ -406,6 +408,7 @@ fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box
         headers,
         body,
         cfg,
+        local_only: run.local_only,
     })
 }
 
@@ -423,6 +426,7 @@ fn route(shared: &Shared, p: &Parsed, turn: bool) -> Result<Decision, RouteError
             private: p.private,
         },
         turn,
+        p.local_only.as_ref(),
     )
 }
 
@@ -439,13 +443,15 @@ async fn count_tokens(
         Err(r) => return *r,
     };
     let decision = route(&shared, &p, false);
-    // A request routed to a local model stays on this machine: its tokens are estimated
-    // rather than counted by Anthropic.
-    let local = decision
-        .as_ref()
-        .is_ok_and(|d| d.target.kind == TargetKind::Local);
+    // Only a request routed to Claude is counted by Anthropic. Anything else (a local
+    // target, a pin, a local-only run, a routing error) stays on this machine and is
+    // estimated when the local backend cannot count.
+    let to_claude = p.local_only.is_none()
+        && decision
+            .as_ref()
+            .is_ok_and(|d| d.target.kind == TargetKind::Claude);
     if let Ok(d) = &decision
-        && local
+        && d.target.kind == TargetKind::Local
         && let Ok((backend, _)) = local_backend(&shared, &p.cfg, &d.target.name)
         && backend.capabilities().count_tokens
     {
@@ -458,7 +464,7 @@ async fn count_tokens(
         }
     }
     if !p.private
-        && !local
+        && to_claude
         && let Some(anthropic) = shared.routing.anthropic(&p.cfg)
     {
         match anthropic.count_tokens(p.body.clone()).await {
@@ -507,13 +513,14 @@ async fn messages(
         Err(r) => return *r,
     };
     let trace_id = uuid::Uuid::new_v4().simple().to_string();
-    record_unknown_fields(&shared, &p.body, &trace_id);
+    record_unknown_fields(&shared, &p.body, &trace_id, kept_local(&shared, &p));
     let decision = match route(&shared, &p, true) {
         Ok(d) => d,
         Err(e) => {
             let (failure, rule) = match &e {
                 RouteError::PrivacyBlocked => (Failure::invalid(e.to_string()), "privacy"),
                 RouteError::NoTarget { .. } => (Failure::overloaded(e.to_string()), "none"),
+                RouteError::Config(_) => (Failure::invalid(e.to_string()), "config"),
             };
             let mut t = trace_base(&p, started, &trace_id);
             t.target = "none".to_owned();
@@ -606,14 +613,43 @@ async fn messages(
     r
 }
 
+/// Whether the user wants `p` kept on this machine before it is routed: a local-only run, a
+/// local pin covering its session, or a config that pins a local model.
+fn kept_local(shared: &Shared, p: &Parsed) -> bool {
+    if p.local_only.is_some() {
+        return true;
+    }
+    let pins = shared.routing.pins();
+    let find = |s: Option<&str>| {
+        pins.iter()
+            .find(|(k, _)| k.as_deref() == s)
+            .map(|(_, t)| t.kind == TargetKind::Local)
+    };
+    let live = p
+        .session
+        .as_deref()
+        .and_then(|s| find(Some(s)))
+        .or_else(|| find(None));
+    live.unwrap_or_else(|| {
+        p.cfg.mode == turbid_core::config::Mode::Pin
+            && p.cfg
+                .pin
+                .as_ref()
+                .is_some_and(|t| t.kind == TargetKind::Local)
+    })
+}
+
 /// Records each top-level request field outside Anthropic's documented Messages fields as
 /// an `unknown_field` incident named by the field; the request is still served.
-fn record_unknown_fields(shared: &Shared, body: &Value, trace_id: &str) {
+fn record_unknown_fields(shared: &Shared, body: &Value, trace_id: &str, local: bool) {
     let fields = unknown_fields(body);
     if fields.is_empty() {
         return;
     }
-    let fixture = redact(body);
+    let mut fixture = redact(body);
+    if local && let Some(obj) = fixture.as_object_mut() {
+        obj.insert("local_only".into(), Value::Bool(true));
+    }
     for field in fields {
         shared.record_incident_traced(
             IncidentKind::UnknownField,
@@ -860,6 +896,17 @@ impl Job {
         let count = candidates.len();
         for (i, target) in candidates.into_iter().enumerate() {
             let last = i + 1 == count;
+            // A local pin set while this request was in flight holds for its fallbacks too.
+            if target.kind == TargetKind::Claude && i > 0 && kept_local(&self.shared, &self.p) {
+                failed.push((
+                    target,
+                    Failure::overloaded(
+                        "a local pin now covers this session, so the fallback to Claude was skipped"
+                            .to_owned(),
+                    ),
+                ));
+                break;
+            }
             let attempt = match target.kind {
                 TargetKind::Local => self.local(&target, &mut usage).await,
                 TargetKind::Claude => self.claude(&target, last, &mut usage).await,
@@ -871,6 +918,7 @@ impl Job {
                     // Nor does an answer an escalation cool-off sent to Claude.
                     if (200..300).contains(&status)
                         && self.decision.rule != "pin"
+                        && self.decision.rule != crate::routing::LOCAL_ONLY_RULE
                         && self.decision.rule != ESCALATION_RULE
                         && let Some(s) = &self.p.session
                     {
@@ -930,6 +978,17 @@ impl Job {
                 )));
             }
         };
+        // A request that cannot fit the local model's window fails up front, with the
+        // words Claude Code reacts to ("prompt is too long"), instead of after a long wait
+        // for the backend to truncate or refuse it.
+        if let Some(limit) = self.p.cfg.backends.get(&name).and_then(|b| b.context) {
+            let est = estimate_tokens(&self.p.body);
+            if est > u64::from(limit) {
+                return Attempt::Retry(Failure::invalid(format!(
+                    "prompt is too long: about {est} tokens > {limit} maximum for local model {name}; run /compact or raise backends.{name}.context"
+                )));
+            }
+        }
         let session = self.p.session.clone();
         let acquire = scheduler.acquire(priority(self.p.class), session.as_deref());
         let permit = match self.with_pings(acquire).await {
@@ -1007,7 +1066,12 @@ impl Job {
             IncidentKind::BackendError,
             &signature,
             &format!("local backend {name} failed: {signature}"),
-            Some(json!({"request": redact(&self.p.body), "status": status, "error": error})),
+            Some(json!({
+                "request": redact(&self.p.body),
+                "status": status,
+                "error": error,
+                "local_only": self.kept_local(),
+            })),
             Some(&self.trace_id),
         );
     }
@@ -1045,6 +1109,14 @@ impl Job {
             })
     }
 
+    /// Whether this request was pinned to a local model or came from a local-only run: the
+    /// user wants it kept on this machine, so its incidents stay out of `turbid improve`.
+    fn kept_local(&self) -> bool {
+        self.p.local_only.is_some()
+            || self.decision.rule == "pin"
+            || self.decision.rule == crate::routing::LOCAL_ONLY_RULE
+    }
+
     /// Starts a cool-off of `escalation.cooloff_turns` turns sending this session's
     /// requests of this class to Claude, and broadcasts `Escalated`. Nothing happens
     /// without a session, with 0 turns, for local-only content, or for a pinned request:
@@ -1052,7 +1124,12 @@ impl Job {
     fn start_cooloff(&mut self, from: &Target, reason: &str) -> Option<u32> {
         let turns = self.p.cfg.escalation.cooloff_turns;
         let session = self.p.session.clone()?;
-        if turns == 0 || self.p.private || self.decision.rule == "pin" {
+        if turns == 0
+            || self.p.private
+            || kept_local(&self.shared, &self.p)
+            || self.decision.rule == "pin"
+            || self.decision.rule == crate::routing::LOCAL_ONLY_RULE
+        {
             return None;
         }
         let to = self.claude_target();
@@ -1114,6 +1191,7 @@ impl Job {
             Some(json!({
                 "request": redact(&self.p.body),
                 "failure": serde_json::to_value(&f).unwrap_or(Value::Null),
+                "local_only": self.kept_local(),
             })),
             Some(&self.trace_id),
         );
@@ -1251,7 +1329,11 @@ impl Job {
                         IncidentKind::UnparsedEvent,
                         &format!("{name} sse {shown}"),
                         &format!("local backend {name} sent the unknown SSE event {shown}"),
-                        Some(json!({"event": shown, "data": redact(&data)})),
+                        Some(json!({
+                            "event": shown,
+                            "data": redact(&data),
+                            "local_only": self.kept_local(),
+                        })),
                         Some(&self.trace_id),
                     );
                 }

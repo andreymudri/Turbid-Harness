@@ -124,9 +124,19 @@ impl ControlClient {
     /// Pins `session` (every session when `None`) to `target`; a `None` target goes back
     /// to automatic routing.
     pub async fn pin(&self, session: Option<&str>, target: Option<Target>) -> anyhow::Result<()> {
+        self.pin_with(session, target, false).await
+    }
+    /// [`Self::pin`]; `force` also leaves a live local pin (the daemon refuses otherwise).
+    pub async fn pin_with(
+        &self,
+        session: Option<&str>,
+        target: Option<Target>,
+        force: bool,
+    ) -> anyhow::Result<()> {
         self.call_unit(Method::Pin {
             session: session.map(str::to_owned),
             target,
+            force,
         })
         .await
     }
@@ -201,12 +211,25 @@ impl ControlClient {
         token: &str,
         repo_dir: Option<&std::path::Path>,
     ) -> anyhow::Result<()> {
-        let value = match repo_dir {
-            Some(d) => {
-                let d = std::path::absolute(d).unwrap_or_else(|_| d.to_path_buf());
-                serde_json::Value::String(d.display().to_string())
-            }
-            None => serde_json::Value::Bool(true),
+        self.register_run_token(token, repo_dir, None).await
+    }
+
+    /// [`Self::register_token`] for a local-only run (`turbid run --local`): every request
+    /// with this token goes to `local_only`, and nothing to Anthropic.
+    pub async fn register_run_token(
+        &self,
+        token: &str,
+        repo_dir: Option<&std::path::Path>,
+        local_only: Option<&crate::types::Target>,
+    ) -> anyhow::Result<()> {
+        let dir = repo_dir.map(|d| {
+            let d = std::path::absolute(d).unwrap_or_else(|_| d.to_path_buf());
+            d.display().to_string()
+        });
+        let value = match (dir, local_only) {
+            (dir, Some(t)) => serde_json::json!({"repo_dir": dir, "local_only": t.to_string()}),
+            (Some(d), None) => serde_json::Value::String(d),
+            (None, None) => serde_json::Value::Bool(true),
         };
         self.set_live(&format!("proxy.tokens.{}", token_hash(token)), value)
             .await
@@ -818,11 +841,13 @@ mod tests {
             vec![
                 Method::Pin {
                     session: Some("s1".into()),
-                    target: Some(t.clone())
+                    target: Some(t.clone()),
+                    force: false,
                 },
                 Method::Pin {
                     session: None,
-                    target: None
+                    target: None,
+                    force: false,
                 },
                 Method::Why {
                     trace_id: Some("t1".into())

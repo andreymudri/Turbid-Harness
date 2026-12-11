@@ -18,25 +18,29 @@ verificações que dependem de você, na ordem que destrava mais coisas.
 
 Este é o gate principal de uso real. Você usa o modelo local para o que o Claude não faz, e
 escolhe o local você mesmo antes de começar. O Turbid não detecta recusas e não reenvia nada por
-conta própria (não existe código para isso, e nada assim vem ligado por padrão).
+conta própria (não existe código para isso). Veja [local-only.pt-BR.md](../local-only.pt-BR.md).
 
-- [ ] Crie uma pasta para esse trabalho com um `.turbid.toml` contendo `mode = "pin"` e
-      `pin = "local:<backend>"`, e rode `turbid trust` nela. (Ou, para algo pontual,
-      `/turbid:local <backend>` antes do primeiro prompt; esse pin ao vivo some se o daemon
-      reiniciar.)
-- [ ] Use de verdade com `turbid run --api-key` a partir dessa pasta, por um dia ou uma semana das
-      suas tarefas normais. Passa quando tudo isto vale:
-      - `turbid traces` e `turbid why` mostram toda requisição dessas sessões com alvo
-        `local:<backend>` e regra `pin`, inclusive as pequenas de `auxiliary` (títulos, resumos);
-      - o console da Anthropic não mostra uso desse período vindo dessas sessões;
-      - uma chamada de ferramenta ruim do modelo local termina o turno com erro e nunca diz
-        "Turbid will use Claude";
+- [ ] Sirva uma janela que caiba a primeira requisição do Claude Code (uns 15-20 mil tokens): no
+      Ollama com 8 GB, `OLLAMA_CONTEXT_LENGTH=32768 OLLAMA_FLASH_ATTENTION=1
+      OLLAMA_KV_CACHE_TYPE=q8_0`, e defina o `context` do backend. O `turbid doctor --local` não
+      deve mostrar aviso.
+- [ ] Crie uma pasta para esse trabalho e rode `turbid init --local` nela.
+- [ ] Prove que nada sai: na sua config de usuário defina `[proxy] upstream = "http://127.0.0.1:9"`
+      (um endereço que não responde nada). Depois rode `turbid run` nessa pasta e faça uma tarefa
+      real. Passa quando funciona e o `turbid traces` mostra só `local:<backend>` com a regra
+      `local-only`. Volte o upstream depois.
+- [ ] Use de verdade, com o upstream normal, por um dia ou uma semana das suas tarefas. Passa
+      quando:
+      - a status line sempre mostra `[LOCAL-ONLY local:<backend>]`;
+      - o `turbid traces` mostra toda requisição dessas sessões com a regra `local-only`,
+        inclusive as pequenas de `auxiliary` (títulos, resumos);
+      - o console da Anthropic não mostra uso vindo dessas sessões;
       - o modelo abliterated ainda chama ferramentas bem o bastante para suas tarefas (anote quais
-        falham).
-- [ ] Tire a confiança da pasta (`turbid untrust`) e mande uma requisição: o esperado é um erro que
-      cita `mode = "pin"`, e não uma resposta do Claude.
-- [ ] Lembre: depois de `/turbid:auto`, o histórico da mesma sessão vai para onde as regras
-      apontarem. Comece uma sessão nova para trabalho na nuvem.
+        falham, e se o guard de loop dispara em saída legítima).
+- [ ] Tire a confiança da pasta (`turbid untrust`) e rode `turbid run` ali: ele tem de se recusar
+      a iniciar e citar `turbid trust`.
+- [ ] De outro terminal, rode `turbid route pin claude:opus` durante uma sessão só-local: essa
+      sessão tem de continuar local. Desfaça com `turbid route auto`.
 
 ## M1: modo assinatura
 

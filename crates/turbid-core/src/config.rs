@@ -437,6 +437,13 @@ pub struct Privacy {
 pub struct Escalation {
     pub max_bad_tool_calls: u32,
     pub cooloff_turns: u32,
+    /// The same tool call this many times in a row is a loop; 0 turns the check off.
+    pub max_repeats: u32,
+    /// Characters of recent answer text searched for a repeated passage; 0 turns the
+    /// text-loop check off (useful for models that write repetitive HTML, code or tables).
+    pub loop_window: u32,
+    /// Repeats of one 40-character passage within `loop_window` that make a loop (2 or more).
+    pub loop_repeats: u32,
 }
 
 impl Default for Escalation {
@@ -444,6 +451,9 @@ impl Default for Escalation {
         Self {
             max_bad_tool_calls: 2,
             cooloff_turns: 3,
+            max_repeats: 3,
+            loop_window: 200,
+            loop_repeats: 3,
         }
     }
 }
@@ -843,6 +853,15 @@ pub fn check(config: &Config) -> Vec<String> {
     }
     if config.capture.max_per_class < 1 {
         problems.push("capture.max_per_class: must be at least 1".to_owned());
+    }
+    let e = &config.escalation;
+    if e.loop_window > 0 && e.loop_window < 40 * e.loop_repeats.max(2) {
+        problems.push(format!(
+            "escalation.loop_window: {} cannot hold {} repeats of a 40-character passage, so the text-loop check would never fire; raise it to at least {} (or set it to 0 to turn the check off)",
+            e.loop_window,
+            e.loop_repeats.max(2),
+            40 * e.loop_repeats.max(2)
+        ));
     }
     if !(0.0..=1.0).contains(&config.shadow.min_agreement) {
         problems.push(format!(
@@ -1277,6 +1296,21 @@ command = ["sh", "-c", "boom"]
 [plugins]
 route = ["/tmp/x"]
 "#;
+
+    #[test]
+    fn a_loop_window_too_small_for_its_repeats_is_a_problem() {
+        let mut c = Config::default();
+        c.escalation.loop_repeats = 6;
+        let problems = check(&c);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("escalation.loop_window")),
+            "{problems:?}"
+        );
+        c.escalation.loop_window = 0;
+        assert!(!check(&c).iter().any(|p| p.contains("loop_window")));
+    }
 
     #[test]
     fn untrusted_repo_drops_gated_keys() {

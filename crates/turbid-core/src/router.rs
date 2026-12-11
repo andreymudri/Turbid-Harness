@@ -62,6 +62,9 @@ pub enum RouteError {
     PrivacyBlocked,
     #[error("no available target for {class:?}: {detail}")]
     NoTarget { class: RequestClass, detail: String },
+    /// The config cannot route this request at all; retrying will not help.
+    #[error("{0}")]
+    Config(String),
 }
 
 /// The Claude alias for a requested model: `haiku`, `sonnet` or `opus` when the name holds
@@ -106,12 +109,32 @@ pub fn decide(
     let mut candidates: Vec<Target>;
     let mut pinned = false;
 
-    // (1) pins
-    let session_pin = input.session.and_then(|s| view.pin(Some(s)));
+    // (1) pins. A config that pins a local model (`mode = "pin"`) is never overridden by a
+    // live pin to Claude: such a pin was most likely meant for another session.
+    let local_mode_pin = cfg.mode == Mode::Pin
+        && cfg
+            .pin
+            .as_ref()
+            .is_some_and(|t| t.kind == TargetKind::Local);
+    let mut keep = |t: &Target| {
+        if local_mode_pin && t.kind == TargetKind::Claude {
+            notes.push(format!(
+                "ignored the live pin to {t}: this repo's config pins a local model"
+            ));
+            false
+        } else {
+            true
+        }
+    };
+    let session_pin = input
+        .session
+        .and_then(|s| view.pin(Some(s)))
+        .filter(|t| keep(t));
+    let global_pin = view.pin(None).filter(|t| keep(t));
     let pin = session_pin
         .clone()
         .map(|t| (t, "session pin"))
-        .or_else(|| view.pin(None).map(|t| (t, "global pin")))
+        .or_else(|| global_pin.map(|t| (t, "global pin")))
         .or_else(|| {
             (cfg.mode == Mode::Pin)
                 .then(|| cfg.pin.clone())
@@ -119,12 +142,11 @@ pub fn decide(
                 .map(|t| (t, "mode = pin"))
         });
     if pin.is_none() && cfg.mode == Mode::Pin {
-        return Err(RouteError::NoTarget {
-            class,
-            detail: "mode = \"pin\" is set but no pin is (a repo's pin needs `turbid trust`); \
-                     refusing to route by the rules instead"
+        return Err(RouteError::Config(
+            "mode = \"pin\" is set but no pin is (a repo's pin needs `turbid trust`); \
+             refusing to route by the rules instead"
                 .to_owned(),
-        });
+        ));
     }
     if let Some((t, how)) = pin {
         notes.push(format!("pinned to {t} ({how})"));
@@ -477,11 +499,31 @@ mod tests {
         c.pin = None;
         let err = decide(&c, &input(RequestClass::Main), &View::default()).unwrap_err();
         match err {
-            RouteError::NoTarget { detail, .. } => {
+            RouteError::Config(detail) => {
                 assert!(detail.contains("mode = \"pin\""), "{detail}")
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_live_claude_pin_does_not_override_a_local_mode_pin() {
+        let mut c = cfg();
+        c.mode = Mode::Pin;
+        c.pin = Some(t("local:qwen8b"));
+        let mut view = View::default();
+        view.pins.insert(None, t("claude:opus"));
+        view.pins.insert(Some("s1".to_owned()), t("claude:sonnet"));
+        let mut i = input(RequestClass::Main);
+        i.session = Some("s1");
+        let d = decide(&c, &i, &view).unwrap();
+        assert_eq!(d.target, t("local:qwen8b"));
+        assert_eq!(d.rule, "pin");
+        assert!(d.reason.contains("ignored the live pin"), "{}", d.reason);
+        // A live pin to another local model still wins.
+        view.pins.insert(None, t("local:other"));
+        let d = decide(&c, &input(RequestClass::Main), &view).unwrap();
+        assert_eq!(d.target, t("local:other"));
     }
 
     #[test]

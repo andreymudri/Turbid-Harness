@@ -137,7 +137,7 @@ Code.
 | `/turbid:status` | `turbid statusline`: o backend local, as chamadas locais de hoje, as escalações e os incidentes abertos |
 | `/turbid:why [id-do-trace]` | `turbid why`: para onde uma requisição foi e por quê (a mais recente, sem id) |
 | `/turbid:pin <alvo>` | `turbid route pin <alvo>` (modo API key) |
-| `/turbid:local <backend>` | `turbid route pin local:<backend>` (modo API key; veja "Mantendo uma tarefa longe do Claude" em [api-key-mode.pt-BR.md](api-key-mode.pt-BR.md)) |
+| `/turbid:local [backend]` | `turbid route local [backend]` (um pin local ao vivo; `turbid run --local` é mais seguro, veja [local-only.pt-BR.md](local-only.pt-BR.md)) |
 | `/turbid:auto` | `turbid route auto`: volta a rotear pelas regras (modo API key) |
 | `/turbid:proposals` | `turbid proposals list`; aprovar ou rejeitar continua com você |
 

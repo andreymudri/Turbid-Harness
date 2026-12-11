@@ -18,23 +18,27 @@ the order that unblocks the most.
 
 This is the main real-use gate. You use the local model for work Claude will not do, and you
 choose local yourself before you start. Turbid does not detect refusals and does not re-send
-anything on its own (there is no such code, and none is on by default).
+anything on its own (there is no such code). See [local-only.md](../local-only.md).
 
-- [ ] Make a folder for that work with a `.turbid.toml` holding `mode = "pin"` and
-      `pin = "local:<backend>"`, then `turbid trust` it. (Or, for a one-off, `/turbid:local
-      <backend>` before your first prompt; that live pin is lost if the daemon restarts.)
-- [ ] Use it for real with `turbid run --api-key` from that folder, for a day or a week of your
-      normal tasks. Pass when all of these hold:
-      - `turbid traces` and `turbid why` show every request of those sessions with target
-        `local:<backend>` and rule `pin`, including the small `auxiliary` ones (titles, summaries);
-      - the Anthropic console shows no usage for that period from those sessions;
-      - a bad tool call from the local model ends that turn with an error and never says
-        "Turbid will use Claude";
-      - the abliterated model still calls tools well enough for your tasks (note which ones fail).
-- [ ] Untrust the folder (`turbid untrust`) and send one request: expect an error that names
-      `mode = "pin"` instead of a reply from Claude.
-- [ ] Remember: after `/turbid:auto`, the same session's history goes to wherever the rules
-      point. Start a new session for cloud work.
+- [ ] Serve a window that fits Claude Code's first request (about 15-20k tokens): for Ollama on
+      8 GB, `OLLAMA_CONTEXT_LENGTH=32768 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0`,
+      then set `context` for the backend. `turbid doctor --local` should show no warning.
+- [ ] Make a folder for that work and run `turbid init --local` in it.
+- [ ] Prove nothing leaves: in your user config set `[proxy] upstream = "http://127.0.0.1:9"`
+      (an address that answers nothing). Then `turbid run` from that folder and do one real
+      task. Pass when it works and `turbid traces` shows only `local:<backend>` with rule
+      `local-only`. Put the upstream back afterwards.
+- [ ] Use it for real, with the normal upstream, for a day or a week of your tasks. Pass when:
+      - the status line always shows `[LOCAL-ONLY local:<backend>]`;
+      - `turbid traces` shows every request of those sessions with rule `local-only`, including
+        the small `auxiliary` ones (titles, summaries);
+      - the Anthropic console shows no usage from those sessions;
+      - the abliterated model still calls tools well enough for your tasks (note which ones fail,
+        and whether the loop guard ever trips on legitimate output).
+- [ ] Untrust the folder (`turbid untrust`) and run `turbid run` there: it must refuse to start
+      and name `turbid trust`.
+- [ ] From another terminal, `turbid route pin claude:opus` during a local-only session: that
+      session must stay local. Clear it with `turbid route auto`.
 
 ## M1: subscription mode
 
