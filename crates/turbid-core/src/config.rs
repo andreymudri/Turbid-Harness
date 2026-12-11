@@ -455,7 +455,8 @@ pub struct Plugins {
     pub request: Vec<String>,
     pub stream_end: Vec<String>,
     pub event: Vec<String>,
-    /// Milliseconds a hot-path hook (`route`, `request`) may take before it is skipped.
+    /// Milliseconds any hook call (`route`, `request`, `stream_end`) may take before its
+    /// answer is ignored; `event` notifications are not waited for.
     pub budget_ms: u32,
 }
 

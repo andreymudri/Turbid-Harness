@@ -183,7 +183,7 @@ Hook commands (M3). The four hook lists default to `[]`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `route`, `request`, `stream_end`, `event` | `[]` | Plugin executables for each hook |
-| `budget_ms` | `20` | Milliseconds a hot-path hook (`route`, `request`) may take before it is skipped (at least 1) |
+| `budget_ms` | `20` | Milliseconds any hook call (`route`, `request`, `stream_end`) may take before its answer is ignored (at least 1); `event` notifications are not waited for |
 
 ### `[vault]`
 

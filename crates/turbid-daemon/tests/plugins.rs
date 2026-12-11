@@ -308,6 +308,36 @@ async fn stream_end_escalates_when_any_plugin_asks() {
 }
 
 #[tokio::test]
+async fn the_budget_applies_to_stream_end_too() {
+    if !have_python() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let slow = plugin(
+        dir.path(),
+        "slow",
+        "",
+        "time.sleep(5)\nreply(msg, {\"escalate\": True})",
+    );
+    let mut c = cfg(500);
+    c.stream_end = vec![slow];
+    let host = started(&c).await;
+    let started_at = Instant::now();
+    let escalate = host
+        .stream_end(StreamEndParams {
+            trace_id: "tr1".into(),
+            class: RequestClass::Main,
+            target: t("local:a"),
+            verdict: "failed".into(),
+            guard: None,
+        })
+        .await;
+    assert!(!escalate, "a late answer is ignored");
+    assert!(started_at.elapsed() < Duration::from_secs(3));
+    assert_eq!(host.stats()[0].timeouts, 1);
+}
+
+#[tokio::test]
 async fn one_process_per_executable_and_events_are_notifications() {
     if !have_python() {
         return;

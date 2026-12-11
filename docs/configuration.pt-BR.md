@@ -188,7 +188,7 @@ Comandos de hook (M3). As quatro listas de hook têm padrão `[]`.
 | Chave | Padrão | Significado |
 | --- | --- | --- |
 | `route`, `request`, `stream_end`, `event` | `[]` | Executáveis de plugin para cada hook |
-| `budget_ms` | `20` | Milissegundos que um hook do caminho crítico (`route`, `request`) pode levar antes de ser pulado (no mínimo 1) |
+| `budget_ms` | `20` | Milissegundos que qualquer chamada de hook (`route`, `request`, `stream_end`) pode levar antes de a resposta ser ignorada (no mínimo 1); as notificações `event` não são esperadas |
 
 ### `[vault]`
 
