@@ -6,14 +6,16 @@
 //! [`WINDOW_DAYS`] days:
 //!
 //! - a class that went to Claude while a local target has a passing, fresh scorecard for it
-//!   and fails under 2% of its other requests: route that class to the local target first;
+//!   and fails under 2% of its other requests (and, when `probes.required`, its newest shadow
+//!   replay of that class is under [`WINDOW_DAYS`] old and meets `shadow.min_agreement` and
+//!   `shadow.min_samples`): route that class to the local target first;
 //! - a local target that failed or escalated at least 10% of a class: remove it from that
 //!   class's route;
 //! - a class whose every request was pinned to the same target: make the pin a rule.
 
 use crate::config::{Config, Route, RouteMatch};
 use crate::probe::Scorecard;
-use crate::protocol::{TraceRecord, Verdict};
+use crate::protocol::{ShadowRun, TraceRecord, Verdict};
 use crate::types::{RequestClass, Target, TargetKind};
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
@@ -87,7 +89,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Build proposals from `traces`, `cards` and the text of the file to edit, `current_toml`.
+/// Build proposals from `traces`, `cards`, shadow runs `shadows` and the text of the file to
+/// edit, `current_toml`.
 /// Routes are taken from that file (from the effective `cfg` when it has none; arrays
 /// replace whole across layers), and only the file's `routes` array is rewritten: its
 /// comments and other keys stay as they are. Proposals target [`ProposalTarget::User`];
@@ -96,16 +99,25 @@ fn hex(bytes: &[u8]) -> String {
 pub fn propose(
     traces: &[TraceRecord],
     cards: &[Scorecard],
+    shadows: &[ShadowRun],
     current_toml: &str,
     cfg: &Config,
 ) -> Vec<Proposal> {
-    propose_at(traces, cards, current_toml, cfg, crate::probe::now_ms())
+    propose_at(
+        traces,
+        cards,
+        shadows,
+        current_toml,
+        cfg,
+        crate::probe::now_ms(),
+    )
 }
 
 /// [`propose`] as of `now_ms`.
 pub fn propose_at(
     traces: &[TraceRecord],
     cards: &[Scorecard],
+    shadows: &[ShadowRun],
     current_toml: &str,
     cfg: &Config,
     now_ms: i64,
@@ -133,7 +145,7 @@ pub fn propose_at(
 
     let mut changes: Vec<Change> = Vec::new();
     for class in CLASSES {
-        changes.extend(local_first(&recent, cards, cfg, class, now_ms));
+        changes.extend(local_first(&recent, cards, shadows, cfg, class, now_ms));
         changes.extend(drop_failing(&recent, cfg, class));
         changes.extend(pin_to_rule(&recent, cfg, class));
     }
@@ -209,6 +221,7 @@ fn evidence(traces: &[&TraceRecord]) -> Vec<String> {
 fn local_first(
     recent: &[&TraceRecord],
     cards: &[Scorecard],
+    shadows: &[ShadowRun],
     cfg: &Config,
     class: RequestClass,
     now_ms: i64,
@@ -221,7 +234,7 @@ fn local_first(
     if to_claude.len() < MIN_EVIDENCE {
         return None;
     }
-    let (local, failed, total) =
+    let (local, failed, total, shadow) =
         cfg.backends
             .iter()
             .filter(|(_, b)| b.enabled)
@@ -234,6 +247,11 @@ fn local_first(
                 if !(card.passes(class) && card.is_fresh(cfg.probes.max_age_days, now_ms)) {
                     return None;
                 }
+                let shadow = if cfg.probes.required {
+                    Some(passing_shadow(shadows, &target, class, cfg, now_ms)?)
+                } else {
+                    None
+                };
                 let label = target.to_string();
                 let elsewhere: Vec<&&TraceRecord> = recent
                     .iter()
@@ -245,6 +263,7 @@ fn local_first(
                     target,
                     failed,
                     elsewhere.len(),
+                    shadow,
                 ))
             })?;
 
@@ -268,16 +287,47 @@ fn local_first(
         }
         to
     })?;
+    let mut rationale = format!(
+        "{} {name} requests went to Claude in the last {WINDOW_DAYS} days; {local} passed \
+         its {name} probes and failed {failed} of its {total} other requests",
+        to_claude.len()
+    );
+    let mut ids = evidence(&to_claude);
+    match shadow {
+        Some(run) => {
+            rationale.push_str(&format!(
+                "; shadow replay matched Claude on {} of {} captured requests (run {}).",
+                run.agreed, run.samples, run.id
+            ));
+            ids.push(run.id.clone());
+        }
+        None => rationale.push('.'),
+    }
     Some(Change {
         title: format!("Send {name} to {local} first"),
-        rationale: format!(
-            "{} {name} requests went to Claude in the last {WINDOW_DAYS} days; {local} passed \
-             its {name} probes and failed {failed} of its {total} other requests.",
-            to_claude.len()
-        ),
-        evidence: evidence(&to_claude),
+        rationale,
+        evidence: ids,
         routes,
     })
+}
+
+/// The newest shadow run of `target` on `class`, when it is under [`WINDOW_DAYS`] old and
+/// meets `shadow.min_agreement` and `shadow.min_samples`.
+fn passing_shadow<'a>(
+    shadows: &'a [ShadowRun],
+    target: &Target,
+    class: RequestClass,
+    cfg: &Config,
+    now_ms: i64,
+) -> Option<&'a ShadowRun> {
+    let newest = shadows
+        .iter()
+        .filter(|r| &r.target == target && r.class == class)
+        .max_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then_with(|| a.id.cmp(&b.id)))?;
+    let passes = newest.ts_ms >= now_ms - WINDOW_DAYS * DAY_MS
+        && newest.samples >= cfg.shadow.min_samples
+        && newest.agreement >= cfg.shadow.min_agreement;
+    passes.then_some(newest)
 }
 
 /// Heuristic (b).
@@ -783,6 +833,24 @@ class = ["auxiliary"]
         c
     }
 
+    fn shadow(id: &str, samples: u32, agreed: u32, ts_ms: i64) -> ShadowRun {
+        ShadowRun {
+            id: id.into(),
+            target: "local:qwen8b".parse().unwrap(),
+            class: RequestClass::Auxiliary,
+            ts_ms,
+            samples,
+            agreed,
+            agreement: f64::from(agreed) / f64::from(samples.max(1)),
+            details: Vec::new(),
+        }
+    }
+
+    /// A passing shadow run for local:qwen8b on auxiliary, a day old.
+    fn shadows() -> Vec<ShadowRun> {
+        vec![shadow("s-pass", 20, 19, NOW - DAY_MS)]
+    }
+
     fn routes_of(p: &Proposal) -> Vec<Route> {
         let c: Config = toml::from_str(&p.new_toml).unwrap();
         c.routes
@@ -798,7 +866,7 @@ class = ["auxiliary"]
             Verdict::Ok,
         );
         let cards = [card("local:qwen8b", vec![RequestClass::Auxiliary])];
-        let ps = propose_at(&traces, &cards, FILE, &cfg(), NOW);
+        let ps = propose_at(&traces, &cards, &shadows(), FILE, &cfg(), NOW);
         assert_eq!(ps.len(), 1, "{ps:#?}");
         let p = &ps[0];
         assert_eq!(p.title, "Send auxiliary to local:qwen8b first");
@@ -807,7 +875,9 @@ class = ["auxiliary"]
             "{}",
             p.rationale
         );
-        assert_eq!(p.evidence.len(), 20);
+        // The 20 traces and the shadow run behind the proposal.
+        assert_eq!(p.evidence.len(), 21);
+        assert_eq!(p.evidence[20], "s-pass");
         assert_eq!(p.state, ProposalState::Open);
         assert_eq!(p.target_file, ProposalTarget::User);
         assert_eq!(p.created_ms, NOW);
@@ -867,7 +937,7 @@ vault = false
             Verdict::Ok,
         );
         let cards = [card("local:qwen8b", vec![RequestClass::Auxiliary])];
-        let ps = propose_at(&traces, &cards, file, &cfg(), NOW);
+        let ps = propose_at(&traces, &cards, &shadows(), file, &cfg(), NOW);
         assert_eq!(ps.len(), 1, "{ps:#?}");
         let new = &ps[0].new_toml;
         for kept in [
@@ -906,7 +976,7 @@ vault = false
             Verdict::Ok,
         );
         let cards = [card("local:qwen8b", vec![RequestClass::Auxiliary])];
-        let ps = propose_at(&traces, &cards, &file, &cfg(), NOW);
+        let ps = propose_at(&traces, &cards, &shadows(), &file, &cfg(), NOW);
         assert_eq!(ps.len(), 1, "{ps:#?}");
         let routes = routes_of(&ps[0]);
         assert_eq!(routes.len(), 2, "{}", ps[0].new_toml);
@@ -917,7 +987,7 @@ vault = false
         let mut effective = cfg();
         effective.routes[0].to = vec!["claude:sonnet".parse().unwrap()];
         let bare = "mode = \"auto\"\n";
-        let ps = propose_at(&traces, &cards, bare, &effective, NOW);
+        let ps = propose_at(&traces, &cards, &shadows(), bare, &effective, NOW);
         assert_eq!(ps.len(), 1, "{ps:#?}");
         assert_eq!(
             routes_of(&ps[0])[0].to,
@@ -938,7 +1008,7 @@ vault = false
             None,
             Verdict::Ok,
         );
-        assert!(propose_at(&few, &cards, FILE, &cfg(), NOW).is_empty());
+        assert!(propose_at(&few, &cards, &shadows(), FILE, &cfg(), NOW).is_empty());
 
         let traces = many(
             20,
@@ -948,18 +1018,18 @@ vault = false
             Verdict::Ok,
         );
         let failing = [card("local:qwen8b", vec![RequestClass::Compaction])];
-        assert!(propose_at(&traces, &failing, FILE, &cfg(), NOW).is_empty());
-        assert!(propose_at(&traces, &[], FILE, &cfg(), NOW).is_empty());
+        assert!(propose_at(&traces, &failing, &shadows(), FILE, &cfg(), NOW).is_empty());
+        assert!(propose_at(&traces, &[], &shadows(), FILE, &cfg(), NOW).is_empty());
         let mut stale = card("local:qwen8b", vec![RequestClass::Auxiliary]);
         stale.ts_ms = NOW - 15 * DAY_MS;
-        assert!(propose_at(&traces, &[stale], FILE, &cfg(), NOW).is_empty());
+        assert!(propose_at(&traces, &[stale], &shadows(), FILE, &cfg(), NOW).is_empty());
 
         // Old traces are outside the 7-day window.
         let mut old = traces.clone();
         for t in &mut old {
             t.ts_ms = NOW - 8 * DAY_MS;
         }
-        assert!(propose_at(&old, &cards, FILE, &cfg(), NOW).is_empty());
+        assert!(propose_at(&old, &cards, &shadows(), FILE, &cfg(), NOW).is_empty());
 
         // 1 failure in 50 other requests is 2%, not under it; 1 in 51 is.
         let mut with_other = traces.clone();
@@ -977,7 +1047,7 @@ vault = false
             None,
             Verdict::Failed,
         ));
-        assert!(propose_at(&with_other, &cards, FILE, &cfg(), NOW).is_empty());
+        assert!(propose_at(&with_other, &cards, &shadows(), FILE, &cfg(), NOW).is_empty());
         with_other.push(trace(
             98,
             RequestClass::Compaction,
@@ -985,13 +1055,79 @@ vault = false
             None,
             Verdict::Ok,
         ));
-        let ps = propose_at(&with_other, &cards, FILE, &cfg(), NOW);
+        let ps = propose_at(&with_other, &cards, &shadows(), FILE, &cfg(), NOW);
         assert_eq!(ps.len(), 1, "{ps:#?}");
         assert!(
             ps[0].rationale.contains("failed 1 of its 51"),
             "{}",
             ps[0].rationale
         );
+    }
+
+    #[test]
+    fn local_first_needs_a_recent_passing_shadow_run_when_probes_are_required() {
+        let cards = [card("local:qwen8b", vec![RequestClass::Auxiliary])];
+        let traces = many(
+            20,
+            RequestClass::Auxiliary,
+            "claude:haiku",
+            None,
+            Verdict::Ok,
+        );
+        // No run, a run for another class or target, too few samples, too little
+        // agreement, or an old run: no proposal.
+        assert!(propose_at(&traces, &cards, &[], FILE, &cfg(), NOW).is_empty());
+        let mut other_class = shadow("s-1", 20, 20, NOW - DAY_MS);
+        other_class.class = RequestClass::Compaction;
+        let mut other_target = shadow("s-2", 20, 20, NOW - DAY_MS);
+        other_target.target = "local:other".parse().unwrap();
+        assert!(
+            propose_at(
+                &traces,
+                &cards,
+                &[other_class, other_target],
+                FILE,
+                &cfg(),
+                NOW
+            )
+            .is_empty()
+        );
+        let few = [shadow("s-3", 19, 19, NOW - DAY_MS)];
+        assert!(propose_at(&traces, &cards, &few, FILE, &cfg(), NOW).is_empty());
+        let disagreeing = [shadow("s-4", 20, 17, NOW - DAY_MS)];
+        assert!(propose_at(&traces, &cards, &disagreeing, FILE, &cfg(), NOW).is_empty());
+        let old = [shadow("s-5", 20, 20, NOW - 8 * DAY_MS)];
+        assert!(propose_at(&traces, &cards, &old, FILE, &cfg(), NOW).is_empty());
+        // The newest run decides: a failing run after a passing one blocks the proposal.
+        let newer_failing = [
+            shadow("s-6", 20, 20, NOW - 2 * DAY_MS),
+            shadow("s-7", 20, 10, NOW - DAY_MS),
+        ];
+        assert!(propose_at(&traces, &cards, &newer_failing, FILE, &cfg(), NOW).is_empty());
+
+        // A passing run is cited in the rationale and the evidence.
+        let passing = [shadow("s-8", 20, 18, NOW - DAY_MS)];
+        let ps = propose_at(&traces, &cards, &passing, FILE, &cfg(), NOW);
+        assert_eq!(ps.len(), 1, "{ps:#?}");
+        assert!(
+            ps[0]
+                .rationale
+                .contains("shadow replay matched Claude on 18 of 20 captured requests"),
+            "{}",
+            ps[0].rationale
+        );
+        assert!(
+            ps[0].evidence.contains(&"s-8".to_owned()),
+            "{:?}",
+            ps[0].evidence
+        );
+
+        // Without required probes, no shadow run is needed.
+        let mut lax = cfg();
+        lax.probes.required = false;
+        let ps = propose_at(&traces, &cards, &[], FILE, &lax, NOW);
+        assert_eq!(ps.len(), 1, "{ps:#?}");
+        assert!(!ps[0].rationale.contains("shadow"), "{}", ps[0].rationale);
     }
 
     #[test]
@@ -1020,7 +1156,7 @@ vault = false
             Verdict::Failed,
         ));
         // 1 failure in 19 traces: not enough evidence.
-        assert!(propose_at(&traces, &[], &file, &c, NOW).is_empty());
+        assert!(propose_at(&traces, &[], &shadows(), &file, &c, NOW).is_empty());
         traces.push(trace(
             51,
             RequestClass::Auxiliary,
@@ -1029,7 +1165,7 @@ vault = false
             Verdict::Escalated,
         ));
         // 2 in 20 = 10%.
-        let ps = propose_at(&traces, &[], &file, &c, NOW);
+        let ps = propose_at(&traces, &[], &shadows(), &file, &c, NOW);
         assert_eq!(ps.len(), 1, "{ps:#?}");
         assert_eq!(ps[0].title, "Stop sending auxiliary to local:qwen8b");
         assert!(ps[0].rationale.contains("2 of 20"), "{}", ps[0].rationale);
@@ -1049,7 +1185,7 @@ vault = false
             Some("pin"),
             Verdict::Ok,
         );
-        let ps = propose_at(&traces, &[], FILE, &cfg(), NOW);
+        let ps = propose_at(&traces, &[], &shadows(), FILE, &cfg(), NOW);
         assert_eq!(ps.len(), 1, "{ps:#?}");
         assert_eq!(
             ps[0].title,
@@ -1069,7 +1205,7 @@ vault = false
             Some("routes[0]"),
             Verdict::Ok,
         ));
-        assert!(propose_at(&mixed, &[], FILE, &cfg(), NOW).is_empty());
+        assert!(propose_at(&mixed, &[], &shadows(), FILE, &cfg(), NOW).is_empty());
     }
 
     #[test]
@@ -1105,7 +1241,7 @@ vault = false
             Some("pin"),
             Verdict::Ok,
         );
-        assert!(propose_at(&traces, &[], "[nope", &cfg(), NOW).is_empty());
+        assert!(propose_at(&traces, &[], &shadows(), "[nope", &cfg(), NOW).is_empty());
     }
 
     #[test]

@@ -16,6 +16,7 @@ mod probes;
 mod proxy;
 mod routing;
 mod server;
+mod shadow;
 mod state;
 mod tuning;
 
