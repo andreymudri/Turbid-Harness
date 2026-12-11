@@ -14,6 +14,7 @@ pub mod privacy;
 pub mod probe;
 pub mod protocol;
 pub mod router;
+pub mod shadow;
 pub mod trace;
 pub mod trust;
 pub mod tuner;
