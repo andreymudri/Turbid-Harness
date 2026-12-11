@@ -31,6 +31,13 @@ pub struct DoctorArgs {
     /// With --fix, apply every safe fix without asking
     #[arg(long, short, requires = "fix")]
     pub yes: bool,
+    /// Check API-key mode as `turbid run --api-key` would use it, even without
+    /// `auth = "api-key"` in the config
+    #[arg(long)]
+    pub api_key: bool,
+    /// Check a local-only run as `turbid run --local [BACKEND]` would use it
+    #[arg(long, value_name = "BACKEND", num_args = 0..=1, default_missing_value = "")]
+    pub local: Option<String>,
 }
 
 /// A change `--fix` can make. It never touches `~/.claude/settings.json`.
@@ -151,8 +158,13 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
         check_plugins(&mut report, &resolved.config);
     }
     let status = check_daemon(&mut report, &paths).await;
+    let local = match &resolved {
+        Some(r) => check_local_only(&mut report, &r.config, args.local.as_deref()),
+        None => false,
+    };
     if let Some(resolved) = &resolved
-        && resolved.config.auth == AuthMode::ApiKey
+        && !local
+        && (args.api_key || resolved.config.auth == AuthMode::ApiKey)
     {
         check_api_key_mode(&mut report, &resolved.config, &paths, status.as_ref());
     }
@@ -804,14 +816,51 @@ fn check_api_key_mode(
     check_probes(report, config, paths);
 }
 
-/// Local targets the routes (and the configured pin) send traffic to, in config order.
+/// Below this many tokens of context, Claude Code's own first request (system prompt and
+/// tool schemas) does not fit.
+const LOCAL_ONLY_MIN_CONTEXT: u32 = 24_576;
+
+/// The local-only run `turbid run --local` (or a local `mode = "pin"`) would make: its
+/// backend and context. Returns whether one applies.
+fn check_local_only(report: &mut Report, config: &Config, local: Option<&str>) -> bool {
+    let target = match crate::run::local_target(config, local) {
+        Ok(Some(t)) => t,
+        Ok(None) => return false,
+        Err(e) => {
+            report.add(Finding::fail(format!("local-only: {e:#}")));
+            return true;
+        }
+    };
+    report.add(Finding::ok(format!(
+        "local-only: `turbid run{}` sends every request to {target} and nothing to Anthropic (no API key needed)",
+        if local.is_some() { " --local" } else { "" }
+    )));
+    match config.backends.get(&target.name).and_then(|b| b.context) {
+        Some(c) if c >= LOCAL_ONLY_MIN_CONTEXT => report.add(Finding::ok(format!(
+            "local-only: {target} has {c} tokens of context"
+        ))),
+        Some(c) => report.add(
+            Finding::warn(format!(
+                "local-only: {target} has {c} tokens of context; Claude Code's first request alone is about 15-20k, so requests will fail with \"prompt is too long\""
+            ))
+            .hint("serve a larger window: for Ollama, OLLAMA_CONTEXT_LENGTH=32768 with OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0, then set backends.<name>.context"),
+        ),
+        None => report.add(
+            Finding::warn(format!(
+                "local-only: backends.{}.context is not set, so Claude Code cannot compact in time",
+                target.name
+            ))
+            .hint("set it to the window the server really serves (`turbid doctor --fix` reads it from Ollama)"),
+        ),
+    }
+    true
+}
+
+/// Local targets the routes send traffic to, in config order. A pin is not held to its
+/// probes, so the configured pin is left out.
 fn routed_local_targets(config: &Config) -> Vec<Target> {
     let mut out: Vec<Target> = Vec::new();
-    let targets = config
-        .routes
-        .iter()
-        .flat_map(|r| r.to.iter())
-        .chain(config.pin.iter());
+    let targets = config.routes.iter().flat_map(|r| r.to.iter());
     for t in targets {
         if t.kind == TargetKind::Local && !out.contains(t) {
             out.push(t.clone());

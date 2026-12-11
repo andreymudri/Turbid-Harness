@@ -2203,3 +2203,40 @@ async fn proxy_message_status(base: &str, token: &str) -> u16 {
     s.read_to_string(&mut resp).await.unwrap();
     resp.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
+
+#[test]
+fn init_local_makes_a_trusted_local_only_directory() {
+    let env = Env::new();
+    env.write_user_config(&local_config(false, "http://127.0.0.1:9"));
+    env.script("claude", "exit 0");
+    let repo = env.dir.path().join("secret-work");
+    std::fs::create_dir_all(&repo).unwrap();
+    let text = Out(env
+        .cmd(&["init", "--local"])
+        .current_dir(&repo)
+        .output()
+        .unwrap())
+    .ok();
+    assert!(text.contains("local:qwen"), "{text}");
+    let file = std::fs::read_to_string(repo.join(".turbid.toml")).unwrap();
+    assert!(file.contains("mode = \"pin\""), "{file}");
+    // `turbid run` there is local-only without any flag.
+    let text = Out(env
+        .cmd(&["run", "--dry-run"])
+        .current_dir(&repo)
+        .output()
+        .unwrap())
+    .ok();
+    assert!(text.contains("TURBID_LOCAL_ONLY=local:qwen"), "{text}");
+    let text = Out(env.cmd(&["doctor"]).current_dir(&repo).output().unwrap());
+    assert!(text.stdout().contains("local-only"), "{}", text.stdout());
+    // Untrusted, it refuses to start instead of falling back to Claude.
+    Out(env.cmd(&["untrust"]).current_dir(&repo).output().unwrap()).ok();
+    let out = Out(env
+        .cmd(&["run", "--dry-run"])
+        .current_dir(&repo)
+        .output()
+        .unwrap());
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("turbid trust"), "{}", out.stderr());
+}

@@ -201,10 +201,15 @@ pub fn local_target(config: &Config, local: Option<&str>) -> anyhow::Result<Opti
     let name = match local {
         Some(n) => n.trim().trim_start_matches("local:").to_owned(),
         None => {
-            return Ok(match (&config.mode, &config.pin) {
-                (Mode::Pin, Some(t)) if t.kind == TargetKind::Local => Some(t.clone()),
-                _ => None,
-            });
+            return match (&config.mode, &config.pin) {
+                (Mode::Pin, Some(t)) if t.kind == TargetKind::Local => Ok(Some(t.clone())),
+                // Most likely a local-only directory whose .turbid.toml is not trusted (its
+                // pin is then ignored): starting claude now could send everything to Claude.
+                (Mode::Pin, None) => anyhow::bail!(
+                    "mode = \"pin\" is set but no pin applies; if this directory's .turbid.toml pins a local model, trust it with `turbid trust` (or use `turbid run --local`)"
+                ),
+                _ => Ok(None),
+            };
         }
     };
     let enabled: Vec<&String> = config

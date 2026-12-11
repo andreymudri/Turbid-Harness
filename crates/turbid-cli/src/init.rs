@@ -36,6 +36,10 @@ pub struct InitArgs {
     /// Also write a starter .turbid.toml with routes in the current directory
     #[arg(long)]
     pub repo: bool,
+    /// Make this directory local-only: write a .turbid.toml with `mode = "pin"` and a local
+    /// `pin`, and trust it, so `turbid run` here never sends anything to Anthropic
+    #[arg(long, conflicts_with = "repo")]
+    pub local: bool,
     /// Also install the delegation skill to ~/.claude/skills/turbid-delegate/
     #[arg(long)]
     pub install_skill: bool,
@@ -391,6 +395,19 @@ pub fn render_repo(backend: &str) -> String {
     )
 }
 
+/// The `.turbid.toml` of a local-only directory (`turbid init --local`).
+pub fn render_local_repo(backend: &str) -> String {
+    format!(
+        "# Local-only directory, written by `turbid init --local` and trusted by it.\n\
+         # Every `turbid run` started here sends every request to this local model and nothing\n\
+         # to Anthropic. If this file changes it must be trusted again (`turbid trust`); until\n\
+         # then requests fail instead of going to Claude.\n\
+         mode = \"pin\"\n\
+         pin = {target}\n",
+        target = toml_str(&format!("local:{backend}")),
+    )
+}
+
 /// `$HOME`, required for the files under `~/.claude` and `~/.config`.
 pub fn home() -> anyhow::Result<PathBuf> {
     std::env::var_os("HOME")
@@ -492,7 +509,7 @@ pub async fn run(args: InitArgs) -> anyhow::Result<ExitCode> {
     let style = Style::detect();
     let paths = Paths::resolve()?;
     let config_path = paths.user_config();
-    let extras = args.repo || args.install_skill || args.systemd;
+    let extras = args.repo || args.local || args.install_skill || args.systemd;
     let interactive = !args.yes && std::io::stdin().is_terminal();
 
     // Decide about config.toml before touching the network.
@@ -605,6 +622,34 @@ pub async fn run(args: InitArgs) -> anyhow::Result<ExitCode> {
         style.line(
             Mark::Ok,
             &format!("wrote {} with a route to local:{name}", file.display()),
+        );
+    }
+
+    if args.local {
+        let file = commands::cwd()?.join(REPO_CONFIG);
+        if file.exists() && !args.force {
+            anyhow::bail!(
+                "{} already exists; pass --force to replace it",
+                file.display()
+            );
+        }
+        let name = match backend.clone() {
+            Some(n) => n,
+            None => {
+                let resolved = commands::load_config(&paths, &commands::cwd()?)?;
+                crate::run::local_target(&resolved.config, Some(""))?
+                    .map(|t| t.name)
+                    .ok_or_else(|| anyhow::anyhow!("no local backend to pin"))?
+            }
+        };
+        commands::write_atomic(&file, &render_local_repo(&name))?;
+        turbid_core::trust::TrustStore::new(&paths.trust_store()).trust(&file)?;
+        style.line(
+            Mark::Ok,
+            &format!(
+                "wrote and trusted {}: every `turbid run` here goes to local:{name} only, with no API key and nothing sent to Anthropic",
+                file.display()
+            ),
         );
     }
 
