@@ -1545,3 +1545,46 @@ async fn claude_served_requests_are_captured_only_when_capture_is_on() {
     assert!(!p.captures_dir().exists());
     p.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_local_session_never_cools_off_to_claude() {
+    // Manual local use: everything is pinned to the local model on purpose, so a bad tool
+    // call ends the turn but never sends this session's next turns to Claude.
+    let ollama = ollama_sse(text_then_bad_tool()).await;
+    let anthropic = anthropic_mock().await;
+    let toml = format!(
+        "mode = \"pin\"\npin = \"local:qwen\"\n{}",
+        config(
+            &ollama.uri(),
+            &anthropic.uri(),
+            "",
+            &format!(
+                "[escalation]\ncooloff_turns = 2\n\n{}",
+                route(&["main"], MAIN_LOCAL_FIRST)
+            ),
+        )
+    );
+    let p = start(&toml).await;
+
+    let (status, body) = p.ask("main", Some("s1"), &request("go", true)).await;
+    assert_eq!(status, 200, "{body}");
+    let (last, data) = frames(&body).last().unwrap().clone();
+    assert_eq!(last, "error", "{body}");
+    assert_eq!(
+        data["error"]["message"],
+        "local model qwen produced an invalid tool call"
+    );
+    let t = &p.traces(1).await[0];
+    assert_eq!(t.rule.as_deref(), Some("pin"), "{t:?}");
+    assert!(t.escalated_to.is_none(), "{t:?}");
+    let s = p.status().await;
+    assert!(
+        s["escalations"].as_array().is_none_or(|a| a.is_empty()),
+        "{s}"
+    );
+
+    let _ = p.ask("main", Some("s1"), &request("go", true)).await;
+    assert_eq!(messages_received(&ollama).await.len(), 2);
+    assert!(messages_received(&anthropic).await.is_empty());
+    p.stop().await;
+}

@@ -118,6 +118,14 @@ pub fn decide(
                 .flatten()
                 .map(|t| (t, "mode = pin"))
         });
+    if pin.is_none() && cfg.mode == Mode::Pin {
+        return Err(RouteError::NoTarget {
+            class,
+            detail: "mode = \"pin\" is set but no pin is (a repo's pin needs `turbid trust`); \
+                     refusing to route by the rules instead"
+                .to_owned(),
+        });
+    }
     if let Some((t, how)) = pin {
         notes.push(format!("pinned to {t} ({how})"));
         candidates = vec![t];
@@ -458,6 +466,22 @@ mod tests {
         assert_eq!(d.target, t("claude:sonnet"));
         assert_eq!(d.rule, "pin");
         assert!(d.reason.contains("(mode = pin)"));
+    }
+
+    #[test]
+    fn mode_pin_without_a_pin_is_no_target_not_claude() {
+        // An untrusted repo's `pin` is dropped; `mode = "pin"` must then fail closed
+        // instead of routing by the rules, which could send the request to Claude.
+        let mut c = cfg();
+        c.mode = Mode::Pin;
+        c.pin = None;
+        let err = decide(&c, &input(RequestClass::Main), &View::default()).unwrap_err();
+        match err {
+            RouteError::NoTarget { detail, .. } => {
+                assert!(detail.contains("mode = \"pin\""), "{detail}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub const SKILL: &str = include_str!("../../../assets/skills/turbid-delegate/SKI
 
 /// The bundled Claude Code plugin with the `/turbid:*` slash commands: (path inside the
 /// plugin directory, content).
-pub const CLAUDE_PLUGIN: [(&str, &str); 6] = [
+pub const CLAUDE_PLUGIN: [(&str, &str); 7] = [
     (
         ".claude-plugin/plugin.json",
         include_str!("../../../assets/claude-plugin/.claude-plugin/plugin.json"),
@@ -38,6 +38,10 @@ pub const CLAUDE_PLUGIN: [(&str, &str); 6] = [
     (
         "commands/pin.md",
         include_str!("../../../assets/claude-plugin/commands/pin.md"),
+    ),
+    (
+        "commands/local.md",
+        include_str!("../../../assets/claude-plugin/commands/local.md"),
     ),
     (
         "commands/auto.md",
