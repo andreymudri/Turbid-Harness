@@ -2029,3 +2029,26 @@ async fn pins_are_saved_for_a_daemon_restart() {
     );
     p.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_too_big_for_the_local_window_fails_before_the_backend() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "never").await;
+    let anthropic = anthropic_mock().await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
+    let local = p.register(json!({"local_only": "local:qwen"})).await;
+    // The test backend has context = 8192; this is about 10 000 tokens.
+    let big = "word ".repeat(8_000);
+    let (status, body) = p
+        .ask_as(
+            &local,
+            "main",
+            &request_body("claude-sonnet-4-5", &big, true),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("prompt is too long"), "{body}");
+    assert!(messages_received(&ollama).await.is_empty());
+    assert!(messages_received(&anthropic).await.is_empty());
+    p.stop().await;
+}

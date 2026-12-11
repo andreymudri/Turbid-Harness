@@ -937,6 +937,17 @@ impl Job {
                 )));
             }
         };
+        // A request that cannot fit the local model's window fails up front, with the
+        // words Claude Code reacts to ("prompt is too long"), instead of after a long wait
+        // for the backend to truncate or refuse it.
+        if let Some(limit) = self.p.cfg.backends.get(&name).and_then(|b| b.context) {
+            let est = estimate_tokens(&self.p.body);
+            if est > u64::from(limit) {
+                return Attempt::Retry(Failure::invalid(format!(
+                    "prompt is too long: about {est} tokens > {limit} maximum for local model {name}; run /compact or raise backends.{name}.context"
+                )));
+            }
+        }
         let session = self.p.session.clone();
         let acquire = scheduler.acquire(priority(self.p.class), session.as_deref());
         let permit = match self.with_pings(acquire).await {
