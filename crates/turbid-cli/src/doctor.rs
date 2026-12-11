@@ -1297,7 +1297,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/props"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "default_generation_settings": {"n_ctx": 32768}, "total_slots": 4
+                "n_ctx": 32768, "total_slots": 4
             })))
             .mount(&server)
             .await;
