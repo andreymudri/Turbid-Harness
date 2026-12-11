@@ -31,7 +31,7 @@ How layers combine:
 ## Trust-gated keys
 
 A repo file may always set `mode`, `auth`, `features`, `routes`, `privacy`, `escalation`,
-`pricing`, `quota`, `probes` and `shadow`. The keys below can run code or open connections, so in a repo file they are ignored
+`pricing`, `quota`, `probes`, `shadow`, `command_risk`, `prefix_cache` and `schema_dialects`. The keys below can run code or open connections, so in a repo file they are ignored
 until you run `turbid trust` in that repo (ADR-017):
 
 - `backends`
@@ -81,6 +81,12 @@ Every capability is a toggle (ADR-015). A feature that is off costs nothing at r
 | `socket_activation` | `true` | Allow systemd socket activation of the daemon |
 | `self_update` | `"notify"` | `off`, `notify` or `auto` |
 | `otel` | `false` | OpenTelemetry export (M3) |
+| `served_context` | `true` | Learn the context a local server really serves, cap the prompt limit to it, and flag answers that look truncated |
+| `command_risk` | `true` | Rate every `Bash` tool call from a local model by what it could destroy, and act on `command_risk.action` |
+| `schema_dialects` | `true` | Rewrite tool schemas to the JSON Schema keywords each local backend kind accepts, and learn the ones a backend rejects |
+| `prefix_monitor` | `true` | Estimate how much of each local prompt the server's prefix cache could reuse, and name the cause of a miss |
+
+The last four are described in [reliability.md](reliability.md#served-context-and-truncation).
 
 ### `[backends.<name>]`
 
@@ -239,6 +245,34 @@ How `turbid improve` drafts a fix (M3, ADR-013).
 | `max_turns` | `40` | `--max-turns` for the headless session (at least 1) |
 | `base` | `"main"` | Branch the fix branch starts from |
 
+### `[command_risk]`
+
+The risk check on shell commands a local model writes, used when `features.command_risk` is
+on. See [reliability.md](reliability.md#command-risk).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `action` | `"block"` | `block` replaces a destructive call with a notice to Claude Code; `warn` lets it through and marks the trace; `off` skips the check. A `caution` call is only marked, under `block` too |
+| `extra_tools` | `[]` | More tool names to check like Claude Code's `Bash`; their input must carry the command in a `command` string |
+
+### `[prefix_cache]`
+
+The prefix-cache miss monitor, used when `features.prefix_monitor` is on. See
+[reliability.md](reliability.md#prefix-cache).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `min_missed_tokens` | `1024` | A request must have at least this many estimated tokens to reprocess before a miss is reported with a cause |
+
+### `[schema_dialects]`
+
+Tool-schema rewriting per backend kind, used when `features.schema_dialects` is on. See
+[reliability.md](reliability.md#schema-dialects).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `describe_dropped` | `true` | When a constraint such as `pattern`, `format` or `minItems` is dropped, append it as a hint to the property's `description`, for example `(must match pattern ^a)` |
+
 ### `[pricing]`
 
 What a local call would have cost on a Sonnet-class Claude model, used for the "cost avoided"
@@ -294,6 +328,10 @@ tuner = true                  # proposals only, never live changes
 self_repair = "manual"        # off | manual | scheduled
 vault = true
 otel = false
+served_context = true
+command_risk = true
+schema_dialects = true
+prefix_monitor = true
 
 [backends.qwen8b]
 kind = "ollama"
@@ -332,6 +370,16 @@ local_only = ["secrets/**", "vault:01-raw/**", "tag:private"]
 [escalation]
 max_bad_tool_calls = 2
 cooloff_turns = 3
+
+[command_risk]                # a destructive Bash call from a local model is blocked
+action = "block"              # block | warn | off
+extra_tools = ["shell"]       # an MCP tool that also runs a `command`
+
+[prefix_cache]
+min_missed_tokens = 2048      # report only misses that cost 2048 tokens or more
+
+[schema_dialects]
+describe_dropped = true       # keep a dropped constraint as a hint in the description
 
 [plugins]                     # ignored until `turbid trust` (ADR-017)
 route = ["~/.config/turbid/plugins/office-hours"]
