@@ -1,4 +1,5 @@
-//! The backend contract (ADR-002). Adapters in `ollama`, `llamacpp` and `anthropic`.
+//! The backend contract (ADR-002). Adapters in `ollama`, `llamacpp`, `compat` (vLLM,
+//! SGLang, LM Studio) and `anthropic`.
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -221,14 +222,29 @@ pub fn from_config_with_key_env(
         BackendKind::Anthropic => std::sync::Arc::new(
             crate::anthropic::AnthropicBackend::from_env(name, url, api_key_env)?,
         ),
-        other => {
-            let kind = match serde_json::to_value(other) {
-                Ok(Value::String(s)) => s,
-                _ => format!("{other:?}"),
-            };
-            anyhow::bail!("backend kind {kind} arrives in a later milestone")
-        }
+        BackendKind::Vllm => compat(name, cfg, url, crate::compat::CompatKind::Vllm)?,
+        BackendKind::Sglang => compat(name, cfg, url, crate::compat::CompatKind::Sglang)?,
+        BackendKind::LmStudio => compat(name, cfg, url, crate::compat::CompatKind::LmStudio)?,
     })
+}
+
+/// A [`crate::compat::CompatBackend`] for `cfg`. `BackendConfig` has no per-backend key
+/// setting, so it is built without `api_key_env` and sends no `Authorization` header.
+fn compat(
+    name: &str,
+    cfg: &turbid_core::config::BackendConfig,
+    url: &str,
+    kind: crate::compat::CompatKind,
+) -> anyhow::Result<std::sync::Arc<dyn Backend>> {
+    Ok(std::sync::Arc::new(crate::compat::CompatBackend::new(
+        name,
+        kind,
+        url,
+        cfg.model.clone(),
+        cfg.context,
+        cfg.slots,
+        None,
+    )?))
 }
 
 /// `url` without trailing slashes.
@@ -536,16 +552,25 @@ mod tests {
     }
 
     #[test]
-    fn from_config_rejects_later_milestone_kinds() {
-        for (kind, name) in [
-            (BackendKind::Vllm, "vllm"),
-            (BackendKind::Sglang, "sglang"),
-            (BackendKind::LmStudio, "lm-studio"),
+    fn from_config_builds_vllm_sglang_and_lmstudio() {
+        for (kind, tool_choice) in [
+            (BackendKind::Vllm, true),
+            (BackendKind::Sglang, true),
+            (BackendKind::LmStudio, false),
         ] {
-            let err = from_config("x", &cfg(kind)).err().unwrap();
+            let b = from_config("gpu", &cfg(kind)).unwrap();
+            assert_eq!(b.name(), "gpu");
             assert_eq!(
-                err.to_string(),
-                format!("backend kind {name} arrives in a later milestone")
+                b.capabilities(),
+                Capabilities {
+                    count_tokens: true,
+                    tool_choice,
+                    cache_control: false,
+                    thinking: true,
+                    max_context: Some(8192),
+                    slots: 2,
+                },
+                "{kind:?}"
             );
         }
     }
