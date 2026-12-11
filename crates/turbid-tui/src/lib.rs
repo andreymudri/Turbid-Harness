@@ -1,9 +1,9 @@
 //! The full-screen TUI (ADR-008, ADR-022). Plan task T10.
 //!
 //! [`app`] holds the state and key handling, [`view`] draws it, [`theme`] owns the colours.
-//! [`run`] is the only part that touches the terminal or the daemon. The M2 methods
-//! (scorecards, probes, proposals) go through [`rpc`], a small raw-socket client that speaks
-//! the control protocol's JSON lines with the `protocol` types.
+//! [`run`] is the only part that touches the terminal or the daemon. The M2 and M3 methods
+//! (scorecards, probes, proposals, incidents, shadow runs) go through [`rpc`], a small
+//! raw-socket client that speaks the control protocol's JSON lines with the `protocol` types.
 
 pub mod app;
 pub mod theme;
@@ -22,9 +22,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc;
 use turbid_core::client::ControlClient;
+use turbid_core::incident::{Incident, IncidentState};
 use turbid_core::probe::Scorecard;
 use turbid_core::protocol::{
-    Event, Hello, Method, PROTOCOL_VERSION, RpcRequest, RpcResponse, ServerMessage,
+    Event, Hello, Method, PROTOCOL_VERSION, RpcRequest, RpcResponse, ServerMessage, ShadowRun,
 };
 use turbid_core::tuner::Proposal;
 use turbid_core::types::Target;
@@ -80,6 +81,10 @@ enum Done {
         id: String,
         approve: bool,
         result: Result<Proposal, String>,
+    },
+    Dismissed {
+        id: String,
+        result: Result<Incident, String>,
     },
 }
 
@@ -142,6 +147,19 @@ async fn event_loop(
                                 tokio::spawn(async move {
                                     let result = rpc(&socket, method).await.map_err(|e| format!("{e:#}"));
                                     let _ = tx.send(Done::Decided { id, approve, result }).await;
+                                });
+                            }
+                        }
+                        action @ Action::DismissIncident(_) => {
+                            if conn.is_some()
+                                && let Some(method) = method_for(&action)
+                                && let Action::DismissIncident(id) = action
+                            {
+                                let socket = opts.socket.clone();
+                                let tx = done_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = rpc(&socket, method).await.map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(Done::Dismissed { id, result }).await;
                                 });
                             }
                         }
@@ -237,20 +255,31 @@ async fn refresh(conn: &Connection, app: &mut App, with_traces: bool) {
     }
 }
 
-/// Scorecards and proposals. A daemon older than M2 does not answer these, and that is not
-/// an error worth a red line: the screens stay empty.
+/// Scorecards, proposals, incidents and shadow runs. A daemon older than M2 (or M3, for
+/// the last two) does not answer these, and that is not an error worth a red line: the
+/// screens stay empty.
 async fn load_probes_and_proposals(socket: &Path, app: &mut App) {
     let rpcs = async {
         let cards = rpc::<Vec<Scorecard>>(socket, Method::Scorecards).await;
         let proposals = rpc::<Vec<Proposal>>(socket, Method::Proposals).await;
-        (cards, proposals)
+        let incidents = rpc::<Vec<Incident>>(socket, Method::Incidents { state: None }).await;
+        let shadows = rpc::<Vec<ShadowRun>>(socket, Method::ShadowRuns).await;
+        (cards, proposals, incidents, shadows)
     };
-    if let Ok((cards, proposals)) = tokio::time::timeout(CONNECT_TIMEOUT, rpcs).await {
+    if let Ok((cards, proposals, incidents, shadows)) =
+        tokio::time::timeout(CONNECT_TIMEOUT, rpcs).await
+    {
         if let Ok(cards) = cards {
             app.set_scorecards(cards);
         }
         if let Ok(proposals) = proposals {
             app.set_proposals(proposals);
+        }
+        if let Ok(incidents) = incidents {
+            app.set_incidents(incidents);
+        }
+        if let Ok(shadows) = shadows {
+            app.set_shadow_runs(shadows);
         }
     }
 }
@@ -273,6 +302,16 @@ fn apply_done(app: &mut App, done: Done) {
         } => {
             let verb = if approve { "approve" } else { "reject" };
             app.error = Some(format!("could not {verb} proposal {id}: {e}"));
+        }
+        Done::Dismissed {
+            result: Ok(incident),
+            ..
+        } => {
+            app.error = None;
+            app.upsert_incident(incident);
+        }
+        Done::Dismissed { id, result: Err(e) } => {
+            app.error = Some(format!("could not dismiss incident {id}: {e}"));
         }
     }
 }
@@ -373,6 +412,10 @@ pub fn method_for(action: &Action) -> Option<Method> {
         Action::DecideProposal { id, approve } => Some(Method::DecideProposal {
             id: id.clone(),
             approve: *approve,
+        }),
+        Action::DismissIncident(id) => Some(Method::SetIncidentState {
+            id: id.clone(),
+            state: IncidentState::Dismissed,
         }),
     }
 }
@@ -692,6 +735,51 @@ mod tests {
         for a in [Action::None, Action::Quit, Action::Refresh] {
             assert_eq!(method_for(&a), None);
         }
+    }
+
+    #[test]
+    fn dismissing_an_incident_sets_its_state_through_the_daemon() {
+        let json = |a: Action| method_for(&a).map(|m| serde_json::to_value(m).unwrap());
+        assert_eq!(
+            json(Action::DismissIncident("i-0123abcd".into())),
+            Some(serde_json::json!({
+                "method": "set_incident_state",
+                "params": {"id": "i-0123abcd", "state": "dismissed"}
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_decodes_incidents_and_shadow_runs() {
+        let incident = serde_json::json!({
+            "id": "i-0123abcd", "kind": "guard_failure", "signature": "g",
+            "title": "tool input failed its schema", "first_seen_ms": 1, "last_seen_ms": 2,
+            "count": 3, "versions": {"turbid": "0.3.0", "claude_code": null, "backend": null},
+            "fixture": null, "state": "open"
+        });
+        let (socket, daemon) =
+            fake_daemon(serde_json::json!({"id": 2, "result": [incident]})).await;
+        let got: Vec<turbid_core::incident::Incident> =
+            rpc(&socket, Method::Incidents { state: None })
+                .await
+                .unwrap();
+        assert_eq!(got[0].count, 3);
+        assert_eq!(got[0].trace_id, None);
+        let seen = daemon.await.unwrap();
+        assert_eq!(seen[1]["method"]["method"], "incidents");
+        let _ = std::fs::remove_file(socket);
+
+        let run = serde_json::json!({
+            "id": "s-1", "target": "local:qwen8b", "class": "auxiliary", "ts_ms": 5,
+            "samples": 2, "agreed": 1, "agreement": 0.5,
+            "details": [{"capture_id": "c-1", "agreed": true, "reason": "same tools"}]
+        });
+        let (socket, daemon) = fake_daemon(serde_json::json!({"id": 2, "result": [run]})).await;
+        let got: Vec<ShadowRun> = rpc(&socket, Method::ShadowRuns).await.unwrap();
+        assert_eq!(got[0].details.len(), 1);
+        let seen = daemon.await.unwrap();
+        assert_eq!(seen[1]["method"]["method"], "shadow_runs");
+        let _ = std::fs::remove_file(socket);
     }
 
     #[test]
