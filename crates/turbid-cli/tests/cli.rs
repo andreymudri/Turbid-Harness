@@ -1430,6 +1430,8 @@ async fn run_api_key_launches_claude_through_the_proxy() {
     let go = env.dir.path().join("go");
     env_printing_claude(&env, &out_file, &go);
     let _stop = StopDaemon(&env);
+    let user_settings = env.home().join(".claude/settings.json");
+    assert!(!user_settings.exists());
     let mut cmd = env.cmd(&["run", "--api-key", "--", "--resume", "abc"]);
     cmd.env("ANTHROPIC_API_KEY", "sk-ant-test-key");
     let run = run_async(cmd);
@@ -1471,6 +1473,13 @@ async fn run_api_key_launches_claude_through_the_proxy() {
     out.ok();
     // Once claude has exited, its token is forgotten.
     assert_eq!(proxy_status(&base, Some(&token)).await, 401);
+    // Claude Code's own settings were never created.
+    assert!(
+        !user_settings.exists(),
+        "{} was created",
+        user_settings.display()
+    );
+    assert!(!env.home().join(".claude").exists());
 }
 
 #[tokio::test]
@@ -1504,10 +1513,21 @@ async fn run_uses_api_key_mode_from_the_config() {
     std::fs::write(&go, "").unwrap();
     env_printing_claude(&env, &out_file, &go);
     let _stop = StopDaemon(&env);
+    // Claude Code's own settings, odd bytes and all, must come out untouched.
+    let user_settings = env.home().join(".claude/settings.json");
+    std::fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
+    let original: &[u8] = b"{\n  \"model\": \"opus\",\n  \"env\": {\"X\": \"1\"}\n}  \n\n";
+    std::fs::write(&user_settings, original).unwrap();
     let mut cmd = env.cmd(&["run", "--", "-p", "hi"]);
     cmd.env("MY_ANTHROPIC_KEY", "sk-ant-test-key")
         .env("ANTHROPIC_API_KEY", "sk-ant-other");
     run_async(cmd).await.ok();
+    assert_eq!(
+        std::fs::read(&user_settings).unwrap(),
+        original,
+        "{} changed",
+        user_settings.display()
+    );
     let vars = launched_env(&out_file);
     assert!(env_value(&vars, "BASE").starts_with("http://127.0.0.1:"));
     assert_eq!(env_value(&vars, "HINTS"), "1");
