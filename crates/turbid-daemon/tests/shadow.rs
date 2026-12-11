@@ -364,6 +364,48 @@ async fn shadow(d: &Daemon, n: Option<u32>) -> Value {
     e
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_error_body_never_reaches_the_sample_reason() {
+    let ollama = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version": "0.12.0"})))
+        .mount(&ollama)
+        .await;
+    // The error body quotes the prompt back, as some servers do.
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"message": "cannot parse 'where is the port? marker-error-0' near token 3"}
+        })))
+        .mount(&ollama)
+        .await;
+    let anthropic = anthropic_mock().await;
+    let d = start(Setup::new(&ollama, &anthropic), |paths| {
+        let store = CaptureStore::new(paths.data_dir.join("captures"), 200);
+        store
+            .save(
+                RequestClass::Auxiliary,
+                &captured_request("marker-error-0"),
+                &message("claude-haiku-4-5", CLAUDE_TEXT),
+            )
+            .unwrap();
+    })
+    .await;
+    let run = shadow(&d, None).await;
+    assert_eq!(run["samples"], 1, "{run}");
+    let reason = run["details"][0]["reason"].as_str().unwrap();
+    assert_eq!(
+        reason, "the local backend failed: backend returned 400",
+        "{run}"
+    );
+    let text = run.to_string();
+    for secret in ["where is the port", "marker-error", "cannot parse"] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+    d.stop().await;
+}
+
 async fn tune(d: &Daemon) -> Vec<Value> {
     let mut c = d.conn().await;
     let r = c.call(json!({"method": "tune"})).await;

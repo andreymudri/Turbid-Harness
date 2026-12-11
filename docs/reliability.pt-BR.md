@@ -236,7 +236,9 @@ local (nunca para a Anthropic), com prioridade de fundo pela fila do backend; um
 cuja vez chega enquanto o trabalho local está pausado é pulada. Cada resposta local passa pelo
 guard e é comparada com a do Claude: quando o Claude chamou ferramentas, a resposta local
 precisa chamar as mesmas ferramentas na mesma ordem com entradas válidas; senão ela precisa ter
-texto, não ter sido cortada e ter palavras suficientes em comum com a resposta do Claude. O
+texto, não ter sido cortada e ter palavras suficientes em comum com a resposta do Claude. Uma
+requisição em que o backend local falha conta como discordância, e o motivo cita só o tipo da
+falha, como `backend returned 400`, nunca o corpo do erro (que pode citar o prompt). O
 `turbid shadow` mostra a tabela de concordância; o run fica em
 `~/.local/share/turbid/shadow_runs.json`.
 

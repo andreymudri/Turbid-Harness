@@ -223,7 +223,9 @@ target only (never to Anthropic), at background priority through the backend's q
 request whose turn comes while local work is paused is skipped. Each local answer is guarded
 and compared with Claude's: when Claude called tools, the local answer must call the same
 tools in the same order with valid inputs; otherwise it must have text, not be cut off, and
-share enough words with Claude's answer. `turbid shadow` prints the agreement table; the run is
+share enough words with Claude's answer. A request the local backend fails is a disagreement
+whose reason names only the kind of failure, such as `backend returned 400`, never the error
+body (which may quote the prompt). `turbid shadow` prints the agreement table; the run is
 kept in `~/.local/share/turbid/shadow_runs.json`.
 
 The tuner uses runs as evidence: with `probes.required` on, it proposes sending a class to a
