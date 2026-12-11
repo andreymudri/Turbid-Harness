@@ -128,7 +128,9 @@ responde, ela mostra `turbid: no daemon`.
 
 O `turbid run` carrega um pequeno plugin do Claude Code chamado `turbid`, com cinco slash
 commands. Cada um roda um comando `turbid` e pede ao Claude para relatar o resultado; eles só
-podem rodar o próprio `turbid`.
+podem rodar o próprio `turbid`. O `turbid run` grava os comandos com o caminho absoluto do
+turbid que o iniciou, então eles funcionam mesmo quando o turbid não está no `PATH` do Claude
+Code.
 
 | Comando | Roda |
 | --- | --- |

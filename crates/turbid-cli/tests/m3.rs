@@ -1141,6 +1141,19 @@ async fn run_writes_the_bundled_plugin_and_passes_its_dir() {
     .unwrap();
     assert_eq!(manifest["name"], "turbid");
     assert_eq!(manifest["version"], "0.3.0");
+    // The commands run this turbid by its absolute path, so they work with turbid off PATH.
+    let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_turbid")).unwrap();
+    let exe = exe.display().to_string();
+    assert!(Path::new(&exe).is_absolute());
+    for f in PLUGIN_FILES.iter().filter(|f| f.starts_with("commands/")) {
+        let text = std::fs::read_to_string(plugin_dir.join(f)).unwrap();
+        assert!(
+            text.contains(&format!("allowed-tools: Bash({exe}:*)\n")),
+            "{f}: {text}"
+        );
+        assert!(text.contains(&format!("!`{exe} ")), "{f}: {text}");
+        assert!(!text.contains("!`turbid "), "{f}: {text}");
+    }
 
     // A changed file is put back on the next run.
     let status = plugin_dir.join("commands/status.md");

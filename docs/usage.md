@@ -123,6 +123,8 @@ are any, the sessions escalated to Claude and the open incidents, for example
 
 `turbid run` loads a small Claude Code plugin named `turbid` with five slash commands. Each one
 runs a `turbid` command and has Claude report the result; they may only run `turbid` itself.
+`turbid run` writes them with the absolute path of the turbid it was started from, so they work
+even when turbid is not on Claude Code's `PATH`.
 
 | Command | Runs |
 | --- | --- |
