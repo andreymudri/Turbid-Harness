@@ -165,6 +165,11 @@ pub(crate) fn server_key(injected: bool, name: &str, cfg: Option<&BackendConfig>
 }
 
 impl Shared {
+    /// Where the live pins are kept across daemon restarts.
+    pub fn pins_file(&self) -> PathBuf {
+        self.paths.data_dir.join("pins.json")
+    }
+
     pub fn new(
         paths: Paths,
         start_dir: &Path,
@@ -231,6 +236,9 @@ impl Shared {
             this.install_backends(&resolved.config);
         }
         *write(&this.resolved) = resolved;
+        if let Err(e) = this.routing.load_pins(&this.pins_file()) {
+            tracing::warn!(error = %e, "could not read the saved pins; starting without them");
+        }
         this.restart_hooks();
         Ok(this)
     }

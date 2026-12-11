@@ -1,0 +1,115 @@
+# Local-only runs
+
+> [Leia em português](local-only.pt-BR.md)
+
+A local-only run is for work that only your local model should see, for example tasks a cloud
+model refuses. You choose it yourself before you start. Turbid never detects refusals and never
+re-sends anything on its own.
+
+## Start one
+
+Pick one of these two ways:
+
+- **A directory that is always local:** run `turbid init --local` in it. This writes a
+  `.turbid.toml` with `mode = "pin"` and `pin = "local:<backend>"` and trusts it. From then on,
+  every `turbid run` started there is local-only.
+- **One run:** use `turbid run --local [backend]`. With a single enabled backend you can leave
+  out the name. Put Claude Code's own arguments after `--`, as in
+  `turbid run --local -- --resume <id>`.
+
+Neither needs an Anthropic API key. If your key is in the environment, Turbid removes it from
+Claude Code's environment.
+
+When the run starts, it prints a line like this, and the status line shows
+`[LOCAL-ONLY local:<backend>]`:
+
+```
+turbid: local-only run: every request goes to local:qwen (qwen3:8b); nothing is sent to Anthropic
+```
+
+## What it guarantees
+
+The run's proxy token is bound to the local backend. For every request with that token:
+
+- the request goes to that backend alone, with no fallback and no escalation cool-off;
+- no live pin can change it: `/turbid:pin claude:opus` typed in another window does not apply;
+- `count_tokens` is estimated or asked of the local backend, never of Anthropic;
+- if the backend is down, the request fails with an error (status 529). It is not sent to Claude;
+- if the backend does not exist, the request fails with status 400.
+
+The binding survives a daemon crash for the `turbid run` that started the daemon: it restarts
+the daemon and registers its token again. Any other run, and any daemon you restart yourself
+(for example through systemd), loses its token: its requests then fail with 401 rather than go
+anywhere, and you start that run again.
+
+If the directory's `.turbid.toml` is not trusted, or it changed after you trusted it, its pin is
+ignored. `turbid run` there then refuses to start and tells you to run `turbid trust`, even when
+another config layer pins Claude. It does not fall back to Claude.
+
+Claude Code's own settings cannot redirect the run. `turbid run` writes the proxy address and
+token into the `env` of its own `--settings` file, which overrides an `ANTHROPIC_BASE_URL` in
+`~/.claude/settings.json` or in the repo's `.claude/settings.json`. It also turns off
+`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` and `CLAUDE_CODE_USE_FOUNDRY`.
+`turbid doctor --local` warns about settings files that name an endpoint or a provider, because
+plain `claude` would still follow them.
+
+Claude Code itself is started lean:
+
+- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, which turns off telemetry, error reports, updates
+  and feature flags;
+- `--strict-mcp-config` with no MCP servers, so neither turbid's tools nor your own servers are
+  loaded;
+- the `WebFetch` and `WebSearch` tools are turned off;
+- no delegation skill;
+- `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is set to the backend's `context`, so Claude Code compacts
+  before the window is full.
+
+## What it does not cover
+
+- **Plain `claude`.** Claude Code started without `turbid run` talks to Anthropic directly.
+  Always start through `turbid run`.
+- **Subscription mode.** A local-only run uses the proxy. There is no subscription-mode
+  equivalent, because in that mode Claude Code talks to Claude directly.
+- **Live pins.** `/turbid:local` and `turbid route local` set a live pin. A live pin is weaker
+  than a local-only run: if the command fails (a mistyped backend, for example), that turn has
+  already gone wherever the rules point. Prefer `turbid run --local` or `turbid init --local`.
+  The daemon never clears a live local pin, or replaces it with a Claude pin, for any session it
+  covers unless you pass `--force`. A request already in flight when you set a local pin does not
+  fall back to Claude. Live pins are kept across daemon restarts, in a file only you can read.
+- **Going back to Claude.** Do not unpin a sensitive session. Its next turn would carry the
+  whole history to Claude. Start a new session for cloud work.
+
+## Small GPUs (8 GB)
+
+Claude Code's own first request, its system prompt plus tool schemas, is about 15 to 20 thousand
+tokens. A backend with `context = 8192` cannot take it. Turbid estimates every request against
+`backends.<name>.context` and answers `prompt is too long` before calling the backend. Run
+`turbid doctor --local` to check.
+
+For Ollama on 8 GB, serve a larger window with less memory:
+
+```sh
+OLLAMA_CONTEXT_LENGTH=32768 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve
+```
+
+Then set `context = 32768` for that backend. If an 8B model writes repetitive HTML, code or
+tables that trip the loop guard, raise `escalation.loop_repeats`, or set
+`escalation.loop_window = 0` to turn the text-loop check off.
+
+## Incidents
+
+Incidents from requests that were pinned local or came from a local-only run are marked
+`local_only`. `turbid improve` leaves them out unless you name one, because drafting a fix sends
+its redacted fixture to headless Claude Code and to a pull request.
+
+## Check it yourself
+
+Point the proxy's upstream at an address that answers nothing, then use the run normally:
+
+```toml
+[proxy]
+upstream = "http://127.0.0.1:9"
+```
+
+A local-only run keeps working. Any request that tried to reach Anthropic would fail and show
+up in `turbid traces`.

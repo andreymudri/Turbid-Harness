@@ -180,6 +180,9 @@ Probes de admissão: uma bateria curta de requisições por classe (`auxiliary`,
 | --- | --- | --- |
 | `max_bad_tool_calls` | `2` | Chamadas de ferramenta inválidas que um agente local pode fazer antes de parar |
 | `cooloff_turns` | `3` | Turnos até um alvo que escalou ser tentado de novo (M3) |
+| `max_repeats` | `3` | A mesma chamada de ferramenta tantas vezes seguidas é um loop; `0` desliga a checagem |
+| `loop_window` | `200` | Caracteres do texto recente da resposta onde se procura um trecho repetido; `0` desliga a checagem de loop no texto |
+| `loop_repeats` | `3` | Repetições de um trecho de 40 caracteres dentro de `loop_window` que formam um loop (no mínimo 2) |
 
 ### `[plugins]`
 

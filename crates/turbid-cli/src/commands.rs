@@ -19,7 +19,7 @@ use turbid_core::probe::Scorecard;
 use turbid_core::protocol::{ShadowRun, StatusReport, TraceRecord, Verdict};
 use turbid_core::trust::TrustStore;
 use turbid_core::tuner::{Proposal, ProposalTarget};
-use turbid_core::types::{RequestClass, Target};
+use turbid_core::types::{RequestClass, Target, TargetKind};
 
 // ---- output ----
 
@@ -922,9 +922,13 @@ const STATUSLINE_DAEMON_TIMEOUT: Duration = Duration::from_millis(80);
 
 pub async fn statusline() -> anyhow::Result<ExitCode> {
     let started = Instant::now();
-    // Claude Code sends its session JSON on stdin; drain it without waiting for it.
-    std::thread::spawn(|| {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+    // Claude Code sends its session JSON on stdin; read its session id without waiting
+    // long for it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut text);
+        let _ = tx.send(text);
     });
     let color = !no_color();
     let paths = Paths::resolve()?;
@@ -936,16 +940,50 @@ pub async fn statusline() -> anyhow::Result<ExitCode> {
         anyhow::Ok((status?, traces?))
     })
     .await;
+    // A local-only run is shown as such even when the daemon is slow or gone.
+    let local_only = std::env::var(crate::run::LOCAL_ONLY_ENV)
+        .ok()
+        .filter(|v| !v.is_empty());
+    let marker = local_only
+        .as_deref()
+        .map(|t| paint(color, TEAL, &format!("[LOCAL-ONLY {t}]")));
     let line = match answer {
-        Err(_) => return Ok(ExitCode::SUCCESS),
-        Ok(Err(_)) => paint(color, GREY, "turbid: no daemon"),
+        Err(_) => match &marker {
+            Some(m) => format!("turbid {m}"),
+            None => return Ok(ExitCode::SUCCESS),
+        },
+        Ok(Err(_)) => match &marker {
+            Some(m) => format!("{} {m}", paint(color, GREY, "turbid: no daemon")),
+            None => paint(color, GREY, "turbid: no daemon"),
+        },
         Ok(Ok((status, traces))) => {
             let offset = match tokio::time::timeout(Duration::from_millis(5), offset).await {
                 Ok(Ok(o)) => o,
                 _ => 0,
             };
             let day_start = turbid_tui::day_start_ms(now_ms(), offset);
-            statusline_text(&status, &traces, day_start, color)
+            let session = rx
+                .recv_timeout(Duration::from_millis(10))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| {
+                    v.get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+            let route = route_segment(
+                &status,
+                &traces,
+                local_only.as_deref(),
+                session.as_deref(),
+                color,
+            );
+            // `turbid ● local:qwen [pin local:qwen] · 3 local today · ...`
+            statusline_text(&status, &traces, day_start, color).replacen(
+                " · ",
+                &format!(" {route} · "),
+                1,
+            )
         }
     };
     if started.elapsed() <= STATUSLINE_BUDGET {
@@ -960,6 +998,42 @@ fn paint(color: bool, code: &str, text: &str) -> String {
     } else {
         text.to_owned()
     }
+}
+
+/// Where this session's requests go: `LOCAL-ONLY local:<b>` for `turbid run --local`, else
+/// its pin (`pin local:<b>`, or `pin claude:<x>` in amber), else `rules`; then `→ <target>`
+/// of its latest request when that went to Claude.
+pub fn route_segment(
+    status: &StatusReport,
+    traces: &[TraceRecord],
+    local_only: Option<&str>,
+    session: Option<&str>,
+    color: bool,
+) -> String {
+    if let Some(t) = local_only {
+        return paint(color, TEAL, &format!("[LOCAL-ONLY {t}]"));
+    }
+    let pin = status
+        .pins
+        .iter()
+        .find(|(s, _)| s.is_some() && s.as_deref() == session)
+        .or_else(|| status.pins.iter().find(|(s, _)| s.is_none()))
+        .map(|(_, t)| t);
+    let mut text = match pin {
+        Some(t) if t.kind == TargetKind::Local => paint(color, TEAL, &format!("[pin {t}]")),
+        Some(t) => paint(color, AMBER, &format!("[pin {t}]")),
+        None => "[rules]".to_owned(),
+    };
+    if let Some(last) = session.and_then(|s| {
+        traces
+            .iter()
+            .filter(|t| t.session.as_deref() == Some(s))
+            .max_by_key(|t| t.ts_ms)
+    }) && last.target.starts_with("claude:")
+    {
+        text.push_str(&paint(color, AMBER, &format!(" → {}", last.target)));
+    }
+    text
 }
 
 /// `turbid ● local:<backend> · <n> local today · $<x> saved`.
@@ -1140,31 +1214,64 @@ pub enum RouteCmd {
         /// Pin only this Claude Code session
         #[arg(long, value_name = "SESSION")]
         session: Option<String>,
+        /// Replace a live local pin with a Claude one (sends those sessions' history to Claude)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Pin every request (or one session's) to a local backend; with no name, the only
+    /// enabled one
+    Local {
+        /// A backend from `backends` in the config
+        backend: Option<String>,
+        /// Pin only this Claude Code session
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
     },
     /// Go back to routing by the rules, for every session (or one)
     Auto {
         /// Unpin only this Claude Code session
         #[arg(long, value_name = "SESSION")]
         session: Option<String>,
+        /// Also clear a local pin (the next turn of those sessions may go to Claude)
+        #[arg(long)]
+        force: bool,
     },
 }
 
-/// `route pin|auto`: live in the running daemon, gone when it restarts.
+/// `route pin|local|auto`: live in the running daemon, kept across its restarts.
+///
+/// A live local pin is the user's promise that those sessions stay on this machine, so it
+/// is not replaced by a Claude pin or cleared without `--force`: either would send those
+/// sessions' whole history to Claude on their next turn.
 pub async fn route(cmd: RouteCmd) -> anyhow::Result<ExitCode> {
     let style = Style::detect();
     let paths = Paths::resolve()?;
     let client = connect(&paths, "turbid-cli").await?;
-    let (session, target) = match cmd {
-        RouteCmd::Pin { target, session } => (session, Some(target)),
-        RouteCmd::Auto { session } => (session, None),
+    let (session, target, force) = match cmd {
+        RouteCmd::Pin {
+            target,
+            session,
+            force,
+        } => (session, Some(target), force),
+        RouteCmd::Local { backend, session } => {
+            let cwd = cwd()?;
+            let resolved = load_config(&paths, &cwd)?;
+            let t =
+                crate::run::local_target(&resolved.config, Some(backend.as_deref().unwrap_or("")))?
+                    .ok_or_else(|| anyhow::anyhow!("no local backend to pin"))?;
+            (session, Some(t), false)
+        }
+        RouteCmd::Auto { session, force } => (session, None, force),
     };
-    client.pin(session.as_deref(), target.clone()).await?;
+    client
+        .pin_with(session.as_deref(), target.clone(), force)
+        .await?;
     let who = match &session {
         Some(s) => format!("session {s}"),
         None => "every session".to_owned(),
     };
     let text = match target {
-        Some(t) => format!("pinned {who} to {t} until `turbid route auto` or a daemon restart"),
+        Some(t) => format!("pinned {who} to {t} until `turbid route auto`"),
         None => format!("{who} routes by the rules again"),
     };
     style.line(Mark::Ok, &text);
@@ -1993,6 +2100,24 @@ mod tests {
 
     #[test]
     fn statusline_shows_escalations_and_open_incidents() {
+        let mut pinned = status(vec![], 0);
+        assert_eq!(route_segment(&pinned, &[], None, None, false), "[rules]");
+        assert_eq!(
+            route_segment(&pinned, &[], Some("local:qwen"), None, false),
+            "[LOCAL-ONLY local:qwen]"
+        );
+        pinned.pins = vec![
+            (None, "local:qwen".parse().unwrap()),
+            (Some("s2".into()), "claude:opus".parse().unwrap()),
+        ];
+        assert_eq!(
+            route_segment(&pinned, &[], None, Some("s1"), false),
+            "[pin local:qwen]"
+        );
+        assert_eq!(
+            route_segment(&pinned, &[], None, Some("s2"), false),
+            "[pin claude:opus]"
+        );
         let quiet = statusline_text(&status(vec![], 0), &[], 0, false);
         assert_eq!(
             quiet,

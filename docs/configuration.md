@@ -175,6 +175,9 @@ Admission probes: a short suite of requests per class (`auxiliary`, `compaction`
 | --- | --- | --- |
 | `max_bad_tool_calls` | `2` | Bad tool calls a local agent may make before it stops |
 | `cooloff_turns` | `3` | Turns before a target that escalated is tried again (M3) |
+| `max_repeats` | `3` | The same tool call this many times in a row is a loop; `0` turns the check off |
+| `loop_window` | `200` | Characters of recent answer text searched for a repeated passage; `0` turns the text-loop check off |
+| `loop_repeats` | `3` | Repeats of one 40-character passage within `loop_window` that make a loop (at least 2) |
 
 ### `[plugins]`
 

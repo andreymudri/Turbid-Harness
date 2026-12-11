@@ -182,8 +182,8 @@ veredito `failed`.
 ### count_tokens
 
 O `POST /v1/messages/count_tokens` é roteado como uma mensagem. Ele pergunta ao backend local
-escolhido quando esse backend sabe contar tokens, senão à Anthropic (com chave, só quando a
-requisição não tem conteúdo só-local, e nunca quando ela é roteada para um alvo local), senão
+escolhido quando esse backend sabe contar tokens, senão à Anthropic (com chave, só para uma
+requisição roteada ao Claude sem conteúdo só-local, e nunca numa execução só-local), senão
 responde uma estimativa de um token a cada quatro caracteres de texto.
 
 ## Pins
@@ -195,30 +195,20 @@ turbid route auto                             # volta às regras para toda sess�
 turbid route auto --session <id>
 ```
 
-Os pins são ao vivo: ficam no daemon em execução e somem quando ele reinicia. Um pin local
+Os pins são ao vivo: o daemon os guarda, inclusive entre restarts (em `pins.json` na pasta de
+dados). Um pin local ao vivo não é apagado (`route auto`) nem trocado por um pin do Claude sem
+`--force`, já que os dois mandariam o histórico dessas sessões para o Claude. Um pin do Claude ao
+vivo nunca vence um repositório cuja config fixa um modelo local. Um pin local
 precisa citar um backend configurado. Para um pin que dure, defina `mode = "pin"` e
 `pin = "<alvo>"` na config; um pin ao vivo tem precedência sobre ele. O `turbid why` e a tela
 Traffic da TUI mostram a sessão de cada requisição.
 
 ### Mantendo uma tarefa longe do Claude
 
-Para trabalho que só o modelo local deve ver (por exemplo, tarefas que um modelo de nuvem recusa),
-escolha o modelo local você mesmo antes de começar. O Turbid nunca detecta recusas e nunca
-reenvia nada por conta própria.
-
-- **Duradouro (recomendado):** uma pasta para esse trabalho com um `.turbid.toml` contendo
-  `mode = "pin"` e `pin = "local:<backend>"`, confiado com `turbid trust` (a chave `pin` exige
-  confiança). Toda requisição de toda sessão iniciada ali vai para o local, desde a primeira, e
-  isso sobrevive a um restart do daemon. Se o pin faltar (por exemplo, o arquivo não é confiado),
-  `mode = "pin"` responde um erro em vez de rotear pelas regras.
-- **Ao vivo:** `/turbid:local <backend>` (ou `turbid route pin local:<backend>`) antes do primeiro
-  prompt. Um pin ao vivo some quando o daemon reinicia, e aí as requisições seguem as regras.
-
-Uma requisição fixada não tem fallback, nunca inicia um cool-off de escalonamento, e o
-`count_tokens` dela é estimado em vez de ir para a Anthropic. Depois de `/turbid:auto`, o próximo
-turno da mesma sessão manda todo o histórico para onde as regras apontarem, Claude incluído:
-comece uma sessão nova. O modo assinatura não faz isso, porque nele o Claude Code fala direto com
-o Claude.
+Para trabalho que só o modelo local deve ver, use uma execução só-local (`turbid run --local`, ou
+`turbid init --local` para uma pasta): veja [local-only.pt-BR.md](local-only.pt-BR.md). Ela não
+precisa de chave de API e nada consegue mandar as requisições dela para a Anthropic. Um pin local
+ao vivo (`/turbid:local`, `turbid route local`) é mais fraco, e a mesma página explica por quê.
 
 ## Probes
 

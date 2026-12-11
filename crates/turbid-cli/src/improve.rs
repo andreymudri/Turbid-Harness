@@ -247,8 +247,21 @@ fn ensure_free(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether `incident` came from a request the user kept on this machine (a local pin or a
+/// local-only run). Such incidents are drafted only when named: drafting sends the
+/// redacted fixture to headless Claude Code and a pull request.
+fn kept_local(incident: &Incident) -> bool {
+    incident
+        .fixture
+        .as_ref()
+        .and_then(|f| f.get("local_only"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// The incidents to work on: the named ones, else the most recent open one (every open one
-/// with `all`). The note says what was left out.
+/// with `all`), leaving out incidents of requests kept local. The note says what was left
+/// out.
 async fn pick(
     source: &IncidentSource,
     ids: &[String],
@@ -270,20 +283,30 @@ async fn pick(
         }
         return Ok((out, None));
     }
-    let open: Vec<Incident> = source
+    let (local, open): (Vec<Incident>, Vec<Incident>) = source
         .list()
         .await?
         .into_iter()
         .filter(|i| i.state == IncidentState::Open)
-        .collect();
+        .partition(kept_local);
+    let skipped = (!local.is_empty()).then(|| {
+        format!(
+            "left out {} incident{} from local-only requests; name one to draft it anyway",
+            local.len(),
+            if local.len() == 1 { "" } else { "s" }
+        )
+    });
     if all || open.len() <= 1 {
-        return Ok((open, None));
+        return Ok((open, skipped));
     }
     let more = open.len() - 1;
-    let note = format!(
+    let mut note = format!(
         "{more} more open incident{}; name one, or pass --all to draft them all",
         if more == 1 { "" } else { "s" }
     );
+    if let Some(s) = skipped {
+        note.push_str(&format!("; {s}"));
+    }
     Ok((open.into_iter().take(1).collect(), Some(note)))
 }
 
@@ -316,7 +339,12 @@ pub async fn run(args: ImproveArgs) -> anyhow::Result<ExitCode> {
     let source = IncidentSource::open(&paths).await;
     let (chosen, note) = pick(&source, &args.ids, args.all).await?;
     if chosen.is_empty() {
-        println!("no open incidents; turbid records one whenever it fails to handle something");
+        match &note {
+            Some(n) => println!("no open incidents to draft: {n}"),
+            None => println!(
+                "no open incidents; turbid records one whenever it fails to handle something"
+            ),
+        }
         return Ok(ExitCode::SUCCESS);
     }
     let parent = paths.data_dir.join("improve");

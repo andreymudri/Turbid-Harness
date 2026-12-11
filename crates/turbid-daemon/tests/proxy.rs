@@ -967,8 +967,13 @@ async fn a_pin_set_over_rpc_overrides_the_rules_until_cleared() {
     assert_eq!(t.rule.as_deref(), Some("pin"));
     assert_eq!(t.target, "local:qwen");
 
+    // Leaving a local pin needs force.
     let r = c
         .call(json!({"method": "pin", "params": {"session": null, "target": null}}))
+        .await;
+    assert_eq!(r["error"]["code"], "bad_request", "{r}");
+    let r = c
+        .call(json!({"method": "pin", "params": {"session": null, "target": null, "force": true}}))
         .await;
     assert!(r.get("error").is_none(), "{r}");
     let (status, _) = p
@@ -1758,7 +1763,7 @@ async fn a_cleared_pin_leaves_no_stickiness_behind() {
         assert_eq!(t[0].target, "local:qwen");
         // `turbid route auto`.
         let r = c
-            .call(json!({"method": "pin", "params": {"session": session, "target": null}}))
+            .call(json!({"method": "pin", "params": {"session": session, "target": null, "force": true}}))
             .await;
         assert!(r.get("error").is_none(), "{r}");
         let _ = send(&p).await.unwrap().text().await.unwrap();
@@ -1884,5 +1889,177 @@ async fn count_tokens_for_a_local_target_never_reaches_anthropic() {
             .all(|r| r.url.path() != "/v1/messages/count_tokens"),
         "count_tokens went to Anthropic"
     );
+    p.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------
+// Local-only runs (`turbid run --local`)
+
+impl Proxy {
+    async fn count_as(&self, token: &str, body: &Value) -> Value {
+        self.http
+            .post(format!("{}/v1/messages/count_tokens", self.base))
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-claude-code-request-class", "main")
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+}
+
+/// Every request Anthropic's mock received, on any path.
+async fn anything_received(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.url.path() != "/")
+        .count()
+}
+
+const DISABLED_BACKEND: &str =
+    "[backends.off]\nkind = \"ollama\"\nurl = \"http://127.0.0.1:9\"\nenabled = false\n\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_only_run_never_reaches_anthropic_whatever_pins_and_rules_say() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "local answer").await;
+    let anthropic = anthropic_mock().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages/count_tokens"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"input_tokens": 77})))
+        .mount(&anthropic)
+        .await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.extra = format!(
+        "{DISABLED_BACKEND}{}",
+        route(&["main", "auxiliary"], &["claude:sonnet"])
+    );
+    let p = start(&setup, |_| {}).await;
+    // A global pin to Claude, set from some other window.
+    let mut c = p.conn().await;
+    let r = c
+        .call(json!({"method": "pin", "params": {"session": null, "target": "claude:opus"}}))
+        .await;
+    assert!(r.get("error").is_none(), "{r}");
+
+    let local = p.register(json!({"local_only": "local:qwen"})).await;
+    for class in ["main", "auxiliary"] {
+        let (status, body) = p
+            .ask_as(&local, class, &request_body("claude-sonnet-4-5", "x", true))
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(messages_received(&ollama).await.len(), 2);
+    let t = &p.traces(2).await[0];
+    assert_eq!(t.rule.as_deref(), Some("local-only"), "{t:?}");
+    assert_eq!(t.target, "local:qwen");
+    let v = p
+        .count_as(
+            &local,
+            &request_body("claude-sonnet-4-5", "count me", false),
+        )
+        .await;
+    assert!(v["input_tokens"].as_u64().is_some(), "{v}");
+    assert_ne!(v, json!({"input_tokens": 77}));
+
+    // Its backend down: an error, and still nothing for Anthropic.
+    let down = p.register(json!({"local_only": "local:off"})).await;
+    let (status, body) = p
+        .ask_as(&down, "main", &request_body("claude-sonnet-4-5", "x", true))
+        .await;
+    assert_eq!(status, 529, "{body}");
+    assert!(body.contains("local-only"), "{body}");
+    let _ = p
+        .count_as(&down, &request_body("claude-sonnet-4-5", "count me", false))
+        .await;
+    // A backend that does not exist is a configuration error, not worth retrying.
+    let nope = p.register(json!({"local_only": "local:nope"})).await;
+    let (status, body) = p
+        .ask_as(&nope, "main", &request_body("claude-sonnet-4-5", "x", true))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(anything_received(&anthropic).await, 0);
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn count_tokens_for_a_pin_that_cannot_route_stays_local() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_mock().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages/count_tokens"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"input_tokens": 77})))
+        .mount(&anthropic)
+        .await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.extra = DISABLED_BACKEND.to_owned();
+    let p = start(&setup, |_| {}).await;
+    let mut c = p.conn().await;
+    let r = c
+        .call(json!({"method": "pin", "params": {"session": null, "target": "local:off"}}))
+        .await;
+    assert!(r.get("error").is_none(), "{r}");
+    let r = p
+        .post("/v1/messages/count_tokens", "main")
+        .json(&request_body("claude-sonnet-4-5", "count me", false))
+        .send()
+        .await
+        .unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_ne!(v, json!({"input_tokens": 77}));
+    assert_eq!(anything_received(&anthropic).await, 0);
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pins_are_saved_for_a_daemon_restart() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_mock().await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
+    let mut c = p.conn().await;
+    let r = c
+        .call(json!({"method": "pin", "params": {"session": "s1", "target": "local:qwen"}}))
+        .await;
+    assert!(r.get("error").is_none(), "{r}");
+    let file = p.paths.data_dir.join("pins.json");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "pins.json names sessions: it must be private");
+    }
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        saved.contains("local:qwen") && saved.contains("s1"),
+        "{saved}"
+    );
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_too_big_for_the_local_window_fails_before_the_backend() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "never").await;
+    let anthropic = anthropic_mock().await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
+    let local = p.register(json!({"local_only": "local:qwen"})).await;
+    // The test backend has context = 8192; this is about 10 000 tokens.
+    let big = "word ".repeat(8_000);
+    let (status, body) = p
+        .ask_as(
+            &local,
+            "main",
+            &request_body("claude-sonnet-4-5", &big, true),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("prompt is too long"), "{body}");
+    assert!(messages_received(&ollama).await.is_empty());
+    assert!(messages_received(&anthropic).await.is_empty());
     p.stop().await;
 }

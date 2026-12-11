@@ -76,7 +76,9 @@ turbid                                    # opens the dashboard (TUI)
 Use `turbid run` wherever you would type `claude`; arguments after `--` go to `claude`
 unchanged, as in `turbid run -- --resume <session-id>`. With an Anthropic API key exported,
 `turbid run --api-key` starts it in API-key mode; the guide is
-[docs/api-key-mode.md](docs/api-key-mode.md).
+[docs/api-key-mode.md](docs/api-key-mode.md). For work only your local model should see,
+`turbid run --local` (or `turbid init --local` for a directory) sends every request to it and
+nothing to Anthropic, with no API key: see [docs/local-only.md](docs/local-only.md).
 
 The full guide, with the TUI keys, the MCP tools, trust, features, systemd and troubleshooting,
 is in [docs/usage.md](docs/usage.md). Every config key is in
