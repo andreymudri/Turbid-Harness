@@ -955,6 +955,31 @@ async fn a_pin_set_over_rpc_overrides_the_rules_until_cleared() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m3_methods_are_refused_until_implemented_and_status_carries_m3_fields() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_mock().await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
+    let mut c = p.conn().await;
+    for method in [
+        json!({"method": "incidents", "params": {"state": "open"}}),
+        json!({"method": "set_incident_state", "params": {"id": "i-0123abcd", "state": "dismissed"}}),
+        json!({"method": "shadow", "params": {"target": "local:qwen", "class": "auxiliary"}}),
+        json!({"method": "shadow_runs"}),
+    ] {
+        let r = c.call(method.clone()).await;
+        assert_eq!(r["error"]["code"], "bad_request", "{method}: {r}");
+        assert_eq!(
+            r["error"]["message"], "this daemon does not implement that method yet; update turbid",
+            "{method}: {r}"
+        );
+    }
+    let s = c.call(json!({"method": "status"})).await;
+    assert_eq!(s["result"]["escalations"], json!([]), "{s}");
+    assert_eq!(s["result"]["open_incidents"], json!(0), "{s}");
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_keeps_its_target_while_the_cache_is_warm() {
     let ollama = ollama_mock().await;
     local_streams(&ollama, "local").await;
@@ -1204,6 +1229,7 @@ fn claude_trace(i: usize) -> TraceRecord {
         detail: None,
         escalated_to: None,
         cost_avoided_usd: 0.0,
+        guard: None,
     }
 }
 

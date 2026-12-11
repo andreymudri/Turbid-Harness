@@ -72,6 +72,8 @@ fn status(backends: Vec<BackendStatus>) -> StatusReport {
         repo_file: Some("/home/andrey/code/turbid/.turbid.toml".to_owned()),
         proxy: None,
         pins: vec![],
+        escalations: vec![],
+        open_incidents: 0,
     }
 }
 
@@ -115,6 +117,7 @@ fn trace(
         detail: detail.map(str::to_owned),
         escalated_to: None,
         cost_avoided_usd: f64::from(tokens.0) * 3.0 / 1e6 + f64::from(tokens.1) * 15.0 / 1e6,
+        guard: None,
     }
 }
 
@@ -938,6 +941,7 @@ fn proxied_trace() -> TraceRecord {
         detail: None,
         escalated_to: None,
         cost_avoided_usd: 0.0,
+        guard: None,
     }
 }
 

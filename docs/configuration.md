@@ -31,7 +31,7 @@ How layers combine:
 ## Trust-gated keys
 
 A repo file may always set `mode`, `auth`, `features`, `routes`, `privacy`, `escalation`,
-`pricing`, `quota` and `probes`. The keys below can run code or open connections, so in a repo file they are ignored
+`pricing`, `quota`, `probes` and `shadow`. The keys below can run code or open connections, so in a repo file they are ignored
 until you run `turbid trust` in that repo (ADR-017):
 
 - `backends`
@@ -41,6 +41,9 @@ until you run `turbid trust` in that repo (ADR-017):
 - `plugins`
 - `proxy`
 - `pin`
+- `capture`
+- `otel`
+- `self_repair`
 
 Trust is recorded against the file's content plus every tool manifest its `tools` entries pull
 in from the repo (a listed file, or the `*.toml` files of a listed folder): when the file or one
@@ -174,7 +177,12 @@ Admission probes: a short suite of requests per class (`auxiliary`, `compaction`
 
 ### `[plugins]`
 
-Hook commands (M3). All default to `[]`: `route`, `request`, `stream_end`, `event`.
+Hook commands (M3). The four hook lists default to `[]`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `route`, `request`, `stream_end`, `event` | `[]` | Plugin executables for each hook |
+| `budget_ms` | `20` | Milliseconds a hot-path hook (`route`, `request`) may take before it is skipped (at least 1) |
 
 ### `[vault]`
 
@@ -183,6 +191,47 @@ Hook commands (M3). All default to `[]`: `route`, `request`, `stream_end`, `even
 | `command` | `["npx", "-y", "@andreymudri/vault-mcp"]` | Starts vault-mcp over stdio |
 | `path` | none | Vault folder, for the read-only fallback search |
 | `learn_domain` | `"turbid"` | Domain used for vault notes about Turbid |
+| `learn` | `false` | File learnings with `vault_learn` under `learn_domain` (M3). Off: nothing is written to the vault |
+
+### `[capture]`
+
+The capture store shadow replay reads from (M3). Off by default; when on, request bodies and
+Claude's answers are kept on disk in files only you can read (0600).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Keep Claude-served request bodies and answers per class |
+| `max_per_class` | `200` | Newest captures kept per request class (at least 1) |
+
+### `[shadow]`
+
+When a shadow replay counts as evidence for routing a class to a local target (M3).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `min_agreement` | `0.9` | Share of replayed requests the local answer must agree on, from `0.0` to `1.0` |
+| `min_samples` | `20` | Fewest replayed requests a run needs to count (at least 1) |
+
+### `[otel]`
+
+OpenTelemetry export, used when `features.otel` is on (M3, ADR-023).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `endpoint` | `"http://127.0.0.1:4318/v1/traces"` | OTLP/HTTP traces endpoint, `http://` or `https://` |
+| `headers_env` | none | Name of an environment variable holding extra request headers as `key=value,key2=value2` |
+| `service_name` | `"turbid"` | The `service.name` resource attribute |
+
+### `[self_repair]`
+
+How `turbid improve` drafts a fix (M3, ADR-013).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `repo` | none | A git checkout of Turbid-Harness the fix branches are made in |
+| `claude` | `["claude"]` | The `claude` command, program first, run headless with `-p` |
+| `max_turns` | `40` | `--max-turns` for the headless session (at least 1) |
+| `base` | `"main"` | Branch the fix branch starts from |
 
 ### `[pricing]`
 
@@ -208,7 +257,14 @@ Beyond the schema, a loaded config is checked for:
 - a `proxy.listen` that is not a loopback `host:port`;
 - a `proxy.upstream` that is not `http://` or `https://`, or an empty `proxy.api_key_env`;
 - a `quota.threshold` outside `0.0` to `1.0`;
-- a `probes.max_age_days` of 0.
+- a `probes.max_age_days` of 0;
+- a `capture.max_per_class` of 0;
+- a `shadow.min_agreement` outside `0.0` to `1.0`, or a `shadow.min_samples` of 0;
+- an `otel.endpoint` that is not `http://` or `https://`, or an empty `otel.headers_env` or
+  `otel.service_name`;
+- a `self_repair.claude` with no program, a `self_repair.max_turns` of 0, or a
+  `self_repair.base` that is empty or contains spaces;
+- a `plugins.budget_ms` of 0.
 
 Each problem is reported on its own line, for example
 `routes[1].to[0]: unknown backend "spark2"`.

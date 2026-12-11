@@ -215,6 +215,7 @@ fn record_trace(
         detail,
         escalated_to: None,
         cost_avoided_usd,
+        guard: None,
     };
     if let Err(e) = lock(&shared.traces).insert(&record) {
         tracing::warn!(error = %e, "could not write a trace");

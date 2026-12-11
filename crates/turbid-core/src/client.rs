@@ -4,13 +4,14 @@
 //! read lines until the response carrying the request's id. `subscribe` keeps its
 //! connection open and forwards events until the daemon hangs up.
 
+use crate::incident::{Incident, IncidentState};
 use crate::probe::Scorecard;
 use crate::protocol::{
     Event, Hello, InferRequest, InferResponse, Inference, Method, PROTOCOL_VERSION, RpcErrorCode,
-    RpcRequest, RpcResponse, ServerMessage, StatusReport, TraceRecord, WhyReport,
+    RpcRequest, RpcResponse, ServerMessage, ShadowRun, StatusReport, TraceRecord, WhyReport,
 };
 use crate::tuner::Proposal;
-use crate::types::Target;
+use crate::types::{RequestClass, Target};
 use anyhow::Context as _;
 use serde::de::DeserializeOwned;
 use std::path::PathBuf;
@@ -159,6 +160,36 @@ impl ControlClient {
     /// Runs the tuner now; returns the proposals it created.
     pub async fn tune(&self) -> anyhow::Result<Vec<Proposal>> {
         self.call(Method::Tune).await
+    }
+    /// Incidents, newest first; only those in `state` when it is set.
+    pub async fn incidents(&self, state: Option<IncidentState>) -> anyhow::Result<Vec<Incident>> {
+        self.call(Method::Incidents { state }).await
+    }
+    /// Moves incident `id` to `state`; returns it in its new state.
+    pub async fn set_incident_state(
+        &self,
+        id: &str,
+        state: IncidentState,
+    ) -> anyhow::Result<Incident> {
+        self.call(Method::SetIncidentState {
+            id: id.to_owned(),
+            state,
+        })
+        .await
+    }
+    /// Starts a shadow replay of the newest `n` captures of `class` against `target`;
+    /// returns the run's id. The run finishes in the background.
+    pub async fn shadow(
+        &self,
+        target: Target,
+        class: RequestClass,
+        n: Option<u32>,
+    ) -> anyhow::Result<String> {
+        self.call(Method::Shadow { target, class, n }).await
+    }
+    /// Every stored shadow run, newest first.
+    pub async fn shadow_runs(&self) -> anyhow::Result<Vec<ShadowRun>> {
+        self.call(Method::ShadowRuns).await
     }
     /// Lets the proxy accept `token` (as `authorization: Bearer` or `x-api-key`). Only its
     /// sha256 is sent; the daemon keeps it in memory.
@@ -430,6 +461,7 @@ mod tests {
             detail: None,
             escalated_to: None,
             cost_avoided_usd: 0.0,
+            guard: None,
         }
     }
 
@@ -537,6 +569,8 @@ mod tests {
             repo_file: None,
             proxy: None,
             pins: vec![],
+            escalations: vec![],
+            open_incidents: 0,
         };
         let r2 = report.clone();
         let f = fake(
@@ -820,6 +854,143 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn incident(state: crate::incident::IncidentState) -> crate::incident::Incident {
+        crate::incident::Incident {
+            id: "i-0123abcd".into(),
+            kind: crate::incident::IncidentKind::GuardFailure,
+            signature: "g".into(),
+            title: "t".into(),
+            first_seen_ms: 1,
+            last_seen_ms: 2,
+            count: 1,
+            versions: crate::incident::Versions::default(),
+            fixture: None,
+            state,
+            trace_id: None,
+        }
+    }
+
+    fn shadow_run() -> crate::protocol::ShadowRun {
+        crate::protocol::ShadowRun {
+            id: "s-1".into(),
+            target: "local:qwen8b".parse().unwrap(),
+            class: RequestClass::Auxiliary,
+            ts_ms: 3,
+            samples: 1,
+            agreed: 1,
+            agreement: 1.0,
+            details: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn m3_typed_methods_send_their_rpc_and_decode_the_reply() {
+        use crate::incident::IncidentState;
+        let f = fake(
+            PROTOCOL_VERSION,
+            Arc::new(|req| {
+                let v = match &req.method {
+                    Method::Incidents { .. } => {
+                        serde_json::to_value(vec![incident(IncidentState::Open)]).unwrap()
+                    }
+                    Method::SetIncidentState { state, .. } => {
+                        serde_json::to_value(incident(*state)).unwrap()
+                    }
+                    Method::Shadow { .. } => serde_json::json!("s-1"),
+                    Method::ShadowRuns => serde_json::to_value(vec![shadow_run()]).unwrap(),
+                    _ => serde_json::Value::Null,
+                };
+                (vec![ok(req.id, v)], false)
+            }),
+        );
+        let c = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .unwrap();
+        let t: crate::types::Target = "local:qwen8b".parse().unwrap();
+        assert_eq!(
+            c.incidents(None).await.unwrap(),
+            vec![incident(IncidentState::Open)]
+        );
+        c.incidents(Some(IncidentState::Open)).await.unwrap();
+        assert_eq!(
+            c.set_incident_state("i-0123abcd", IncidentState::Dismissed)
+                .await
+                .unwrap()
+                .state,
+            IncidentState::Dismissed
+        );
+        assert_eq!(
+            c.shadow(t.clone(), RequestClass::Auxiliary, Some(4))
+                .await
+                .unwrap(),
+            "s-1"
+        );
+        c.shadow(t.clone(), RequestClass::Compaction, None)
+            .await
+            .unwrap();
+        assert_eq!(c.shadow_runs().await.unwrap(), vec![shadow_run()]);
+
+        let seen: Vec<Method> = f
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| !matches!(m, Method::Hello { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                Method::Incidents { state: None },
+                Method::Incidents {
+                    state: Some(IncidentState::Open)
+                },
+                Method::SetIncidentState {
+                    id: "i-0123abcd".into(),
+                    state: IncidentState::Dismissed
+                },
+                Method::Shadow {
+                    target: t.clone(),
+                    class: RequestClass::Auxiliary,
+                    n: Some(4)
+                },
+                Method::Shadow {
+                    target: t,
+                    class: RequestClass::Compaction,
+                    n: None
+                },
+                Method::ShadowRuns,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn m3_methods_surface_the_daemons_bad_request() {
+        let f = fake(
+            PROTOCOL_VERSION,
+            Arc::new(|req| {
+                (
+                    vec![ServerMessage::Response(RpcResponse {
+                        id: req.id,
+                        result: None,
+                        error: Some(RpcError {
+                            code: RpcErrorCode::BadRequest,
+                            message:
+                                "this daemon does not implement that method yet; update turbid"
+                                    .into(),
+                        }),
+                    })],
+                    false,
+                )
+            }),
+        );
+        let c = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .unwrap();
+        let err = c.shadow_runs().await.unwrap_err().to_string();
+        assert!(err.contains("does not implement that method yet"), "{err}");
     }
 
     #[tokio::test]

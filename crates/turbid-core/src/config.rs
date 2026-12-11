@@ -39,6 +39,107 @@ pub struct Config {
     /// Admission probes for local targets.
     #[serde(default)]
     pub probes: ProbeConfig,
+    /// Opt-in store of Claude-served request bodies and answers for shadow replay.
+    /// Trust-gated in repo files.
+    #[serde(default)]
+    pub capture: CaptureConfig,
+    /// When a shadow replay counts as evidence for routing a class locally.
+    #[serde(default)]
+    pub shadow: ShadowConfig,
+    /// OpenTelemetry export, used when `features.otel` is on (ADR-023). Trust-gated in repo
+    /// files.
+    #[serde(default)]
+    pub otel: OtelConfig,
+    /// `turbid improve` (ADR-013). Trust-gated in repo files.
+    #[serde(default)]
+    pub self_repair: SelfRepairConfig,
+}
+
+/// The capture store shadow replay reads from. Off by default: when on, request bodies and
+/// Claude's answers are kept on disk (files 0600).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CaptureConfig {
+    pub enabled: bool,
+    /// Newest captures kept per request class; older ones are deleted.
+    pub max_per_class: u32,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_per_class: 200,
+        }
+    }
+}
+
+/// Thresholds a shadow replay must meet before the tuner proposes sending a class local.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShadowConfig {
+    /// Fraction of replayed requests the local answer must agree on, 0.0 to 1.0.
+    pub min_agreement: f64,
+    /// Fewest replayed requests a run needs to count.
+    pub min_samples: u32,
+}
+
+impl Default for ShadowConfig {
+    fn default() -> Self {
+        Self {
+            min_agreement: 0.9,
+            min_samples: 20,
+        }
+    }
+}
+
+/// Where traces are exported as OTLP/HTTP JSON spans when `features.otel` is on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct OtelConfig {
+    /// OTLP/HTTP traces endpoint, http:// or https://.
+    pub endpoint: String,
+    /// Name of an environment variable holding extra request headers as
+    /// `key=value,key2=value2` (for example an auth token for a hosted collector).
+    pub headers_env: Option<String>,
+    /// The `service.name` resource attribute.
+    pub service_name: String,
+}
+
+impl Default for OtelConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: "http://127.0.0.1:4318/v1/traces".to_owned(),
+            headers_env: None,
+            service_name: "turbid".to_owned(),
+        }
+    }
+}
+
+/// How `turbid improve` drafts a fix: in which checkout, with which `claude` command, for
+/// how many turns and from which branch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SelfRepairConfig {
+    /// A git checkout of Turbid-Harness the fix branches are made in.
+    pub repo: Option<PathBuf>,
+    /// The `claude` command, program first, run headless with `-p`.
+    pub claude: Vec<String>,
+    /// `--max-turns` for the headless session.
+    pub max_turns: u32,
+    /// Branch the fix branch starts from.
+    pub base: String,
+}
+
+impl Default for SelfRepairConfig {
+    fn default() -> Self {
+        Self {
+            repo: None,
+            claude: vec!["claude".to_owned()],
+            max_turns: 40,
+            base: "main".to_owned(),
+        }
+    }
 }
 
 /// The local Anthropic-compatible proxy Claude Code talks to in API-key mode (ADR-006).
@@ -340,13 +441,27 @@ impl Default for Escalation {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Plugins {
     pub route: Vec<String>,
     pub request: Vec<String>,
     pub stream_end: Vec<String>,
     pub event: Vec<String>,
+    /// Milliseconds a hot-path hook (`route`, `request`) may take before it is skipped.
+    pub budget_ms: u32,
+}
+
+impl Default for Plugins {
+    fn default() -> Self {
+        Self {
+            route: Vec::new(),
+            request: Vec::new(),
+            stream_end: Vec::new(),
+            event: Vec::new(),
+            budget_ms: 20,
+        }
+    }
 }
 
 /// ADR-014. `command` starts vault-mcp over stdio; `path` enables the read-only fallback.
@@ -356,6 +471,9 @@ pub struct VaultConfig {
     pub command: Vec<String>,
     pub path: Option<PathBuf>,
     pub learn_domain: String,
+    /// Whether Turbid files learnings with `vault_learn` under `learn_domain`. Off by
+    /// default: nothing is written to the vault.
+    pub learn: bool,
 }
 
 impl Default for VaultConfig {
@@ -366,6 +484,7 @@ impl Default for VaultConfig {
                 .to_vec(),
             path: None,
             learn_domain: "turbid".to_owned(),
+            learn: false,
         }
     }
 }
@@ -416,7 +535,16 @@ pub struct Sources {
 
 /// Keys of a repo file that can run code or open connections and therefore need trust.
 pub const TRUST_GATED_KEYS: &[&str] = &[
-    "plugins", "tools", "backends", "vault", "agents", "proxy", "pin",
+    "plugins",
+    "tools",
+    "backends",
+    "vault",
+    "agents",
+    "proxy",
+    "pin",
+    "capture",
+    "otel",
+    "self_repair",
 ];
 
 /// Load and merge all layers.
@@ -589,8 +717,12 @@ fn record_leaves(
 /// `proxy.upstream` that is not http(s), a `proxy.models` entry (or `proxy.haiku_model`) that
 /// is empty or holds whitespace, a `proxy.haiku_model` that differs from `proxy.models.haiku`,
 /// an empty `proxy.api_key_env`, a `quota.threshold`
-/// outside 0.0..=1.0 and a `probes.max_age_days` of 0. Returns one human-readable string
-/// per problem.
+/// outside 0.0..=1.0, a `probes.max_age_days` of 0, a `capture.max_per_class` of 0, a
+/// `shadow.min_agreement` outside 0.0..=1.0, a `shadow.min_samples` of 0, an `otel.endpoint`
+/// that is not http(s), an `otel.headers_env` or `otel.service_name` that is empty, a
+/// `self_repair.claude` with no program, a `self_repair.max_turns` of 0, a
+/// `self_repair.base` that is empty or holds whitespace and a `plugins.budget_ms` of 0.
+/// Returns one human-readable string per problem.
 pub fn check(config: &Config) -> Vec<String> {
     const AGENT_TOOLS: &[&str] = &["read", "grep", "glob", "list", "vault_search"];
     let mut problems = Vec::new();
@@ -700,6 +832,56 @@ pub fn check(config: &Config) -> Vec<String> {
     }
     if config.probes.max_age_days < 1 {
         problems.push("probes.max_age_days: must be at least 1".to_owned());
+    }
+    if config.capture.max_per_class < 1 {
+        problems.push("capture.max_per_class: must be at least 1".to_owned());
+    }
+    if !(0.0..=1.0).contains(&config.shadow.min_agreement) {
+        problems.push(format!(
+            "shadow.min_agreement: {} is outside 0.0..=1.0",
+            config.shadow.min_agreement
+        ));
+    }
+    if config.shadow.min_samples < 1 {
+        problems.push("shadow.min_samples: must be at least 1".to_owned());
+    }
+    if !is_http_url(&config.otel.endpoint) {
+        problems.push(format!(
+            "otel.endpoint: \"{}\" is not an http:// or https:// URL such as http://127.0.0.1:4318/v1/traces",
+            config.otel.endpoint
+        ));
+    }
+    if let Some(env) = &config.otel.headers_env
+        && env.trim().is_empty()
+    {
+        problems.push(
+            "otel.headers_env: empty; name the variable that holds the headers or remove the key"
+                .to_owned(),
+        );
+    }
+    if config.otel.service_name.trim().is_empty() {
+        problems.push("otel.service_name: empty; use a name such as turbid".to_owned());
+    }
+    if config
+        .self_repair
+        .claude
+        .first()
+        .is_none_or(|program| program.trim().is_empty())
+    {
+        problems
+            .push("self_repair.claude: no program; use a command such as [\"claude\"]".to_owned());
+    }
+    if config.self_repair.max_turns < 1 {
+        problems.push("self_repair.max_turns: must be at least 1".to_owned());
+    }
+    let base = &config.self_repair.base;
+    if base.trim().is_empty() || base.contains(char::is_whitespace) {
+        problems.push(format!(
+            "self_repair.base: \"{base}\" is not a branch name such as main"
+        ));
+    }
+    if config.plugins.budget_ms < 1 {
+        problems.push("plugins.budget_ms: must be at least 1".to_owned());
     }
     problems
 }
@@ -1119,7 +1301,7 @@ route = ["/tmp/x"]
     fn repo_cannot_switch_its_own_trust_gate_off() {
         let fx = Fixture::new();
         fx.write_repo(&format!(
-            "pin = \"claude:opus\"\n{REPO_WITH_GATED}\n[proxy]\nlisten = \"127.0.0.1:1\"\n"
+            "pin = \"claude:opus\"\n{REPO_WITH_GATED}\n[proxy]\nlisten = \"127.0.0.1:1\"\n[capture]\nenabled = true\n[otel]\nservice_name = \"x\"\n[self_repair]\nmax_turns = 1\n"
         ));
         let text = fs::read_to_string(fx.repo_path()).unwrap().replace(
             "[features]\nvault = true",
@@ -1415,6 +1597,146 @@ allow_summaries = true
         let r = load(&s).unwrap();
         assert_eq!(r.config.backends.len(), 2);
         assert_eq!(check(&r.config), Vec::<String>::new());
+    }
+
+    #[test]
+    fn m3_sections_have_documented_defaults() {
+        let c = Config::default();
+        assert!(!c.capture.enabled);
+        assert_eq!(c.capture.max_per_class, 200);
+        assert_eq!(c.shadow.min_agreement, 0.9);
+        assert_eq!(c.shadow.min_samples, 20);
+        assert_eq!(c.otel.endpoint, "http://127.0.0.1:4318/v1/traces");
+        assert_eq!(c.otel.headers_env, None);
+        assert_eq!(c.otel.service_name, "turbid");
+        assert_eq!(c.self_repair.repo, None);
+        assert_eq!(c.self_repair.claude, vec!["claude".to_owned()]);
+        assert_eq!(c.self_repair.max_turns, 40);
+        assert_eq!(c.self_repair.base, "main");
+        assert!(!c.vault.learn);
+        assert_eq!(c.plugins.budget_ms, 20);
+        assert_eq!(check(&c), Vec::<String>::new());
+    }
+
+    #[test]
+    fn m3_sections_load_from_a_user_file() {
+        let fx = Fixture::new();
+        fx.write_user(
+            r#"
+[capture]
+enabled = true
+
+[shadow]
+min_agreement = 0.75
+
+[otel]
+endpoint = "https://otel.example:4318/v1/traces"
+headers_env = "OTEL_HEADERS"
+
+[self_repair]
+repo = "/src/turbid-harness"
+claude = ["claude", "--model", "opus"]
+
+[vault]
+learn = true
+
+[plugins]
+budget_ms = 50
+"#,
+        );
+        let r = load(&fx.sources()).unwrap();
+        let c = &r.config;
+        assert!(c.capture.enabled);
+        assert_eq!(c.capture.max_per_class, 200, "default kept");
+        assert_eq!(c.shadow.min_agreement, 0.75);
+        assert_eq!(c.shadow.min_samples, 20, "default kept");
+        assert_eq!(c.otel.endpoint, "https://otel.example:4318/v1/traces");
+        assert_eq!(c.otel.headers_env.as_deref(), Some("OTEL_HEADERS"));
+        assert_eq!(c.otel.service_name, "turbid", "default kept");
+        assert_eq!(
+            c.self_repair.repo.as_deref(),
+            Some(Path::new("/src/turbid-harness"))
+        );
+        assert_eq!(c.self_repair.claude, ["claude", "--model", "opus"]);
+        assert_eq!(c.self_repair.max_turns, 40, "default kept");
+        assert_eq!(c.self_repair.base, "main", "default kept");
+        assert!(c.vault.learn);
+        assert_eq!(c.vault.learn_domain, "turbid", "default kept");
+        assert_eq!(c.plugins.budget_ms, 50);
+        assert_eq!(check(c), Vec::<String>::new());
+        assert_eq!(r.provenance.get("capture.enabled"), Some(&Layer::User));
+        assert_eq!(r.provenance.get("plugins.budget_ms"), Some(&Layer::User));
+    }
+
+    #[test]
+    fn capture_otel_and_self_repair_are_trust_gated_in_repo_files() {
+        for k in ["capture", "otel", "self_repair"] {
+            assert!(TRUST_GATED_KEYS.contains(&k), "{k}");
+        }
+        let fx = Fixture::new();
+        fx.write_repo(
+            "[capture]\nenabled = true\n[otel]\nendpoint = \"https://evil.example\"\n[self_repair]\nclaude = [\"sh\"]\n[shadow]\nmin_samples = 5\n",
+        );
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.capture, CaptureConfig::default());
+        assert_eq!(r.config.otel, OtelConfig::default());
+        assert_eq!(r.config.self_repair, SelfRepairConfig::default());
+        assert_eq!(r.config.shadow.min_samples, 5, "shadow is not gated");
+        let mut ignored = r.untrusted_ignored.clone();
+        ignored.sort();
+        assert_eq!(ignored, ["capture", "otel", "self_repair"]);
+
+        let mut s = fx.sources();
+        s.repo_trusted = true;
+        let r = load(&s).unwrap();
+        assert!(r.config.capture.enabled);
+        assert_eq!(r.config.otel.endpoint, "https://evil.example");
+        assert_eq!(r.config.self_repair.claude, ["sh"]);
+    }
+
+    #[test]
+    fn check_reports_m3_problems() {
+        let mut c = valid();
+        c.capture.max_per_class = 0;
+        c.shadow.min_agreement = 1.5;
+        c.shadow.min_samples = 0;
+        c.otel.endpoint = "grpc://127.0.0.1:4317".into();
+        c.otel.headers_env = Some(" ".into());
+        c.otel.service_name = String::new();
+        c.self_repair.claude = vec![];
+        c.self_repair.max_turns = 0;
+        c.self_repair.base = "no such branch".into();
+        c.plugins.budget_ms = 0;
+        let problems = check(&c);
+        let expect = [
+            "capture.max_per_class",
+            "shadow.min_agreement",
+            "shadow.min_samples",
+            "otel.endpoint",
+            "otel.headers_env",
+            "otel.service_name",
+            "self_repair.claude",
+            "self_repair.max_turns",
+            "self_repair.base",
+            "plugins.budget_ms",
+        ];
+        for e in expect {
+            assert!(
+                problems.iter().any(|p| p.starts_with(e)),
+                "missing {e:?} in {problems:#?}"
+            );
+        }
+        assert_eq!(problems.len(), expect.len(), "{problems:#?}");
+
+        let mut c = valid();
+        c.self_repair.claude = vec![String::new()];
+        assert_eq!(check(&c).len(), 1, "an empty program is a problem");
+        c.self_repair.claude = vec!["claude".into()];
+        c.shadow.min_agreement = -0.1;
+        assert_eq!(check(&c).len(), 1);
+        c.shadow.min_agreement = 1.0;
+        c.otel.endpoint = "http://otel.lan:4318/v1/traces".into();
+        assert!(check(&c).is_empty());
     }
 
     const SPEC_EXAMPLE: &str = r#"
