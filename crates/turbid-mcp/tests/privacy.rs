@@ -280,6 +280,32 @@ async fn summarizing_a_local_only_file_withholds_the_summary_by_default() {
 }
 
 #[tokio::test]
+async fn summarizing_a_local_only_file_by_another_path_is_withheld_too() {
+    let f = fixture();
+    std::os::unix::fs::symlink(
+        f.repo.path().join("secrets/db.md"),
+        f.repo.path().join("src/notes.md"),
+    )
+    .unwrap();
+    let absolute = f.repo.path().join("secrets/db.md").display().to_string();
+    for path in [
+        "src/../secrets/db.md",
+        "./secrets/db.md",
+        &absolute,
+        "src/notes.md",
+    ] {
+        let fake = Fake::new(vec![text("rotated weekly by the platform team")]);
+        let client = connect(server(&f, fake.clone(), resolved(true, false))).await;
+        let r = call(&client, "local_summarize", json!({"path": path})).await;
+        let out = result_text(&r);
+        assert_eq!(r.is_error, Some(false), "{path}: {out}");
+        assert_withheld(&out, "secrets/db.md");
+        assert!(!out.contains("rotated weekly"), "{path}: {out}");
+        assert!(fake.requests().is_empty(), "{path}");
+    }
+}
+
+#[tokio::test]
 async fn allow_summaries_returns_the_summary_with_the_notice() {
     let f = fixture();
     let fake = Fake::new(vec![text("rotated weekly by the platform team")]);

@@ -382,6 +382,36 @@ impl TurbidMcp {
             .await
     }
 
+    /// `path` relative to the canonical repo root, `..` and symlinks resolved. When the
+    /// sandbox cannot resolve it (the read will fail too), its lexical form is used.
+    fn canonical_rel(&self, path: &str) -> std::path::PathBuf {
+        if let Ok(rel) = turbid_agents::tools::Sandbox::new(&self.root)
+            .map_err(|e| e.to_string())
+            .and_then(|s| s.relative(path).map_err(|e| e.to_string()))
+        {
+            return rel;
+        }
+        let given = Path::new(path);
+        let joined = if given.is_absolute() {
+            given.to_path_buf()
+        } else {
+            self.root.join(given)
+        };
+        let mut lexical = std::path::PathBuf::new();
+        for c in joined.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    lexical.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => lexical.push(other),
+            }
+        }
+        lexical
+            .strip_prefix(&self.root)
+            .map_or(lexical.clone(), Path::to_path_buf)
+    }
+
     async fn local_summarize(&self, args: &Map<String, Value>) -> anyhow::Result<String> {
         let text = optional_str(args, "text");
         let path = optional_str(args, "path");
@@ -392,9 +422,10 @@ impl TurbidMcp {
         let mut private = Vec::new();
         if let Some(guard) = self.privacy() {
             if let Some(path) = &path {
-                let given = Path::new(path);
-                let rel = given.strip_prefix(&self.root).unwrap_or(given);
-                if guard.is_local_only(rel) {
+                // Labels match the canonical path the sandbox reads, not the caller's
+                // spelling of it (`src/../secrets/x`, an absolute path, a symlink).
+                let rel = self.canonical_rel(path);
+                if guard.is_local_only(&rel) {
                     private.push(rel.to_string_lossy().into_owned());
                 }
             }
