@@ -837,6 +837,8 @@ struct Usage {
     ttft_ms: Option<u32>,
     /// `cache_read_input_tokens`, when the answer reported it.
     cache_read: Option<u32>,
+    /// `cache_creation_input_tokens`, when the answer reported it.
+    cache_creation: Option<u32>,
 }
 
 fn as_u32(v: Option<&Value>) -> Option<u32> {
@@ -858,6 +860,10 @@ impl Usage {
                 if let Some(n) = as_u32(data.pointer("/message/usage/cache_read_input_tokens")) {
                     self.cache_read = Some(n);
                 }
+                if let Some(n) = as_u32(data.pointer("/message/usage/cache_creation_input_tokens"))
+                {
+                    self.cache_creation = Some(n);
+                }
             }
             "content_block_delta" if self.ttft_ms.is_none() => {
                 self.ttft_ms = Some(elapsed_ms(started));
@@ -871,6 +877,9 @@ impl Usage {
                 }
                 if let Some(n) = as_u32(data.pointer("/usage/cache_read_input_tokens")) {
                     self.cache_read = Some(n);
+                }
+                if let Some(n) = as_u32(data.pointer("/usage/cache_creation_input_tokens")) {
+                    self.cache_creation = Some(n);
                 }
             }
             _ => {}
@@ -886,6 +895,18 @@ impl Usage {
         if let Some(n) = as_u32(msg.pointer("/usage/cache_read_input_tokens")) {
             self.cache_read = Some(n);
         }
+        if let Some(n) = as_u32(msg.pointer("/usage/cache_creation_input_tokens")) {
+            self.cache_creation = Some(n);
+        }
+    }
+
+    /// The prompt tokens the server read: under Anthropic's usage semantics
+    /// `input_tokens` leaves out the cached part (`cache_read_input_tokens`) and the part
+    /// written to the cache (`cache_creation_input_tokens`).
+    fn prompt_tokens(&self) -> u32 {
+        self.tokens_in
+            .saturating_add(self.cache_read.unwrap_or(0))
+            .saturating_add(self.cache_creation.unwrap_or(0))
     }
 }
 
@@ -953,12 +974,20 @@ impl Job {
                 ));
                 break;
             }
+            // Signals describe the attempt that serves: each local attempt starts clean.
+            if target.kind == TargetKind::Local {
+                self.signals = Signals::default();
+            }
             let attempt = match target.kind {
                 TargetKind::Local => self.local(&target, &mut usage).await,
                 TargetKind::Claude => self.claude(&target, last, &mut usage).await,
             };
             match attempt {
                 Attempt::Done { status } => {
+                    // An earlier local attempt's signals say nothing about Claude's answer.
+                    if target.kind != TargetKind::Local {
+                        self.signals = Signals::default();
+                    }
                     // A pinned answer says nothing about where the session belongs once
                     // the pin is gone.
                     // Nor does an answer an escalation cool-off sent to Claude.
@@ -1031,10 +1060,21 @@ impl Job {
             features.prefix_monitor,
         );
         let configured = self.p.cfg.backends.get(&name).and_then(|b| b.context);
-        // What the server really serves, as last learned (no I/O here); refreshed in the
-        // background after the answer.
+        // What the server really serves, as last learned (no I/O here), even when older
+        // than the TTL: after a pause the last value beats no limit at all. A stale one is
+        // read again in the background now, without delaying this request, and again
+        // (when still stale) after the answer.
         let served = if served_on {
-            self.shared.served.get(&name)
+            let (served, stale) = self.shared.served.last_known(&name);
+            if stale {
+                let shared = self.shared.clone();
+                let b = backend.clone();
+                let n = name.clone();
+                tokio::spawn(async move {
+                    shared.served.refresh(&n, b.as_ref()).await;
+                });
+            }
+            served
         } else {
             None
         };
@@ -1160,11 +1200,12 @@ impl Job {
             self.signals.prefix = prefix;
         }
         if served_on {
+            let prompt_tokens = usage.prompt_tokens();
             if matches!(attempt, Attempt::Done { .. })
-                && usage.tokens_in > 0
-                && truncation_suspected(usage.tokens_in, served, est)
+                && prompt_tokens > 0
+                && truncation_suspected(prompt_tokens, served, est)
             {
-                self.context_truncated(&name, est, usage.tokens_in, served, configured);
+                self.context_truncated(&name, est, prompt_tokens, served, configured);
             }
             // Learn the served context for the next request without delaying this one.
             let shared = self.shared.clone();
@@ -1531,6 +1572,8 @@ impl Job {
                 }
                 usage.see(kind, &data, self.started);
                 let outs = guard.push(&ev.event, &data);
+                // Kept after every event: a later early return must not lose a block.
+                self.signals.command_risk = guard.command_risk();
                 match self
                     .forward(outs, &mut pending, &mut content_sent, &mut stopped)
                     .await
