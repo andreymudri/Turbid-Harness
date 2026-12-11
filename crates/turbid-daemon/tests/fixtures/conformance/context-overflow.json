@@ -1,0 +1,75 @@
+{
+  "name": "context-overflow",
+  "request": {
+    "headers": {
+      "anthropic-version": "2023-06-01",
+      "x-claude-code-request-class": "subagent"
+    },
+    "body": {
+      "model": "claude-sonnet-4-5",
+      "max_tokens": 256,
+      "stream": true,
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a Claude Code subagent."
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "A very long prompt."
+            }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "name": "read",
+          "description": "read a file",
+          "input_schema": {
+            "type": "object",
+            "required": [
+              "path"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "backend": {
+    "kind": "local",
+    "status": 400,
+    "json": {
+      "error": {
+        "code": 400,
+        "message": "the request exceeds the available context size, try increasing it",
+        "type": "exceed_context_size_error",
+        "n_prompt_tokens": 9000,
+        "n_ctx": 8192
+      }
+    }
+  },
+  "expect": {
+    "status": 200,
+    "events": [
+      "message_start",
+      "content_block_start",
+      "content_block_delta",
+      "content_block_stop",
+      "message_delta",
+      "message_stop"
+    ],
+    "verdict": "escalated",
+    "target": "local:qwen",
+    "backend_requests": 1
+  }
+}
