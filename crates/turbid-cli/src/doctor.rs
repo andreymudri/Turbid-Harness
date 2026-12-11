@@ -9,9 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 use turbid_backends::gpu::GpuProbe as _;
-use turbid_core::config::{BackendConfig, BackendKind, Config, Layer, Resolved};
+use turbid_core::config::{AuthMode, BackendConfig, BackendKind, Config, Layer, Resolved};
 use turbid_core::paths::Paths;
+use turbid_core::probe::ScorecardStore;
+use turbid_core::protocol::StatusReport;
 use turbid_core::trust::TrustStore;
+use turbid_core::types::{Target, TargetKind};
 
 /// Below this much served context, Claude-sized prompts get truncated.
 pub const MIN_CONTEXT: u32 = 16_384;
@@ -143,7 +146,12 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
     if let Some(resolved) = &resolved {
         check_vault(&mut report, &resolved.config).await;
     }
-    check_daemon(&mut report, &paths).await;
+    let status = check_daemon(&mut report, &paths).await;
+    if let Some(resolved) = &resolved
+        && resolved.config.auth == AuthMode::ApiKey
+    {
+        check_api_key_mode(&mut report, &resolved.config, &paths, status.as_ref());
+    }
     if resolved
         .as_ref()
         .is_none_or(|r| r.config.features.socket_activation)
@@ -601,13 +609,13 @@ async fn check_vault(report: &mut Report, config: &Config) {
     }
 }
 
-async fn check_daemon(report: &mut Report, paths: &Paths) {
+async fn check_daemon(report: &mut Report, paths: &Paths) -> Option<StatusReport> {
     let socket = paths.control_socket();
     let status = match commands::try_connect(paths, "turbid-doctor", Duration::from_secs(2)).await {
         Some(c) => c.status().await.ok(),
         None => None,
     };
-    match status {
+    match &status {
         Some(s) => report.add(Finding::ok(format!(
             "daemon: {} running on {} for {}",
             s.daemon_version,
@@ -619,6 +627,133 @@ async fn check_daemon(report: &mut Report, paths: &Paths) {
                 .hint("`turbid run` starts it, or run `turbid daemon` in a terminal"),
         ),
     }
+    status
+}
+
+/// API-key mode: the key's variable is set (its value is never printed), the daemon's proxy
+/// listens, and every local target the routes use has a fresh scorecard.
+fn check_api_key_mode(
+    report: &mut Report,
+    config: &Config,
+    paths: &Paths,
+    status: Option<&StatusReport>,
+) {
+    let key_env = &config.proxy.api_key_env;
+    if std::env::var_os(key_env).is_some_and(|v| !v.is_empty()) {
+        report.add(Finding::ok(format!("api key: ${key_env} is set")));
+    } else {
+        report.add(
+            Finding::fail(format!(
+                "api key: ${key_env} is not set, so API-key mode cannot start or reach Claude"
+            ))
+            .hint(format!(
+                "export {key_env} with your Anthropic API key, or name another variable in proxy.api_key_env"
+            )),
+        );
+    }
+
+    match status {
+        None => report.add(
+            Finding::warn("proxy: not listening, because no daemon is running")
+                .hint("`turbid run --api-key` starts the daemon and its proxy"),
+        ),
+        Some(s) => match &s.proxy {
+            Some(addr) => report.add(Finding::ok(format!("proxy: listening on http://{addr}"))),
+            None => report.add(
+                Finding::warn(format!(
+                    "proxy: the daemon runs but its proxy is not listening on {}",
+                    config.proxy.listen
+                ))
+                .hint(format!(
+                    "`turbid run --api-key` starts it; if that fails, another program may use the port (change proxy.listen) or see {}",
+                    paths.data_dir.join("daemon.log").display()
+                )),
+            ),
+        },
+    }
+
+    check_probes(report, config, paths);
+}
+
+/// Local targets the routes (and the configured pin) send traffic to, in config order.
+fn routed_local_targets(config: &Config) -> Vec<Target> {
+    let mut out: Vec<Target> = Vec::new();
+    let targets = config
+        .routes
+        .iter()
+        .flat_map(|r| r.to.iter())
+        .chain(config.pin.iter());
+    for t in targets {
+        if t.kind == TargetKind::Local && !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    out
+}
+
+fn check_probes(report: &mut Report, config: &Config, paths: &Paths) {
+    if !config.probes.required {
+        report.add(Finding::ok(
+            "probes: not required (probes.required = false), so local targets are routed unprobed",
+        ));
+        return;
+    }
+    let targets = routed_local_targets(config);
+    if targets.is_empty() {
+        report.add(Finding::ok(
+            "probes: no route sends traffic to a local target",
+        ));
+        return;
+    }
+    let store = ScorecardStore::new(paths.data_dir.join("scorecards.json"));
+    let cards = match store.all() {
+        Ok(c) => c,
+        Err(e) => {
+            report.add(
+                Finding::warn(format!("probes: could not read the scorecards ({e:#})"))
+                    .hint("delete the file named above; `turbid probe` writes it again"),
+            );
+            return;
+        }
+    };
+    let max_age = config.probes.max_age_days;
+    let now = commands::now_ms();
+    let mut problems = Vec::new();
+    let mut fresh = Vec::new();
+    for t in &targets {
+        match cards.iter().find(|c| &c.target == t) {
+            None => problems.push((t, "has no scorecard")),
+            Some(c) if !c.is_fresh(max_age, now) => {
+                problems.push((t, "has a scorecard older than probes.max_age_days"));
+            }
+            Some(_) => fresh.push(t.to_string()),
+        }
+    }
+    if problems.is_empty() {
+        report.add(Finding::ok(format!(
+            "probes: fresh scorecards for {}",
+            fresh.join(", ")
+        )));
+        return;
+    }
+    let what: Vec<String> = problems
+        .iter()
+        .map(|(t, why)| format!("{t} {why}"))
+        .collect();
+    let commands: Vec<String> = problems
+        .iter()
+        .map(|(t, _)| format!("`turbid probe {t}`"))
+        .collect();
+    report.add(
+        Finding::warn(format!(
+            "probes: {}; until it passes, its routes skip to the next target",
+            what.join(", ")
+        ))
+        .hint(format!(
+            "run {} (the daemon also re-probes in the background)",
+            commands.join(", ")
+        )),
+    );
 }
 
 fn check_systemd(report: &mut Report) {

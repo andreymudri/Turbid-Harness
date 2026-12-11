@@ -4,10 +4,13 @@
 //! read lines until the response carrying the request's id. `subscribe` keeps its
 //! connection open and forwards events until the daemon hangs up.
 
+use crate::probe::Scorecard;
 use crate::protocol::{
     Event, Hello, InferRequest, InferResponse, Inference, Method, PROTOCOL_VERSION, RpcErrorCode,
-    RpcRequest, RpcResponse, ServerMessage, StatusReport, TraceRecord,
+    RpcRequest, RpcResponse, ServerMessage, StatusReport, TraceRecord, WhyReport,
 };
+use crate::tuner::Proposal;
+use crate::types::Target;
 use anyhow::Context as _;
 use serde::de::DeserializeOwned;
 use std::path::PathBuf;
@@ -44,6 +47,16 @@ fn check_socket_owner(socket: &std::path::Path, owner: u32, me: Option<u32>) -> 
         ),
         _ => Ok(()),
     }
+}
+
+/// Lowercase hex sha256 of a per-run proxy token: the daemon is told this hash, never the
+/// token itself.
+pub fn token_hash(token: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// One open, greeted connection to the daemon.
@@ -106,6 +119,63 @@ impl ControlClient {
     }
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         self.call_unit(Method::Shutdown).await
+    }
+    /// Pins `session` (every session when `None`) to `target`; a `None` target goes back
+    /// to automatic routing.
+    pub async fn pin(&self, session: Option<&str>, target: Option<Target>) -> anyhow::Result<()> {
+        self.call_unit(Method::Pin {
+            session: session.map(str::to_owned),
+            target,
+        })
+        .await
+    }
+    /// Why trace `trace_id` (the latest when `None`) went where it did.
+    pub async fn why(&self, trace_id: Option<&str>) -> anyhow::Result<WhyReport> {
+        self.call(Method::Why {
+            trace_id: trace_id.map(str::to_owned),
+        })
+        .await
+    }
+    /// Runs the admission suite against `target` and returns the stored scorecard.
+    pub async fn probe(&self, target: Target) -> anyhow::Result<Scorecard> {
+        self.call(Method::Probe { target }).await
+    }
+    /// The latest scorecard of every target.
+    pub async fn scorecards(&self) -> anyhow::Result<Vec<Scorecard>> {
+        self.call(Method::Scorecards).await
+    }
+    /// Every proposal, newest first.
+    pub async fn proposals(&self) -> anyhow::Result<Vec<Proposal>> {
+        self.call(Method::Proposals).await
+    }
+    /// Approves (writing its file) or rejects proposal `id`; returns it in its new state.
+    pub async fn decide_proposal(&self, id: &str, approve: bool) -> anyhow::Result<Proposal> {
+        self.call(Method::DecideProposal {
+            id: id.to_owned(),
+            approve,
+        })
+        .await
+    }
+    /// Runs the tuner now; returns the proposals it created.
+    pub async fn tune(&self) -> anyhow::Result<Vec<Proposal>> {
+        self.call(Method::Tune).await
+    }
+    /// Lets the proxy accept `token` (as `authorization: Bearer` or `x-api-key`). Only its
+    /// sha256 is sent; the daemon keeps it in memory.
+    pub async fn register_token(&self, token: &str) -> anyhow::Result<()> {
+        self.set_live(
+            &format!("proxy.tokens.{}", token_hash(token)),
+            serde_json::Value::Bool(true),
+        )
+        .await
+    }
+    /// Makes the proxy refuse `token` again.
+    pub async fn forget_token(&self, token: &str) -> anyhow::Result<()> {
+        self.set_live(
+            &format!("proxy.tokens.{}", token_hash(token)),
+            serde_json::Value::Bool(false),
+        )
+        .await
     }
 
     fn next_id(&self) -> u64 {
@@ -591,6 +661,146 @@ mod tests {
         assert_eq!(
             err.root_cause().to_string(),
             "local work is paused while another process uses the GPU"
+        );
+    }
+
+    fn scorecard() -> crate::probe::Scorecard {
+        crate::probe::Scorecard {
+            target: "local:qwen8b".parse().unwrap(),
+            model: Some("qwen3:8b".into()),
+            ts_ms: 5,
+            results: vec![],
+            passed_classes: vec![RequestClass::Auxiliary],
+        }
+    }
+
+    fn proposal(state: crate::tuner::ProposalState) -> crate::tuner::Proposal {
+        crate::tuner::Proposal {
+            id: "p-0123456789ab".into(),
+            created_ms: 1,
+            title: "t".into(),
+            rationale: "r".into(),
+            evidence: vec!["t1".into()],
+            target_file: crate::tuner::ProposalTarget::User,
+            diff: String::new(),
+            new_toml: String::new(),
+            base_hash: String::new(),
+            state,
+        }
+    }
+
+    #[tokio::test]
+    async fn m2_typed_methods_send_their_rpc_and_decode_the_reply() {
+        use crate::protocol::WhyReport;
+        use crate::tuner::ProposalState;
+        let f = fake(
+            PROTOCOL_VERSION,
+            Arc::new(|req| {
+                let v = match &req.method {
+                    Method::Why { .. } => serde_json::to_value(WhyReport {
+                        trace: trace("t1"),
+                        explanation: vec!["because".into()],
+                    })
+                    .unwrap(),
+                    Method::Probe { .. } => serde_json::to_value(scorecard()).unwrap(),
+                    Method::Scorecards => serde_json::to_value(vec![scorecard()]).unwrap(),
+                    Method::Proposals | Method::Tune => {
+                        serde_json::to_value(vec![proposal(ProposalState::Open)]).unwrap()
+                    }
+                    Method::DecideProposal { approve, .. } => {
+                        serde_json::to_value(proposal(if *approve {
+                            ProposalState::Approved
+                        } else {
+                            ProposalState::Rejected
+                        }))
+                        .unwrap()
+                    }
+                    _ => serde_json::Value::Null,
+                };
+                (vec![ok(req.id, v)], false)
+            }),
+        );
+        let c = ControlClient::connect(f.socket.clone(), "test")
+            .await
+            .unwrap();
+        let t: crate::types::Target = "local:qwen8b".parse().unwrap();
+        c.pin(Some("s1"), Some(t.clone())).await.unwrap();
+        c.pin(None, None).await.unwrap();
+        let why = c.why(Some("t1")).await.unwrap();
+        assert_eq!(why.trace.id, "t1");
+        assert_eq!(why.explanation, ["because"]);
+        c.why(None).await.unwrap();
+        assert_eq!(c.probe(t.clone()).await.unwrap(), scorecard());
+        assert_eq!(c.scorecards().await.unwrap(), vec![scorecard()]);
+        assert_eq!(c.proposals().await.unwrap().len(), 1);
+        assert_eq!(
+            c.decide_proposal("p-0123456789ab", true)
+                .await
+                .unwrap()
+                .state,
+            ProposalState::Approved
+        );
+        assert_eq!(
+            c.decide_proposal("p-0123456789ab", false)
+                .await
+                .unwrap()
+                .state,
+            ProposalState::Rejected
+        );
+        assert_eq!(c.tune().await.unwrap().len(), 1);
+        c.register_token("secret-token").await.unwrap();
+        c.forget_token("secret-token").await.unwrap();
+
+        let seen: Vec<Method> = f
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| !matches!(m, Method::Hello { .. }))
+            .cloned()
+            .collect();
+        // sha256("secret-token"), computed with `printf %s secret-token | sha256sum`.
+        let hash = token_hash("secret-token");
+        assert_eq!(
+            hash,
+            "930bbdc51b6aed5c2a5678fd6e28dee7a05e8a4b643cfc0b4427c3efb86c0d94"
+        );
+        assert_eq!(
+            seen,
+            vec![
+                Method::Pin {
+                    session: Some("s1".into()),
+                    target: Some(t.clone())
+                },
+                Method::Pin {
+                    session: None,
+                    target: None
+                },
+                Method::Why {
+                    trace_id: Some("t1".into())
+                },
+                Method::Why { trace_id: None },
+                Method::Probe { target: t },
+                Method::Scorecards,
+                Method::Proposals,
+                Method::DecideProposal {
+                    id: "p-0123456789ab".into(),
+                    approve: true
+                },
+                Method::DecideProposal {
+                    id: "p-0123456789ab".into(),
+                    approve: false
+                },
+                Method::Tune,
+                Method::SetLive {
+                    key: format!("proxy.tokens.{hash}"),
+                    value: serde_json::json!(true)
+                },
+                Method::SetLive {
+                    key: format!("proxy.tokens.{hash}"),
+                    value: serde_json::json!(false)
+                },
+            ]
         );
     }
 
