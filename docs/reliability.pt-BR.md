@@ -47,7 +47,7 @@ O guard reprova uma resposta quando:
 | Violação de schema | A entrada não bate com o `input_schema` da ferramenta (por exemplo, falta uma chave obrigatória) |
 | Ferramenta desconhecida | Uma chamada a uma ferramenta que a requisição não oferece |
 | Chamada repetida | A mesma ferramenta com a mesma entrada três vezes seguidas, contando as chamadas do fim dos turnos anteriores (qualquer chamada diferente no meio zera a contagem), ou três vezes dentro de uma resposta. Um ciclo de editar e testar, ou reler um arquivo depois de editá-lo, não é repetição |
-| Loop de texto | O mesmo trecho de 40 caracteres três vezes dentro dos últimos 200 caracteres de texto |
+| Loop de texto | O mesmo trecho de 40 caracteres três vezes dentro dos últimos 200 caracteres de texto. Trechos com menos de 8 caracteres diferentes fora espaços (faixas de `====`, linhas de `----`, indentação profunda) não contam |
 | Resposta vazia | A resposta terminou sem nenhum bloco de conteúdo |
 
 O stream guard reprova na primeira chamada de ferramenta ruim; o

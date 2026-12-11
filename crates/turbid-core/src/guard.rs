@@ -473,7 +473,12 @@ const LOOP_MIN: usize = 40;
 /// Non-overlapping repeats of one substring that make a loop.
 const LOOP_REPEATS: u32 = 3;
 
-/// True when some `LOOP_MIN`-char substring occurs `LOOP_REPEATS` times without overlap.
+/// Fewest distinct non-whitespace chars a `LOOP_MIN`-char substring needs to count: runs of
+/// one or a few chars (`====` banners, `----` rules, deep indentation) are not loops.
+const LOOP_MIN_DISTINCT: usize = 8;
+
+/// True when some `LOOP_MIN`-char substring with at least `LOOP_MIN_DISTINCT` distinct
+/// non-whitespace chars occurs `LOOP_REPEATS` times without overlap.
 fn has_loop(window: &[char]) -> bool {
     if window.len() < LOOP_MIN * LOOP_REPEATS as usize {
         return false;
@@ -481,10 +486,28 @@ fn has_loop(window: &[char]) -> bool {
     // substring -> (start of its last counted occurrence, occurrences counted)
     let mut seen: HashMap<&[char], (usize, u32)> = HashMap::new();
     for i in 0..=window.len() - LOOP_MIN {
-        let entry = seen.entry(&window[i..i + LOOP_MIN]).or_insert((i, 0));
+        let unit = &window[i..i + LOOP_MIN];
+        if !varied(unit) {
+            continue;
+        }
+        let entry = seen.entry(unit).or_insert((i, 0));
         if entry.1 == 0 || i >= entry.0 + LOOP_MIN {
             *entry = (i, entry.1 + 1);
             if entry.1 >= LOOP_REPEATS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `unit` has at least `LOOP_MIN_DISTINCT` distinct non-whitespace chars.
+fn varied(unit: &[char]) -> bool {
+    let mut distinct: Vec<char> = Vec::with_capacity(LOOP_MIN_DISTINCT);
+    for &c in unit.iter().filter(|c| !c.is_whitespace()) {
+        if !distinct.contains(&c) {
+            distinct.push(c);
+            if distinct.len() >= LOOP_MIN_DISTINCT {
                 return true;
             }
         }
@@ -1319,6 +1342,35 @@ mod tests {
                     and that is all there is to say about it.";
         let out = run(&mut g, &text_block(0, &[text.into()]));
         assert_eq!(failure(&out), None);
+    }
+
+    #[test]
+    fn banners_and_deep_indentation_are_not_loops() {
+        let banner = format!("{}\n", "=".repeat(80));
+        let indent = " ".repeat(120);
+        let dashes = format!("// {}\n", "-".repeat(77));
+        for text in [
+            format!("{banner}Title\n{banner}{banner}Body\n{banner}"),
+            format!("{indent}x = 1\n{indent}y = 2\n{indent}z = 3\n"),
+            format!("{dashes}{dashes}{dashes}{dashes}"),
+            format!("{}", "\t".repeat(200)),
+        ] {
+            let mut g = Guard::new(&tools(), GuardLimits::default());
+            run(&mut g, &start());
+            let out = run(&mut g, &text_block(0, &[text.clone()]));
+            assert_eq!(failure(&out), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_sentence_is_still_a_loop_among_banners() {
+        let mut g = Guard::new(&tools(), GuardLimits::default());
+        run(&mut g, &start());
+        let banner = "=".repeat(40);
+        let line = "Let me look at the configuration loader again now. ";
+        let text = format!("{banner}{line}{line}{line}{line}");
+        let out = run(&mut g, &text_block(0, &[text]));
+        assert_eq!(failure(&out), Some(GuardFailure::TextLoop));
     }
 
     #[test]

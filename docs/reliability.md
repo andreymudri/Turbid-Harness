@@ -42,7 +42,7 @@ The guard fails an answer when:
 | Schema violation | The input does not match the tool's `input_schema` (for example a missing required key) |
 | Unknown tool | A call to a tool the request does not offer |
 | Repeated tool call | The same tool with the same input three times in a row, counting the calls at the end of the earlier turns (any different call in between starts the count again), or three times within one answer. An edit/test cycle or re-reading a file after an edit is not a repeat |
-| Text loop | The same 40-character passage three times within the last 200 characters of text |
+| Text loop | The same 40-character passage three times within the last 200 characters of text. Passages with fewer than 8 different non-space characters (`====` banners, `----` rules, deep indentation) do not count |
 | Empty answer | The answer ended with no content block at all |
 
 The stream guard fails on the first bad tool call; `escalation.max_bad_tool_calls` applies to
