@@ -30,8 +30,8 @@ How layers combine:
 
 ## Trust-gated keys
 
-A repo file may always set `mode`, `auth`, `features`, `routes`, `privacy`, `escalation` and
-`pricing`. The keys below can run code or open connections, so in a repo file they are ignored
+A repo file may always set `mode`, `auth`, `features`, `routes`, `privacy`, `escalation`,
+`pricing`, `quota` and `probes`. The keys below can run code or open connections, so in a repo file they are ignored
 until you run `turbid trust` in that repo (ADR-017):
 
 - `backends`
@@ -39,6 +39,8 @@ until you run `turbid trust` in that repo (ADR-017):
 - `tools`
 - `vault`
 - `plugins`
+- `proxy`
+- `pin`
 
 Trust is recorded against the file's content plus every tool manifest its `tools` entries pull
 in from the repo (a listed file, or the `*.toml` files of a listed folder): when the file or one
@@ -56,6 +58,7 @@ step; a repo file cannot switch this off for itself.
 | `mode` | `"auto"` | `auto` (route rules), `pin` (one target for the session) or `prefer-local` |
 | `auth` | `"subscription"` | `subscription` (Claude Code logs in itself) or `api-key` (M2 proxy) |
 | `tools` | `[]` | Paths to tool manifests: a `.toml` file or a directory of them |
+| `pin` | none | The target every request goes to when `mode = "pin"`, such as `"claude:sonnet"` or `"local:qwen8b"`. A live pin (`turbid route pin`) overrides it |
 
 ### `[features]`
 
@@ -114,6 +117,53 @@ Local agents exposed over MCP (ADR-016), such as `explore` and `review`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `local_only` | `[]` | Globs, `vault:<glob>` or `tag:<name>` that must stay local (ADR-019) |
+| `allow_summaries` | `false` | Let `local_summarize`, and local agent runs that read local-only content, return their answer to Claude (answers quoting fingerprinted content are still withheld) |
+
+A path glob matches repo-relative paths (`secrets/**`); a glob without `/`, such as `*.pem`,
+also matches that file name in any folder. `vault:<glob>` matches vault note paths and
+`tag:<name>` matches notes with that tag, with or without `#`, in any case.
+
+### `[proxy]`
+
+The local Anthropic-compatible proxy Claude Code talks to in API-key mode (`auth = "api-key"`).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `listen` | `"127.0.0.1:4791"` | Loopback `host:port` the proxy listens on (`127.0.0.1`, `[::1]` or `localhost`) |
+| `upstream` | `"https://api.anthropic.com"` | Anthropic API base URL for `claude:` targets |
+| `api_key_env` | `"ANTHROPIC_API_KEY"` | Environment variable that holds the Anthropic API key |
+| `models.haiku` | none | Model id for Haiku: what Claude Code's Haiku alias is set to, and what the proxy sends to Anthropic when a `claude:haiku` target serves a request for another family |
+| `models.sonnet` | none | Model id the proxy sends to Anthropic for a `claude:sonnet` target serving another family |
+| `models.opus` | none | Model id the proxy sends to Anthropic for a `claude:opus` target serving another family |
+| `haiku_model` | none | Older name of `models.haiku`, still read when `models.haiku` is not set |
+
+A family without a model set gets the newest model of that family in Anthropic's
+`GET /v1/models` list (which lists newest first; the daemon keeps it for an hour), and when the
+list cannot be read, `claude-haiku-4-5`, `claude-sonnet-4-5` or `claude-opus-4-5`.
+`turbid config check` reports an empty model id or one with spaces, and a `haiku_model` that
+differs from `models.haiku`. The whole `[proxy]` table, `models` included, is ignored in an
+untrusted repo file.
+
+### `[quota]`
+
+Quota-aware routing (ADR-020), active while `features.quota_routing` is on. Once the used
+share of Anthropic's rate-limit window reaches `threshold`, requests of the listed classes try
+their local targets before their Claude targets.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `threshold` | `0.8` | Share of the window, from `0.0` to `1.0` |
+| `classes` | `["auxiliary", "compaction", "subagent"]` | Request classes that move local first |
+
+### `[probes]`
+
+Admission probes: a short suite of requests per class (`auxiliary`, `compaction`,
+`subagent`) that a local target must pass before it is routed that class.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `required` | `true` | Skip a local target for a class until it has a passing scorecard for it. A pinned target is not held to its probes |
+| `max_age_days` | `14` | A scorecard older than this counts as missing (at least 1) |
 
 ### `[escalation]`
 
@@ -153,7 +203,12 @@ Beyond the schema, a loaded config is checked for:
 - `slots` of 0;
 - backend URLs that are not `http://` or `https://`;
 - `max_steps` outside 1 to 64;
-- agent tools outside `read`, `grep`, `glob`, `list`, `vault_search`.
+- agent tools outside `read`, `grep`, `glob`, `list`, `vault_search`;
+- a `pin` that names a `local:<backend>` not in `backends`;
+- a `proxy.listen` that is not a loopback `host:port`;
+- a `proxy.upstream` that is not `http://` or `https://`, or an empty `proxy.api_key_env`;
+- a `quota.threshold` outside `0.0` to `1.0`;
+- a `probes.max_age_days` of 0.
 
 Each problem is reported on its own line, for example
 `routes[1].to[0]: unknown backend "spark2"`.

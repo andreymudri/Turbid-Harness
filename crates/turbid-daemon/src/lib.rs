@@ -1,9 +1,18 @@
 //! The Turbid daemon (ADR-003, ADR-021): control socket, backends, GPU scheduler, traces,
-//! incidents. Implemented by plan task T6.
+//! incidents (plan M1 task T6); and, from M2, the API-key proxy with per-request routing,
+//! admission probes and the Tuner (plan M2 task T3).
+//!
+//! Files the daemon keeps under the data directory besides traces and incidents:
+//! `scorecards.json` (probe results), `proposals/` (Tuner proposals) and `fingerprints.db`
+//! (fingerprints of local-only content, read by the proxy for privacy routing).
 
 mod infer;
+mod probes;
+mod proxy;
+mod routing;
 mod server;
 mod state;
+mod tuning;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -93,7 +102,14 @@ pub async fn run(opts: DaemonOptions) -> anyhow::Result<()> {
 
     spawn_task(&shared, health_poller(shared.clone()));
     spawn_task(&shared, trace_pruner(shared.clone()));
+    spawn_task(&shared, probes::reprober(shared.clone()));
+    spawn_task(&shared, tuning::tuner_loop(shared.clone()));
     ensure_gpu_watcher(&shared);
+    // API-key mode: a proxy that cannot start is reported, not fatal; the control socket
+    // still serves and `status` shows no proxy address.
+    if let Err(e) = proxy::ensure(&shared) {
+        tracing::warn!(error = %e, "the API-key proxy did not start");
+    }
 
     let result = server::serve(shared.clone(), listener, idle_exit).await;
     shared.abort_tasks();
@@ -199,7 +215,7 @@ pub fn read_pid_file(paths: &Paths) -> Option<u32> {
         .and_then(|t| t.trim().parse().ok())
 }
 
-fn spawn_task<F>(shared: &Shared, fut: F)
+pub(crate) fn spawn_task<F>(shared: &Shared, fut: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {

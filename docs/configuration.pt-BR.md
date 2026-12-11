@@ -32,7 +32,7 @@ Como as camadas se combinam:
 ## Chaves que exigem confiança
 
 Um arquivo de repositório sempre pode definir `mode`, `auth`, `features`, `routes`, `privacy`,
-`escalation` e `pricing`. As chaves abaixo podem executar código ou abrir conexões; por isso, num
+`escalation`, `pricing`, `quota` e `probes`. As chaves abaixo podem executar código ou abrir conexões; por isso, num
 arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nesse repositório
 (ADR-017):
 
@@ -41,6 +41,8 @@ arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nes
 - `tools`
 - `vault`
 - `plugins`
+- `proxy`
+- `pin`
 
 A confiança é registrada sobre o conteúdo do arquivo e de cada manifesto de ferramenta que as
 entradas de `tools` trazem do repositório (um arquivo listado, ou os `*.toml` de uma pasta
@@ -59,6 +61,7 @@ desligar isso para si mesmo.
 | `mode` | `"auto"` | `auto` (regras de rota), `pin` (um alvo para a sessão) ou `prefer-local` |
 | `auth` | `"subscription"` | `subscription` (o Claude Code faz o próprio login) ou `api-key` (proxy do M2) |
 | `tools` | `[]` | Caminhos de manifestos de ferramentas: um arquivo `.toml` ou um diretório deles |
+| `pin` | nenhum | O alvo de todas as requisições quando `mode = "pin"`, como `"claude:sonnet"` ou `"local:qwen8b"`. Um pin ao vivo (`turbid route pin`) tem precedência |
 
 ### `[features]`
 
@@ -117,6 +120,55 @@ Agentes locais expostos por MCP (ADR-016), como `explore` e `review`.
 | Chave | Padrão | Significado |
 | --- | --- | --- |
 | `local_only` | `[]` | Globs, `vault:<glob>` ou `tag:<nome>` que devem ficar locais (ADR-019) |
+| `allow_summaries` | `false` | Permite que `local_summarize`, e execuções de agentes locais que leram conteúdo só local, devolvam a resposta ao Claude (respostas que citam conteúdo com impressão digital continuam retidas) |
+
+Um glob de caminho casa com caminhos relativos ao repositório (`secrets/**`); um glob sem `/`,
+como `*.pem`, também casa com esse nome de arquivo em qualquer pasta. `vault:<glob>` casa com
+caminhos de notas do vault e `tag:<nome>` com notas que têm essa tag, com ou sem `#`, sem
+diferenciar maiúsculas.
+
+### `[proxy]`
+
+O proxy local compatível com a Anthropic com que o Claude Code conversa no modo API key
+(`auth = "api-key"`).
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `listen` | `"127.0.0.1:4791"` | `host:porta` de loopback onde o proxy escuta (`127.0.0.1`, `[::1]` ou `localhost`) |
+| `upstream` | `"https://api.anthropic.com"` | URL base da API da Anthropic para alvos `claude:` |
+| `api_key_env` | `"ANTHROPIC_API_KEY"` | Variável de ambiente que guarda a API key da Anthropic |
+| `models.haiku` | nenhum | Id do modelo Haiku: o que o alias Haiku do Claude Code recebe, e o que o proxy envia à Anthropic quando um alvo `claude:haiku` atende uma requisição de outra família |
+| `models.sonnet` | nenhum | Id do modelo que o proxy envia à Anthropic para um alvo `claude:sonnet` que atende outra família |
+| `models.opus` | nenhum | Id do modelo que o proxy envia à Anthropic para um alvo `claude:opus` que atende outra família |
+| `haiku_model` | nenhum | Nome antigo de `models.haiku`, ainda lido quando `models.haiku` não está definido |
+
+Uma família sem modelo definido recebe o modelo mais novo dessa família na lista
+`GET /v1/models` da Anthropic (que vem do mais novo para o mais antigo; o daemon a guarda por uma
+hora) e, quando a lista não pode ser lida, `claude-haiku-4-5`, `claude-sonnet-4-5` ou
+`claude-opus-4-5`. O `turbid config check` aponta um id de modelo vazio ou com espaços, e um
+`haiku_model` diferente de `models.haiku`. A tabela `[proxy]` inteira, `models` incluído, é
+ignorada num arquivo de repo não confiável.
+
+### `[quota]`
+
+Roteamento ciente de cota (ADR-020), ativo enquanto `features.quota_routing` está ligado.
+Quando a fração usada da janela de rate limit da Anthropic chega a `threshold`, as requisições
+das classes listadas tentam seus alvos locais antes dos alvos Claude.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `threshold` | `0.8` | Fração da janela, de `0.0` a `1.0` |
+| `classes` | `["auxiliary", "compaction", "subagent"]` | Classes de requisição que passam a tentar o local primeiro |
+
+### `[probes]`
+
+Probes de admissão: uma bateria curta de requisições por classe (`auxiliary`, `compaction`,
+`subagent`) em que um alvo local precisa passar antes de receber essa classe.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `required` | `true` | Pula um alvo local para uma classe até ele ter um scorecard aprovado nela. Um alvo fixado por pin não depende dos probes |
+| `max_age_days` | `14` | Um scorecard mais velho que isso conta como ausente (no mínimo 1) |
 
 ### `[escalation]`
 
@@ -156,7 +208,12 @@ Além do schema, uma configuração carregada é verificada quanto a:
 - `slots` igual a 0;
 - URLs de backend que não são `http://` nem `https://`;
 - `max_steps` fora de 1 a 64;
-- ferramentas de agente fora de `read`, `grep`, `glob`, `list`, `vault_search`.
+- ferramentas de agente fora de `read`, `grep`, `glob`, `list`, `vault_search`;
+- um `pin` que cita um `local:<backend>` que não está em `backends`;
+- um `proxy.listen` que não é um `host:porta` de loopback;
+- um `proxy.upstream` que não é `http://` nem `https://`, ou um `proxy.api_key_env` vazio;
+- um `quota.threshold` fora de `0.0` a `1.0`;
+- um `probes.max_age_days` igual a 0.
 
 Cada problema aparece numa linha própria, por exemplo
 `routes[1].to[0]: unknown backend "spark2"`.

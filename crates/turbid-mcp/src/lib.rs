@@ -113,6 +113,21 @@ pub async fn serve_stdio(opts: McpOptions) -> anyhow::Result<()> {
         None
     };
 
+    // Privacy routing records into the same fingerprint store the daemon's proxy reads.
+    let privacy = if resolved.config.features.privacy_routing {
+        let path = turbid_agents::PrivacyGuard::store_path(&opts.paths);
+        let guard =
+            turbid_agents::PrivacyGuard::open(resolved.config.privacy.local_only.clone(), &path)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "{e:#}; privacy_routing needs it, so fix it or turn the feature off with `turbid feature privacy_routing off`"
+                    )
+                })?;
+        Some(Arc::new(guard))
+    } else {
+        None
+    };
+
     let (manifests, errors) = server::manifests_for(&resolved, &opts.paths.config_dir);
     for e in &errors {
         tracing::warn!("tool manifest skipped: {e}");
@@ -120,6 +135,7 @@ pub async fn serve_stdio(opts: McpOptions) -> anyhow::Result<()> {
 
     let mut server = server::TurbidMcp::new(inference, resolved, vault, root.clone(), opts.session)
         .with_repo_dir(&root)
+        .with_privacy(privacy)
         .with_manifests(manifests)
         .with_incidents(incidents);
     if !file_tools {

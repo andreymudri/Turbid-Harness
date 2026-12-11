@@ -17,10 +17,11 @@ use tokio::task::JoinSet;
 use turbid_core::incident::{IncidentKind, redact};
 use turbid_core::protocol::{
     Event, EventEnvelope, Hello, Method, PROTOCOL_VERSION, RpcError, RpcErrorCode, RpcRequest,
-    RpcResponse, ServerMessage,
+    RpcResponse, ServerMessage, TraceRecord, Verdict, WhyReport,
 };
+use turbid_core::types::{Priority, Target, TargetKind};
 
-use crate::state::{ClientGuard, InflightGuard, Shared, lock};
+use crate::state::{ClientGuard, InflightGuard, Shared, lock, read};
 
 /// Method names this daemon understands, for telling "unknown method" from "bad params".
 const KNOWN_METHODS: &[&str] = &[
@@ -31,6 +32,13 @@ const KNOWN_METHODS: &[&str] = &[
     "set_live",
     "subscribe",
     "shutdown",
+    "pin",
+    "why",
+    "probe",
+    "scorecards",
+    "proposals",
+    "decide_proposal",
+    "tune",
 ];
 
 /// Wraps a listener handed over by systemd.
@@ -346,17 +354,7 @@ async fn handle(shared: Arc<Shared>, stream: UnixStream) {
                     ),
                 }
             }
-            Method::SetLive { key, value } => match shared.set_live(&key, &value) {
-                Ok(()) => {
-                    crate::ensure_gpu_watcher(&shared);
-                    ok(id, Value::Null)
-                }
-                Err(e) => err(
-                    id,
-                    RpcErrorCode::BadRequest,
-                    format!("could not set {key} ({e:#}); check the key and value"),
-                ),
-            },
+            Method::SetLive { key, value } => set_live(&shared, id, &key, &value),
             Method::Subscribe => {
                 let rx = shared.events.subscribe();
                 if send(&mut w, &ok(id, Value::Null)).await.is_err() {
@@ -364,6 +362,39 @@ async fn handle(shared: Arc<Shared>, stream: UnixStream) {
                 }
                 stream_events(rx, lines, w).await;
                 return;
+            }
+            Method::Pin { session, target } => pin(&shared, id, session, target),
+            Method::Why { trace_id } => why(&shared, id, trace_id.as_deref()),
+            Method::Probe { target } => {
+                let _guard = InflightGuard::new(&shared);
+                reply(
+                    id,
+                    crate::probes::probe(&shared, &target, Priority::Interactive).await,
+                )
+            }
+            Method::Scorecards => match crate::probes::store(&shared).all() {
+                Ok(cards) => to_value(id, &cards),
+                Err(e) => err(
+                    id,
+                    RpcErrorCode::Internal,
+                    format!("could not read the scorecards ({e:#}); check the data directory"),
+                ),
+            },
+            Method::Proposals => reply(id, crate::tuning::list(&shared)),
+            Method::DecideProposal { id: pid, approve } => {
+                reply(id, crate::tuning::decide(&shared, &pid, approve).await)
+            }
+            Method::Tune => {
+                if shared.config().features.tuner {
+                    let _guard = InflightGuard::new(&shared);
+                    reply(id, crate::tuning::tune(&shared).await)
+                } else {
+                    err(
+                        id,
+                        RpcErrorCode::BadRequest,
+                        "the tuner is off; turn it on with `turbid feature tuner on`",
+                    )
+                }
             }
             Method::Shutdown => {
                 let sent = send(&mut w, &ok(id, Value::Null)).await;
@@ -378,6 +409,151 @@ async fn handle(shared: Arc<Shared>, stream: UnixStream) {
             return;
         }
     }
+}
+
+fn reply<T: serde::Serialize>(id: u64, r: Result<T, RpcError>) -> ServerMessage {
+    match r {
+        Ok(v) => to_value(id, &v),
+        Err(e) => ServerMessage::Response(RpcResponse {
+            id,
+            result: None,
+            error: Some(e),
+        }),
+    }
+}
+
+/// `SetLive`: `proxy.tokens.<sha256>` registers a per-run proxy token in memory only;
+/// any other key goes to the live config layer, and setting `auth` starts the proxy when
+/// it becomes `api-key`.
+fn set_live(shared: &Arc<Shared>, id: u64, key: &str, value: &Value) -> ServerMessage {
+    if let Some(hash) = key.strip_prefix(crate::routing::TOKEN_KEY_PREFIX) {
+        return match shared.routing.set_token(hash, value) {
+            Ok(()) => ok(id, Value::Null),
+            Err(e) => err(id, RpcErrorCode::BadRequest, format!("{e:#}")),
+        };
+    }
+    if let Err(e) = shared.set_live(key, value) {
+        return err(
+            id,
+            RpcErrorCode::BadRequest,
+            format!("could not set {key} ({e:#}); check the key and value"),
+        );
+    }
+    crate::ensure_gpu_watcher(shared);
+    if key == "auth"
+        && let Err(e) = crate::proxy::ensure(shared)
+    {
+        return err(
+            id,
+            RpcErrorCode::BadRequest,
+            format!("auth is set, but the API-key proxy could not start: {e:#}"),
+        );
+    }
+    ok(id, Value::Null)
+}
+
+/// `Pin`: a local target must name a configured backend.
+fn pin(
+    shared: &Arc<Shared>,
+    id: u64,
+    session: Option<String>,
+    target: Option<Target>,
+) -> ServerMessage {
+    if let Some(t) = &target
+        && t.kind == TargetKind::Local
+    {
+        let known = shared.config().backends.contains_key(&t.name)
+            || (shared.injected && read(&shared.backends).contains_key(&t.name));
+        if !known {
+            return err(
+                id,
+                RpcErrorCode::BadRequest,
+                format!(
+                    "no backend named {}; pin a backend from `backends` in the turbid config",
+                    t.name
+                ),
+            );
+        }
+    }
+    shared.routing.set_pin(session, target);
+    shared.broadcast(Event::ConfigChanged);
+    ok(id, Value::Null)
+}
+
+/// `Why`: the trace and its routing explained, one sentence per line.
+fn why(shared: &Shared, id: u64, trace_id: Option<&str>) -> ServerMessage {
+    let found = {
+        let traces = lock(&shared.traces);
+        match trace_id {
+            Some(t) => traces.by_id(t),
+            None => traces.recent(1).map(|v| v.into_iter().next()),
+        }
+    };
+    let trace = match found {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            let message = match trace_id {
+                Some(t) => format!("no trace {t}; list recent ones with `turbid traces`"),
+                None => "no traces yet; send a request first".to_owned(),
+            };
+            return err(id, RpcErrorCode::BadRequest, message);
+        }
+        Err(e) => {
+            return err(
+                id,
+                RpcErrorCode::Internal,
+                format!("could not read the trace store ({e}); check the data directory"),
+            );
+        }
+    };
+    to_value(
+        id,
+        &WhyReport {
+            explanation: explain(&trace),
+            trace,
+        },
+    )
+}
+
+fn explain(t: &TraceRecord) -> Vec<String> {
+    let class = serde_json::to_value(t.class)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let mut head = format!("A {class} request");
+    if let Some(a) = &t.agent_type {
+        head.push_str(&format!(" from agent {a}"));
+    }
+    if let Some(s) = &t.session {
+        head.push_str(&format!(" in session {s}"));
+    }
+    match &t.rule {
+        Some(r) => head.push_str(&format!(" went to {} by rule {r}.", t.target)),
+        None => head.push_str(&format!(" went to {}.", t.target)),
+    }
+    let mut lines = vec![head];
+    lines.extend(
+        t.reason
+            .split("; ")
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("{s}.")),
+    );
+    match (t.verdict, &t.escalated_to) {
+        (Verdict::Escalated, Some(to)) => lines.push(format!("It was served by {to} instead.")),
+        (Verdict::Failed, _) => lines.push(format!(
+            "It failed: {}.",
+            t.detail.as_deref().unwrap_or("no detail")
+        )),
+        (Verdict::Paused, _) => lines.push("Local work was paused.".to_owned()),
+        _ => {}
+    }
+    let mut size = format!("{} tokens in, {} out", t.tokens_in, t.tokens_out);
+    if let Some(ms) = t.ttft_ms {
+        size.push_str(&format!(", first token after {ms} ms"));
+    }
+    size.push_str(&format!(", {} ms in all.", t.duration_ms));
+    lines.push(size);
+    lines
 }
 
 /// Forwards events until the client hangs up. A lagging subscriber gets `ConfigChanged`

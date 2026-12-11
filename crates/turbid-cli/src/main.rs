@@ -61,6 +61,30 @@ enum Command {
     },
     /// Serve turbid's MCP tools on stdio (registered by `turbid run`)
     Mcp,
+    /// Pin requests to one target, or go back to routing by the rules (API-key mode)
+    Route {
+        #[command(subcommand)]
+        action: commands::RouteCmd,
+    },
+    /// Explain where a request went and why (the latest without an id)
+    Why {
+        /// A trace id from `turbid traces`
+        trace_id: Option<String>,
+    },
+    /// Run the admission probes against a local target and store its scorecard
+    Probe {
+        /// `local:<backend>`
+        target: turbid_core::types::Target,
+    },
+    /// Show the latest scorecard of every probed target
+    Probes,
+    /// Run the tuner now, turning recent traces into config proposals
+    Tune,
+    /// List, show, approve or reject the tuner's config proposals
+    Proposals {
+        #[command(subcommand)]
+        action: Option<commands::ProposalsCmd>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -184,6 +208,12 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Daemon {
             action: Some(DaemonCmd::Status { json }),
         }) => commands::daemon_status(json).await,
+        Some(Command::Route { action }) => commands::route(action).await,
+        Some(Command::Why { trace_id }) => commands::why(trace_id).await,
+        Some(Command::Probe { target }) => commands::probe(target).await,
+        Some(Command::Probes) => commands::probes().await,
+        Some(Command::Tune) => commands::tune().await,
+        Some(Command::Proposals { action }) => commands::proposals(action).await,
         Some(Command::Mcp) => {
             let paths = Paths::resolve()?;
             turbid_mcp::serve_stdio(turbid_mcp::McpOptions {
@@ -220,5 +250,12 @@ mod tests {
             panic!("expected run");
         };
         assert_eq!(args.claude_args, ["--resume", "abc"]);
+        assert!(!args.api_key);
+        let cli = Cli::try_parse_from(["turbid", "run", "--api-key", "--", "-p", "hi"]).unwrap();
+        let Some(Command::Run(args)) = cli.command else {
+            panic!("expected run");
+        };
+        assert!(args.api_key);
+        assert_eq!(args.claude_args, ["-p", "hi"]);
     }
 }

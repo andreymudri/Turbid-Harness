@@ -4,6 +4,8 @@ pub mod prompts;
 pub mod repair;
 pub mod tools;
 
+pub use tools::PrivacyGuard;
+
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use turbid_core::protocol::{InferRequest, Inference};
@@ -24,6 +26,9 @@ pub struct AgentSpec {
     /// Stop after this many malformed or failing tool calls in a row.
     pub max_bad_tool_calls: u32,
     pub session: Option<String>,
+    /// When set (only while `features.privacy_routing` is on), `read` and `grep` results
+    /// from `local_only` files record fingerprints in its store (ADR-019).
+    pub privacy: Option<std::sync::Arc<PrivacyGuard>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +47,9 @@ pub struct AgentOutcome {
     pub stopped: StopReason,
     /// Tool calls recovered from the model's text (see [`repair`]) and executed.
     pub repaired: u32,
+    /// Local-only files (repo-relative) the agent's tools returned content from; empty
+    /// without a privacy guard.
+    pub local_only: Vec<String>,
 }
 
 /// A tool the agent can call that lives outside this crate, e.g. `vault_search` (T9 wraps
@@ -83,7 +91,7 @@ pub async fn run(
     task: &str,
     external: &[std::sync::Arc<dyn ExternalTool>],
 ) -> anyhow::Result<AgentOutcome> {
-    let sandbox = tools::Sandbox::new(&spec.root)?;
+    let sandbox = tools::Sandbox::new(&spec.root)?.with_privacy(spec.privacy.clone());
 
     let mut definitions = Vec::new();
     for name in tools::BUILTIN_TOOLS {
@@ -118,18 +126,21 @@ pub async fn run(
 
     loop {
         if steps >= spec.max_steps {
-            return Ok(stopped(
-                partial,
-                format!(
-                    "stopped: step budget of {} reached before a final answer",
-                    spec.max_steps
-                ),
-                StopReason::StepBudget,
-                steps,
-                tool_calls,
-                trace_ids,
-                repaired,
-            ));
+            return Ok(AgentOutcome {
+                local_only: sandbox.local_only_read(),
+                ..stopped(
+                    partial,
+                    format!(
+                        "stopped: step budget of {} reached before a final answer",
+                        spec.max_steps
+                    ),
+                    StopReason::StepBudget,
+                    steps,
+                    tool_calls,
+                    trace_ids,
+                    repaired,
+                )
+            });
         }
         let mut body = json!({
             "system": spec.system,
@@ -234,6 +245,7 @@ pub async fn run(
                 trace_ids,
                 stopped: StopReason::Done,
                 repaired,
+                local_only: sandbox.local_only_read(),
             });
         }
 
@@ -301,15 +313,18 @@ pub async fn run(
         messages.push(json!({"role": "user", "content": results}));
 
         if bad_streak >= spec.max_bad_tool_calls.max(1) {
-            return Ok(stopped(
-                partial,
-                format!("stopped: {bad_streak} malformed or failing tool calls in a row"),
-                StopReason::BadToolCalls,
-                steps,
-                tool_calls,
-                trace_ids,
-                repaired,
-            ));
+            return Ok(AgentOutcome {
+                local_only: sandbox.local_only_read(),
+                ..stopped(
+                    partial,
+                    format!("stopped: {bad_streak} malformed or failing tool calls in a row"),
+                    StopReason::BadToolCalls,
+                    steps,
+                    tool_calls,
+                    trace_ids,
+                    repaired,
+                )
+            });
         }
     }
 }
@@ -335,6 +350,7 @@ fn stopped(
         trace_ids,
         stopped: reason,
         repaired,
+        local_only: Vec::new(),
     }
 }
 
@@ -420,6 +436,7 @@ mod tests {
             root: root.to_path_buf(),
             max_bad_tool_calls: 2,
             session: Some("s1".into()),
+            privacy: None,
         }
     }
 
@@ -808,6 +825,31 @@ mod tests {
         let out = run(&inf, &spec(dir.path()), "explore", &[]).await.unwrap();
         assert_eq!(out.repaired, 0);
         assert_eq!(out.tool_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn agent_reads_of_local_only_files_record_fingerprints() {
+        let dir = repo();
+        let secret = "The production database password is rotated every Thursday by the \
+            platform team and stored in the hardware module next to the signing keys.";
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::write(dir.path().join("secrets/db.md"), secret).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store =
+            turbid_core::privacy::FingerprintStore::open(&data.path().join("fp.db")).unwrap();
+        let guard = Arc::new(PrivacyGuard::new(vec!["secrets/**".into()], store));
+        let inf = Scripted::new(vec![
+            tool_use("tu_1", "read", json!({"path": "secrets/db.md"})),
+            text("done"),
+        ]);
+        let mut s = spec(dir.path());
+        s.privacy = Some(guard.clone());
+        let out = run(&inf, &s, "explore", &[]).await.unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        assert_eq!(
+            guard.store().contains(secret).unwrap().as_deref(),
+            Some("secrets/db.md")
+        );
     }
 
     #[tokio::test]
