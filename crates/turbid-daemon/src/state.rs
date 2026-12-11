@@ -65,6 +65,12 @@ pub(crate) struct Shared {
     pub stop: watch::Sender<bool>,
     /// Background tasks, aborted when the daemon exits.
     pub tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Pins, sticky sessions, quota, proxy tokens and address (in memory only).
+    pub routing: crate::routing::RoutingState,
+    /// Held while a probe runs, so probes run one at a time.
+    pub probe_lock: tokio::sync::Mutex<()>,
+    /// Held while the tuner runs or a proposal is decided.
+    pub tune_lock: tokio::sync::Mutex<()>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -103,7 +109,7 @@ fn repo_trusted(paths: &Paths, start_dir: &Path) -> bool {
 }
 
 /// Whether `file`'s current fingerprint is trusted; an unreadable store means no.
-fn is_trusted(paths: &Paths, file: &Path) -> bool {
+pub(crate) fn is_trusted(paths: &Paths, file: &Path) -> bool {
     match TrustStore::new(&paths.trust_store()).is_trusted(file) {
         Ok(t) => t,
         Err(e) => {
@@ -183,6 +189,9 @@ impl Shared {
             seen_unknown_fields: Mutex::new(HashSet::new()),
             stop,
             tasks: Mutex::new(Vec::new()),
+            routing: crate::routing::RoutingState::default(),
+            probe_lock: tokio::sync::Mutex::new(()),
+            tune_lock: tokio::sync::Mutex::new(()),
             resolved: RwLock::new(Resolved::default()),
         });
         if built_from_config {
@@ -383,6 +392,8 @@ impl Shared {
                 .collect(),
             gpu_paused: lock(&self.gpu_paused).clone(),
             repo_file: resolved.repo_file.map(|p| p.display().to_string()),
+            proxy: lock(&self.routing.proxy_addr).map(|a| a.to_string()),
+            pins: self.routing.pins(),
         }
     }
 
@@ -415,6 +426,27 @@ impl Shared {
         let mut sources = lock(&self.sources);
         let mut next = sources.clone();
         config::set_dotted(&mut next.live, key, v)?;
+        next.repo_trusted = next
+            .start_dir
+            .as_deref()
+            .is_some_and(|d| repo_trusted(&self.paths, d));
+        let resolved = config::load(&next)?;
+        *sources = next;
+        if !self.injected {
+            self.install_backends(&resolved.config);
+        }
+        *write(&self.resolved) = resolved;
+        lock(&self.repo_configs).clear();
+        drop(sources);
+        self.broadcast(Event::ConfigChanged);
+        Ok(())
+    }
+
+    /// Reloads the config from its files (after an approved proposal wrote one), re-checking
+    /// the repo file's trust. On error nothing changes.
+    pub fn reload(&self) -> anyhow::Result<()> {
+        let mut sources = lock(&self.sources);
+        let mut next = sources.clone();
         next.repo_trusted = next
             .start_dir
             .as_deref()

@@ -1300,3 +1300,752 @@ fn doctor_without_config_offers_init() {
     assert!(config.starts_with("warn "), "{text}");
     assert!(text.contains("turbid init"), "{text}");
 }
+
+// ---- API-key mode ----
+
+/// Config for API-key tests: the proxy on a free loopback port, a backend that is never
+/// reached, and no network-dependent features.
+fn api_key_config(auth: bool) -> String {
+    format!(
+        "{}[features]\nvault = false\ngpu_scheduler = false\ntuner = false\n\n\
+         [proxy]\nlisten = \"127.0.0.1:0\"\nhaiku_model = \"claude-haiku-test\"\n\n\
+         [backends.qwen]\nkind = \"ollama\"\nurl = \"http://127.0.0.1:9\"\nmodel = \"qwen3:8b\"\n",
+        if auth { "auth = \"api-key\"\n" } else { "" }
+    )
+}
+
+/// A fake claude that writes the env turbid gives it and its argv to `out`, then waits
+/// (up to 10 s) for the file `go` before exiting 0.
+fn env_printing_claude(env: &Env, out: &std::path::Path, go: &std::path::Path) {
+    env.script(
+        "claude",
+        &format!(
+            "{{ printf 'BASE=%s\\n' \"$ANTHROPIC_BASE_URL\"\n\
+               printf 'TOKEN=%s\\n' \"$ANTHROPIC_AUTH_TOKEN\"\n\
+               printf 'HINTS=%s\\n' \"$CLAUDE_CODE_GATEWAY_HINT_HEADERS\"\n\
+               printf 'HAIKU=%s\\n' \"$ANTHROPIC_DEFAULT_HAIKU_MODEL\"\n\
+               printf 'KEY=%s\\n' \"${{ANTHROPIC_API_KEY-UNSET}}\"\n\
+               printf 'ARG=%s\\n' \"$@\"; }} > '{out}.tmp'\n\
+             {mv} '{out}.tmp' '{out}'\n\
+             i=0\n\
+             while [ ! -e '{go}' ] && [ $i -lt 200 ]; do {sleep} 0.05; i=$((i+1)); done\n\
+             exit 0",
+            out = out.display(),
+            go = go.display(),
+            mv = system_tool("mv"),
+            sleep = system_tool("sleep"),
+        ),
+    );
+}
+
+/// `NAME=value` lines written by [`env_printing_claude`].
+fn launched_env(out: &std::path::Path) -> Vec<(String, String)> {
+    std::fs::read_to_string(out)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+fn env_value(vars: &[(String, String)], name: &str) -> String {
+    vars.iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| panic!("{name} missing in {vars:?}"))
+}
+
+/// Status code of `POST /v1/messages/count_tokens` on the proxy at `base`
+/// (`http://host:port`), sending `token` as a bearer token when given.
+async fn proxy_status(base: &str, token: Option<&str>) -> u16 {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = r#"{"model":"claude-haiku-test","messages":[{"role":"user","content":"hi"}]}"#;
+    let auth = token
+        .map(|t| format!("authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "POST /v1/messages/count_tokens HTTP/1.1\r\nhost: {addr}\r\n{auth}\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).await.unwrap();
+    resp.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+async fn wait_for_file(p: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !p.exists() {
+        assert!(Instant::now() < deadline, "{} never appeared", p.display());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[test]
+fn run_api_key_needs_the_key_env_var() {
+    let env = Env::new();
+    env.write_user_config(&api_key_config(false));
+    let marker = env.dir.path().join("claude-ran");
+    env.script("claude", &format!("echo > '{}'", marker.display()));
+    let out = Out(env
+        .cmd(&["run", "--api-key", "--", "-p", "hi"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap());
+    assert_eq!(out.code(), 1, "{}", out.stderr());
+    assert!(
+        out.stderr().contains("ANTHROPIC_API_KEY"),
+        "{}",
+        out.stderr()
+    );
+    assert!(!marker.exists(), "claude ran without a key");
+    assert!(
+        !env.paths().control_socket().exists(),
+        "a daemon was started"
+    );
+
+    // An empty value counts as missing, and `proxy.api_key_env` names the variable.
+    env.write_user_config(&format!(
+        "{}\n[proxy]\napi_key_env = \"MY_KEY\"\n",
+        "auth = \"api-key\"\n[features]\nvault = false\ngpu_scheduler = false\n"
+    ));
+    let out = Out(env
+        .cmd(&["run", "--", "-p", "hi"])
+        .env("MY_KEY", "")
+        .output()
+        .unwrap());
+    assert_eq!(out.code(), 1, "{}", out.stderr());
+    assert!(out.stderr().contains("MY_KEY"), "{}", out.stderr());
+    assert!(!marker.exists(), "claude ran without a key");
+}
+
+#[tokio::test]
+async fn run_api_key_launches_claude_through_the_proxy() {
+    let env = Env::new();
+    env.write_user_config(&api_key_config(false));
+    let out_file = env.dir.path().join("launched");
+    let go = env.dir.path().join("go");
+    env_printing_claude(&env, &out_file, &go);
+    let _stop = StopDaemon(&env);
+    let user_settings = env.home().join(".claude/settings.json");
+    assert!(!user_settings.exists());
+    let mut cmd = env.cmd(&["run", "--api-key", "--", "--resume", "abc"]);
+    cmd.env("ANTHROPIC_API_KEY", "sk-ant-test-key");
+    let run = run_async(cmd);
+    let check = async {
+        wait_for_file(&out_file).await;
+        let vars = launched_env(&out_file);
+        let base = env_value(&vars, "BASE");
+        let token = env_value(&vars, "TOKEN");
+        // The proxy's real address: the configured port 0 was resolved by the bind.
+        let status = env.client().await.status().await.unwrap();
+        let proxy = status.proxy.clone().expect("the proxy is listening");
+        assert_eq!(base, format!("http://{proxy}"));
+        assert!(!proxy.ends_with(":0"), "{proxy}");
+        assert_eq!(token.len(), 64, "{token}");
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
+        assert_eq!(env_value(&vars, "HINTS"), "1");
+        assert_eq!(env_value(&vars, "HAIKU"), "claude-haiku-test");
+        assert_eq!(
+            env_value(&vars, "KEY"),
+            "UNSET",
+            "the API key reached claude"
+        );
+        let args: Vec<String> = vars
+            .iter()
+            .filter(|(k, _)| k == "ARG")
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert_eq!(args[0], "--mcp-config", "MCP registration stays: {args:?}");
+        assert_eq!(&args[args.len() - 2..], ["--resume", "abc"]);
+
+        // The proxy accepts this run's token and nothing else.
+        assert_eq!(proxy_status(&base, None).await, 401);
+        assert_eq!(proxy_status(&base, Some("not-the-token")).await, 401);
+        assert_ne!(proxy_status(&base, Some(&token)).await, 401);
+        std::fs::write(&go, "").unwrap();
+        (base, token)
+    };
+    let (out, (base, token)) = tokio::join!(run, check);
+    out.ok();
+    // Once claude has exited, its token is forgotten.
+    assert_eq!(proxy_status(&base, Some(&token)).await, 401);
+    // Claude Code's own settings were never created.
+    assert!(
+        !user_settings.exists(),
+        "{} was created",
+        user_settings.display()
+    );
+    assert!(!env.home().join(".claude").exists());
+}
+
+#[tokio::test]
+async fn run_uses_api_key_mode_from_the_config() {
+    let env = Env::new();
+    // Anthropic's model list, newest first: the Haiku alias gets the newest Haiku.
+    let anthropic = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1/models"))
+        .and(wiremock::matchers::header("x-api-key", "sk-ant-test-key"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [
+                    {"id": "claude-sonnet-4-6"},
+                    {"id": "claude-haiku-4-7-20261201"},
+                    {"id": "claude-haiku-4-5-20251001"}
+                ]
+            })),
+        )
+        .mount(&anthropic)
+        .await;
+    env.write_user_config(&api_key_config(true).replace(
+        "haiku_model = \"claude-haiku-test\"\n",
+        &format!(
+            "api_key_env = \"MY_ANTHROPIC_KEY\"\nupstream = \"{}\"\n",
+            anthropic.uri()
+        ),
+    ));
+    let out_file = env.dir.path().join("launched");
+    let go = env.dir.path().join("go");
+    std::fs::write(&go, "").unwrap();
+    env_printing_claude(&env, &out_file, &go);
+    let _stop = StopDaemon(&env);
+    // Claude Code's own settings, odd bytes and all, must come out untouched.
+    let user_settings = env.home().join(".claude/settings.json");
+    std::fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
+    let original: &[u8] = b"{\n  \"model\": \"opus\",\n  \"env\": {\"X\": \"1\"}\n}  \n\n";
+    std::fs::write(&user_settings, original).unwrap();
+    let mut cmd = env.cmd(&["run", "--", "-p", "hi"]);
+    cmd.env("MY_ANTHROPIC_KEY", "sk-ant-test-key")
+        .env("ANTHROPIC_API_KEY", "sk-ant-other");
+    run_async(cmd).await.ok();
+    assert_eq!(
+        std::fs::read(&user_settings).unwrap(),
+        original,
+        "{} changed",
+        user_settings.display()
+    );
+    let vars = launched_env(&out_file);
+    assert!(env_value(&vars, "BASE").starts_with("http://127.0.0.1:"));
+    assert_eq!(env_value(&vars, "HINTS"), "1");
+    // Without `proxy.models.haiku`, Claude Code's Haiku alias gets the newest listed Haiku.
+    assert_eq!(
+        env_value(&vars, "HAIKU"),
+        "claude-haiku-4-7-20261201",
+        "{vars:?}"
+    );
+    assert_eq!(env_value(&vars, "KEY"), "UNSET");
+    assert!(
+        !std::fs::read_to_string(&out_file)
+            .unwrap()
+            .contains("sk-ant"),
+        "a key reached claude"
+    );
+}
+
+#[test]
+fn run_api_key_dry_run_shows_the_environment() {
+    let env = Env::new();
+    env.write_user_config(&api_key_config(false));
+    env.script("claude", "exit 0");
+    let out = env
+        .cmd(&["run", "--api-key", "--dry-run"])
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-key")
+        .output()
+        .unwrap();
+    let text = Out(out).ok();
+    assert!(
+        text.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("CLAUDE_CODE_GATEWAY_HINT_HEADERS=1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-test"),
+        "{text}"
+    );
+    assert!(text.contains("ANTHROPIC_AUTH_TOKEN="), "{text}");
+    // `proxy.models.haiku` wins over the older `proxy.haiku_model`.
+    env.write_user_config(&api_key_config(false).replace(
+        "haiku_model = \"claude-haiku-test\"\n",
+        "models.haiku = \"claude-haiku-pinned\"\n",
+    ));
+    let out = env
+        .cmd(&["run", "--api-key", "--dry-run"])
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-key")
+        .output()
+        .unwrap();
+    let text = Out(out).ok();
+    assert!(
+        text.contains("ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-pinned"),
+        "{text}"
+    );
+    assert!(!text.contains("sk-ant"), "{text}");
+    assert!(!env.paths().control_socket().exists());
+}
+
+// ---- routing commands ----
+
+#[test]
+fn help_lists_the_routing_commands() {
+    let env = Env::new();
+    let out = env.run(&["--help"]).ok();
+    for cmd in ["route", "why", "probe", "probes", "tune", "proposals"] {
+        assert!(
+            out.contains(&format!("  {cmd} ")),
+            "{cmd} missing in:\n{out}"
+        );
+    }
+    let out = env.run(&["run", "--help"]).ok();
+    assert!(out.contains("--api-key"), "{out}");
+}
+
+#[tokio::test]
+async fn route_pin_and_auto_change_the_live_pins() {
+    let env = Env::new();
+    env.write_user_config(&api_key_config(false));
+    let _daemon = env.daemon().await;
+    let pins = || async { env.client().await.status().await.unwrap().pins };
+
+    let out = run_async(env.cmd(&["route", "pin", "local:qwen"]))
+        .await
+        .ok();
+    assert!(out.contains("local:qwen"), "{out}");
+    assert_eq!(pins().await, vec![(None, "local:qwen".parse().unwrap())]);
+
+    run_async(env.cmd(&["route", "pin", "claude:opus", "--session", "s1"]))
+        .await
+        .ok();
+    let mut got = pins().await;
+    got.sort_by_key(|(s, _)| s.clone());
+    assert_eq!(
+        got,
+        vec![
+            (None, "local:qwen".parse().unwrap()),
+            (Some("s1".into()), "claude:opus".parse().unwrap()),
+        ]
+    );
+
+    let out = run_async(env.cmd(&["route", "auto", "--session", "s1"]))
+        .await
+        .ok();
+    assert!(out.contains("s1"), "{out}");
+    assert_eq!(pins().await, vec![(None, "local:qwen".parse().unwrap())]);
+    run_async(env.cmd(&["route", "auto"])).await.ok();
+    assert!(pins().await.is_empty());
+
+    let out = run_async(env.cmd(&["route", "pin", "local:nope"])).await;
+    assert_eq!(out.code(), 1);
+    assert!(
+        out.stderr().contains("no backend named nope"),
+        "{}",
+        out.stderr()
+    );
+    let out = run_async(env.cmd(&["route", "pin", "qwen"])).await;
+    assert_eq!(out.code(), 2, "a malformed target is a usage error");
+    assert!(out.stderr().contains("local:<backend>"), "{}", out.stderr());
+}
+
+#[test]
+fn routing_commands_without_a_daemon_fail_clearly() {
+    let env = Env::new();
+    env.quiet_config();
+    for args in [
+        &["route", "auto"][..],
+        &["why"],
+        &["probes"],
+        &["tune"],
+        &["proposals"],
+    ] {
+        let out = env.run(args);
+        assert_eq!(out.code(), 1, "{args:?}");
+        assert!(
+            out.stderr().contains("no turbid daemon"),
+            "{args:?}: {}",
+            out.stderr()
+        );
+    }
+}
+
+#[tokio::test]
+async fn why_explains_a_trace() {
+    let env = Env::new();
+    env.quiet_config();
+    let mut t1 = trace("t1", 5_000, "proxy", "local:qwen", Verdict::Ok);
+    t1.class = RequestClass::Auxiliary;
+    t1.rule = Some("routes[0]".into());
+    t1.reason = "routes[0] matched class auxiliary".into();
+    let t2 = trace("t2", 1_000, "proxy", "claude:opus", Verdict::Ok);
+    insert_traces(&env, &[t1, t2]);
+    let _daemon = env.daemon().await;
+
+    let out = run_async(env.cmd(&["why", "t1"])).await.ok();
+    assert!(out.contains("t1"), "{out}");
+    assert!(out.contains("local:qwen"), "{out}");
+    assert!(out.contains("routes[0]"), "{out}");
+    let out = run_async(env.cmd(&["why"])).await.ok();
+    assert!(out.contains("t2") && out.contains("claude:opus"), "{out}");
+    let out = run_async(env.cmd(&["why", "nope"])).await;
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("no trace nope"), "{}", out.stderr());
+}
+
+fn sample_scorecard(target: &str, age_ms: i64) -> turbid_core::probe::Scorecard {
+    use turbid_core::probe::ProbeResult;
+    let result = |name: &str, class, passed| ProbeResult {
+        name: name.into(),
+        class,
+        passed,
+        detail: if passed { "ok" } else { "answer was empty" }.into(),
+        ms: 120,
+    };
+    turbid_core::probe::Scorecard {
+        target: target.parse().unwrap(),
+        model: Some("qwen3:8b".into()),
+        ts_ms: now_ms() - age_ms,
+        results: vec![
+            result("echo", RequestClass::Auxiliary, true),
+            result("summary", RequestClass::Compaction, false),
+        ],
+        passed_classes: vec![RequestClass::Auxiliary],
+    }
+}
+
+#[tokio::test]
+async fn probes_lists_scorecards() {
+    let env = Env::new();
+    env.write_user_config(&api_key_config(false));
+    let _daemon = env.daemon().await;
+    let out = run_async(env.cmd(&["probes"])).await.ok();
+    assert!(out.contains("no scorecards"), "{out}");
+    assert!(out.contains("turbid probe"), "{out}");
+
+    let store =
+        turbid_core::probe::ScorecardStore::new(env.paths().data_dir.join("scorecards.json"));
+    store.save(&sample_scorecard("local:qwen", 1_000)).unwrap();
+    let out = run_async(env.cmd(&["probes"])).await.ok();
+    let row = out
+        .lines()
+        .find(|l| l.contains("local:qwen"))
+        .unwrap_or_else(|| panic!("no row in:\n{out}"));
+    assert!(row.contains("qwen3:8b"), "{row}");
+    assert!(row.contains("auxiliary"), "{row}");
+    assert!(row.contains("1/2"), "{row}");
+}
+
+#[tokio::test]
+async fn probe_runs_the_suite_and_prints_the_scorecard() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "m", "type": "message", "role": "assistant", "model": "qwen3:8b",
+            "content": [{"type": "text", "text": "Paris"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        })))
+        .mount(&server)
+        .await;
+    let env = Env::new();
+    env.write_user_config(&format!(
+        "[features]\nvault = false\ngpu_scheduler = false\ntuner = false\n\n\
+         [backends.qwen]\nkind = \"ollama\"\nurl = \"{}\"\nmodel = \"qwen3:8b\"\n",
+        server.uri()
+    ));
+    let _daemon = env.daemon().await;
+    let out = run_async(env.cmd(&["probe", "local:qwen"])).await.ok();
+    let echo = out
+        .lines()
+        .find(|l| l.contains("echo"))
+        .unwrap_or_else(|| panic!("no echo row in:\n{out}"));
+    assert!(echo.contains("pass"), "{echo}");
+    assert!(echo.contains("auxiliary"), "{echo}");
+    assert!(out.contains("FAIL") || out.contains("fail"), "{out}");
+    let cards =
+        turbid_core::probe::ScorecardStore::new(env.paths().data_dir.join("scorecards.json"))
+            .all()
+            .unwrap();
+    assert_eq!(cards.len(), 1);
+
+    let out = run_async(env.cmd(&["probe", "claude:opus"])).await;
+    assert_eq!(out.code(), 1);
+    assert!(
+        out.stderr().contains("only local targets"),
+        "{}",
+        out.stderr()
+    );
+}
+
+fn save_proposal(env: &Env, id: &str, new_toml: &str) {
+    use turbid_core::tuner::{Proposal, ProposalState, ProposalStore, ProposalTarget, toml_hash};
+    let current = std::fs::read_to_string(env.user_config()).unwrap();
+    ProposalStore::new(env.paths().data_dir.join("proposals"))
+        .save(&Proposal {
+            id: id.into(),
+            created_ms: now_ms(),
+            title: format!("route auxiliary locally ({id})"),
+            rationale: "auxiliary requests succeeded locally 40 times".into(),
+            evidence: vec!["t1".into(), "t2".into()],
+            target_file: ProposalTarget::User,
+            diff: "-cache_sticky = true\n+cache_sticky = false\n".into(),
+            new_toml: new_toml.into(),
+            base_hash: toml_hash(&current),
+            state: ProposalState::Open,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn proposals_list_show_approve_and_reject() {
+    let env = Env::new();
+    let original = "[features]\nvault = false\ngpu_scheduler = false\ntuner = false\n";
+    env.write_user_config(original);
+    let changed = format!("{original}cache_sticky = false\n");
+    save_proposal(&env, "p-0123456789ab", &changed);
+    save_proposal(&env, "p-ba9876543210", &changed);
+    let _daemon = env.daemon().await;
+
+    let out = run_async(env.cmd(&["proposals"])).await.ok();
+    for id in ["p-0123456789ab", "p-ba9876543210"] {
+        let row = out
+            .lines()
+            .find(|l| l.contains(id))
+            .unwrap_or_else(|| panic!("{id} missing in:\n{out}"));
+        assert!(row.contains("open"), "{row}");
+        assert!(row.contains("route auxiliary locally"), "{row}");
+    }
+    assert_eq!(run_async(env.cmd(&["proposals", "list"])).await.ok(), out);
+
+    let out = run_async(env.cmd(&["proposals", "show", "p-0123456789ab"]))
+        .await
+        .ok();
+    assert!(out.contains("succeeded locally 40 times"), "{out}");
+    assert!(out.contains("+cache_sticky = false"), "{out}");
+    assert!(out.contains("t1") && out.contains("t2"), "{out}");
+    assert!(out.contains("config.toml"), "{out}");
+
+    let out = run_async(env.cmd(&["proposals", "reject", "p-ba9876543210"]))
+        .await
+        .ok();
+    assert!(out.contains("rejected"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(env.user_config()).unwrap(),
+        original
+    );
+
+    let out = run_async(env.cmd(&["proposals", "approve", "p-0123456789ab"]))
+        .await
+        .ok();
+    assert!(out.contains("approved"), "{out}");
+    assert_eq!(std::fs::read_to_string(env.user_config()).unwrap(), changed);
+
+    let out = run_async(env.cmd(&["proposals", "approve", "p-ba9876543210"])).await;
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("rejected"), "{}", out.stderr());
+    let out = run_async(env.cmd(&["proposals", "show", "p-ffffffffffff"])).await;
+    assert_eq!(out.code(), 1);
+    assert!(
+        out.stderr().contains("no proposal p-ffffffffffff"),
+        "{}",
+        out.stderr()
+    );
+}
+
+#[tokio::test]
+async fn tune_reports_the_tuner_state_and_new_proposals() {
+    let env = Env::new();
+    env.write_user_config("[features]\nvault = false\ngpu_scheduler = false\ntuner = false\n");
+    let _daemon = env.daemon().await;
+    let out = run_async(env.cmd(&["tune"])).await;
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("tuner is off"), "{}", out.stderr());
+
+    run_async(env.cmd(&["feature", "tuner", "on", "--session-only"]))
+        .await
+        .ok();
+    let out = run_async(env.cmd(&["tune"])).await.ok();
+    assert!(out.contains("no new proposals"), "{out}");
+}
+
+// ---- doctor in API-key mode ----
+
+#[tokio::test]
+async fn doctor_checks_the_key_proxy_and_probes_in_api_key_mode() {
+    let env = Env::new();
+    let server = doctor_mock(32768).await;
+    env.write_user_config(&format!(
+        "auth = \"api-key\"\n{}\n[proxy]\nlisten = \"127.0.0.1:0\"\n\n\
+         [[routes]]\nmatch = {{ class = \"auxiliary\" }}\nto = [\"local:qwen\", \"claude:haiku\"]\n",
+        ollama_config(&server.uri())
+    ));
+    env.script("claude", "echo '2.1.0 (Claude Code)'");
+
+    // No key and no daemon.
+    let out = run_async({
+        let mut c = env.cmd(&["doctor"]);
+        c.env_remove("ANTHROPIC_API_KEY");
+        c
+    })
+    .await;
+    assert_eq!(out.code(), 1);
+    let text = out.stdout();
+    let line = |text: &str, needle: &str| {
+        text.lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no line with {needle:?} in:\n{text}"))
+            .to_owned()
+    };
+    assert!(
+        line(&text, "ANTHROPIC_API_KEY").starts_with("FAIL "),
+        "{text}"
+    );
+    assert!(line(&text, "proxy:").starts_with("warn "), "{text}");
+
+    // Key set, daemon with its proxy, but no scorecard for the routed local target.
+    let _daemon = {
+        // The daemon reads the key from its own environment.
+        let log = std::fs::File::create(env.dir.path().join("daemon.log")).unwrap();
+        let child = env
+            .cmd(&["daemon"])
+            .env("ANTHROPIC_API_KEY", "sk-ant-test-key")
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let guard = Daemon { child };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ControlClient::connect(env.paths().control_socket(), "test")
+            .await
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "daemon did not start");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        guard
+    };
+    let doctor = || {
+        let mut c = env.cmd(&["doctor"]);
+        c.env("ANTHROPIC_API_KEY", "sk-ant-test-key");
+        run_async(c)
+    };
+    let text = doctor().await.stdout();
+    assert!(
+        line(&text, "ANTHROPIC_API_KEY").starts_with("ok "),
+        "{text}"
+    );
+    assert!(
+        !text.contains("sk-ant-test-key"),
+        "the key was printed:\n{text}"
+    );
+    let proxy = line(&text, "proxy:");
+    assert!(
+        proxy.starts_with("ok ") && proxy.contains("127.0.0.1:"),
+        "{text}"
+    );
+    let probes = line(&text, "probes:");
+    assert!(probes.starts_with("warn "), "{text}");
+    assert!(probes.contains("local:qwen"), "{text}");
+    assert!(text.contains("turbid probe local:qwen"), "{text}");
+
+    // A stale scorecard is still a warning; a fresh one passes.
+    let store =
+        turbid_core::probe::ScorecardStore::new(env.paths().data_dir.join("scorecards.json"));
+    store
+        .save(&sample_scorecard("local:qwen", 30 * 86_400_000))
+        .unwrap();
+    let text = doctor().await.stdout();
+    assert!(line(&text, "probes:").starts_with("warn "), "{text}");
+    store.save(&sample_scorecard("local:qwen", 1_000)).unwrap();
+    let text = doctor().await.stdout();
+    assert!(line(&text, "probes:").starts_with("ok "), "{text}");
+}
+
+#[test]
+fn doctor_skips_api_key_checks_in_subscription_mode() {
+    let env = Env::new();
+    env.quiet_config();
+    let out = env
+        .cmd(&["doctor"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .output();
+    let text = Out(out.unwrap()).stdout();
+    assert!(!text.contains("ANTHROPIC_API_KEY"), "{text}");
+    assert!(!text.lines().any(|l| l.contains("proxy:")), "{text}");
+}
+
+#[tokio::test]
+async fn run_api_key_reopens_the_proxy_when_its_daemon_restarts() {
+    let env = Env::new();
+    // A fixed port, so claude's ANTHROPIC_BASE_URL stays right across the restart.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    env.write_user_config(
+        &api_key_config(false).replace("127.0.0.1:0", &format!("127.0.0.1:{port}")),
+    );
+    let out_file = env.dir.path().join("launched");
+    let restarted = env.dir.path().join("restarted");
+    let go = env.dir.path().join("go");
+    let (sed, sleep) = (system_tool("sed"), system_tool("sleep"));
+    env.script(
+        "claude",
+        &format!(
+            "printf 'BASE=%s\\nTOKEN=%s\\n' \"$ANTHROPIC_BASE_URL\" \"$ANTHROPIC_AUTH_TOKEN\" > '{out}'\n\
+             pid_of() {{ '{BIN}' daemon status --json | {sed} -n 's/^  \"pid\": \\([0-9]*\\).*/\\1/p'; }}\n\
+             old=$(pid_of)\n\
+             [ -n \"$old\" ] || exit 90\n\
+             kill -9 \"$old\"\n\
+             i=0\n\
+             while [ $i -lt 100 ]; do\n\
+               new=$(pid_of)\n\
+               if [ -n \"$new\" ] && [ \"$new\" != \"$old\" ]; then break; fi\n\
+               {sleep} 0.1; i=$((i+1))\n\
+             done\n\
+             echo > '{restarted}'\n\
+             i=0\n\
+             while [ ! -e '{go}' ] && [ $i -lt 300 ]; do {sleep} 0.05; i=$((i+1)); done\n\
+             exit 0",
+            out = out_file.display(),
+            restarted = restarted.display(),
+            go = go.display(),
+        ),
+    );
+    let _stop = StopDaemon(&env);
+    let mut cmd = env.cmd(&["run", "--api-key", "--", "-p", "hi"]);
+    cmd.env("ANTHROPIC_API_KEY", "sk-ant-test-key");
+    let run = run_async(cmd);
+    let check = async {
+        wait_for_file(&restarted).await;
+        let vars = launched_env(&out_file);
+        let base = env_value(&vars, "BASE");
+        let token = env_value(&vars, "TOKEN");
+        assert_eq!(base, format!("http://127.0.0.1:{port}"));
+        // The new daemon reopens the proxy and accepts the token again, shortly.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ok = match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(_) => proxy_status(&base, Some(&token)).await != 401,
+                Err(_) => false,
+            };
+            if ok {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the restarted daemon never accepted the token"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(proxy_status(&base, None).await, 401);
+        std::fs::write(&go, "").unwrap();
+    };
+    let (out, ()) = tokio::join!(run, check);
+    out.ok();
+}

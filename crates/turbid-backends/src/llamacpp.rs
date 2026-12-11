@@ -1,9 +1,9 @@
 //! llama.cpp `llama-server` adapter: `/v1/messages`, `/v1/models`, `/health`.
-//! Implemented by plan task T4.
+//! M2 adds `messages_raw`, passing streams through, and `/v1/messages/count_tokens`.
 
 use crate::backend::{
-    ANTHROPIC_VERSION, Backend, BackendError, Capabilities, Health, ModelInfo, prepare_messages,
-    read_json, send,
+    ANTHROPIC_VERSION, Backend, BackendError, Capabilities, Health, ModelInfo, RawResponse,
+    prepare_messages, prepare_raw, raw_local, read_json, send,
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -115,6 +115,46 @@ impl Backend for LlamaCppBackend {
             .json(&body);
         read_json(send(req, &self.name, &url).await?, self.context).await
     }
+    /// POST `/v1/messages` with `stream` as asked; a 2xx streams back untouched, an error
+    /// status is read and mapped to a [`BackendError`]. Incoming headers are not forwarded.
+    async fn messages_raw(
+        &self,
+        body: Value,
+        _headers: &[(String, String)],
+    ) -> Result<RawResponse, BackendError> {
+        let body = prepare_raw(body, self.model.as_deref(), None, &self.capabilities())?;
+        let url = self.endpoint("/v1/messages");
+        let req = self
+            .http
+            .post(&url)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&body);
+        raw_local(send(req, &self.name, &url).await?, self.context).await
+    }
+    /// POST `/v1/messages/count_tokens`; a 404 (an older llama-server) is `None`.
+    async fn count_tokens(&self, body: Value) -> Result<Option<u32>, BackendError> {
+        let mut body = prepare_raw(body, self.model.as_deref(), None, &self.capabilities())?;
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("stream");
+            obj.remove("max_tokens");
+        }
+        let url = self.endpoint("/v1/messages/count_tokens");
+        let req = self
+            .http
+            .post(&url)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&body);
+        let resp = send(req, &self.name, &url).await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        let v = read_json(resp, self.context).await?;
+        v.get("input_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| BackendError::Invalid("expected `input_tokens`".to_owned()))
+    }
     /// No-op: llama-server loads its model at start.
     async fn load(&self, _keep_alive: Option<Duration>) -> Result<(), BackendError> {
         Ok(())
@@ -173,6 +213,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, reply);
+    }
+
+    #[tokio::test]
+    async fn messages_raw_keeps_stream_and_tool_choice() {
+        let server = MockServer::start().await;
+        let sse = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("anthropic-version", "2023-06-01"))
+            .and(body_json(json!({
+                "model": "qwen3-32b",
+                "stream": true,
+                "tool_choice": {"type": "auto"},
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let raw = backend(&server.uri())
+            .messages_raw(
+                json!({
+                    "stream": true,
+                    "tool_choice": {"type": "auto"},
+                    "thinking": {"type": "enabled", "budget_tokens": 10},
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
+                    ]}]
+                }),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw.status, 200);
+        assert_eq!(raw.header("content-type"), Some("text/event-stream"));
+        assert_eq!(&raw.collect().await.unwrap()[..], sse.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn messages_raw_maps_context_overflow() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {
+                "code": 400,
+                "message": "the request exceeds the available context size, try increasing it",
+                "type": "exceed_context_size_error",
+                "n_prompt_tokens": 40000,
+                "n_ctx": 32768
+            }})))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            backend(&server.uri())
+                .messages_raw(json!({"stream": true}), &[])
+                .await,
+            Err(BackendError::ContextExceeded {
+                tokens: 40000,
+                limit: 32768
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn count_tokens_asks_the_server_and_404_means_unsupported() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages/count_tokens"))
+            .and(body_json(json!({"model": "qwen3-32b", "messages": []})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"input_tokens": 17})))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/messages/count_tokens"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/messages/count_tokens"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let b = backend(&server.uri());
+        let body = json!({"messages": [], "stream": false, "max_tokens": 5});
+        assert_eq!(
+            b.count_tokens(json!({"messages": []})).await.unwrap(),
+            Some(17)
+        );
+        assert_eq!(b.count_tokens(body.clone()).await.unwrap(), None);
+        assert!(matches!(
+            b.count_tokens(body).await,
+            Err(BackendError::Status { status: 500, .. })
+        ));
     }
 
     #[tokio::test]

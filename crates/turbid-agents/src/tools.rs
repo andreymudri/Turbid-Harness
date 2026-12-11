@@ -2,10 +2,106 @@
 //!
 //! Every path is resolved against the root and canonicalized; anything that lands outside it
 //! (including through a symlink) is refused, and so are secret-looking files.
+//!
+//! With a [`PrivacyGuard`], `read` and `grep` record fingerprints of every `local_only` file
+//! whose content they return (ADR-019), so the proxy and the MCP server can recognise that
+//! content later without storing it.
 
 use serde_json::{Value, json};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use turbid_core::privacy::{self, FingerprintStore};
+
+/// Records fingerprints of `local_only` content the tools read (ADR-019). Built only while
+/// `features.privacy_routing` is on.
+#[derive(Debug)]
+pub struct PrivacyGuard {
+    /// `privacy.local_only`: path globs, `vault:<glob>` and `tag:<name>` labels.
+    pub labels: Vec<String>,
+    pub store: FingerprintStore,
+}
+
+impl PartialEq for PrivacyGuard {
+    fn eq(&self, other: &Self) -> bool {
+        self.labels == other.labels && self.store.path() == other.store.path()
+    }
+}
+
+impl PrivacyGuard {
+    /// File name of the fingerprint database inside the data directory; the daemon opens
+    /// the same file, so what the tools record is seen by privacy routing.
+    pub const STORE_FILE: &'static str = "fingerprints.db";
+
+    pub fn new(labels: Vec<String>, store: FingerprintStore) -> Self {
+        Self { labels, store }
+    }
+
+    /// Open the store at `path` (see [`PrivacyGuard::store_path`]).
+    pub fn open(labels: Vec<String>, path: &Path) -> anyhow::Result<Self> {
+        Ok(Self::new(labels, FingerprintStore::open(path)?))
+    }
+
+    /// `<data dir>/fingerprints.db`.
+    pub fn store_path(paths: &turbid_core::paths::Paths) -> PathBuf {
+        paths.data_dir.join(Self::STORE_FILE)
+    }
+
+    pub fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    pub fn store(&self) -> &FingerprintStore {
+        &self.store
+    }
+
+    /// Whether the repo-relative `rel` matches a path label.
+    pub fn is_local_only(&self, rel: &Path) -> bool {
+        privacy::is_local_only(rel, &self.labels)
+    }
+
+    /// Whether a vault note matches a `vault:` or `tag:` label.
+    pub fn vault_note_local_only(&self, note_path: &str, tags: &[String]) -> bool {
+        privacy::label_matches_vault(note_path, tags, &self.labels)
+    }
+
+    /// Whether any label can match a vault note.
+    pub fn has_vault_labels(&self) -> bool {
+        self.labels
+            .iter()
+            .any(|l| l.starts_with("vault:") || l.starts_with("tag:"))
+    }
+
+    /// Whether any label needs the note's tags (and so its text) to decide.
+    pub fn has_tag_labels(&self) -> bool {
+        self.labels.iter().any(|l| l.starts_with("tag:"))
+    }
+
+    /// Record `text` read from the repo file `rel` when that file is local-only. Returns
+    /// whether it was.
+    pub fn record_file(&self, rel: &Path, text: &str) -> anyhow::Result<bool> {
+        if !self.is_local_only(rel) {
+            return Ok(false);
+        }
+        self.store.record(&rel.to_string_lossy(), text)?;
+        Ok(true)
+    }
+
+    /// Record a vault note's `text` under `vault:<note_path>` when the note matches a
+    /// `vault:` or `tag:` label. Returns whether it did.
+    pub fn record_vault_note(
+        &self,
+        note_path: &str,
+        tags: &[String],
+        text: &str,
+    ) -> anyhow::Result<bool> {
+        if !self.vault_note_local_only(note_path, tags) {
+            return Ok(false);
+        }
+        self.store.record(&format!("vault:{note_path}"), text)?;
+        Ok(true)
+    }
+}
 
 /// Names of the built-in tools, in the order they are offered to the model.
 pub const BUILTIN_TOOLS: &[&str] = &["read", "grep", "glob", "list"];
@@ -112,6 +208,9 @@ pub fn is_secret(rel: &Path) -> bool {
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     root: PathBuf,
+    privacy: Option<Arc<PrivacyGuard>>,
+    /// Local-only files `read` or `grep` returned content from (shared by clones).
+    local_only_read: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl Sandbox {
@@ -123,11 +222,53 @@ impl Sandbox {
                 root.display()
             )
         })?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            privacy: None,
+            local_only_read: Arc::default(),
+        })
+    }
+
+    /// Record fingerprints of local-only files that `read` and `grep` return.
+    pub fn with_privacy(mut self, guard: Option<Arc<PrivacyGuard>>) -> Self {
+        self.privacy = guard;
+        self
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Record `text` of `rel` with the guard, if any. A failure is a tool error: content the
+    /// guard could not fingerprint must not be handed on.
+    fn record(&self, rel: &Path, text: &str) -> Result<(), ToolError> {
+        let Some(guard) = &self.privacy else {
+            return Ok(());
+        };
+        let recorded = guard.record_file(rel, text).map_err(|e| {
+            ToolError(format!(
+                "could not record privacy fingerprints for {}: {e:#}; check the turbid data directory",
+                rel.display()
+            ))
+        })?;
+        if recorded {
+            self.local_only_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(rel.to_string_lossy().into_owned());
+        }
+        Ok(())
+    }
+
+    /// The local-only files (root-relative) whose content `read` or `grep` returned so far,
+    /// by this sandbox or any clone of it. Always empty without a guard.
+    pub fn local_only_read(&self) -> Vec<String> {
+        self.local_only_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Run built-in tool `name` with its JSON `input`.
@@ -144,6 +285,13 @@ impl Sandbox {
                 "unknown tool {other:?}; available tools are read, grep, glob and list"
             )),
         }
+    }
+
+    /// The canonical root-relative form of `path` (relative to the root, or absolute), with
+    /// `..` and symlinks resolved: the path privacy labels are matched against. Fails as
+    /// `read` would (outside the root, missing, or secret-looking).
+    pub fn relative(&self, path: &str) -> Result<PathBuf, ToolError> {
+        self.resolve(path).map(|(_, rel)| rel)
     }
 
     /// Resolve `path` (relative to the root, or absolute) to a canonical path inside the
@@ -219,7 +367,7 @@ impl Sandbox {
         let limit = usize_arg(input, "limit")?
             .unwrap_or(READ_MAX_LINES)
             .clamp(1, READ_MAX_LINES);
-        let (abs, _) = self.resolve(&path)?;
+        let (abs, rel) = self.resolve(&path)?;
         if abs.is_dir() {
             return err(format!(
                 "{path} is a directory; use list to see its entries"
@@ -238,6 +386,7 @@ impl Sandbox {
         if total == 0 {
             return Ok(format!("{path} is empty"));
         }
+        self.record(&rel, &text)?;
         if offset > total {
             return err(format!(
                 "offset {offset} is past the end of {path}, which has {total} lines"
@@ -298,11 +447,16 @@ impl Sandbox {
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 continue;
             };
+            let mut recorded = false;
             for (i, line) in text.lines().enumerate() {
                 if re.is_match(line) {
                     if out.len() == GREP_MAX_MATCHES {
                         truncated = true;
                         break 'files;
+                    }
+                    if !recorded {
+                        self.record(&rel, text)?;
+                        recorded = true;
                     }
                     out.push(format!(
                         "{}:{}: {}",
@@ -442,6 +596,8 @@ fn clip(line: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::Arc;
+    use turbid_core::privacy::FingerprintStore;
 
     fn repo() -> (tempfile::TempDir, Sandbox) {
         let dir = tempfile::tempdir().unwrap();
@@ -660,5 +816,159 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines, vec!["main.rs", "nested/"], "{out}");
         assert!(sb.call("list", &json!({"path": ".."})).is_err());
+    }
+
+    const SECRET: &str = "The production database password is rotated every Thursday by the \
+        platform team and stored in the hardware module next to the signing keys for the \
+        payments service, which only two people may open.";
+
+    fn guarded() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Sandbox,
+        Arc<PrivacyGuard>,
+    ) {
+        let (d, _) = repo();
+        fs::create_dir_all(d.path().join("secrets")).unwrap();
+        fs::write(d.path().join("secrets/db.md"), format!("{SECRET}\n")).unwrap();
+        fs::write(
+            d.path().join("notes.md"),
+            "Public notes about the build: run cargo test before every push and keep the changelog current please.\n",
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = FingerprintStore::open(&data.path().join("fingerprints.db")).unwrap();
+        let guard = Arc::new(PrivacyGuard::new(vec!["secrets/**".into()], store));
+        let sb = Sandbox::new(d.path())
+            .unwrap()
+            .with_privacy(Some(guard.clone()));
+        (d, data, sb, guard)
+    }
+
+    #[test]
+    fn reading_a_local_only_file_records_its_fingerprints() {
+        let (_d, _data, sb, guard) = guarded();
+        let out = sb.call("read", &json!({"path": "notes.md"})).unwrap();
+        assert!(out.contains("Public notes"), "{out}");
+        assert_eq!(guard.store().contains(SECRET).unwrap(), None);
+        assert_eq!(
+            guard
+                .store()
+                .contains("Public notes about the build: run cargo test before every push and keep the changelog current please.")
+                .unwrap(),
+            None,
+            "files outside the labels are not recorded"
+        );
+
+        let out = sb.call("read", &json!({"path": "secrets/db.md"})).unwrap();
+        assert!(out.contains("Thursday"), "{out}");
+        let body = format!("Claude, look at this: {SECRET}");
+        assert_eq!(
+            guard.store().contains(&body).unwrap().as_deref(),
+            Some("secrets/db.md")
+        );
+    }
+
+    #[test]
+    fn a_local_only_file_read_by_another_path_is_recorded_by_its_canonical_path() {
+        for spelling in ["dotdot", "absolute", "symlink", "grep-symlink"] {
+            let (d, _data, sb, guard) = guarded();
+            std::os::unix::fs::symlink(d.path().join("secrets"), d.path().join("src/linked"))
+                .unwrap();
+            let absolute = d.path().join("secrets/db.md").display().to_string();
+            let path = match spelling {
+                "dotdot" => "src/../secrets/db.md".to_owned(),
+                "absolute" => absolute,
+                _ => "src/linked/db.md".to_owned(),
+            };
+            assert_eq!(
+                sb.relative(&path).unwrap(),
+                Path::new("secrets/db.md"),
+                "{path}"
+            );
+            let out = if spelling == "grep-symlink" {
+                sb.call(
+                    "grep",
+                    &json!({"pattern": "Thursday", "path": "src/linked"}),
+                )
+                .unwrap()
+            } else {
+                sb.call("read", &json!({"path": path})).unwrap()
+            };
+            assert!(out.contains("Thursday"), "{spelling}: {out}");
+            assert_eq!(
+                guard.store().contains(SECRET).unwrap().as_deref(),
+                Some("secrets/db.md"),
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn grep_hits_in_a_local_only_file_record_its_fingerprints() {
+        let (_d, _data, sb, guard) = guarded();
+        let out = sb.call("grep", &json!({"pattern": "Thursday"})).unwrap();
+        assert!(out.contains("secrets/db.md:1:"), "{out}");
+        assert_eq!(
+            guard.store().contains(SECRET).unwrap().as_deref(),
+            Some("secrets/db.md")
+        );
+    }
+
+    #[test]
+    fn grep_without_hits_in_a_local_only_file_records_nothing() {
+        let (_d, _data, sb, guard) = guarded();
+        let out = sb.call("grep", &json!({"pattern": "changelog"})).unwrap();
+        assert!(out.contains("notes.md:1:"), "{out}");
+        assert_eq!(guard.store().contains(SECRET).unwrap(), None);
+    }
+
+    #[test]
+    fn without_a_guard_nothing_is_recorded() {
+        let (d, data, _sb, guard) = guarded();
+        let plain = Sandbox::new(d.path()).unwrap();
+        plain
+            .call("read", &json!({"path": "secrets/db.md"}))
+            .unwrap();
+        assert_eq!(guard.store().contains(SECRET).unwrap(), None);
+        drop(data);
+    }
+
+    #[test]
+    fn vault_notes_are_recorded_only_when_a_vault_label_matches() {
+        let data = tempfile::tempdir().unwrap();
+        let store = FingerprintStore::open(&data.path().join("fp.db")).unwrap();
+        let guard = PrivacyGuard::new(vec!["vault:private/**".into(), "tag:secret".into()], store);
+        assert!(!guard.record_vault_note("public/a.md", &[], SECRET).unwrap());
+        assert_eq!(guard.store().contains(SECRET).unwrap(), None);
+        assert!(
+            guard
+                .record_vault_note("private/a.md", &[], SECRET)
+                .unwrap()
+        );
+        assert_eq!(
+            guard.store().contains(SECRET).unwrap().as_deref(),
+            Some("vault:private/a.md")
+        );
+        assert!(
+            guard
+                .record_vault_note("x.md", &["#Secret".into()], "short")
+                .unwrap()
+        );
+        assert!(guard.has_vault_labels());
+        let files_only = PrivacyGuard::new(
+            vec!["secrets/**".into()],
+            FingerprintStore::open(&data.path().join("fp2.db")).unwrap(),
+        );
+        assert!(!files_only.has_vault_labels());
+    }
+
+    #[test]
+    fn the_store_lives_in_the_data_dir() {
+        let paths = turbid_core::paths::Paths::under(PathBuf::from("/h"));
+        assert_eq!(
+            PrivacyGuard::store_path(&paths),
+            PathBuf::from("/h/data/fingerprints.db")
+        );
     }
 }

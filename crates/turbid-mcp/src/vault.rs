@@ -213,7 +213,7 @@ fn result_text(result: &rmcp::model::CallToolResult) -> String {
 
 /// Read hits from a `vault_search` text reply: a JSON array (or an object with `results`,
 /// `hits` or `matches`), else one `path:line: snippet` per line.
-fn parse_hits(text: &str, limit: u32) -> Vec<Hit> {
+pub fn parse_hits(text: &str, limit: u32) -> Vec<Hit> {
     if let Ok(v) = serde_json::from_str::<Value>(text) {
         return hits_from_json(&v, limit);
     }
@@ -278,6 +278,70 @@ fn parse_hit_line(line: &str) -> Option<Hit> {
         });
     }
     None
+}
+
+/// A note's tags, without `#`, in order of first appearance: the `tags` (or `tag`) key of
+/// its YAML front matter (inline `[a, b]`, `a, b` or a `- a` list) and inline `#tag` words.
+pub fn note_tags(text: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    let mut push = |t: &str| {
+        let t = t
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim_start_matches('#');
+        if !t.is_empty() && !tags.iter().any(|x| x == t) {
+            tags.push(t.to_owned());
+        }
+    };
+    let mut lines = text.lines().peekable();
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        let mut in_list = false;
+        for line in lines.by_ref() {
+            let trimmed = line.trim();
+            if trimmed == "---" || trimmed == "..." {
+                break;
+            }
+            if in_list {
+                if let Some(item) = trimmed.strip_prefix('-') {
+                    push(item);
+                    continue;
+                }
+                in_list = false;
+            }
+            let Some((key, value)) = trimmed.split_once(':') else {
+                continue;
+            };
+            if !line.starts_with(char::is_whitespace)
+                && (key.trim().eq_ignore_ascii_case("tags")
+                    || key.trim().eq_ignore_ascii_case("tag"))
+            {
+                let value = value.trim().trim_start_matches('[').trim_end_matches(']');
+                if value.is_empty() {
+                    in_list = true;
+                }
+                for t in value.split(|c: char| c == ',' || c.is_whitespace()) {
+                    push(t);
+                }
+            }
+        }
+    }
+    for line in lines {
+        for word in line.split_whitespace() {
+            let Some(rest) = word.strip_prefix('#') else {
+                continue;
+            };
+            if !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let tag: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
+                .collect();
+            push(&tag);
+        }
+    }
+    tags
 }
 
 /// Directories of a vault that hold no notes.
@@ -556,6 +620,26 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn note_tags_come_from_front_matter_and_inline_tags() {
+        assert_eq!(
+            note_tags("---\ntitle: x\ntags: [finance, \"secret\"]\n---\nbody #todo and #a/b.\n"),
+            vec!["finance", "secret", "todo", "a/b"]
+        );
+        assert_eq!(
+            note_tags("---\ntags:\n  - one\n  - '#two'\nother: 1\n---\n"),
+            vec!["one", "two"]
+        );
+        assert_eq!(note_tags("---\nTag: solo\n---\n"), vec!["solo"]);
+        assert_eq!(note_tags("---\ntags: a b, c\n---\n"), vec!["a", "b", "c"]);
+        assert!(note_tags("# Heading\n## Sub\nC# code\n").is_empty());
+        assert!(note_tags("no tags here\n").is_empty());
+        assert!(
+            note_tags("title: x\ntags: [nope]\n").is_empty(),
+            "only front matter counts"
+        );
     }
 
     #[test]

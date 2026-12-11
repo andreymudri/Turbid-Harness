@@ -52,7 +52,8 @@ jobs:
           tool: cargo-deny
       - run: cargo deny check
   e2e-ollama:
-    # Real-model end to end: daemon + MCP + local_ask and local_explore against Ollama.
+    # Real-model end to end: daemon + MCP + local_ask and local_explore against Ollama, then
+    # a probe and an auxiliary request streamed through the API-key proxy (Anthropic mocked).
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -89,6 +90,8 @@ jobs:
         run: ollama pull "$TURBID_E2E_MODEL"
       - name: Real-model e2e
         run: cargo test -p turbid-cli --test e2e -- --ignored --nocapture
+      - name: Real-model proxy e2e
+        run: cargo test -p turbid-cli --test proxy_e2e -- --ignored --nocapture
       - name: Upload daemon log and traces
         if: failure()
         uses: actions/upload-artifact@v4

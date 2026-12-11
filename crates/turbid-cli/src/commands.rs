@@ -1,5 +1,6 @@
-//! The small commands: `config`, `feature`, `trust`, `untrust`, `traces`, `statusline` and
-//! `daemon status|stop`, plus the output and config helpers the other modules share.
+//! The small commands: `config`, `feature`, `trust`, `untrust`, `traces`, `statusline`,
+//! `daemon status|stop`, and the routing ones (`route`, `why`, `probe`, `probes`, `tune`,
+//! `proposals`), plus the output and config helpers the other modules share.
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
@@ -12,8 +13,11 @@ use turbid_core::client::ControlClient;
 use turbid_core::config::{self, Layer, Resolved, Sources, TRUST_GATED_KEYS};
 use turbid_core::fsutil;
 use turbid_core::paths::{Paths, REPO_CONFIG};
+use turbid_core::probe::Scorecard;
 use turbid_core::protocol::{StatusReport, TraceRecord, Verdict};
 use turbid_core::trust::TrustStore;
+use turbid_core::tuner::{Proposal, ProposalTarget};
+use turbid_core::types::{RequestClass, Target};
 
 // ---- output ----
 
@@ -1097,6 +1101,339 @@ pub async fn daemon_status(json: bool) -> anyhow::Result<ExitCode> {
         println!("{line}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+// ---- routing: route, why, probe, probes, tune, proposals ----
+
+#[derive(Debug, Subcommand)]
+pub enum RouteCmd {
+    /// Send every request (or one session's) to TARGET, such as local:qwen8b or claude:opus
+    Pin {
+        /// `local:<backend>` or `claude:<alias>`
+        target: Target,
+        /// Pin only this Claude Code session
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
+    },
+    /// Go back to routing by the rules, for every session (or one)
+    Auto {
+        /// Unpin only this Claude Code session
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
+    },
+}
+
+/// `route pin|auto`: live in the running daemon, gone when it restarts.
+pub async fn route(cmd: RouteCmd) -> anyhow::Result<ExitCode> {
+    let style = Style::detect();
+    let paths = Paths::resolve()?;
+    let client = connect(&paths, "turbid-cli").await?;
+    let (session, target) = match cmd {
+        RouteCmd::Pin { target, session } => (session, Some(target)),
+        RouteCmd::Auto { session } => (session, None),
+    };
+    client.pin(session.as_deref(), target.clone()).await?;
+    let who = match &session {
+        Some(s) => format!("session {s}"),
+        None => "every session".to_owned(),
+    };
+    let text = match target {
+        Some(t) => format!("pinned {who} to {t} until `turbid route auto` or a daemon restart"),
+        None => format!("{who} routes by the rules again"),
+    };
+    style.line(Mark::Ok, &text);
+    if session.is_none() {
+        let left: Vec<String> = client
+            .status()
+            .await?
+            .pins
+            .into_iter()
+            .filter_map(|(s, t)| s.map(|s| format!("{s} -> {t}")))
+            .collect();
+        if !left.is_empty() {
+            println!(
+                "{}session pins still apply: {}; `turbid route auto --session <id>` removes one",
+                style.indent(),
+                left.join(", ")
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn wire_name<T: serde::Serialize + std::fmt::Debug>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(Value::String(s)) => s,
+        _ => format!("{v:?}").to_lowercase(),
+    }
+}
+
+fn class_names(classes: &[RequestClass]) -> String {
+    if classes.is_empty() {
+        return "none".to_owned();
+    }
+    classes.iter().map(wire_name).collect::<Vec<_>>().join(", ")
+}
+
+/// `why [trace-id]`: where a request went and why (the latest without an id).
+pub async fn why(trace_id: Option<String>) -> anyhow::Result<ExitCode> {
+    let paths = Paths::resolve()?;
+    let client = connect(&paths, "turbid-cli").await?;
+    let report = client.why(trace_id.as_deref()).await?;
+    let t = &report.trace;
+    println!(
+        "trace {} · {} UTC · {} · {} · {}",
+        t.id,
+        format_utc(t.ts_ms),
+        wire_name(&t.class),
+        t.target,
+        verdict_name(t.verdict)
+    );
+    let mut facts = vec![format!("rule {}", t.rule.as_deref().unwrap_or("none"))];
+    if let Some(a) = &t.agent_type {
+        facts.push(format!("agent {a}"));
+    }
+    if let Some(s) = &t.session {
+        facts.push(format!("session {s}"));
+    }
+    facts.push(format!("tokens {}/{}", t.tokens_in, t.tokens_out));
+    if let Some(ms) = t.ttft_ms {
+        facts.push(format!("first token {ms} ms"));
+    }
+    facts.push(format!("{} ms", t.duration_ms));
+    println!("  {}", facts.join(" · "));
+    println!("  reason: {}", t.reason);
+    if let Some(d) = &t.detail {
+        println!("  detail: {d}");
+    }
+    if let Some(e) = &t.escalated_to {
+        println!("  escalated to {e}");
+    }
+    for line in &report.explanation {
+        println!("  {line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Prints rows under a header, columns padded to their widest cell (the last one is not).
+fn print_table<const N: usize>(header: [&str; N], rows: &[[String; N]]) {
+    let mut widths = header.map(|h| h.chars().count());
+    for row in rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    let render = |cells: Vec<&str>| {
+        let last = cells.len().saturating_sub(1);
+        cells
+            .iter()
+            .zip(widths)
+            .enumerate()
+            .map(|(i, (c, w))| {
+                if i == last {
+                    (*c).to_owned()
+                } else {
+                    format!("{c:<w$}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
+    println!("{}", render(header.to_vec()));
+    for row in rows {
+        println!("{}", render(row.iter().map(String::as_str).collect()));
+    }
+}
+
+fn passed_count(card: &Scorecard) -> String {
+    let passed = card.results.iter().filter(|r| r.passed).count();
+    format!("{passed}/{}", card.results.len())
+}
+
+/// `probe <target>`: runs the admission suite now and prints each case.
+pub async fn probe(target: Target) -> anyhow::Result<ExitCode> {
+    let paths = Paths::resolve()?;
+    let client = connect(&paths, "turbid-cli").await?;
+    println!("probing {target}; this sends a few short requests to it");
+    let card = client.probe(target).await?;
+    println!(
+        "{}{} · {} cases passed · routable for: {}",
+        card.target,
+        card.model
+            .as_deref()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default(),
+        passed_count(&card),
+        class_names(&card.passed_classes)
+    );
+    let rows: Vec<[String; 5]> = card
+        .results
+        .iter()
+        .map(|r| {
+            [
+                r.name.clone(),
+                wire_name(&r.class),
+                if r.passed { "pass" } else { "FAIL" }.to_owned(),
+                r.ms.to_string(),
+                r.detail.clone(),
+            ]
+        })
+        .collect();
+    print_table(["CASE", "CLASS", "RESULT", "MS", "DETAIL"], &rows);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `probes`: the latest scorecard of every target.
+pub async fn probes() -> anyhow::Result<ExitCode> {
+    let paths = Paths::resolve()?;
+    let client = connect(&paths, "turbid-cli").await?;
+    let cards = client.scorecards().await?;
+    if cards.is_empty() {
+        println!("no scorecards yet; run `turbid probe local:<backend>` to probe a local target");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let max_age = load_config(&paths, &cwd()?)
+        .map(|r| r.config.probes.max_age_days)
+        .unwrap_or_else(|_| config::ProbeConfig::default().max_age_days);
+    let now = now_ms();
+    let rows: Vec<[String; 5]> = cards
+        .iter()
+        .map(|c| {
+            let when = format_utc(c.ts_ms);
+            let when = if c.is_fresh(max_age, now) {
+                when
+            } else {
+                format!("{when} (stale)")
+            };
+            [
+                c.target.to_string(),
+                c.model.clone().unwrap_or_else(|| "-".to_owned()),
+                when,
+                passed_count(c),
+                class_names(&c.passed_classes),
+            ]
+        })
+        .collect();
+    print_table(
+        ["TARGET", "MODEL", "PROBED (UTC)", "CASES", "ROUTABLE FOR"],
+        &rows,
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn proposal_rows(list: &[Proposal]) -> Vec<[String; 5]> {
+    list.iter()
+        .map(|p| {
+            [
+                p.id.clone(),
+                wire_name(&p.state),
+                format_utc(p.created_ms),
+                wire_name(&p.target_file),
+                p.title.clone(),
+            ]
+        })
+        .collect()
+}
+
+const PROPOSAL_HEADER: [&str; 5] = ["ID", "STATE", "CREATED (UTC)", "FILE", "TITLE"];
+
+/// `tune`: runs the tuner now.
+pub async fn tune() -> anyhow::Result<ExitCode> {
+    let paths = Paths::resolve()?;
+    let client = connect(&paths, "turbid-cli").await?;
+    let made = client.tune().await?;
+    if made.is_empty() {
+        println!("no new proposals; the recent traces suggest no change to the routes");
+        return Ok(ExitCode::SUCCESS);
+    }
+    print_table(PROPOSAL_HEADER, &proposal_rows(&made));
+    println!(
+        "
+review one with `turbid proposals show <id>`"
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProposalsCmd {
+    /// List every proposal, newest first (the default)
+    List,
+    /// Show a proposal's rationale, evidence and diff
+    Show { id: String },
+    /// Write a proposal's change to its config file
+    Approve { id: String },
+    /// Turn a proposal down without changing anything
+    Reject { id: String },
+}
+
+/// `proposals [list|show|approve|reject]`.
+pub async fn proposals(cmd: Option<ProposalsCmd>) -> anyhow::Result<ExitCode> {
+    let style = Style::detect();
+    let paths = Paths::resolve()?;
+    let client = connect(&paths, "turbid-cli").await?;
+    match cmd.unwrap_or(ProposalsCmd::List) {
+        ProposalsCmd::List => {
+            let list = client.proposals().await?;
+            if list.is_empty() {
+                println!(
+                    "no proposals; the tuner writes them from your traces (`turbid tune` runs it now)"
+                );
+            } else {
+                print_table(PROPOSAL_HEADER, &proposal_rows(&list));
+            }
+        }
+        ProposalsCmd::Show { id } => {
+            let list = client.proposals().await?;
+            let p = list.iter().find(|p| p.id == id).ok_or_else(|| {
+                anyhow::anyhow!("no proposal {id}; list them with `turbid proposals`")
+            })?;
+            let file = proposal_file(&paths, &client, p.target_file).await;
+            println!("{} · {}", p.id, p.title);
+            println!(
+                "  state {} · created {} UTC · edits {file}",
+                wire_name(&p.state),
+                format_utc(p.created_ms)
+            );
+            println!("  {}", p.rationale);
+            if !p.evidence.is_empty() {
+                println!(
+                    "  evidence: {} (`turbid why <id>` explains each)",
+                    p.evidence.join(", ")
+                );
+            }
+            println!();
+            print!("{}", p.diff);
+            if !p.diff.ends_with('\n') {
+                println!();
+            }
+        }
+        ProposalsCmd::Approve { id } => {
+            let p = client.decide_proposal(&id, true).await?;
+            let file = proposal_file(&paths, &client, p.target_file).await;
+            style.line(
+                Mark::Ok,
+                &format!("approved {}; wrote {file} and reloaded the config", p.id),
+            );
+        }
+        ProposalsCmd::Reject { id } => {
+            let p = client.decide_proposal(&id, false).await?;
+            style.line(Mark::Ok, &format!("rejected {}; nothing was changed", p.id));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The file a proposal edits, as a path when known.
+async fn proposal_file(paths: &Paths, client: &ControlClient, target: ProposalTarget) -> String {
+    match target {
+        ProposalTarget::User => paths.user_config().display().to_string(),
+        ProposalTarget::Repo => client
+            .status()
+            .await
+            .ok()
+            .and_then(|s| s.repo_file)
+            .unwrap_or_else(|| format!("the repo's {REPO_CONFIG}")),
+    }
 }
 
 /// Device and inode of the socket file, if it exists.
