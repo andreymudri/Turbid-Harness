@@ -98,6 +98,12 @@ recebe um 401 `authentication_error`. Todo erro mantém o formato da Anthropic,
 `{"type":"error","error":{"type":...,"message":...}}`, para que a lógica de nova tentativa e de
 recuperação do próprio Claude Code continue funcionando.
 
+Raciocínio no Ollama: os modelos Claude só raciocinam quando o pedido solicita, mas o Qwen3 e
+outros modelos com raciocínio no Ollama raciocinam por padrão. Um pedido sem o campo `thinking` é
+enviado ao Ollama com `"thinking": {"type": "disabled"}` (o Ollama usa o nível mais baixo do modelo
+quando ele não consegue desligar o raciocínio). Sem isso, pedidos curtos, como títulos de sessão,
+gastam todo o `max_tokens` raciocinando e voltam vazios. Pedidos que pedem raciocínio o mantêm.
+
 ## Roteamento
 
 O proxy lê a classe da requisição do cabeçalho `x-claude-code-request-class`, que o Claude Code

@@ -68,6 +68,18 @@ impl OllamaBackend {
     }
 }
 
+/// Claude models think only when a request asks; Qwen3 and other thinking models on
+/// Ollama think by default and can spend a small `max_tokens` (titles, probes) entirely on
+/// thinking. A request without `thinking` therefore gets `{"type": "disabled"}`, which Ollama
+/// maps to the model's lowest level when it cannot turn thinking off.
+fn thinking_off_unless_asked(mut body: Value) -> Value {
+    if let Some(obj) = body.as_object_mut() {
+        obj.entry("thinking")
+            .or_insert_with(|| serde_json::json!({"type": "disabled"}));
+    }
+    body
+}
+
 fn models(v: &Value) -> Result<&Vec<Value>, BackendError> {
     v.get("models")
         .and_then(Value::as_array)
@@ -121,7 +133,7 @@ impl Backend for OllamaBackend {
     }
     async fn messages(&self, body: Value) -> Result<Value, BackendError> {
         let body = prepare_messages(
-            body,
+            thinking_off_unless_asked(body),
             self.model.as_deref(),
             Some(4096),
             &self.capabilities(),
@@ -142,7 +154,7 @@ impl Backend for OllamaBackend {
         _headers: &[(String, String)],
     ) -> Result<RawResponse, BackendError> {
         let body = prepare_raw(
-            body,
+            thinking_off_unless_asked(body),
             self.model.as_deref(),
             Some(4096),
             &self.capabilities(),
@@ -221,7 +233,8 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/messages"))
             .and(body_json(
-                json!({"model": "other", "max_tokens": 10, "stream": false, "messages": []}),
+                json!({"model": "other", "max_tokens": 10, "stream": false,
+                    "thinking": {"type": "disabled"}, "messages": []}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
             .expect(1)
@@ -440,6 +453,43 @@ mod tests {
     const SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
+    async fn thinking_is_off_unless_the_request_asks_for_it() {
+        // Claude models do not think unless asked; Qwen3 on Ollama thinks by default and
+        // spends a small max_tokens (titles, probes) on thinking, leaving an empty answer.
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .and(body_json(json!({
+                "model": "qwen3:8b", "max_tokens": 64, "stream": true,
+                "thinking": {"type": "disabled"}, "messages": []
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(SSE, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/messages"))
+            .and(body_json(json!({
+                "model": "qwen3:8b", "max_tokens": 64, "stream": false,
+                "thinking": {"type": "disabled"}, "messages": []
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"type": "message"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let b = backend(&server.uri());
+        let raw = b
+            .messages_raw(
+                json!({"max_tokens": 64, "stream": true, "messages": []}),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw.status, 200);
+        b.messages(json!({"max_tokens": 64, "messages": []}))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn messages_raw_keeps_stream_and_passes_bytes_through() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -484,9 +534,8 @@ mod tests {
     async fn messages_raw_without_stream_leaves_it_unset() {
         let server = MockServer::start().await;
         Mock::given(path("/v1/messages"))
-            .and(body_json(
-                json!({"model": "qwen3:8b", "max_tokens": 4096, "messages": []}),
-            ))
+            .and(body_json(json!({"model": "qwen3:8b", "max_tokens": 4096,
+                    "thinking": {"type": "disabled"}, "messages": []})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"type": "message"})))
             .expect(1)
             .mount(&server)

@@ -97,6 +97,12 @@ Anything else gets a 404 `not_found_error`, and a request without a registered t
 `{"type":"error","error":{"type":...,"message":...}}`, so Claude Code's own retry and recovery
 logic keeps working.
 
+Thinking on Ollama: Claude models think only when a request asks for it, but Qwen3 and other
+thinking models on Ollama think by default. A request that carries no `thinking` field is sent to
+Ollama with `"thinking": {"type": "disabled"}` (Ollama uses the model's lowest level when it
+cannot turn thinking off). Without this, short requests such as session titles spend their whole
+`max_tokens` thinking and come back empty. Requests that ask for thinking keep it.
+
 ## Routing
 
 The proxy reads the request class from the `x-claude-code-request-class` header that Claude Code
