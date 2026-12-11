@@ -3,9 +3,15 @@
 //! Tools: `local_ask`, `local_summarize`, `local_explore`, `local_review`, one tool per user
 //! manifest, and the vault's read-only tools under their own names. With
 //! `features.local_agents` off only `local_ask` and `local_summarize` are offered.
+//!
+//! Privacy routing (ADR-019): with `features.privacy_routing` on and a [`PrivacyGuard`] set,
+//! no tool hands local-only content back to Claude verbatim. An answer carrying fingerprinted
+//! content becomes [`withheld`]; `local_summarize` of local-only input returns the notice and,
+//! only when `privacy.allow_summaries` is on, the summary; vault notes matching a `vault:` or
+//! `tag:` label are withheld, and search hits on them list only the path.
 
 use crate::manifest::{Manifest, load_all};
-use crate::vault::{READ_TOOLS, Vault};
+use crate::vault::{READ_TOOLS, Vault, note_tags, parse_hits};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -17,7 +23,7 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use turbid_agents::{AgentSpec, ExternalTool};
+use turbid_agents::{AgentSpec, ExternalTool, PrivacyGuard};
 use turbid_core::client::RpcFailure;
 use turbid_core::config::{Layer, Resolved};
 use turbid_core::incident::{IncidentKind, IncidentLog, Versions, redact};
@@ -62,6 +68,16 @@ pub struct TurbidMcp {
     incidents: Incidents,
     /// Whether tools that read files under `root` may run.
     file_tools: bool,
+    /// Used only while `features.privacy_routing` is on.
+    privacy: Option<Arc<PrivacyGuard>>,
+}
+
+/// What Claude gets instead of an answer that used local-only content.
+pub fn withheld(sources: &[String]) -> String {
+    format!(
+        "this answer used local-only files ({}) and stays on this machine; ask the user to read it locally",
+        sources.join(", ")
+    )
 }
 
 /// Fills `repo_dir` on every request that has none.
@@ -99,7 +115,40 @@ impl TurbidMcp {
             manifests: Vec::new(),
             incidents: Incidents(None),
             file_tools: true,
+            privacy: None,
         }
+    }
+
+    /// Fingerprint local-only content the tools read and keep it from Claude, while
+    /// `features.privacy_routing` is on.
+    pub fn with_privacy(mut self, guard: Option<Arc<PrivacyGuard>>) -> Self {
+        self.privacy = guard;
+        self
+    }
+
+    fn privacy(&self) -> Option<&Arc<PrivacyGuard>> {
+        if self.resolved.config.features.privacy_routing {
+            self.privacy.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// The text Claude may see for a tool's successful output: `text` itself, or the
+    /// [`withheld`] notice when it carries fingerprinted local-only content.
+    fn screen(&self, text: String) -> anyhow::Result<String> {
+        let Some(guard) = self.privacy() else {
+            return Ok(text);
+        };
+        let found = guard.store().contains(&text).map_err(|e| {
+            anyhow::anyhow!(
+                "could not check this answer for local-only content ({e:#}); it stays on this machine; check the turbid data directory or turn privacy_routing off"
+            )
+        })?;
+        Ok(match found {
+            Some(source) => withheld(&[source]),
+            None => text,
+        })
     }
 
     /// Tag every request to the daemon (agent steps included) with `dir`, so the daemon
@@ -270,11 +319,13 @@ impl TurbidMcp {
             root: self.root.clone(),
             max_bad_tool_calls: config.escalation.max_bad_tool_calls,
             session: self.session.clone(),
+            privacy: self.privacy().cloned(),
         };
         let external: Vec<Arc<dyn ExternalTool>> = match vault {
             Some(v) => vec![Arc::new(VaultSearch {
                 vault: v.clone(),
                 incidents: self.incidents.clone(),
+                privacy: self.privacy().cloned(),
             })],
             None => Vec::new(),
         };
@@ -307,6 +358,15 @@ impl TurbidMcp {
             },
             None => Vec::new(),
         };
+        if let Some(guard) = self.privacy()
+            && let Some(vault) = self.vault()
+        {
+            for hit in &hits {
+                if let Err(e) = note_privacy(vault, guard, &hit.path).await {
+                    tracing::warn!(error = %e, "could not check a vault hit for local-only content");
+                }
+            }
+        }
         if hits.is_empty() {
             return self.complete(backend, "local_ask", None, prompt).await;
         }
@@ -328,13 +388,34 @@ impl TurbidMcp {
         if text.is_none() && path.is_none() {
             anyhow::bail!("local_summarize needs a \"text\" or a \"path\" argument; pass one");
         }
+        // Local-only sources this summary would be made from.
+        let mut private = Vec::new();
+        if let Some(guard) = self.privacy() {
+            if let Some(path) = &path {
+                let given = Path::new(path);
+                let rel = given.strip_prefix(&self.root).unwrap_or(given);
+                if guard.is_local_only(rel) {
+                    private.push(rel.to_string_lossy().into_owned());
+                }
+            }
+            if let Some(text) = &text
+                && let Some(source) = guard.store().contains(text)?
+            {
+                private.push(source);
+            }
+        }
+        let allow = self.resolved.config.privacy.allow_summaries;
+        if !private.is_empty() && !allow {
+            return Ok(withheld(&private));
+        }
         let mut content = String::new();
         if let Some(focus) = optional_str(args, "focus") {
             content.push_str(&format!("Focus on: {focus}\n\n"));
         }
         if let Some(path) = path {
             self.check_file_tools()?;
-            let sandbox = turbid_agents::tools::Sandbox::new(&self.root)?;
+            let sandbox = turbid_agents::tools::Sandbox::new(&self.root)?
+                .with_privacy(self.privacy().cloned());
             let input = json!({"path": path});
             let read = tokio::task::spawn_blocking(move || sandbox.call("read", &input))
                 .await?
@@ -345,8 +426,14 @@ impl TurbidMcp {
             content.push_str(&text);
         }
         let backend = self.backend_for("summarize", None)?;
-        self.complete(backend, "local_summarize", Some(SUMMARIZE_SYSTEM), content)
-            .await
+        let summary = self
+            .complete(backend, "local_summarize", Some(SUMMARIZE_SYSTEM), content)
+            .await?;
+        if private.is_empty() {
+            return Ok(summary);
+        }
+        // allow_summaries is on: the notice, then the summary (still screened as a whole).
+        Ok(format!("{}\n\n{summary}", withheld(&private)))
     }
 
     async fn local_explore(&self, args: &Map<String, Value>) -> anyhow::Result<String> {
@@ -413,12 +500,54 @@ impl TurbidMcp {
             anyhow::bail!("the vault is off; turn on features.vault to use {name}");
         };
         let args = Value::Object(args);
-        match vault.call(name, args.clone()).await {
-            Ok(out) => Ok(out),
+        let out = match vault.call(name, args.clone()).await {
+            Ok(out) => out,
             Err(e) => {
                 self.incidents.vault_failed(name, &e, &args);
-                Err(e)
+                return Err(e);
             }
+        };
+        let Some(guard) = self.privacy() else {
+            return Ok(out);
+        };
+        match name {
+            "vault_get_note" => {
+                let path = args.get("path").and_then(Value::as_str).unwrap_or_default();
+                if guard.record_vault_note(path, &note_tags(&out), &out)? {
+                    return Ok(withheld(&[format!("vault:{path}")]));
+                }
+                Ok(out)
+            }
+            "vault_search" => {
+                let hits = parse_hits(&out, u32::MAX);
+                let mut private = Vec::with_capacity(hits.len());
+                for hit in &hits {
+                    // A note that cannot be checked is treated as local-only.
+                    let local = note_privacy(vault, guard, &hit.path)
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(error = %e, "could not check a vault hit for local-only content");
+                            true
+                        });
+                    private.push(local);
+                }
+                if !private.contains(&true) {
+                    return Ok(out);
+                }
+                Ok(hits
+                    .iter()
+                    .zip(private)
+                    .map(|(h, local)| {
+                        if local {
+                            format!("{}: local-only", h.path)
+                        } else {
+                            format!("{}:{}: {}", h.path, h.line, h.snippet)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+            _ => Ok(out),
         }
     }
 
@@ -474,7 +603,11 @@ impl ServerHandler for TurbidMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let args = request.arguments.unwrap_or_default();
-        let result = match self.dispatch(request.name.as_ref(), args).await {
+        let output = match self.dispatch(request.name.as_ref(), args).await {
+            Ok(text) => self.screen(text),
+            Err(e) => Err(e),
+        };
+        let result = match output {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(error_text(&e))]),
         };
@@ -669,10 +802,24 @@ pub fn vault_error_kind(error: &anyhow::Error) -> &'static str {
     }
 }
 
-/// `vault_search` offered to local agents.
+/// Whether the vault note at `path` matches a `vault:` or `tag:` label; when it does, its
+/// text is fingerprinted under `vault:<path>`. The note is fetched only when a label needs it.
+async fn note_privacy(vault: &Vault, guard: &PrivacyGuard, path: &str) -> anyhow::Result<bool> {
+    if !guard.has_vault_labels()
+        || (!guard.has_tag_labels() && !guard.vault_note_local_only(path, &[]))
+    {
+        return Ok(false);
+    }
+    let text = vault.call("vault_get_note", json!({"path": path})).await?;
+    guard.record_vault_note(path, &note_tags(&text), &text)
+}
+
+/// `vault_search` offered to local agents. Hits on local-only notes reach the local model
+/// as they are; with a guard their notes are fingerprinted.
 struct VaultSearch {
     vault: Arc<Vault>,
     incidents: Incidents,
+    privacy: Option<Arc<PrivacyGuard>>,
 }
 
 #[async_trait::async_trait]
@@ -695,7 +842,16 @@ impl ExternalTool for VaultSearch {
     }
     async fn call(&self, input: Value) -> anyhow::Result<String> {
         match self.vault.call("vault_search", input.clone()).await {
-            Ok(out) => Ok(out),
+            Ok(out) => {
+                if let Some(guard) = &self.privacy {
+                    for hit in parse_hits(&out, u32::MAX) {
+                        if let Err(e) = note_privacy(&self.vault, guard, &hit.path).await {
+                            tracing::warn!(error = %e, "could not check a vault hit for local-only content");
+                        }
+                    }
+                }
+                Ok(out)
+            }
             Err(e) => {
                 self.incidents.vault_failed("vault_search", &e, &input);
                 Err(e)
