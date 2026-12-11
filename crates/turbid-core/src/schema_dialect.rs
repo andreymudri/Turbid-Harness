@@ -251,17 +251,53 @@ fn clean(
     walk_children(map, |c| clean(c, dialect, learned, describe, dropped));
 }
 
+/// Keywords every schema is built from; a backend never rejects these, so a body that
+/// seems to blame one is echoed text and is never returned or learned.
+const STRUCTURAL: &[&str] = &[
+    "type",
+    "properties",
+    "required",
+    "items",
+    "description",
+    "enum",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "$ref",
+    "title",
+    "default",
+    "const",
+];
+
 fn valid_keyword(word: &str) -> bool {
     !word.is_empty()
         && word.len() <= 40
+        && !STRUCTURAL.contains(&word)
         && word
             .chars()
             .all(|c| c.is_ascii_alphabetic() || c == '$' || c == '_')
 }
 
-/// The schema keyword a backend's 400 error text blames, if any.
+/// The human-readable message of a backend's error body: `error.message`, `message` or a
+/// string `error` when the body is JSON, else the text itself.
+fn error_message(body: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return body.to_string();
+    };
+    let pick = v
+        .pointer("/error/message")
+        .or_else(|| v.get("message"))
+        .or_else(|| v.get("error"))
+        .and_then(Value::as_str);
+    pick.map_or_else(|| body.to_string(), str::to_string)
+}
+
+/// The schema keyword a backend's 400 error body blames, if any. Only the error message is
+/// searched, and of the markers found the one nearest its start wins, so schema or
+/// description text echoed after it cannot steer the result.
 pub fn rejected_keyword(error_text: &str) -> Option<String> {
-    let lower = error_text.to_ascii_lowercase();
+    let message = error_message(error_text);
+    let lower = message.to_ascii_lowercase();
     // (marker, the keyword must be quoted or braced when the marker has no colon)
     const MARKERS: &[(&str, bool)] = &[
         ("keyword:", false),
@@ -269,25 +305,34 @@ pub fn rejected_keyword(error_text: &str) -> Option<String> {
         ("unrecognized schema:", false),
         ("keyword ", true),
     ];
+    // What follows "Unrecognized schema:" is an echoed schema; only its first key counts.
+    let schema_at = lower.find("unrecognized schema:");
+    let mut best: Option<(usize, String)> = None;
     for (marker, needs_quote) in MARKERS {
-        let Some(at) = lower.find(marker) else {
-            continue;
-        };
-        let rest = error_text[at + marker.len()..].trim_start();
-        let stripped = rest.trim_start_matches(['{', ' ', '"', '\'', '`']);
-        let quoted = stripped.len() != rest.len();
-        if *needs_quote && !quoted {
-            continue;
-        }
-        let word: String = stripped
-            .chars()
-            .take_while(|c| c.is_ascii_alphabetic() || *c == '$' || *c == '_')
-            .collect();
-        if valid_keyword(&word) {
-            return Some(word);
+        for (at, _) in lower.match_indices(marker) {
+            if schema_at.is_some_and(|s| at > s) {
+                break;
+            }
+            if best.as_ref().is_some_and(|(b, _)| *b <= at) {
+                break;
+            }
+            let rest = message[at + marker.len()..].trim_start();
+            let stripped = rest.trim_start_matches(['{', ' ', '"', '\'', '`', '\\']);
+            let quoted = stripped.len() != rest.len();
+            if *needs_quote && !quoted {
+                continue;
+            }
+            let word: String = stripped
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic() || *c == '$' || *c == '_')
+                .collect();
+            if valid_keyword(&word) {
+                best = Some((at, word));
+                break;
+            }
         }
     }
-    None
+    best.map(|(_, w)| w)
 }
 
 /// Learned rejections, per backend name, in a JSON file (0600, written atomically).
@@ -529,6 +574,71 @@ mod tests {
         for (text, want) in cases {
             assert_eq!(rejected_keyword(text).as_deref(), want, "{text}");
         }
+    }
+
+    #[test]
+    fn rejected_keyword_reads_json_wrapped_bodies() {
+        let cases = [
+            (
+                r#"{"error":{"message":"Unsupported JSON schema keyword: 'patternProperties'"}}"#,
+                Some("patternProperties"),
+            ),
+            (
+                r#"{"error":{"code":400,"message":"invalid tool schema: unknown keyword \"not\"","type":"invalid_request_error"}}"#,
+                Some("not"),
+            ),
+            (
+                r#"{"error":{"message":"json_schema_to_grammar: Unrecognized schema: {\"not\": {\"type\": \"x\"}}"}}"#,
+                Some("not"),
+            ),
+            (
+                r#"{"message":"Unsupported schema feature: uniqueItems"}"#,
+                Some("uniqueItems"),
+            ),
+            (
+                r#"{"error":"Unsupported schema feature: contains"}"#,
+                Some("contains"),
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(rejected_keyword(text).as_deref(), want, "{text}");
+        }
+        // Backslash-escaped text that is not valid JSON still parses.
+        assert_eq!(
+            rejected_keyword(r#"unknown keyword \"not\" (truncated"#).as_deref(),
+            Some("not")
+        );
+    }
+
+    #[test]
+    fn echoed_text_cannot_name_structural_or_later_keywords() {
+        let echo = r#"{"error":{"message":"bad request","detail":"Unsupported JSON schema keyword: 'not'"},"echo":"Unsupported JSON schema keyword: 'x'"}"#;
+        assert_eq!(rejected_keyword(echo), None);
+        let structural = r#"{"error":{"message":"Unsupported JSON schema keyword: 'properties'"}}"#;
+        assert_eq!(rejected_keyword(structural), None);
+        for k in STRUCTURAL {
+            assert_eq!(
+                rejected_keyword(&format!("unknown keyword: {k}")),
+                None,
+                "{k}"
+            );
+        }
+        // The marker nearest the start wins over one inside the echoed schema.
+        let nested = r#"{"error":{"message":"json_schema_to_grammar: Unrecognized schema: {\"not\": {\"description\": \"Unsupported JSON schema keyword: 'contains'\"}}"}}"#;
+        assert_eq!(rejected_keyword(nested).as_deref(), Some("not"));
+        let desc =
+            r#"Unrecognized schema: {"description": "Unsupported schema feature: contains"}"#;
+        assert_eq!(rejected_keyword(desc), None);
+    }
+
+    #[test]
+    fn structural_keywords_are_never_learned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QuirkStore::open(dir.path().join("q.json"));
+        for k in STRUCTURAL {
+            store.learn("b", k).unwrap();
+        }
+        assert!(store.learned("b").is_empty());
     }
 
     #[test]

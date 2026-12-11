@@ -155,10 +155,12 @@ impl Backend for LlamaCppBackend {
             .map(Some)
             .ok_or_else(|| BackendError::Invalid("expected `input_tokens`".to_owned()))
     }
-    /// `n_ctx` from `GET /props`, at the top level or under `default_generation_settings`,
-    /// divided by `total_slots` when the server reports more than one slot (each slot gets
-    /// `n_ctx / total_slots`). `None` when the field is absent or the server has no `/props`
-    /// (404).
+    /// Context per slot from `GET /props`. A top-level `n_ctx` is the whole context and is
+    /// divided by `total_slots` when the server reports more than one slot;
+    /// `default_generation_settings.n_ctx` is used as is, because llama-server reports it
+    /// per slot. That per-slot reading comes from llama.cpp server behaviour and is
+    /// unverified against a live server here (only wiremock tests). `None` when the field
+    /// is absent or the server has no `/props` (404).
     async fn served_context(&self) -> Result<Option<u32>, BackendError> {
         let url = self.endpoint("/props");
         let resp = send(self.http.get(&url), &self.name, &url).await?;
@@ -166,16 +168,18 @@ impl Backend for LlamaCppBackend {
             return Ok(None);
         }
         let v = read_json(resp, self.context).await?;
-        let n_ctx = v
-            .get("n_ctx")
-            .or_else(|| v.pointer("/default_generation_settings/n_ctx"))
-            .and_then(Value::as_u64);
         let slots = v
             .get("total_slots")
             .and_then(Value::as_u64)
             .filter(|s| *s > 1)
             .unwrap_or(1);
-        Ok(n_ctx.and_then(|n| u32::try_from(n / slots).ok()))
+        let per_slot = match v.get("n_ctx").and_then(Value::as_u64) {
+            Some(n) => Some(n / slots),
+            None => v
+                .pointer("/default_generation_settings/n_ctx")
+                .and_then(Value::as_u64),
+        };
+        Ok(per_slot.and_then(|n| u32::try_from(n).ok()))
     }
     /// No-op: llama-server loads its model at start.
     async fn load(&self, _keep_alive: Option<Duration>) -> Result<(), BackendError> {
@@ -530,9 +534,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn served_context_divides_n_ctx_among_the_servers_slots() {
+    async fn served_context_divides_a_top_level_n_ctx_among_the_servers_slots() {
+        let server = props_mock(json!({"n_ctx": 32768, "total_slots": 4})).await;
+        assert_eq!(
+            backend(&server.uri()).served_context().await.unwrap(),
+            Some(8192)
+        );
+    }
+
+    #[tokio::test]
+    async fn served_context_uses_default_generation_settings_n_ctx_as_is() {
         let server = props_mock(json!({
-            "default_generation_settings": {"n_ctx": 32768},
+            "default_generation_settings": {"n_ctx": 8192},
             "total_slots": 4
         }))
         .await;

@@ -68,10 +68,13 @@ impl PrefixMonitor {
                 .last_session
                 .get(backend)
                 .is_some_and(|last| last != session);
+            let prev_len = st.shapes.get(&key).map(|prev| prev.segments.len());
             let differs = st
                 .shapes
                 .get(&key)
                 .map(|prev| first_difference(&prev.segments, &segments));
+            // The previous request is a prefix of this one: new tokens are growth, not a miss.
+            let pure_append = differs.is_some() && differs == prev_len;
             let reusable_until = differs.unwrap_or(0);
             // A changed model reuses nothing, whatever follows it.
             let model_changed = differs == Some(0);
@@ -79,16 +82,15 @@ impl PrefixMonitor {
                 reused = segments.iter().take(reusable_until).map(|s| s.tokens).sum();
             }
             if total.saturating_sub(reused) >= min_missed {
-                cause = Some(match differs {
-                    None => PrefixMissCause::FirstRequest,
-                    Some(_) if evicted => PrefixMissCause::EvictedByOtherSession,
-                    Some(_) if model_changed => PrefixMissCause::ModelChanged,
-                    Some(i) => match i {
-                        1 => PrefixMissCause::SystemChanged,
-                        2 => PrefixMissCause::ToolsChanged,
-                        _ => PrefixMissCause::HistoryRewritten,
-                    },
-                });
+                cause = match differs {
+                    None => Some(PrefixMissCause::FirstRequest),
+                    Some(_) if evicted => Some(PrefixMissCause::EvictedByOtherSession),
+                    Some(_) if pure_append => None,
+                    Some(_) if model_changed => Some(PrefixMissCause::ModelChanged),
+                    Some(1) => Some(PrefixMissCause::SystemChanged),
+                    Some(2) => Some(PrefixMissCause::ToolsChanged),
+                    Some(_) => Some(PrefixMissCause::HistoryRewritten),
+                };
             }
             let tick = st.tick;
             st.shapes.insert(
@@ -265,6 +267,22 @@ mod tests {
             1024,
         );
         assert_eq!(r.cause, Some(PrefixMissCause::HistoryRewritten));
+    }
+
+    #[test]
+    fn large_pure_append_has_no_cause() {
+        let m = PrefixMonitor::new();
+        let sys = filler(4000);
+        m.observe(Some("s"), "o", &body("m", &sys, json!([]), &["hi"]), 1024);
+        let big_tail = filler(20000);
+        let r = m.observe(
+            Some("s"),
+            "o",
+            &body("m", &sys, json!([]), &["hi", "ok", &big_tail]),
+            1024,
+        );
+        assert_eq!(r.cause, None);
+        assert!(r.total_tokens - r.reused_tokens >= 1024);
     }
 
     #[test]
