@@ -55,13 +55,19 @@ to = ["local:qwen8b", "claude:sonnet"]
 1. stops with an error when the key's variable is unset or empty;
 2. makes sure a daemon answers and that its proxy listens on `proxy.listen` (it turns API-key
    mode on in a running daemon when needed);
-3. registers a fresh random token (32 bytes, as 64 hex digits) with the daemon;
+3. registers a fresh random token (32 bytes, as 64 hex digits) with the daemon, together with
+   the directory it was started in;
 4. launches `claude` with `ANTHROPIC_BASE_URL=http://<proxy address>`,
    `ANTHROPIC_AUTH_TOKEN=<token>`, `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` and
    `ANTHROPIC_DEFAULT_HAIKU_MODEL` (`proxy.haiku_model`, else `claude-haiku-4-5`), and with
    `ANTHROPIC_API_KEY` and the key's variable removed, so Claude Code never sees the key;
 5. registers the MCP tools as in subscription mode;
 6. withdraws the token when `claude` exits.
+
+The proxy routes each token's requests by the config of the directory `turbid run` started in,
+not the daemon's own: the user file, that repo's `.turbid.toml` (its trust-gated keys only when
+it is trusted) and the live overrides. That repo's `routes`, `mode`, `pin` and privacy settings
+apply even when the daemon was started somewhere else.
 
 `turbid run --api-key --dry-run` prints that environment (with a placeholder token) and the
 `claude` command line without starting anything.
@@ -201,7 +207,9 @@ files read or grepped by the local agents and `local_summarize`, and vault notes
 turbid. The store, `fingerprints.db`, holds hashes of 12-word windows and the source's name,
 never the text.
 
-The proxy checks every request against the store. A request that carries fingerprinted content
+The proxy checks every request against the store when any config layer of that request (the
+user file, the repo file or a live override) sets `features.privacy_routing = true`, even when
+a later layer turns it off again: privacy fails closed. A request that carries fingerprinted content
 (at least three matching windows) may only go to a local target; when no local target can take
 it, Claude Code gets a 400 `invalid_request_error` and nothing is sent to Anthropic. The MCP
 tools hold such content back from Claude as well.

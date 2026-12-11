@@ -128,8 +128,9 @@ fn new_token() -> anyhow::Result<String> {
 }
 
 /// Makes sure the daemon's proxy listens (turning on API-key auth in the daemon when it is
-/// off) and lets it accept `token`. Returns the proxy's address.
-async fn open_proxy(socket: &Path, token: &str) -> anyhow::Result<String> {
+/// off) and lets it accept `token`, whose requests get the config of `repo_dir` (the
+/// directory the run started in). Returns the proxy's address.
+async fn open_proxy(socket: &Path, token: &str, repo_dir: &Path) -> anyhow::Result<String> {
     let client = ControlClient::connect(socket.to_path_buf(), "turbid-run").await?;
     let mut proxy = client.status().await?.proxy;
     if proxy.is_none() {
@@ -144,7 +145,7 @@ async fn open_proxy(socket: &Path, token: &str) -> anyhow::Result<String> {
             "the daemon accepted API-key mode but its proxy is not listening; check proxy.listen and the daemon log"
         )
     })?;
-    client.register_token(token).await?;
+    client.register_token(token, Some(repo_dir)).await?;
     Ok(proxy)
 }
 
@@ -309,7 +310,7 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     .await?;
     if let Some(key_env) = key_env {
         let token = new_token()?;
-        let listen = open_proxy(&paths.control_socket(), &token).await?;
+        let listen = open_proxy(&paths.control_socket(), &token, &cwd).await?;
         launch.api_key = Some(ApiKeyEnv {
             listen,
             token,
@@ -573,13 +574,13 @@ async fn supervise(
             }
         };
         if let Some(token) = &token {
-            reopen_proxy(&paths.control_socket(), token).await;
+            reopen_proxy(&paths.control_socket(), token, &cwd).await;
         }
     }
 }
 
 /// After a restart: waits for the new daemon to answer, then reopens the proxy for `token`.
-async fn reopen_proxy(socket: &Path, token: &str) {
+async fn reopen_proxy(socket: &Path, token: &str, repo_dir: &Path) {
     let deadline = Instant::now() + START_TIMEOUT;
     while !answers(socket).await {
         if Instant::now() >= deadline {
@@ -588,7 +589,7 @@ async fn reopen_proxy(socket: &Path, token: &str) {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    if let Err(e) = open_proxy(socket, token).await {
+    if let Err(e) = open_proxy(socket, token, repo_dir).await {
         tracing::info!(error = %e, "could not reopen the proxy after a restart");
     }
 }

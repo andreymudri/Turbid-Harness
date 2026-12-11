@@ -213,14 +213,15 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// Whether the request carries a registered per-run token.
-fn authorized(shared: &Shared, headers: &[(String, String)]) -> bool {
+/// `None` unless the request carries a registered per-run token; else the directory that
+/// run started in, whose config the request gets.
+fn authorized(shared: &Shared, headers: &[(String, String)]) -> Option<Option<String>> {
     let bearer = header(headers, "authorization").and_then(|v| {
         v.strip_prefix("Bearer ")
             .or_else(|| v.strip_prefix("bearer "))
     });
-    let token = bearer.or_else(|| header(headers, "x-api-key"));
-    token.is_some_and(|t| shared.routing.token_ok(t.trim()))
+    let token = bearer.or_else(|| header(headers, "x-api-key"))?;
+    shared.routing.token_repo(token.trim())
 }
 
 fn class_of(headers: &[(String, String)]) -> RequestClass {
@@ -277,10 +278,11 @@ fn estimate_tokens(body: &Value) -> u64 {
     u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX)
 }
 
-/// Whether privacy routing is on and the body holds fingerprinted local-only content. An
-/// unreadable fingerprint store counts as private, so nothing leaves by mistake.
-fn is_private(shared: &Shared, cfg: &Config, body: &Value) -> bool {
-    if !cfg.features.privacy_routing {
+/// Whether privacy routing applies (`checked`: any config layer of the request turned it
+/// on) and the body holds fingerprinted local-only content. An unreadable fingerprint
+/// store counts as private, so nothing leaves by mistake.
+fn is_private(shared: &Shared, checked: bool, body: &Value) -> bool {
+    if !checked {
         return false;
     }
     let text = body_text(body).join("\n");
@@ -329,13 +331,13 @@ struct Parsed {
 
 fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box<Response<Body>>> {
     let headers = header_pairs(headers);
-    if !authorized(shared, &headers) {
+    let Some(repo_dir) = authorized(shared, &headers) else {
         return Err(Box::new(error_response(
             401,
             "authentication_error",
             UNAUTHORIZED,
         )));
-    }
+    };
     let body: Value = serde_json::from_slice(raw).map_err(|_| {
         Box::new(error_response(
             400,
@@ -350,7 +352,18 @@ fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box
             "the request body must be a JSON object",
         )));
     }
-    let cfg = shared.config();
+    // The config of the repo the run started in: its routes, mode, pin and privacy.
+    let resolved = shared.config_for(repo_dir.as_deref()).map_err(|e| {
+        tracing::warn!(error = %e, "could not load the run's config");
+        Box::new(error_response(
+            500,
+            "api_error",
+            &format!("turbid could not load the config for this run ({e:#}); fix it and retry"),
+        ))
+    })?;
+    let mut cfg = resolved.config.clone();
+    // Fail closed: a layer that turned privacy routing on keeps it on for this request.
+    cfg.features.privacy_routing = resolved.privacy_checked();
     Ok(Parsed {
         class: class_of(&headers),
         agent_type: header(&headers, "x-claude-code-agent-type").map(str::to_owned),
@@ -360,7 +373,7 @@ fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        private: is_private(shared, &cfg, &body),
+        private: is_private(shared, cfg.features.privacy_routing, &body),
         headers,
         body,
         cfg,

@@ -1365,3 +1365,132 @@ async fn the_proxy_refuses_a_non_loopback_address() {
         .unwrap()
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------------------
+// Per-repo config for run tokens
+
+impl Proxy {
+    /// Registers a fresh token with `value` (`true`, or the run's repo directory) and
+    /// returns it.
+    async fn register(&self, value: Value) -> String {
+        let token = format!("tok-{}", uuid::Uuid::new_v4().simple());
+        let hash = hex(&Sha256::digest(token.as_bytes()));
+        let mut c = self.conn().await;
+        let r = c
+            .call(json!({"method": "set_live", "params": {"key": format!("proxy.tokens.{hash}"), "value": value}}))
+            .await;
+        assert!(r.get("error").is_none(), "{r}");
+        token
+    }
+
+    async fn ask_as(&self, token: &str, class: &str, body: &Value) -> (u16, String) {
+        let r = self
+            .http
+            .post(format!("{}/v1/messages", self.base))
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-claude-code-request-class", class)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        (status, r.text().await.unwrap())
+    }
+
+    /// A directory under the test home holding `.turbid.toml` with `text`.
+    fn repo(&self, name: &str, text: &str) -> String {
+        let dir = self.home.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".turbid.toml"), text).unwrap();
+        dir.display().to_string()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_token_gets_the_privacy_and_routes_of_its_repo() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "local").await;
+    let anthropic = anthropic_mock().await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |paths| {
+        scorecards(paths)
+            .save(&card("local:qwen", &all_classes()))
+            .unwrap();
+        FingerprintStore::open(&paths.data_dir.join("fingerprints.db"))
+            .unwrap()
+            .record("secrets/plan.md", SECRET)
+            .unwrap();
+    })
+    .await;
+    let repo = p.repo(
+        "private-repo",
+        "[features]\nprivacy_routing = true\n\n[privacy]\nlocal_only = [\"secrets/**\"]\n\n\
+         [[routes]]\nmatch.class = [\"auxiliary\"]\nto = [\"local:qwen\"]\n",
+    );
+    let token = p.register(json!(repo)).await;
+
+    // The repo's privacy routing applies although the daemon's own config has it off.
+    let (status, body) = p
+        .ask_as(
+            &token,
+            "main",
+            &request_body("claude-sonnet-4-5", &format!("look: {SECRET}"), true),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("local-only content"), "{body}");
+    assert!(messages_received(&anthropic).await.is_empty());
+
+    // The repo's routes apply too.
+    let (status, _) = p
+        .ask_as(
+            &token,
+            "auxiliary",
+            &request_body("claude-haiku-4-5", "title", true),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let t = p.traces(2).await;
+    assert_eq!(t[0].target, "local:qwen", "{}", t[0].reason);
+    assert_eq!(t[0].rule.as_deref(), Some("routes[0]"));
+    assert!(messages_received(&anthropic).await.is_empty());
+
+    // The test token (registered with `true`) keeps the daemon's config.
+    let (status, _) = p
+        .ask(
+            "main",
+            &request_body("claude-sonnet-4-5", &format!("look: {SECRET}"), true),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(messages_received(&anthropic).await.len(), 1);
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn privacy_is_checked_when_any_layer_turns_it_on() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "local").await;
+    let anthropic = anthropic_mock().await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.features = "privacy_routing = true".into();
+    let p = start(&setup, |paths| {
+        FingerprintStore::open(&paths.data_dir.join("fingerprints.db"))
+            .unwrap()
+            .record("secrets/plan.md", SECRET)
+            .unwrap();
+    })
+    .await;
+    // The repo turns privacy routing off; the user file's `true` still counts.
+    let repo = p.repo("lax-repo", "[features]\nprivacy_routing = false\n");
+    let token = p.register(json!(repo)).await;
+    let (status, body) = p
+        .ask_as(
+            &token,
+            "main",
+            &request_body("claude-sonnet-4-5", &format!("look: {SECRET}"), true),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(messages_received(&anthropic).await.is_empty());
+    p.stop().await;
+}

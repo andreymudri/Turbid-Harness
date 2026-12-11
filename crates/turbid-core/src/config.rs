@@ -341,6 +341,17 @@ pub struct Resolved {
     pub repo_file: Option<PathBuf>,
     /// Keys in the repo file that need `turbid trust` and were ignored (ADR-017).
     pub untrusted_ignored: Vec<String>,
+    /// Whether any layer (user file, repo file or live) set `features.privacy_routing =
+    /// true`, even when a later layer turned it off again. Privacy checks fail closed on it.
+    pub privacy_routing_any: bool,
+}
+
+impl Resolved {
+    /// Whether local-only content must be screened: the effective flag, or any layer that
+    /// turned it on.
+    pub fn privacy_checked(&self) -> bool {
+        self.config.features.privacy_routing || self.privacy_routing_any
+    }
 }
 
 /// Inputs to [`load`]. Missing files are not errors.
@@ -436,11 +447,22 @@ pub fn load(sources: &Sources) -> anyhow::Result<Resolved> {
             anyhow::anyhow!("invalid config in {origin}: {message}; fix that key and try again")
         })?;
 
+    let turns_privacy_on = |t: &toml::Table| {
+        t.get("features")
+            .and_then(|f| f.get("privacy_routing"))
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+    };
+    let privacy_routing_any = user.as_ref().is_some_and(|(_, t)| turns_privacy_on(t))
+        || repo.as_ref().is_some_and(|(_, t)| turns_privacy_on(t))
+        || turns_privacy_on(live);
+
     Ok(Resolved {
         config,
         provenance,
         repo_file,
         untrusted_ignored,
+        privacy_routing_any,
     })
 }
 
@@ -786,6 +808,29 @@ to = ["claude:opus"]
         assert!(r.untrusted_ignored.is_empty());
         let r = load(&Sources::default()).unwrap();
         assert_eq!(r.config, Config::default());
+    }
+
+    #[test]
+    fn privacy_is_checked_when_any_layer_turns_it_on() {
+        let fx = Fixture::new();
+        let r = load(&fx.sources()).unwrap();
+        assert!(!r.privacy_checked());
+        fx.write_user("[features]\nprivacy_routing = true\n");
+        fx.write_repo("[features]\nprivacy_routing = false\n");
+        let r = load(&fx.sources()).unwrap();
+        assert!(!r.config.features.privacy_routing);
+        assert!(r.privacy_checked());
+        fx.write_user("");
+        let mut s = fx.sources();
+        s.live.insert(
+            "features".into(),
+            toml::Value::Table(toml::Table::from_iter([(
+                "privacy_routing".to_owned(),
+                toml::Value::Boolean(true),
+            )])),
+        );
+        fx.write_repo("");
+        assert!(load(&s).unwrap().privacy_checked());
     }
 
     #[test]

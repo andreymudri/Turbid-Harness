@@ -1,7 +1,7 @@
 //! The router's view of the daemon (ADR-003, ADR-019, ADR-020): backend health, GPU pause,
 //! scorecards, the Anthropic quota snapshot, cache-sticky sessions and live pins.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,8 +23,10 @@ use crate::state::{Shared, lock, now_ms, read, server_key};
 pub(crate) const STICKY_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// The live-layer key prefix under which `turbid run` registers a per-run proxy token:
-/// `proxy.tokens.<lowercase hex sha256 of the token>` set to `true` (or `false` to forget
-/// it). These keys are kept in memory only, never in the config.
+/// `proxy.tokens.<lowercase hex sha256 of the token>` set to the directory the run started
+/// in (a string, or `{"repo_dir": "<dir>"}`), to `true` for no directory (the daemon's own
+/// config), or to `false` to forget it. These keys are kept in memory only, never in the
+/// config.
 pub(crate) const TOKEN_KEY_PREFIX: &str = "proxy.tokens.";
 
 /// Most sticky entries kept; expired ones are dropped first, then everything.
@@ -52,8 +54,9 @@ pub(crate) struct RoutingState {
     /// `(session, class) -> (target, last used)`.
     pub sticky: Mutex<HashMap<(String, RequestClass), (Target, Instant)>>,
     pub quota: Mutex<Quota>,
-    /// sha256 (hex) of the per-run tokens the proxy accepts.
-    pub tokens: Mutex<HashSet<String>>,
+    /// sha256 (hex) of the per-run tokens the proxy accepts, each with the directory its
+    /// run started in (whose config its requests get), if any.
+    pub tokens: Mutex<HashMap<String, Option<String>>>,
     /// Where the proxy listens, while it runs.
     pub proxy_addr: Mutex<Option<SocketAddr>>,
     /// The Anthropic upstream, built for `(upstream, key env, key hash)`.
@@ -77,27 +80,47 @@ pub(crate) fn is_token_hash(hash: &str) -> bool {
 }
 
 impl RoutingState {
-    /// Registers (`true`) or forgets (`false`) the token whose sha256 is `hash`.
+    /// Registers the token whose sha256 is `hash`: with the run's directory (a string or
+    /// `{"repo_dir": "<dir>"}`), without one (`true`), or forgets it (`false`).
     pub fn set_token(&self, hash: &str, value: &Value) -> anyhow::Result<()> {
         if !is_token_hash(hash) {
             anyhow::bail!(
                 "proxy.tokens.<hash> takes the lowercase hex sha256 of the token (64 characters)"
             );
         }
-        match value.as_bool() {
-            Some(true) => {
-                lock(&self.tokens).insert(hash.to_owned());
-            }
-            Some(false) => {
+        let dir = match value {
+            Value::Bool(false) => {
                 lock(&self.tokens).remove(hash);
+                return Ok(());
             }
-            None => anyhow::bail!("proxy.tokens.<hash> takes true or false"),
+            Value::Bool(true) => None,
+            Value::String(d) => Some(d.clone()),
+            Value::Object(o) => match o.get("repo_dir") {
+                Some(Value::String(d)) => Some(d.clone()),
+                Some(Value::Null) | None => None,
+                Some(_) => anyhow::bail!("proxy.tokens.<hash>.repo_dir takes a directory path"),
+            },
+            _ => anyhow::bail!(
+                "proxy.tokens.<hash> takes true, false, the run's directory, or {{\"repo_dir\": \"<dir>\"}}"
+            ),
+        };
+        if let Some(d) = &dir
+            && !std::path::Path::new(d).is_absolute()
+        {
+            anyhow::bail!("proxy.tokens.<hash> needs an absolute directory, not {d}");
         }
+        lock(&self.tokens).insert(hash.to_owned(), dir);
         Ok(())
     }
 
+    /// `None` when `token` is not registered, else the directory its run started in.
+    pub fn token_repo(&self, token: &str) -> Option<Option<String>> {
+        lock(&self.tokens).get(&sha256_hex(token)).cloned()
+    }
+
+    #[cfg(test)]
     pub fn token_ok(&self, token: &str) -> bool {
-        lock(&self.tokens).contains(&sha256_hex(token))
+        self.token_repo(token).is_some()
     }
 
     pub fn set_pin(&self, session: Option<String>, target: Option<Target>) {
@@ -394,10 +417,23 @@ mod tests {
         r.set_token(&hash, &Value::Bool(true)).unwrap();
         assert!(r.token_ok("secret-token"));
         assert!(!r.token_ok("other"));
+        assert_eq!(r.token_repo("secret-token"), Some(None));
         r.set_token(&hash, &Value::Bool(false)).unwrap();
         assert!(!r.token_ok("secret-token"));
         assert!(r.set_token("abc", &Value::Bool(true)).is_err());
         assert!(r.set_token(&hash, &Value::from(1)).is_err());
+        assert!(r.set_token(&hash, &Value::from("relative/dir")).is_err());
+        r.set_token(&hash, &Value::from("/work/repo")).unwrap();
+        assert_eq!(
+            r.token_repo("secret-token"),
+            Some(Some("/work/repo".into()))
+        );
+        r.set_token(&hash, &serde_json::json!({"repo_dir": "/work/other"}))
+            .unwrap();
+        assert_eq!(
+            r.token_repo("secret-token"),
+            Some(Some("/work/other".into()))
+        );
     }
 
     #[test]

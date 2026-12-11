@@ -57,13 +57,19 @@ O `turbid run --api-key`:
 1. para com erro quando a variável da chave não está definida ou está vazia;
 2. garante que um daemon responde e que o proxy dele escuta em `proxy.listen` (ele liga o modo
    API key num daemon em execução quando precisa);
-3. registra no daemon um token aleatório novo (32 bytes, em 64 dígitos hexadecimais);
+3. registra no daemon um token aleatório novo (32 bytes, em 64 dígitos hexadecimais), junto com
+   o diretório em que foi iniciado;
 4. abre o `claude` com `ANTHROPIC_BASE_URL=http://<endereço do proxy>`,
    `ANTHROPIC_AUTH_TOKEN=<token>`, `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` e
    `ANTHROPIC_DEFAULT_HAIKU_MODEL` (`proxy.haiku_model`, senão `claude-haiku-4-5`), e sem
    `ANTHROPIC_API_KEY` nem a variável da chave, para que o Claude Code nunca veja a chave;
 5. registra as ferramentas MCP como no modo assinatura;
 6. retira o token quando o `claude` termina.
+
+O proxy roteia as requisições de cada token pela config do diretório em que o `turbid run` foi
+iniciado, não pela do daemon: o arquivo do usuário, o `.turbid.toml` daquele repo (as chaves que
+exigem confiança só quando ele é confiável) e os ajustes ao vivo. As `routes`, o `mode`, o `pin`
+e a privacidade daquele repo valem mesmo quando o daemon foi iniciado em outro lugar.
 
 O `turbid run --api-key --dry-run` mostra esse ambiente (com um token de exemplo) e a linha de
 comando do `claude` sem iniciar nada.
@@ -205,7 +211,10 @@ próprias ferramentas dele leem: arquivos lidos ou buscados pelos agentes locais
 `local_summarize`, e notas do vault lidas pelo turbid. O armazenamento, `fingerprints.db`, guarda
 hashes de janelas de 12 palavras e o nome da origem, nunca o texto.
 
-O proxy confere cada requisição contra esse armazenamento. Uma requisição que carrega conteúdo
+O proxy confere cada requisição contra esse armazenamento quando qualquer camada de config
+daquela requisição (o arquivo do usuário, o do repo ou um ajuste ao vivo) define
+`features.privacy_routing = true`, mesmo que uma camada posterior a desligue: a privacidade falha
+fechada. Uma requisição que carrega conteúdo
 com impressão digital (pelo menos três janelas iguais) só pode ir para um alvo local; quando
 nenhum alvo local pode atender, o Claude Code recebe um 400 `invalid_request_error` e nada é
 enviado à Anthropic. As ferramentas MCP também seguram esse conteúdo longe do Claude.

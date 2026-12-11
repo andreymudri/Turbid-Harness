@@ -162,12 +162,23 @@ impl ControlClient {
     }
     /// Lets the proxy accept `token` (as `authorization: Bearer` or `x-api-key`). Only its
     /// sha256 is sent; the daemon keeps it in memory.
-    pub async fn register_token(&self, token: &str) -> anyhow::Result<()> {
-        self.set_live(
-            &format!("proxy.tokens.{}", token_hash(token)),
-            serde_json::Value::Bool(true),
-        )
-        .await
+    ///
+    /// `repo_dir` is the directory the run started in: the proxy routes the token's
+    /// requests (privacy included) by that repo's config. `None` uses the daemon's own.
+    pub async fn register_token(
+        &self,
+        token: &str,
+        repo_dir: Option<&std::path::Path>,
+    ) -> anyhow::Result<()> {
+        let value = match repo_dir {
+            Some(d) => {
+                let d = std::path::absolute(d).unwrap_or_else(|_| d.to_path_buf());
+                serde_json::Value::String(d.display().to_string())
+            }
+            None => serde_json::Value::Bool(true),
+        };
+        self.set_live(&format!("proxy.tokens.{}", token_hash(token)), value)
+            .await
     }
     /// Makes the proxy refuse `token` again.
     pub async fn forget_token(&self, token: &str) -> anyhow::Result<()> {
@@ -748,7 +759,10 @@ mod tests {
             ProposalState::Rejected
         );
         assert_eq!(c.tune().await.unwrap().len(), 1);
-        c.register_token("secret-token").await.unwrap();
+        c.register_token("secret-token", None).await.unwrap();
+        c.register_token("secret-token", Some(std::path::Path::new("/work/repo")))
+            .await
+            .unwrap();
         c.forget_token("secret-token").await.unwrap();
 
         let seen: Vec<Method> = f
@@ -795,6 +809,10 @@ mod tests {
                 Method::SetLive {
                     key: format!("proxy.tokens.{hash}"),
                     value: serde_json::json!(true)
+                },
+                Method::SetLive {
+                    key: format!("proxy.tokens.{hash}"),
+                    value: serde_json::json!("/work/repo")
                 },
                 Method::SetLive {
                     key: format!("proxy.tokens.{hash}"),
