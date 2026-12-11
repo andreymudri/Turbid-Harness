@@ -1,7 +1,9 @@
 //! The full-screen TUI (ADR-008, ADR-022). Plan task T10.
 //!
 //! [`app`] holds the state and key handling, [`view`] draws it, [`theme`] owns the colours.
-//! [`run`] is the only part that touches the terminal or the daemon.
+//! [`run`] is the only part that touches the terminal or the daemon. The M2 methods
+//! (scorecards, probes, proposals) go through [`rpc`], a small raw-socket client that speaks
+//! the control protocol's JSON lines with the `protocol` types.
 
 pub mod app;
 pub mod theme;
@@ -12,13 +14,20 @@ use crossterm::event::Event as TermEvent;
 use crossterm::{cursor, execute, terminal};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use serde::de::DeserializeOwned;
 use std::io::{Stdout, stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc;
 use turbid_core::client::ControlClient;
-use turbid_core::protocol::Event;
+use turbid_core::probe::Scorecard;
+use turbid_core::protocol::{
+    Event, Hello, Method, PROTOCOL_VERSION, RpcRequest, RpcResponse, ServerMessage,
+};
+use turbid_core::tuner::Proposal;
+use turbid_core::types::Target;
 
 pub struct TuiOptions {
     pub socket: PathBuf,
@@ -46,6 +55,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         .ok()
         .map(|p| p.user_config().is_file());
     app.set_day_start(day_start_ms(now_ms(), app.utc_offset_s));
+    app.now_ms = now_ms();
 
     let mut session = TerminalSession::enter()?;
     let result = event_loop(&mut session.terminal, &mut app, &opts).await;
@@ -63,6 +73,16 @@ struct Connection {
     events: mpsc::Receiver<Event>,
 }
 
+/// The answer of an RPC that ran in the background so the screen kept drawing.
+enum Done {
+    Probed(Target, Result<Scorecard, String>),
+    Decided {
+        id: String,
+        approve: bool,
+        result: Result<Proposal, String>,
+    },
+}
+
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
@@ -74,6 +94,7 @@ async fn event_loop(
     let mut tick = tokio::time::interval(TICK);
     let mut retry = tokio::time::interval(RECONNECT);
     let mut conn = connect(&opts.socket, app).await;
+    let (done_tx, mut done_rx) = mpsc::channel::<Done>(16);
 
     loop {
         let size = terminal.size()?;
@@ -95,9 +116,34 @@ async fn event_loop(
                         }
                         Action::Pause => set_local_agents(conn.as_ref(), app, false).await,
                         Action::Resume => set_local_agents(conn.as_ref(), app, true).await,
+                        Action::Probe(target) => {
+                            if conn.is_some() {
+                                app.probe_started(target.clone());
+                                let socket = opts.socket.clone();
+                                let tx = done_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = rpc(&socket, Method::Probe { target: target.clone() })
+                                        .await
+                                        .map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(Done::Probed(target, result)).await;
+                                });
+                            }
+                        }
+                        Action::DecideProposal { id, approve } => {
+                            if conn.is_some() {
+                                let socket = opts.socket.clone();
+                                let tx = done_tx.clone();
+                                tokio::spawn(async move {
+                                    let method = Method::DecideProposal { id: id.clone(), approve };
+                                    let result = rpc(&socket, method).await.map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(Done::Decided { id, approve, result }).await;
+                                });
+                            }
+                        }
                     }
                 }
             }
+            Some(done) = done_rx.recv() => apply_done(app, done),
             event = next_event(&mut conn) => match event {
                 Some(event) => {
                     let changed = matches!(event, Event::ConfigChanged);
@@ -112,6 +158,7 @@ async fn event_loop(
                 }
             },
             _ = tick.tick() => {
+                app.now_ms = now_ms();
                 app.set_day_start(day_start_ms(now_ms(), app.utc_offset_s));
                 if let Some(c) = &conn
                     && let Err(_e) = c.client.status().await.map(|s| app.set_status(Some(s)))
@@ -153,6 +200,7 @@ async fn connect(socket: &std::path::Path, app: &mut App) -> Option<Connection> 
         Ok(Ok((conn, status, traces))) => {
             app.set_status(Some(status));
             app.set_traces(traces);
+            load_probes_and_proposals(socket, app).await;
             Some(conn)
         }
         _ => {
@@ -180,6 +228,128 @@ async fn refresh(conn: &Connection, app: &mut App, with_traces: bool) {
                 ))
             }
         }
+        load_probes_and_proposals(&conn.client.socket, app).await;
+    }
+}
+
+/// Scorecards and proposals. A daemon older than M2 does not answer these, and that is not
+/// an error worth a red line: the screens stay empty.
+async fn load_probes_and_proposals(socket: &Path, app: &mut App) {
+    let rpcs = async {
+        let cards = rpc::<Vec<Scorecard>>(socket, Method::Scorecards).await;
+        let proposals = rpc::<Vec<Proposal>>(socket, Method::Proposals).await;
+        (cards, proposals)
+    };
+    if let Ok((cards, proposals)) = tokio::time::timeout(CONNECT_TIMEOUT, rpcs).await {
+        if let Ok(cards) = cards {
+            app.set_scorecards(cards);
+        }
+        if let Ok(proposals) = proposals {
+            app.set_proposals(proposals);
+        }
+    }
+}
+
+fn apply_done(app: &mut App, done: Done) {
+    match done {
+        Done::Probed(_, Ok(card)) => app.upsert_scorecard(card),
+        Done::Probed(target, Err(e)) => app.probe_failed(&target, e),
+        Done::Decided {
+            result: Ok(proposal),
+            ..
+        } => {
+            app.error = None;
+            app.upsert_proposal(proposal);
+        }
+        Done::Decided {
+            id,
+            approve,
+            result: Err(e),
+        } => {
+            let verb = if approve { "approve" } else { "reject" };
+            app.error = Some(format!("could not {verb} proposal {id}: {e}"));
+        }
+    }
+}
+
+/// One control-protocol call on its own connection: `hello`, then `method`, then the
+/// response carrying its id (events and other lines are skipped). An RPC error becomes an
+/// `Err` with the daemon's message.
+async fn rpc<T: DeserializeOwned>(socket: &Path, method: Method) -> anyhow::Result<T> {
+    check_socket_owner(socket)?;
+    let stream = tokio::net::UnixStream::connect(socket).await.map_err(|_| {
+        anyhow::anyhow!(
+            "no turbid daemon on {}; start one with `turbid daemon` or `turbid run`",
+            socket.display()
+        )
+    })?;
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let hello = Method::Hello {
+        client: CLIENT_NAME.to_owned(),
+        protocol: PROTOCOL_VERSION,
+    };
+    let mut answers = Vec::with_capacity(2);
+    for (id, method) in [(1, hello), (2, method)] {
+        let mut line = serde_json::to_string(&RpcRequest { id, method })?;
+        line.push('\n');
+        write.write_all(line.as_bytes()).await?;
+        loop {
+            let line = lines.next_line().await?.ok_or_else(|| {
+                anyhow::anyhow!("the turbid daemon hung up; check that it is still running")
+            })?;
+            let Ok(ServerMessage::Response(RpcResponse {
+                id: got,
+                result,
+                error,
+            })) = serde_json::from_str::<ServerMessage>(&line)
+            else {
+                continue;
+            };
+            if got != id {
+                continue;
+            }
+            if let Some(e) = error {
+                anyhow::bail!(e.message);
+            }
+            answers.push(result.unwrap_or(serde_json::Value::Null));
+            break;
+        }
+        if id == 1 {
+            let hello: Hello = serde_json::from_value(answers[0].clone())?;
+            if hello.protocol != PROTOCOL_VERSION {
+                anyhow::bail!(
+                    "daemon speaks protocol {}, this turbid speaks {PROTOCOL_VERSION}; restart the daemon",
+                    hello.protocol
+                );
+            }
+        }
+    }
+    let result = answers.pop().unwrap_or(serde_json::Value::Null);
+    serde_json::from_value(result).map_err(|e| {
+        anyhow::anyhow!(
+            "the daemon's reply did not match this turbid's protocol ({e}); restart the daemon"
+        )
+    })
+}
+
+/// Refuse a socket another user owns (compared with the owner of `$HOME`): talking to it
+/// would hand them every request.
+fn check_socket_owner(socket: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = std::fs::metadata(socket) else {
+        return Ok(());
+    };
+    let me = std::env::var_os("HOME")
+        .and_then(|h| std::fs::metadata(h).ok())
+        .map(|m| m.uid());
+    match me {
+        Some(me) if me != meta.uid() => anyhow::bail!(
+            "the socket {} belongs to another user (uid {}); refusing to connect",
+            socket.display(),
+            meta.uid()
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -343,6 +513,109 @@ mod tests {
         assert_eq!(day_start_ms(now, -10_800), 1_796_860_800_000 + 10_800_000);
         // At UTC+5 it is 01:40 on the 11th, which began at 19:00 UTC on the 10th.
         assert_eq!(day_start_ms(now, 18_000), 1_796_860_800_000 + 68_400_000);
+    }
+
+    /// A one-connection fake daemon: answers `hello`, then sends an event and `reply` for the
+    /// second request, and returns the request lines it read.
+    async fn fake_daemon(
+        reply: serde_json::Value,
+    ) -> (PathBuf, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let socket = std::env::temp_dir().join(format!(
+            "turbid-tui-rpc-{}-{}.sock",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let mut seen = Vec::new();
+            let hello: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            seen.push(hello);
+            w.write_all(b"{\"id\":1,\"result\":{\"daemon_version\":\"0.2.0\",\"protocol\":1}}\n")
+                .await
+                .unwrap();
+            let req: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            seen.push(req);
+            w.write_all(b"{\"event\":{\"kind\":\"config_changed\"}}\n")
+                .await
+                .unwrap();
+            let mut line = serde_json::to_string(&reply).unwrap();
+            line.push('\n');
+            w.write_all(line.as_bytes()).await.unwrap();
+            seen
+        });
+        (socket, handle)
+    }
+
+    #[tokio::test]
+    async fn rpc_says_hello_then_returns_the_matching_result() {
+        let card = serde_json::json!({
+            "target": "local:qwen8b",
+            "model": null,
+            "ts_ms": 5,
+            "results": [],
+            "passed_classes": ["auxiliary"]
+        });
+        let (socket, daemon) = fake_daemon(serde_json::json!({"id": 2, "result": card})).await;
+        let target: Target = "local:qwen8b".parse().unwrap();
+        let got: Scorecard = rpc(
+            &socket,
+            Method::Probe {
+                target: target.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.target, target);
+        assert_eq!(got.ts_ms, 5);
+        let seen = daemon.await.unwrap();
+        assert_eq!(seen[0]["method"]["method"], "hello");
+        assert_eq!(seen[0]["method"]["params"]["client"], "turbid-tui");
+        assert_eq!(seen[1]["id"], 2);
+        assert_eq!(seen[1]["method"]["method"], "probe");
+        assert_eq!(seen[1]["method"]["params"]["target"], "local:qwen8b");
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[tokio::test]
+    async fn rpc_errors_carry_the_daemons_message() {
+        let (socket, daemon) = fake_daemon(serde_json::json!({
+            "id": 2,
+            "error": {"code": "bad_request", "message": "proposal p-1 is stale"}
+        }))
+        .await;
+        let e = rpc::<Proposal>(
+            &socket,
+            Method::DecideProposal {
+                id: "p-1".into(),
+                approve: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.to_string(), "proposal p-1 is stale");
+        let seen = daemon.await.unwrap();
+        assert_eq!(seen[1]["method"]["method"], "decide_proposal");
+        assert_eq!(
+            seen[1]["method"]["params"],
+            serde_json::json!({"id": "p-1", "approve": true})
+        );
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[tokio::test]
+    async fn rpc_without_a_daemon_says_how_to_start_one() {
+        let e = rpc::<Vec<Scorecard>>(Path::new("/nonexistent/turbid.sock"), Method::Scorecards)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("turbid daemon"), "{e}");
     }
 
     #[test]

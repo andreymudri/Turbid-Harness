@@ -1,7 +1,7 @@
 //! Drawing. [`draw`] renders the whole screen from an [`App`]; it reads no clock, file or
 //! socket, so a given `App` and terminal size always draw the same frame.
 
-use crate::app::{App, Screen, Totals, is_kept_local};
+use crate::app::{App, PROBE_CLASSES, Screen, Totals, is_kept_local, proposal_state_label};
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -9,7 +9,10 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use turbid_core::config::{AuthMode, BackendKind, Features, Mode, SelfRepair, SelfUpdate};
+use turbid_core::probe::Scorecard;
 use turbid_core::protocol::{BackendStatus, StatusReport, TraceRecord, Verdict};
+use turbid_core::tuner::{Proposal, ProposalState, ProposalTarget};
+use turbid_core::types::{RequestClass, Target};
 
 /// Draw the screen for `app`: onboarding while there is no daemon or no backend, else the
 /// selected screen in the full or compact layout, plus the help overlay when open.
@@ -51,6 +54,8 @@ fn full(frame: &mut Frame, area: Rect, app: &App, status: &StatusReport, theme: 
     match app.screen {
         Screen::Overview => overview(frame, body, app, status, theme),
         Screen::Traffic => traffic(frame, body, app, theme),
+        Screen::Probes => probes(frame, body, app, theme),
+        Screen::Proposals => proposals(frame, body, app, theme),
     }
     footer_line(frame, footer, app, theme);
 }
@@ -105,6 +110,10 @@ fn tab_line(frame: &mut Frame, area: Rect, screen: Screen, theme: &Theme) {
         tab(" 1 Overview ", screen == Screen::Overview),
         Span::raw(" "),
         tab(" 2 Traffic ", screen == Screen::Traffic),
+        Span::raw(" "),
+        tab(" 3 Probes ", screen == Screen::Probes),
+        Span::raw(" "),
+        tab(" 4 Proposals ", screen == Screen::Proposals),
     ]);
     let [tabs, _] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     frame.render_widget(Paragraph::new(line), tabs);
@@ -134,7 +143,24 @@ fn notices(app: &App, status: &StatusReport, theme: &Theme) -> Vec<Line<'static>
 }
 
 fn footer_line(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    let line = if app.filter_editing {
+    let line = if let Some(c) = &app.confirm {
+        let (verb, file) = match app.proposals.iter().find(|p| p.id == c.id) {
+            Some(p) if c.approve => (
+                "approve",
+                format!(" and write it to the {}", file_label(p.target_file)),
+            ),
+            _ if c.approve => ("approve", String::new()),
+            _ => ("reject", String::new()),
+        };
+        Line::from(vec![
+            Span::styled(format!(" {verb} {}{file}? ", c.id), theme.banner),
+            Span::raw("  "),
+            Span::styled("y", theme.key),
+            Span::styled(" confirm  ", theme.dim),
+            Span::styled("any other key", theme.key),
+            Span::styled(" cancels", theme.dim),
+        ])
+    } else if app.filter_editing {
         Line::from(vec![
             Span::styled("filter ", theme.dim),
             Span::styled(format!("{}▏", app.filter), theme.bright),
@@ -150,18 +176,21 @@ fn footer_line(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         } else {
             "pause local"
         };
-        let mut keys: Vec<(&str, &str)> = vec![("1", "Overview"), ("2", "Traffic")];
-        if app.screen == Screen::Traffic && !app.compact {
-            keys.push(("↑↓", "select"));
-            keys.push(("/", "filter"));
+        let mut keys: Vec<(&str, &str)> = vec![("1-4", "screens")];
+        match app.screen {
+            Screen::Traffic if !app.compact => keys.extend([("↑↓", "select"), ("/", "filter")]),
+            Screen::Traffic => keys.push(("/", "filter")),
+            Screen::Probes => keys.extend([("↑↓", "select"), ("r", "re-probe")]),
+            Screen::Proposals => {
+                keys.extend([("↑↓", "select"), ("a", "approve"), ("x", "reject")]);
+            }
+            Screen::Overview => {}
         }
-        if app.screen == Screen::Traffic && app.compact {
-            keys.push(("/", "filter"));
+        keys.push(("p", pause));
+        if !app.compact && app.screen != Screen::Probes {
+            keys.push(("r", "refresh"));
         }
-        keys.extend([("p", pause), ("r", "refresh"), ("?", "help"), ("q", "quit")]);
-        if app.compact {
-            keys.retain(|(k, _)| *k != "r");
-        }
+        keys.extend([("?", "help"), ("q", "quit")]);
         key_hints(&keys, theme)
     };
     frame.render_widget(Paragraph::new(line), area);
@@ -218,10 +247,68 @@ fn overview(frame: &mut Frame, area: Rect, app: &App, status: &StatusReport, the
     );
 
     let today_height = if app.last_incident.is_some() { 9 } else { 7 };
-    let [today_area, features_area] =
-        Layout::vertical([Constraint::Length(today_height), Constraint::Fill(1)]).areas(right);
+    let routing = routing_lines(status, theme);
+    let routing_height = if routing.is_empty() {
+        0
+    } else {
+        routing.len() as u16 + 2
+    };
+    let [today_area, routing_area, features_area] = Layout::vertical([
+        Constraint::Length(today_height),
+        Constraint::Length(routing_height),
+        Constraint::Fill(1),
+    ])
+    .areas(right);
     today(frame, today_area, app, theme);
+    if !routing.is_empty() {
+        let block = panel("Routing", theme).padding(ratatui::widgets::Padding::horizontal(1));
+        frame.render_widget(Paragraph::new(routing).block(block), routing_area);
+    }
     features(frame, features_area, &status.features, theme);
+}
+
+/// The proxy address and active pins; nothing when there is no proxy and no pin.
+fn routing_lines(status: &StatusReport, theme: &Theme) -> Vec<Line<'static>> {
+    if status.proxy.is_none() && status.pins.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!("{:<14}", "proxy"), theme.dim),
+        match &status.proxy {
+            Some(addr) => Span::styled(addr.clone(), theme.bright),
+            None => Span::styled("off", theme.dim),
+        },
+    ])];
+    for (session, target) in &status.pins {
+        let label = format!("pin {}", session.as_deref().unwrap_or("all"));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<14}", truncate(&label, 13)), theme.dim),
+            Span::styled(target.to_string(), theme.target(&target.to_string())),
+        ]));
+    }
+    lines
+}
+
+/// `proxy 127.0.0.1:4791 · pin local:qwen8b (all)`, for the compact overview.
+fn routing_summary(status: &StatusReport, theme: &Theme) -> Option<Line<'static>> {
+    if status.proxy.is_none() && status.pins.is_empty() {
+        return None;
+    }
+    let mut spans = vec![Span::styled("proxy ", theme.dim)];
+    match &status.proxy {
+        Some(addr) => spans.push(Span::styled(addr.clone(), theme.bright)),
+        None => spans.push(Span::styled("off", theme.dim)),
+    }
+    for (session, target) in &status.pins {
+        let t = target.to_string();
+        spans.push(Span::styled(" · pin ", theme.dim));
+        spans.push(Span::styled(t.clone(), theme.target(&t)));
+        spans.push(Span::styled(
+            format!(" ({})", session.as_deref().unwrap_or("all")),
+            theme.dim,
+        ));
+    }
+    Some(Line::from(spans))
 }
 
 fn backend_height(b: &BackendStatus, status: &StatusReport) -> u16 {
@@ -720,6 +807,8 @@ fn compact(frame: &mut Frame, area: Rect, app: &App, status: &StatusReport, them
     let lines = match app.screen {
         Screen::Overview => compact_overview(app, status, body, theme),
         Screen::Traffic => compact_traffic(app, body, theme),
+        Screen::Probes => compact_probes(app, body, theme),
+        Screen::Proposals => compact_proposals(app, body, theme),
     };
     frame.render_widget(Paragraph::new(lines), body);
     footer_line(frame, footer, app, theme);
@@ -774,6 +863,10 @@ fn compact_overview(
         Span::styled(fmt_usd(t.cost_avoided_usd), theme.bright),
         Span::styled(" avoided", theme.dim),
     ]));
+    if let Some(routing) = routing_summary(status, theme) {
+        lines.push(rule("routing", area.width, theme));
+        lines.push(routing);
+    }
     lines.push(rule("traffic", area.width, theme));
     let room = (area.height as usize).saturating_sub(lines.len());
     if app.traces.is_empty() {
@@ -834,6 +927,442 @@ fn compact_traffic(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
     }
     lines.push(rule("why", area.width, theme));
     lines.extend(why);
+    lines
+}
+
+// ---------------------------------------------------------------------------------------
+// Probes
+
+fn class_name(c: RequestClass) -> String {
+    serde_json::to_value(c)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// `✓ pass`, `✗ fail` (the only red here), or `–` when the class was not probed.
+fn class_verdict(card: Option<&Scorecard>, class: RequestClass, theme: &Theme) -> Span<'static> {
+    match card {
+        Some(c) if c.results.iter().any(|r| r.class == class) => {
+            if c.passes(class) {
+                Span::styled("✓ pass", theme.ok)
+            } else {
+                Span::styled("✗ fail", theme.fail)
+            }
+        }
+        _ => Span::styled("–", theme.dim),
+    }
+}
+
+/// How long ago `ts_ms` was, as `45s`, `12m`, `2h14m` or `3d4h`.
+fn fmt_age(now_ms: i64, ts_ms: i64) -> String {
+    fmt_uptime(u64::try_from(now_ms.saturating_sub(ts_ms) / 1000).unwrap_or(0))
+}
+
+fn probe_age(app: &App, target: &Target, card: Option<&Scorecard>, theme: &Theme) -> Span<'static> {
+    if app.is_probing(target) {
+        Span::styled("probing…", theme.warn)
+    } else {
+        match card {
+            Some(c) => Span::styled(fmt_age(app.now_ms, c.ts_ms), theme.text),
+            None => Span::styled("never", theme.dim),
+        }
+    }
+}
+
+fn probes(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let [list, detail] =
+        Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .spacing(1)
+            .areas(area);
+    let targets = app.probe_targets();
+    let title = format!("Probes · {} targets", targets.len());
+    if targets.is_empty() {
+        frame.render_widget(
+            Paragraph::new(empty_probes(theme))
+                .wrap(Wrap { trim: false })
+                .block(panel(&title, theme)),
+            list,
+        );
+    } else {
+        let mut header = vec![Cell::from(""), Cell::from("target"), Cell::from("model")];
+        header.extend(PROBE_CLASSES.iter().map(|c| Cell::from(class_name(*c))));
+        header.push(Cell::from("age"));
+        let rows = targets.iter().enumerate().map(|(i, (t, card))| {
+            let marker = if i == app.probe_selected { "▸" } else { " " };
+            let name = t.to_string();
+            let mut cells = vec![
+                Cell::from(Span::styled(marker, theme.local)),
+                Cell::from(Span::styled(name.clone(), theme.target(&name))),
+                Cell::from(Span::styled(
+                    card.and_then(|c| c.model.clone())
+                        .unwrap_or_else(|| "–".to_owned()),
+                    theme.dim,
+                )),
+            ];
+            cells.extend(
+                PROBE_CLASSES
+                    .iter()
+                    .map(|c| Cell::from(class_verdict(*card, *c, theme))),
+            );
+            cells.push(Cell::from(probe_age(app, t, *card, theme)));
+            Row::new(cells)
+        });
+        let widths = [
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Fill(1),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(8),
+            Constraint::Length(8),
+        ];
+        let table = Table::new(rows, widths)
+            .header(Row::new(header).style(theme.dim))
+            .column_spacing(1)
+            .row_highlight_style(theme.selected)
+            .block(panel(&title, theme));
+        let mut state = TableState::new().with_selected(Some(app.probe_selected));
+        frame.render_stateful_widget(table, list, &mut state);
+    }
+    let (detail_title, lines) = match app.selected_probe_target() {
+        Some((t, card)) => (
+            format!("Results · {t}"),
+            probe_detail(app, &t, card, theme, detail.width.saturating_sub(4)),
+        ),
+        None => ("Results".to_owned(), Vec::new()),
+    };
+    let block = panel(&detail_title, theme).padding(ratatui::widgets::Padding::horizontal(1));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        detail,
+    );
+}
+
+fn empty_probes(theme: &Theme) -> Vec<Line<'static>> {
+    vec![
+        Line::styled("No targets to probe yet.", theme.bright),
+        Line::styled(
+            "Local backends from the config show up here; r runs the admission suite.",
+            theme.dim,
+        ),
+    ]
+}
+
+fn probe_detail(
+    app: &App,
+    target: &Target,
+    card: Option<&Scorecard>,
+    theme: &Theme,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    if app.is_probing(target) {
+        return vec![Line::styled(
+            "Probing… the scorecard appears when the run finishes.",
+            theme.warn,
+        )];
+    }
+    let Some(card) = card else {
+        return vec![
+            Line::styled("Never probed.", theme.bright),
+            Line::styled("Press r to run the admission suite against it.", theme.dim),
+        ];
+    };
+    let mut lines = Vec::new();
+    lines.extend(wrap_kv(
+        "model",
+        card.model.as_deref().unwrap_or("–"),
+        theme.text,
+        width,
+        theme,
+    ));
+    lines.extend(wrap_kv(
+        "probed",
+        &format!("{} ago", fmt_age(app.now_ms, card.ts_ms)),
+        theme.text,
+        width,
+        theme,
+    ));
+    lines.push(Line::default());
+    for r in &card.results {
+        let (mark, style) = if r.passed {
+            ("✓", theme.ok)
+        } else {
+            ("✗", theme.fail)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{mark} "), style),
+            Span::styled(format!("{:<13}", r.name), theme.text),
+            Span::styled(format!("{:<11}", class_name(r.class)), theme.dim),
+            Span::styled(fmt_ms(r.ms), theme.dim),
+        ]));
+        if !r.passed && !r.detail.is_empty() {
+            lines.extend(wrap_kv("", &r.detail, theme.fail, width, theme));
+        }
+    }
+    lines
+}
+
+fn compact_probes(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
+    let targets = app.probe_targets();
+    let mut lines = vec![rule(
+        &format!("Probes · {} targets", targets.len()),
+        area.width,
+        theme,
+    )];
+    if targets.is_empty() {
+        lines.extend(empty_probes(theme));
+        return lines;
+    }
+    for (i, (t, card)) in targets.iter().enumerate() {
+        let selected = i == app.probe_selected;
+        let name = t.to_string();
+        let mut spans = vec![
+            Span::styled(if selected { "▸" } else { " " }, theme.local),
+            Span::styled(format!("{:<18}", truncate(&name, 17)), theme.target(&name)),
+        ];
+        for c in PROBE_CLASSES {
+            let short = match c {
+                RequestClass::Auxiliary => "aux",
+                RequestClass::Compaction => "compact",
+                RequestClass::Subagent => "sub",
+                _ => "other",
+            };
+            spans.push(Span::styled(format!("{short} "), theme.dim));
+            let mut v = class_verdict(*card, c, theme);
+            v.content = format!("{:<8}", v.content).into();
+            spans.push(v);
+        }
+        spans.push(probe_age(app, t, *card, theme));
+        let line = Line::from(spans);
+        lines.push(if selected {
+            line.style(theme.selected)
+        } else {
+            line
+        });
+    }
+    if let Some((t, card)) = app.selected_probe_target() {
+        lines.push(rule(&format!("results · {t}"), area.width, theme));
+        lines.extend(probe_detail(app, &t, card, theme, area.width));
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------------------
+// Proposals
+
+fn file_label(t: ProposalTarget) -> &'static str {
+    match t {
+        ProposalTarget::User => "user config",
+        ProposalTarget::Repo => "repo config",
+    }
+}
+
+fn state_span(s: ProposalState, theme: &Theme) -> Span<'static> {
+    let style = match s {
+        ProposalState::Open => theme.local.patch(theme.bright),
+        ProposalState::Approved => theme.ok,
+        ProposalState::Rejected => theme.dim,
+        ProposalState::Stale => theme.warn,
+    };
+    Span::styled(proposal_state_label(s), style)
+}
+
+fn proposals(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let [list, detail] =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .spacing(1)
+            .areas(area);
+    let title = format!("Proposals · {}", app.proposals.len());
+    if app.proposals.is_empty() {
+        frame.render_widget(
+            Paragraph::new(empty_proposals(theme))
+                .wrap(Wrap { trim: false })
+                .block(panel(&title, theme)),
+            list,
+        );
+    } else {
+        let right = |s: &'static str| Cell::from(Line::from(s).alignment(Alignment::Right));
+        let header = Row::new(vec![
+            Cell::from(""),
+            Cell::from("state"),
+            Cell::from("title"),
+            right("evidence"),
+            right("age"),
+        ])
+        .style(theme.dim);
+        let rows = app.proposals.iter().enumerate().map(|(i, p)| {
+            let marker = if i == app.proposal_selected {
+                "▸"
+            } else {
+                " "
+            };
+            Row::new(vec![
+                Cell::from(Span::styled(marker, theme.local)),
+                Cell::from(state_span(p.state, theme)),
+                Cell::from(Span::styled(p.title.clone(), theme.text)),
+                Cell::from(
+                    Line::styled(p.evidence.len().to_string(), theme.text)
+                        .alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::styled(fmt_age(app.now_ms, p.created_ms), theme.dim)
+                        .alignment(Alignment::Right),
+                ),
+            ])
+        });
+        let widths = [
+            Constraint::Length(1),
+            Constraint::Length(8),
+            Constraint::Fill(1),
+            Constraint::Length(8),
+            Constraint::Length(6),
+        ];
+        let table = Table::new(rows, widths)
+            .header(header)
+            .column_spacing(1)
+            .row_highlight_style(theme.selected)
+            .block(panel(&title, theme));
+        let mut state = TableState::new().with_selected(Some(app.proposal_selected));
+        frame.render_stateful_widget(table, list, &mut state);
+    }
+    let (detail_title, lines) = match app.selected_proposal() {
+        Some(p) => (
+            format!("Proposal {}", p.id),
+            proposal_detail(p, theme, detail.width.saturating_sub(4), false),
+        ),
+        None => ("Proposal".to_owned(), Vec::new()),
+    };
+    let block = panel(&detail_title, theme).padding(ratatui::widgets::Padding::horizontal(1));
+    frame.render_widget(Paragraph::new(lines).block(block), detail);
+}
+
+fn empty_proposals(theme: &Theme) -> Vec<Line<'static>> {
+    vec![
+        Line::styled("No proposals yet.", theme.bright),
+        Line::styled(
+            "With features.tuner on, routing changes backed by your traffic show up here.",
+            theme.dim,
+        ),
+    ]
+}
+
+/// Word-wrap `text` to `width` columns.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut rows = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if !current.is_empty() && current.chars().count() + 1 + word.chars().count() > width {
+            rows.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    rows
+}
+
+fn diff_line(line: &str, theme: &Theme) -> Line<'static> {
+    let style = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+        theme.dim
+    } else if line.starts_with('+') {
+        theme.ok
+    } else if line.starts_with('-') {
+        theme.warn
+    } else {
+        theme.text
+    };
+    Line::styled(line.to_owned(), style)
+}
+
+fn proposal_detail(p: &Proposal, theme: &Theme, width: u16, compact: bool) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if !compact {
+        lines.extend(
+            wrap_words(&p.title, width)
+                .into_iter()
+                .map(|l| Line::styled(l, theme.bright)),
+        );
+    }
+    let mut meta = vec![
+        state_span(p.state, theme),
+        Span::styled(" · ", theme.dim),
+        Span::styled(file_label(p.target_file), theme.text),
+        Span::styled(" · ", theme.dim),
+        Span::styled(
+            format!(
+                "{} trace{} of evidence",
+                p.evidence.len(),
+                if p.evidence.len() == 1 { "" } else { "s" }
+            ),
+            theme.text,
+        ),
+    ];
+    if compact {
+        meta.insert(0, Span::styled(format!("{} · ", p.id), theme.dim));
+    }
+    lines.push(Line::from(meta));
+    if !compact {
+        lines.push(Line::default());
+    }
+    lines.extend(
+        wrap_words(&p.rationale, width)
+            .into_iter()
+            .map(|l| Line::styled(l, theme.text)),
+    );
+    if !compact {
+        lines.push(Line::default());
+    }
+    lines.extend(p.diff.lines().map(|l| diff_line(l, theme)));
+    lines
+}
+
+fn compact_proposals(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = vec![rule(
+        &format!("Proposals · {}", app.proposals.len()),
+        area.width,
+        theme,
+    )];
+    if app.proposals.is_empty() {
+        lines.extend(empty_proposals(theme));
+        return lines;
+    }
+    let room = 4.min(app.proposals.len());
+    let start = app.proposal_selected.saturating_sub(room - 1);
+    let title_width = usize::from(area.width).saturating_sub(1 + 9 + 7);
+    for (i, p) in app.proposals.iter().enumerate().skip(start).take(room) {
+        let selected = i == app.proposal_selected;
+        let mut state = state_span(p.state, theme);
+        state.content = format!("{:<9}", state.content).into();
+        let line = Line::from(vec![
+            Span::styled(if selected { "▸" } else { " " }, theme.local),
+            state,
+            Span::styled(
+                format!("{:<title_width$}", truncate(&p.title, title_width)),
+                theme.text,
+            ),
+            Span::styled(format!("{:>4} ev", p.evidence.len()), theme.dim),
+        ]);
+        lines.push(if selected {
+            line.style(theme.selected)
+        } else {
+            line
+        });
+    }
+    if let Some(p) = app.selected_proposal() {
+        lines.push(rule(&truncate(&p.title, 60), area.width, theme));
+        lines.extend(proposal_detail(p, theme, area.width, true));
+    }
+    lines.truncate(usize::from(area.height));
     lines
 }
 
@@ -956,14 +1485,18 @@ fn help(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     } else {
         "pause local models; Claude does the work"
     };
-    let keys: [(&str, &str); 10] = [
+    let keys: [(&str, &str); 14] = [
         ("1", "Overview"),
         ("2", "Traffic"),
+        ("3", "Probes"),
+        ("4", "Proposals"),
         ("tab", "switch screen"),
-        ("↑↓ j k", "select a request (Traffic)"),
+        ("↑↓ j k", "select a row"),
         ("/", "filter requests (Traffic)"),
         ("p", pause),
         ("r", "refresh now"),
+        ("r", "re-probe the selected target (Probes)"),
+        ("a x", "approve / reject, then y (Proposals)"),
         ("esc", "dismiss an error"),
         ("?", "this help"),
         ("q", "quit"),
