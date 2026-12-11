@@ -278,7 +278,8 @@ now. It reads the last 7 days of traces and the scorecards and, with at least 20
 evidence, may propose:
 
 - routing a class that went to Claude to a local target first, when that target has a fresh,
-  passing scorecard for the class and fails under 2% of its other requests;
+  passing scorecard for the class, fails under 2% of its other requests, and has a recent
+  passing shadow replay of the class (see [reliability.md](reliability.md));
 - removing a local target from a class's route when it failed or escalated at least 10% of that
   class;
 - turning a pin that every request of a class used into a rule.

@@ -284,7 +284,9 @@ Ele lê os traces dos últimos 7 dias e os scorecards e, com pelo menos 20 trace
 pode propor:
 
 - mandar primeiro para um alvo local uma classe que foi para o Claude, quando esse alvo tem um
-  scorecard recente e aprovado para a classe e falha em menos de 2% das outras requisições dele;
+  scorecard recente e aprovado para a classe, falha em menos de 2% das outras requisições dele e
+  tem um shadow replay recente e aprovado da classe (veja
+  [reliability.pt-BR.md](reliability.pt-BR.md));
 - tirar um alvo local da rota de uma classe quando ele falhou ou escalou pelo menos 10% dela;
 - transformar em regra um pin que toda requisição de uma classe usou.
 
