@@ -114,27 +114,32 @@ async fn event_loop(
                                 None => conn = connect(&opts.socket, app).await,
                             }
                         }
-                        Action::Pause => set_local_agents(conn.as_ref(), app, false).await,
-                        Action::Resume => set_local_agents(conn.as_ref(), app, true).await,
+                        action @ (Action::Pause | Action::Resume) => {
+                            set_local_agents(conn.as_ref(), app, &action).await;
+                        }
                         Action::Probe(target) => {
-                            if conn.is_some() {
+                            if conn.is_some()
+                                && let Some(method) = method_for(&Action::Probe(target.clone()))
+                            {
                                 app.probe_started(target.clone());
                                 let socket = opts.socket.clone();
                                 let tx = done_tx.clone();
                                 tokio::spawn(async move {
-                                    let result = rpc(&socket, Method::Probe { target: target.clone() })
+                                    let result = rpc(&socket, method)
                                         .await
                                         .map_err(|e| format!("{e:#}"));
                                     let _ = tx.send(Done::Probed(target, result)).await;
                                 });
                             }
                         }
-                        Action::DecideProposal { id, approve } => {
-                            if conn.is_some() {
+                        action @ Action::DecideProposal { .. } => {
+                            if conn.is_some()
+                                && let Some(method) = method_for(&action)
+                                && let Action::DecideProposal { id, approve } = action
+                            {
                                 let socket = opts.socket.clone();
                                 let tx = done_tx.clone();
                                 tokio::spawn(async move {
-                                    let method = Method::DecideProposal { id: id.clone(), approve };
                                     let result = rpc(&socket, method).await.map_err(|e| format!("{e:#}"));
                                     let _ = tx.send(Done::Decided { id, approve, result }).await;
                                 });
@@ -354,14 +359,36 @@ fn check_socket_owner(socket: &Path) -> anyhow::Result<()> {
 }
 
 /// `p`: pause or resume local work through the live config layer.
-async fn set_local_agents(conn: Option<&Connection>, app: &mut App, on: bool) {
+/// The RPC an action sends to the daemon, if any.
+pub fn method_for(action: &Action) -> Option<Method> {
+    match action {
+        Action::None | Action::Quit | Action::Refresh => None,
+        Action::Pause | Action::Resume => Some(Method::SetLive {
+            key: "features.local_agents".to_owned(),
+            value: serde_json::Value::Bool(matches!(action, Action::Resume)),
+        }),
+        Action::Probe(target) => Some(Method::Probe {
+            target: target.clone(),
+        }),
+        Action::DecideProposal { id, approve } => Some(Method::DecideProposal {
+            id: id.clone(),
+            approve: *approve,
+        }),
+    }
+}
+
+/// [`Action::Pause`] or [`Action::Resume`]: sets `features.local_agents` live.
+async fn set_local_agents(conn: Option<&Connection>, app: &mut App, action: &Action) {
     let Some(conn) = conn else { return };
-    let verb = if on { "resume" } else { "pause" };
-    match conn
-        .client
-        .set_live("features.local_agents", serde_json::Value::Bool(on))
-        .await
-    {
+    let Some(Method::SetLive { key, value }) = method_for(action) else {
+        return;
+    };
+    let verb = if matches!(action, Action::Resume) {
+        "resume"
+    } else {
+        "pause"
+    };
+    match conn.client.set_live(&key, value).await {
         Ok(()) => {
             app.error = None;
             refresh(conn, app, false).await;
@@ -616,6 +643,55 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("turbid daemon"), "{e}");
+    }
+
+    #[test]
+    fn actions_map_to_the_right_rpc() {
+        let json = |a: Action| method_for(&a).map(|m| serde_json::to_value(m).unwrap());
+        assert_eq!(
+            json(Action::DecideProposal {
+                id: "p-1".into(),
+                approve: true
+            }),
+            Some(serde_json::json!({
+                "method": "decide_proposal",
+                "params": {"id": "p-1", "approve": true}
+            }))
+        );
+        assert_eq!(
+            json(Action::DecideProposal {
+                id: "p-2".into(),
+                approve: false
+            }),
+            Some(serde_json::json!({
+                "method": "decide_proposal",
+                "params": {"id": "p-2", "approve": false}
+            }))
+        );
+        assert_eq!(
+            json(Action::Probe("local:qwen8b".parse().unwrap())),
+            Some(serde_json::json!({
+                "method": "probe",
+                "params": {"target": "local:qwen8b"}
+            }))
+        );
+        assert_eq!(
+            json(Action::Pause),
+            Some(serde_json::json!({
+                "method": "set_live",
+                "params": {"key": "features.local_agents", "value": false}
+            }))
+        );
+        assert_eq!(
+            json(Action::Resume),
+            Some(serde_json::json!({
+                "method": "set_live",
+                "params": {"key": "features.local_agents", "value": true}
+            }))
+        );
+        for a in [Action::None, Action::Quit, Action::Refresh] {
+            assert_eq!(method_for(&a), None);
+        }
     }
 
     #[test]
