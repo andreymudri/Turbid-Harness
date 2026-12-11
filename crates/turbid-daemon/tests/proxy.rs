@@ -1659,3 +1659,45 @@ async fn approving_a_proposal_keeps_routes_and_comments_added_by_hand() {
     );
     p.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cleared_pin_leaves_no_stickiness_behind() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "local").await;
+    let anthropic = anthropic_mock().await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.extra = route(&["auxiliary"], &["claude:haiku", "local:qwen"]);
+    let p = start(&setup, |paths| {
+        scorecards(paths)
+            .save(&card("local:qwen", &all_classes()))
+            .unwrap();
+    })
+    .await;
+    let send = |p: &Proxy| {
+        p.post("/v1/messages", "auxiliary")
+            .header("x-claude-code-session-id", "sess-pin")
+            .json(&request_body("claude-haiku-4-5", "x", true))
+            .send()
+    };
+    let mut c = p.conn().await;
+    for (session, n) in [(Value::Null, 2), (json!("sess-pin"), 4)] {
+        let r = c
+            .call(json!({"method": "pin", "params": {"session": session, "target": "local:qwen"}}))
+            .await;
+        assert!(r.get("error").is_none(), "{r}");
+        let _ = send(&p).await.unwrap().text().await.unwrap();
+        let t = p.traces(n - 1).await;
+        assert_eq!(t[0].rule.as_deref(), Some("pin"));
+        assert_eq!(t[0].target, "local:qwen");
+        // `turbid route auto`.
+        let r = c
+            .call(json!({"method": "pin", "params": {"session": session, "target": null}}))
+            .await;
+        assert!(r.get("error").is_none(), "{r}");
+        let _ = send(&p).await.unwrap().text().await.unwrap();
+        let t = p.traces(n).await;
+        assert_eq!(t[0].target, "claude:haiku", "{}", t[0].reason);
+        assert_eq!(t[0].rule.as_deref(), Some("routes[0]"), "{}", t[0].reason);
+    }
+    p.stop().await;
+}

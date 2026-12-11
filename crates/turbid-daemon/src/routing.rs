@@ -123,7 +123,16 @@ impl RoutingState {
         self.token_repo(token).is_some()
     }
 
+    /// Sets or clears a pin, and forgets the stickiness it would leave behind: that
+    /// session's sticky entries, or every session's for the global pin.
     pub fn set_pin(&self, session: Option<String>, target: Option<Target>) {
+        {
+            let mut sticky = lock(&self.sticky);
+            match &session {
+                Some(s) => sticky.retain(|(k, _), _| k != s),
+                None => sticky.clear(),
+            }
+        }
         let mut pins = lock(&self.pins);
         match target {
             Some(t) => {
@@ -463,6 +472,15 @@ mod tests {
         r.set_pin(Some("s".into()), Some(t.clone()));
         assert_eq!(r.pins().len(), 2);
         r.set_pin(None, None);
-        assert_eq!(r.pins(), vec![(Some("s".to_owned()), t)]);
+        assert_eq!(r.pins(), vec![(Some("s".to_owned()), t.clone())]);
+
+        // Setting or clearing a pin forgets the stickiness of that session (all for global).
+        r.touch_sticky("s", RequestClass::Auxiliary, &t);
+        r.touch_sticky("other", RequestClass::Auxiliary, &t);
+        r.set_pin(Some("s".into()), None);
+        assert_eq!(r.sticky("s", RequestClass::Auxiliary), None);
+        assert_eq!(r.sticky("other", RequestClass::Auxiliary), Some(t.clone()));
+        r.set_pin(None, Some(t.clone()));
+        assert_eq!(r.sticky("other", RequestClass::Auxiliary), None);
     }
 }

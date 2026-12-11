@@ -115,7 +115,9 @@ A decisão segue esta ordem:
    rota casa, a requisição vai para `claude:<apelido do modelo pedido>` (regra `default`).
 3. **Cache sticky** (`features.cache_sticky`). O alvo que esta sessão usou para esta classe nos
    últimos 5 minutos passa para a frente enquanto estiver disponível, para o cache de prompt da
-   Anthropic continuar quente (regra `sticky`).
+   Anthropic continuar quente (regra `sticky`). Uma requisição com pin não deixa sticky para
+   trás, e definir ou limpar um pin esquece os alvos sticky da sessão (de todas as sessões, para
+   o pin global), então o `turbid route auto` volta de fato às regras.
 4. **Cota** (`features.quota_routing`). Quando a fração usada da janela de rate limit da
    Anthropic chega a `quota.threshold` (padrão 0.8) e a classe está em `quota.classes` (padrão
    `auxiliary`, `compaction`, `subagent`), os candidatos locais passam para a frente (regra

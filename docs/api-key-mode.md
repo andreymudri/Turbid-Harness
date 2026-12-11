@@ -114,7 +114,9 @@ A decision is made in this order:
    goes to `claude:<alias of the requested model>` (rule `default`).
 3. **Cache stickiness** (`features.cache_sticky`). The target this session used for this class
    in the last 5 minutes moves first while it is available, so Anthropic's prompt cache stays
-   warm (rule `sticky`).
+   warm (rule `sticky`). A pinned request leaves no stickiness behind, and setting or clearing
+   a pin forgets the session's sticky targets (every session's for the global pin), so
+   `turbid route auto` really returns to the rules.
 4. **Quota** (`features.quota_routing`). Once the used share of Anthropic's rate-limit window
    reaches `quota.threshold` (default 0.8) and the class is in `quota.classes` (default
    `auxiliary`, `compaction`, `subagent`), local candidates move first (rule `quota`). The share

@@ -670,7 +670,10 @@ impl Job {
             };
             match attempt {
                 Attempt::Done { status } => {
+                    // A pinned answer says nothing about where the session belongs once
+                    // the pin is gone.
                     if (200..300).contains(&status)
+                        && self.decision.rule != "pin"
                         && let Some(s) = &self.p.session
                     {
                         self.shared.routing.touch_sticky(s, self.p.class, &target);
