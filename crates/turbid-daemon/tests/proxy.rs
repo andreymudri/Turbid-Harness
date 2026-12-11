@@ -1365,3 +1365,420 @@ async fn the_proxy_refuses_a_non_loopback_address() {
         .unwrap()
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------------------
+// Per-repo config for run tokens
+
+impl Proxy {
+    /// Registers a fresh token with `value` (`true`, or the run's repo directory) and
+    /// returns it.
+    async fn register(&self, value: Value) -> String {
+        let token = format!("tok-{}", uuid::Uuid::new_v4().simple());
+        let hash = hex(&Sha256::digest(token.as_bytes()));
+        let mut c = self.conn().await;
+        let r = c
+            .call(json!({"method": "set_live", "params": {"key": format!("proxy.tokens.{hash}"), "value": value}}))
+            .await;
+        assert!(r.get("error").is_none(), "{r}");
+        token
+    }
+
+    async fn ask_as(&self, token: &str, class: &str, body: &Value) -> (u16, String) {
+        let r = self
+            .http
+            .post(format!("{}/v1/messages", self.base))
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-claude-code-request-class", class)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        (status, r.text().await.unwrap())
+    }
+
+    /// A directory under the test home holding `.turbid.toml` with `text`.
+    fn repo(&self, name: &str, text: &str) -> String {
+        let dir = self.home.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".turbid.toml"), text).unwrap();
+        dir.display().to_string()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_token_gets_the_privacy_and_routes_of_its_repo() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "local").await;
+    let anthropic = anthropic_mock().await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |paths| {
+        scorecards(paths)
+            .save(&card("local:qwen", &all_classes()))
+            .unwrap();
+        FingerprintStore::open(&paths.data_dir.join("fingerprints.db"))
+            .unwrap()
+            .record("secrets/plan.md", SECRET)
+            .unwrap();
+    })
+    .await;
+    let repo = p.repo(
+        "private-repo",
+        "[features]\nprivacy_routing = true\n\n[privacy]\nlocal_only = [\"secrets/**\"]\n\n\
+         [[routes]]\nmatch.class = [\"auxiliary\"]\nto = [\"local:qwen\"]\n",
+    );
+    let token = p.register(json!(repo)).await;
+
+    // The repo's privacy routing applies although the daemon's own config has it off.
+    let (status, body) = p
+        .ask_as(
+            &token,
+            "main",
+            &request_body("claude-sonnet-4-5", &format!("look: {SECRET}"), true),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("local-only content"), "{body}");
+    assert!(messages_received(&anthropic).await.is_empty());
+
+    // The repo's routes apply too.
+    let (status, _) = p
+        .ask_as(
+            &token,
+            "auxiliary",
+            &request_body("claude-haiku-4-5", "title", true),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let t = p.traces(2).await;
+    assert_eq!(t[0].target, "local:qwen", "{}", t[0].reason);
+    assert_eq!(t[0].rule.as_deref(), Some("routes[0]"));
+    assert!(messages_received(&anthropic).await.is_empty());
+
+    // The test token (registered with `true`) keeps the daemon's config.
+    let (status, _) = p
+        .ask(
+            "main",
+            &request_body("claude-sonnet-4-5", &format!("look: {SECRET}"), true),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(messages_received(&anthropic).await.len(), 1);
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn privacy_is_checked_when_any_layer_turns_it_on() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "local").await;
+    let anthropic = anthropic_mock().await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.features = "privacy_routing = true".into();
+    let p = start(&setup, |paths| {
+        FingerprintStore::open(&paths.data_dir.join("fingerprints.db"))
+            .unwrap()
+            .record("secrets/plan.md", SECRET)
+            .unwrap();
+    })
+    .await;
+    // The repo turns privacy routing off; the user file's `true` still counts.
+    let repo = p.repo("lax-repo", "[features]\nprivacy_routing = false\n");
+    let token = p.register(json!(repo)).await;
+    let (status, body) = p
+        .ask_as(
+            &token,
+            "main",
+            &request_body("claude-sonnet-4-5", &format!("look: {SECRET}"), true),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(messages_received(&anthropic).await.is_empty());
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_local_only_secret_never_reaches_anthropic() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_mock().await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.features = "privacy_routing = true".into();
+    let p = start(&setup, |paths| {
+        FingerprintStore::open(&paths.data_dir.join("fingerprints.db"))
+            .unwrap()
+            .record(
+                "secrets/prod.env",
+                "DB_PASSWORD=hunter2-prod-Xk29 owner=payments team\n",
+            )
+            .unwrap();
+    })
+    .await;
+    let (status, body) = p
+        .ask(
+            "main",
+            &request_body(
+                "claude-sonnet-4-5",
+                "why does DB_PASSWORD=hunter2-prod-Xk29 fail?",
+                true,
+            ),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(messages_received(&anthropic).await.is_empty());
+    p.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------
+// Anthropic errors inside a 200 stream
+
+const SSE_ERROR: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+
+async fn anthropic_streaming(body: String) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_200_stream_that_starts_with_an_error_falls_back() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "local answer").await;
+    let anthropic = anthropic_streaming(format!(
+        "event: ping\ndata: {{\"type\":\"ping\"}}\n\n{SSE_ERROR}"
+    ))
+    .await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.extra = route(&["auxiliary"], &["claude:haiku", "local:qwen"]);
+    let p = start(&setup, |paths| {
+        scorecards(paths)
+            .save(&card("local:qwen", &all_classes()))
+            .unwrap();
+    })
+    .await;
+    let (status, body) = p
+        .ask("auxiliary", &request_body("claude-haiku-4-5", "x", true))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let f = frames(&body);
+    assert!(f.iter().all(|(e, _)| e != "error"), "{body}");
+    assert_eq!(f.last().unwrap().0, "message_stop", "{body}");
+    assert_eq!(messages_received(&ollama).await.len(), 1);
+    let t = &p.traces(1).await[0];
+    assert_eq!(t.verdict, Verdict::Escalated, "{t:?}");
+    assert_eq!(t.target, "claude:haiku");
+    assert_eq!(t.escalated_to.as_deref(), Some("local:qwen"));
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_event_from_the_last_candidate_passes_through_as_failed() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_streaming(SSE_ERROR.to_owned()).await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
+    let (status, body) = p
+        .ask("main", &request_body("claude-sonnet-4-5", "x", true))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(frames(&body)[0].0, "error", "{body}");
+    let t = &p.traces(1).await[0];
+    assert_eq!(t.verdict, Verdict::Failed, "{t:?}");
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_event_mid_stream_is_traced_failed() {
+    let ollama = ollama_mock().await;
+    let all = sse_of("claude-sonnet-4-5", "partial");
+    let cut = all.find("event: content_block_stop").unwrap();
+    let anthropic = anthropic_streaming(format!("{}{SSE_ERROR}", &all[..cut])).await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
+    let (status, body) = p
+        .ask("main", &request_body("claude-sonnet-4-5", "x", true))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let f = frames(&body);
+    assert_eq!(f[0].0, "message_start", "{body}");
+    assert_eq!(f.last().unwrap().0, "error", "{body}");
+    let t = &p.traces(1).await[0];
+    assert_eq!(t.verdict, Verdict::Failed, "{t:?}");
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approving_a_proposal_keeps_routes_and_comments_added_by_hand() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_mock().await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |paths| {
+        scorecards(paths)
+            .save(&card("local:qwen", &all_classes()))
+            .unwrap();
+        let store = TraceStore::open(&paths.traces_db()).unwrap();
+        for i in 0..25 {
+            store.insert(&claude_trace(i)).unwrap();
+        }
+    })
+    .await;
+    // Edited by hand after the daemon loaded the file.
+    let mut text = std::fs::read_to_string(p.paths.user_config()).unwrap();
+    text.insert_str(0, "# tuned by hand, keep this\n");
+    text.push_str(&route(&["main"], &["claude:opus"]));
+    std::fs::write(p.paths.user_config(), &text).unwrap();
+
+    let mut c = p.conn().await;
+    let r = c.call(json!({"method": "tune"})).await;
+    let id = r["result"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{r}"))
+        .to_owned();
+    let r = c
+        .call(json!({"method": "decide_proposal", "params": {"id": id, "approve": true}}))
+        .await;
+    assert_eq!(r["result"]["state"], "approved", "{r}");
+    let after = std::fs::read_to_string(p.paths.user_config()).unwrap();
+    assert!(after.starts_with("# tuned by hand, keep this\n"), "{after}");
+    let cfg = turbid_core::config::load(&turbid_core::config::Sources {
+        user_file: Some(p.paths.user_config()),
+        ..Default::default()
+    })
+    .unwrap()
+    .config;
+    assert!(
+        cfg.routes
+            .iter()
+            .any(|r| r.matcher.class == [RequestClass::Main]
+                && r.to == ["claude:opus".parse().unwrap()]),
+        "{after}"
+    );
+    assert!(
+        cfg.routes
+            .iter()
+            .any(|r| r.matcher.class == [RequestClass::Auxiliary]),
+        "{after}"
+    );
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cleared_pin_leaves_no_stickiness_behind() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "local").await;
+    let anthropic = anthropic_mock().await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.extra = route(&["auxiliary"], &["claude:haiku", "local:qwen"]);
+    let p = start(&setup, |paths| {
+        scorecards(paths)
+            .save(&card("local:qwen", &all_classes()))
+            .unwrap();
+    })
+    .await;
+    let send = |p: &Proxy| {
+        p.post("/v1/messages", "auxiliary")
+            .header("x-claude-code-session-id", "sess-pin")
+            .json(&request_body("claude-haiku-4-5", "x", true))
+            .send()
+    };
+    let mut c = p.conn().await;
+    for (session, n) in [(Value::Null, 2), (json!("sess-pin"), 4)] {
+        let r = c
+            .call(json!({"method": "pin", "params": {"session": session, "target": "local:qwen"}}))
+            .await;
+        assert!(r.get("error").is_none(), "{r}");
+        let _ = send(&p).await.unwrap().text().await.unwrap();
+        let t = p.traces(n - 1).await;
+        assert_eq!(t[0].rule.as_deref(), Some("pin"));
+        assert_eq!(t[0].target, "local:qwen");
+        // `turbid route auto`.
+        let r = c
+            .call(json!({"method": "pin", "params": {"session": session, "target": null}}))
+            .await;
+        assert!(r.get("error").is_none(), "{r}");
+        let _ = send(&p).await.unwrap().text().await.unwrap();
+        let t = p.traces(n).await;
+        assert_eq!(t[0].target, "claude:haiku", "{}", t[0].reason);
+        assert_eq!(t[0].rule.as_deref(), Some("routes[0]"), "{}", t[0].reason);
+    }
+    p.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------
+// Model ids for cross-family Claude targets
+
+async fn anthropic_with_models(models: Option<Value>) -> MockServer {
+    let server = anthropic_mock().await;
+    let reply = match models {
+        Some(m) => ResponseTemplate::new(200).set_body_json(json!({ "data": m })),
+        None => ResponseTemplate::new(500),
+    };
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(reply)
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn models_listed(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/v1/models")
+        .count()
+}
+
+async fn sent_model(server: &MockServer, n: usize) -> String {
+    let sent: Value = serde_json::from_slice(&messages_received(server).await[n].body).unwrap();
+    sent["model"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cross_family_target_gets_the_newest_listed_model_cached() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_with_models(Some(json!([
+        {"id": "claude-sonnet-4-6"},
+        {"id": "claude-opus-4-7-20261001"},
+        {"id": "claude-opus-4-5-20251101"},
+        {"id": "claude-haiku-4-5-20251001"}
+    ])))
+    .await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.extra = route(&["main"], &["claude:opus"]);
+    let p = start(&setup, |_| {}).await;
+    for _ in 0..2 {
+        let (status, body) = p
+            .ask("main", &request_body("claude-sonnet-4-5", "x", true))
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(sent_model(&anthropic, 0).await, "claude-opus-4-7-20261001");
+    assert_eq!(sent_model(&anthropic, 1).await, "claude-opus-4-7-20261001");
+    assert_eq!(models_listed(&anthropic).await, 1, "the list is cached");
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_models_win_and_an_unreadable_list_falls_back_to_the_alias() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_with_models(None).await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.extra = format!(
+        "[proxy.models]\nopus = \"my-opus-id\"\n\n{}{}",
+        route(&["main"], &["claude:opus"]),
+        route(&["auxiliary"], &["claude:sonnet"])
+    );
+    let p = start(&setup, |_| {}).await;
+    let (status, body) = p
+        .ask("main", &request_body("claude-sonnet-4-5", "x", true))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(sent_model(&anthropic, 0).await, "my-opus-id");
+    let (status, body) = p
+        .ask("auxiliary", &request_body("claude-haiku-4-5", "x", true))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(sent_model(&anthropic, 1).await, "claude-sonnet-4-5");
+    p.stop().await;
+}

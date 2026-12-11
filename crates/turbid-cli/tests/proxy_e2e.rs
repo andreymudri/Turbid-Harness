@@ -97,9 +97,14 @@ impl Env {
     }
     /// Starts `turbid daemon` and waits for its socket to answer.
     async fn daemon(&self) -> Daemon {
+        self.daemon_in(&self.repo()).await
+    }
+    /// Starts `turbid daemon` from `dir` and waits for its socket to answer.
+    async fn daemon_in(&self, dir: &Path) -> Daemon {
         let log = std::fs::File::create(self.dir.path().join("daemon.log")).unwrap();
         let child = self
             .cmd(&["daemon"])
+            .current_dir(dir)
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
@@ -715,6 +720,53 @@ async fn each_request_class_is_routed_streamed_traced_and_explained() {
     let v: Value = serde_json::from_str(&a.body).unwrap();
     assert_eq!(v["error"]["type"], "authentication_error", "{v}");
 
+    env.stop_daemon(daemon).await;
+}
+
+const PRIVATE_TEXT: &str = "the launch codes for project nightjar are kept in the blue binder on the third shelf of the archive room and must never leave this building under any circumstances";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_in_a_private_repo_keeps_local_only_content_from_anthropic() {
+    let ollama = fake_ollama().await;
+    let anthropic = fake_anthropic().await;
+    // The user config has privacy routing off; only the repo turns it on.
+    let env = Env::new(&config(&ollama.uri(), &anthropic.uri(), "qwen3:8b", ""));
+    std::fs::write(
+        env.repo().join(".turbid.toml"),
+        "[features]\nprivacy_routing = true\n\n[privacy]\nlocal_only = [\"secrets/**\"]\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&env.paths().data_dir).unwrap();
+    turbid_core::privacy::FingerprintStore::open(&env.paths().data_dir.join("fingerprints.db"))
+        .unwrap()
+        .record("secrets/plan.md", PRIVATE_TEXT)
+        .unwrap();
+    // The daemon starts elsewhere, so its own config is not the repo's.
+    let daemon = env.daemon_in(&env.home()).await;
+    let session = env.run_api_key().await;
+
+    let a = post(
+        &session,
+        "/v1/messages",
+        &Hints {
+            class: "main",
+            agent_type: None,
+        },
+        &request(
+            "claude-sonnet-4-5",
+            "You are Claude Code.",
+            &format!("summarise: {PRIVATE_TEXT}"),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(a.status, 400, "{}", a.body);
+    assert!(a.body.contains("local-only content"), "{}", a.body);
+    assert!(
+        received(&anthropic, "/v1/messages").await.is_empty(),
+        "local-only content reached Anthropic"
+    );
+    session.end().await;
     env.stop_daemon(daemon).await;
 }
 

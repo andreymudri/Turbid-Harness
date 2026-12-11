@@ -55,13 +55,20 @@ to = ["local:qwen8b", "claude:sonnet"]
 1. stops with an error when the key's variable is unset or empty;
 2. makes sure a daemon answers and that its proxy listens on `proxy.listen` (it turns API-key
    mode on in a running daemon when needed);
-3. registers a fresh random token (32 bytes, as 64 hex digits) with the daemon;
+3. registers a fresh random token (32 bytes, as 64 hex digits) with the daemon, together with
+   the directory it was started in;
 4. launches `claude` with `ANTHROPIC_BASE_URL=http://<proxy address>`,
    `ANTHROPIC_AUTH_TOKEN=<token>`, `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` and
-   `ANTHROPIC_DEFAULT_HAIKU_MODEL` (`proxy.haiku_model`, else `claude-haiku-4-5`), and with
+   `ANTHROPIC_DEFAULT_HAIKU_MODEL` (`proxy.models.haiku`, else the newest Haiku in Anthropic's
+   model list, else `claude-haiku-4-5`), and with
    `ANTHROPIC_API_KEY` and the key's variable removed, so Claude Code never sees the key;
 5. registers the MCP tools as in subscription mode;
 6. withdraws the token when `claude` exits.
+
+The proxy routes each token's requests by the config of the directory `turbid run` started in,
+not the daemon's own: the user file, that repo's `.turbid.toml` (its trust-gated keys only when
+it is trusted) and the live overrides. That repo's `routes`, `mode`, `pin` and privacy settings
+apply even when the daemon was started somewhere else.
 
 `turbid run --api-key --dry-run` prints that environment (with a placeholder token) and the
 `claude` command line without starting anything.
@@ -108,7 +115,9 @@ A decision is made in this order:
    goes to `claude:<alias of the requested model>` (rule `default`).
 3. **Cache stickiness** (`features.cache_sticky`). The target this session used for this class
    in the last 5 minutes moves first while it is available, so Anthropic's prompt cache stays
-   warm (rule `sticky`).
+   warm (rule `sticky`). A pinned request leaves no stickiness behind, and setting or clearing
+   a pin forgets the session's sticky targets (every session's for the global pin), so
+   `turbid route auto` really returns to the rules.
 4. **Quota** (`features.quota_routing`). Once the used share of Anthropic's rate-limit window
    reaches `quota.threshold` (default 0.8) and the class is in `quota.classes` (default
    `auxiliary`, `compaction`, `subagent`), local candidates move first (rule `quota`). The share
@@ -142,9 +151,10 @@ Local errors are reworded the way Anthropic would put them: a context overflow b
 
 For a `claude:` target the request goes to `proxy.upstream` with the API key in `x-api-key` and
 Anthropic's answer passes through unchanged. When the target's alias (`haiku`, `sonnet`,
-`opus`) differs from the requested model's, the model becomes `claude-haiku-4-5` (or
-`proxy.haiku_model`), `claude-sonnet-4-5` or `claude-opus-4-1`; another target name is sent as
-written.
+`opus`) differs from the requested model's, the model becomes `proxy.models.<alias>` when set
+(`proxy.haiku_model` also counts for Haiku), else the newest model of that family in
+Anthropic's `GET /v1/models` list (kept for an hour), else `claude-haiku-4-5`,
+`claude-sonnet-4-5` or `claude-opus-4-5`; another target name is sent as written.
 
 ### Fallback
 
@@ -153,6 +163,11 @@ transparently; an Anthropic 429 or 5xx also falls back while another candidate i
 trace then has the verdict `escalated`, names the first target, and records the one that
 served it. Once content was sent, a failure ends the stream with an Anthropic `error` event,
 since bytes already sent cannot be taken back.
+
+A 200 stream from Anthropic whose first event (pings aside) is an `error` also falls back while
+another candidate is left; the proxy holds the stream until that first event. With no candidate
+left it passes through as it came. Every `error` event that reaches Claude Code gives the trace
+the verdict `failed`.
 
 ### count_tokens
 
@@ -198,16 +213,38 @@ on. On the TUI Probes screen (`3`), `r` re-probes the selected target.
 With `features.privacy_routing` on and `privacy.local_only` labels set (path globs,
 `vault:<glob>` or `tag:<name>`), turbid fingerprints the local-only content its own tools read:
 files read or grepped by the local agents and `local_summarize`, and vault notes read through
-turbid. The store, `fingerprints.db`, holds hashes of 12-word windows and the source's name,
-never the text.
+turbid. A path label is matched against the file's canonical path inside the repo, so
+`src/../secrets/db.md`, an absolute path or a symlink to the file counts as `secrets/db.md`.
+The store, `fingerprints.db`, holds the source's name and hashes, never the text:
 
-The proxy checks every request against the store. A request that carries fingerprinted content
-(at least three matching windows) may only go to a local target; when no local target can take
-it, Claude Code gets a 400 `invalid_request_error` and nothing is sent to Anthropic. The MCP
-tools hold such content back from Claude as well.
+- one hash per 12-word window of the text (lowercased, whitespace collapsed);
+- one hash per line of at least 8 characters (trimmed, whitespace collapsed, lowercased);
+- one hash per whitespace-separated token of at least 12 characters that holds a digit or a
+  symbol, such as `DB_PASSWORD=hunter2-prod-Xk29`.
 
-Only content that turbid's tools have read is fingerprinted. A file Claude Code reads with its
-own tools, which turbid never saw, is not recognised.
+The proxy checks every request against the store when any config layer of that request (the
+user file, the repo file or a live override) sets `features.privacy_routing = true`, even when
+a later layer turns it off again: privacy fails closed. A request carries fingerprinted content
+when it shares at least three 12-word windows with a source, holds one of its lines as a line
+of its own, or holds one of its tokens. Such a request may only go to a local target; when no
+local target can take it, Claude Code gets a 400 `invalid_request_error` and nothing is sent to
+Anthropic.
+
+The MCP tools hold such content back from Claude as well. An answer from a local agent run
+that read a local-only file (or got a local-only vault note among its search hits) is withheld
+whether or not it quotes the content, unless `privacy.allow_summaries` is on; with it on, only
+answers that carry fingerprinted content are withheld.
+
+Detection has limits:
+
+- Only content that turbid's tools have read is fingerprinted. A file Claude Code reads with
+  its own tools, which turbid never saw, is not recognised.
+- A fragment shorter than three windows (about 14 consecutive words) is recognised only through
+  a whole line or a distinctive token. A short secret made only of letters, or under 12
+  characters, inside a longer line is not recognised; nor is content that was reworded,
+  translated, re-encoded or split across lines differently.
+- Short lines are fingerprinted too, so a common line of a local-only file (a heading, a
+  closing tag) also keeps a request that holds it on the machine.
 
 ## Traces and `turbid why`
 
@@ -239,8 +276,10 @@ evidence, may propose:
 - turning a pin that every request of a class used into a rule.
 
 A proposal is a diff of the file that holds the routes (the repo `.turbid.toml` when the routes
-come from it, else `config.toml`), with a rationale and the trace ids behind it. Nothing changes
-until you approve it:
+come from it, else `config.toml`), with a rationale and the trace ids behind it. It starts from
+the routes in that file as it is on disk (the loaded ones only when the file has none), so routes
+you added by hand are kept, and it rewrites only the `[[routes]]` entries: comments, layout and
+every other key stay as they are. Nothing changes until you approve it:
 
 ```sh
 turbid proposals                 # list

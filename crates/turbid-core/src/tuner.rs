@@ -88,8 +88,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Build proposals from `traces`, `cards` and the text of the file to edit, `current_toml`.
-/// Routes are taken from the effective `cfg` (arrays replace whole across layers), and the
-/// whole `routes` array is written to the file. Proposals target [`ProposalTarget::User`];
+/// Routes are taken from that file (from the effective `cfg` when it has none; arrays
+/// replace whole across layers), and only the file's `routes` array is rewritten: its
+/// comments and other keys stay as they are. Proposals target [`ProposalTarget::User`];
 /// a caller passing the repo file's text sets `target_file` to `Repo`. Returns nothing when
 /// `current_toml` does not parse.
 pub fn propose(
@@ -112,6 +113,21 @@ pub fn propose_at(
     let Ok(table) = current_toml.parse::<toml::Table>() else {
         return Vec::new();
     };
+    // Routes come from the file being edited (the user may have changed it since the
+    // config was loaded); the effective ones only when that file has none.
+    let file_cfg;
+    let cfg = match table.get("routes") {
+        Some(routes) => {
+            let Ok(routes) = routes.clone().try_into::<Vec<Route>>() else {
+                return Vec::new();
+            };
+            let mut c = cfg.clone();
+            c.routes = routes;
+            file_cfg = c;
+            &file_cfg
+        }
+        None => cfg,
+    };
     let since = now_ms - WINDOW_DAYS * DAY_MS;
     let recent: Vec<&TraceRecord> = traces.iter().filter(|t| t.ts_ms >= since).collect();
 
@@ -125,7 +141,7 @@ pub fn propose_at(
     let base_hash = toml_hash(current_toml);
     let mut out: Vec<Proposal> = Vec::new();
     for change in changes {
-        let Some(new_toml) = with_routes(&table, &change.routes) else {
+        let Some(new_toml) = with_routes(current_toml, &change.routes) else {
             continue;
         };
         if new_toml == current_toml {
@@ -380,16 +396,93 @@ fn rewrite_class_route(
     Some(out)
 }
 
-/// `table` with its `routes` replaced, as TOML text.
-fn with_routes(table: &toml::Table, routes: &[Route]) -> Option<String> {
-    let mut table = table.clone();
-    let routes = routes
-        .iter()
-        .map(toml::Value::try_from)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    table.insert("routes".to_owned(), toml::Value::Array(routes));
-    toml::to_string(&table).ok()
+/// `current` with only its `routes` replaced: comments, layout and every other key are kept
+/// as they are. The new routes take the old ones' place, or go at the end when there were
+/// none.
+fn with_routes(current: &str, routes: &[Route]) -> Option<String> {
+    use toml_edit::DocumentMut;
+
+    #[derive(serde::Serialize)]
+    struct Routes<'a> {
+        routes: &'a [Route],
+    }
+    let mut doc: DocumentMut = current.parse().ok()?;
+    let fresh: DocumentMut = toml::to_string(&Routes { routes }).ok()?.parse().ok()?;
+    let mut item = fresh.get("routes")?.clone();
+
+    // Table positions order the output. Spread the existing ones out so the new route
+    // tables fit where the old ones started (or after everything).
+    const SPREAD: isize = 1 << 16;
+    let mut positions = Vec::new();
+    collect_positions(doc.as_item(), &mut positions);
+    let old_start = match doc.get("routes") {
+        Some(old) => {
+            let mut p = Vec::new();
+            collect_positions(old, &mut p);
+            p.into_iter().min()
+        }
+        None => None,
+    };
+    let base = match old_start {
+        Some(p) => p.saturating_mul(SPREAD),
+        None => positions
+            .iter()
+            .max()
+            .map_or(0, |m| m.saturating_add(1).saturating_mul(SPREAD)),
+    };
+    shift_positions(doc.as_item_mut(), |p| p.saturating_mul(SPREAD));
+    let mut fresh_positions = Vec::new();
+    collect_positions(&item, &mut fresh_positions);
+    let first = fresh_positions.iter().min().copied().unwrap_or(0);
+    shift_positions(&mut item, |p| base.saturating_add(p - first));
+    doc.insert("routes", item);
+    Some(doc.to_string())
+}
+
+/// Positions of every table under `item` (itself included).
+fn collect_positions(item: &toml_edit::Item, out: &mut Vec<isize>) {
+    match item {
+        toml_edit::Item::Table(t) => {
+            if let Some(p) = t.position() {
+                out.push(p);
+            }
+            for (_, child) in t.iter() {
+                collect_positions(child, out);
+            }
+        }
+        toml_edit::Item::ArrayOfTables(a) => {
+            for t in a.iter() {
+                if let Some(p) = t.position() {
+                    out.push(p);
+                }
+                for (_, child) in t.iter() {
+                    collect_positions(child, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Maps the position of every table under `item` (itself included) through `f`.
+fn shift_positions(item: &mut toml_edit::Item, f: impl Fn(isize) -> isize + Copy) {
+    fn table(t: &mut toml_edit::Table, f: impl Fn(isize) -> isize + Copy) {
+        if let Some(p) = t.position() {
+            t.set_position(Some(f(p)));
+        }
+        for (_, child) in t.iter_mut() {
+            shift_positions(child, f);
+        }
+    }
+    match item {
+        toml_edit::Item::Table(t) => table(t, f),
+        toml_edit::Item::ArrayOfTables(a) => {
+            for t in a.iter_mut() {
+                table(t, f);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A unified diff (3 lines of context) from `old` to `new`, by longest common subsequence of
@@ -743,6 +836,95 @@ class = ["auxiliary"]
         // Unrelated keys survive the round trip.
         let back: toml::Table = p.new_toml.parse().unwrap();
         assert_eq!(back["mode"].as_str(), Some("auto"));
+    }
+
+    #[test]
+    fn a_proposal_keeps_the_comments_and_layout_of_the_file() {
+        let file = r#"# my turbid config
+mode = "auto" # chosen by hand
+
+[backends.qwen8b]
+# the GPU box
+kind = "ollama"
+url = "http://127.0.0.1:11434"
+
+[[routes]]
+to = ["claude:haiku"]
+
+[routes.match]
+class = ["auxiliary"]
+
+[features]
+# keep the vault off here
+vault = false
+"#;
+        let traces = many(
+            20,
+            RequestClass::Auxiliary,
+            "claude:haiku",
+            Some("routes[0]"),
+            Verdict::Ok,
+        );
+        let cards = [card("local:qwen8b", vec![RequestClass::Auxiliary])];
+        let ps = propose_at(&traces, &cards, file, &cfg(), NOW);
+        assert_eq!(ps.len(), 1, "{ps:#?}");
+        let new = &ps[0].new_toml;
+        for kept in [
+            "# my turbid config\n",
+            "mode = \"auto\" # chosen by hand\n",
+            "# the GPU box\n",
+            "# keep the vault off here\n",
+        ] {
+            assert!(new.contains(kept), "lost {kept:?}:\n{new}");
+        }
+        // Only the routes changed, in place: backends before them, features after.
+        let backends = new.find("[backends.qwen8b]").unwrap();
+        let routes = new.find("[[routes]]").unwrap();
+        let features = new.find("[features]").unwrap();
+        assert!(backends < routes && routes < features, "{new}");
+        assert_eq!(
+            routes_of(&ps[0])[0].to,
+            vec![
+                "local:qwen8b".parse().unwrap(),
+                "claude:haiku".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn routes_come_from_the_file_being_edited() {
+        // The file gained a main route by hand; the effective config has not seen it yet.
+        let file = format!(
+            "{FILE}\n[[routes]]\nto = [\"claude:opus\"]\n\n[routes.match]\nclass = [\"main\"]\n"
+        );
+        let traces = many(
+            20,
+            RequestClass::Auxiliary,
+            "claude:haiku",
+            Some("routes[0]"),
+            Verdict::Ok,
+        );
+        let cards = [card("local:qwen8b", vec![RequestClass::Auxiliary])];
+        let ps = propose_at(&traces, &cards, &file, &cfg(), NOW);
+        assert_eq!(ps.len(), 1, "{ps:#?}");
+        let routes = routes_of(&ps[0]);
+        assert_eq!(routes.len(), 2, "{}", ps[0].new_toml);
+        assert_eq!(routes[1].matcher.class, vec![RequestClass::Main]);
+        assert_eq!(routes[1].to, vec!["claude:opus".parse().unwrap()]);
+
+        // A file without routes takes the effective ones.
+        let mut effective = cfg();
+        effective.routes[0].to = vec!["claude:sonnet".parse().unwrap()];
+        let bare = "mode = \"auto\"\n";
+        let ps = propose_at(&traces, &cards, bare, &effective, NOW);
+        assert_eq!(ps.len(), 1, "{ps:#?}");
+        assert_eq!(
+            routes_of(&ps[0])[0].to,
+            vec![
+                "local:qwen8b".parse().unwrap(),
+                "claude:sonnet".parse().unwrap()
+            ]
+        );
     }
 
     #[test]

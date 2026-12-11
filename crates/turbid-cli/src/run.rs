@@ -25,8 +25,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// The supervisor gives up after this many restarts within [`RESTART_WINDOW`].
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
-/// What Claude Code's Haiku alias is pinned to when `proxy.haiku_model` is not set.
-pub const DEFAULT_HAIKU_MODEL: &str = "claude-haiku-4-5";
+/// How long `turbid run` waits for Anthropic's model list.
+const MODELS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
@@ -117,6 +117,43 @@ impl ApiKeyEnv {
     }
 }
 
+/// The model for Claude Code's Haiku alias: `proxy.models.haiku` (or `proxy.haiku_model`),
+/// else the newest Haiku in Anthropic's model list, else the fallback alias.
+async fn haiku_model(config: &Config, key_env: &str) -> String {
+    if let Some(m) = config.proxy.model_for("haiku") {
+        return m;
+    }
+    let fallback = turbid_core::config::fallback_claude_model("haiku")
+        .unwrap_or("claude-haiku-4-5")
+        .to_owned();
+    let backend = match turbid_backends::anthropic::AnthropicBackend::from_env(
+        "anthropic",
+        &config.proxy.upstream,
+        key_env,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::info!(error = %e, "could not ask Anthropic for its models");
+            return fallback;
+        }
+    };
+    use turbid_backends::backend::Backend as _;
+    match tokio::time::timeout(MODELS_TIMEOUT, backend.list_models()).await {
+        Ok(Ok(models)) => {
+            let ids: Vec<String> = models.into_iter().map(|m| m.name).collect();
+            turbid_backends::anthropic::newest_of_family(&ids, "haiku").unwrap_or(fallback)
+        }
+        Ok(Err(e)) => {
+            tracing::info!(error = %e, "could not read Anthropic's model list");
+            fallback
+        }
+        Err(_) => {
+            tracing::info!("Anthropic's model list did not come in time");
+            fallback
+        }
+    }
+}
+
 /// A fresh per-run proxy token: 32 random bytes from the kernel, as 64 hex digits.
 fn new_token() -> anyhow::Result<String> {
     use std::io::Read as _;
@@ -128,8 +165,9 @@ fn new_token() -> anyhow::Result<String> {
 }
 
 /// Makes sure the daemon's proxy listens (turning on API-key auth in the daemon when it is
-/// off) and lets it accept `token`. Returns the proxy's address.
-async fn open_proxy(socket: &Path, token: &str) -> anyhow::Result<String> {
+/// off) and lets it accept `token`, whose requests get the config of `repo_dir` (the
+/// directory the run started in). Returns the proxy's address.
+async fn open_proxy(socket: &Path, token: &str, repo_dir: &Path) -> anyhow::Result<String> {
     let client = ControlClient::connect(socket.to_path_buf(), "turbid-run").await?;
     let mut proxy = client.status().await?.proxy;
     if proxy.is_none() {
@@ -144,7 +182,7 @@ async fn open_proxy(socket: &Path, token: &str) -> anyhow::Result<String> {
             "the daemon accepted API-key mode but its proxy is not listening; check proxy.listen and the daemon log"
         )
     })?;
-    client.register_token(token).await?;
+    client.register_token(token, Some(repo_dir)).await?;
     Ok(proxy)
 }
 
@@ -271,18 +309,15 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
         config.features.local_agents,
         &args.claude_args,
     );
-    let haiku_model = config
-        .proxy
-        .haiku_model
-        .clone()
-        .unwrap_or_else(|| DEFAULT_HAIKU_MODEL.to_owned());
-
     if args.dry_run {
         if let Some(key_env) = key_env {
             let api = ApiKeyEnv {
                 listen: config.proxy.listen.clone(),
                 token: "<a new token for each run>".to_owned(),
-                haiku_model,
+                haiku_model: config
+                    .proxy
+                    .model_for("haiku")
+                    .unwrap_or_else(|| "<the newest Haiku model Anthropic lists>".to_owned()),
                 key_env,
             };
             println!("environment (unset: {}):", api.removed().join(", "));
@@ -308,8 +343,9 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     )
     .await?;
     if let Some(key_env) = key_env {
+        let haiku_model = haiku_model(config, &key_env).await;
         let token = new_token()?;
-        let listen = open_proxy(&paths.control_socket(), &token).await?;
+        let listen = open_proxy(&paths.control_socket(), &token, &cwd).await?;
         launch.api_key = Some(ApiKeyEnv {
             listen,
             token,
@@ -573,13 +609,13 @@ async fn supervise(
             }
         };
         if let Some(token) = &token {
-            reopen_proxy(&paths.control_socket(), token).await;
+            reopen_proxy(&paths.control_socket(), token, &cwd).await;
         }
     }
 }
 
 /// After a restart: waits for the new daemon to answer, then reopens the proxy for `token`.
-async fn reopen_proxy(socket: &Path, token: &str) {
+async fn reopen_proxy(socket: &Path, token: &str, repo_dir: &Path) {
     let deadline = Instant::now() + START_TIMEOUT;
     while !answers(socket).await {
         if Instant::now() >= deadline {
@@ -588,7 +624,7 @@ async fn reopen_proxy(socket: &Path, token: &str) {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    if let Err(e) = open_proxy(socket, token).await {
+    if let Err(e) = open_proxy(socket, token, repo_dir).await {
         tracing::info!(error = %e, "could not reopen the proxy after a restart");
     }
 }

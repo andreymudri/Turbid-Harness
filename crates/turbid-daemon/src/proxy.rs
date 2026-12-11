@@ -213,14 +213,15 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// Whether the request carries a registered per-run token.
-fn authorized(shared: &Shared, headers: &[(String, String)]) -> bool {
+/// `None` unless the request carries a registered per-run token; else the directory that
+/// run started in, whose config the request gets.
+fn authorized(shared: &Shared, headers: &[(String, String)]) -> Option<Option<String>> {
     let bearer = header(headers, "authorization").and_then(|v| {
         v.strip_prefix("Bearer ")
             .or_else(|| v.strip_prefix("bearer "))
     });
-    let token = bearer.or_else(|| header(headers, "x-api-key"));
-    token.is_some_and(|t| shared.routing.token_ok(t.trim()))
+    let token = bearer.or_else(|| header(headers, "x-api-key"))?;
+    shared.routing.token_repo(token.trim())
 }
 
 fn class_of(headers: &[(String, String)]) -> RequestClass {
@@ -277,10 +278,11 @@ fn estimate_tokens(body: &Value) -> u64 {
     u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX)
 }
 
-/// Whether privacy routing is on and the body holds fingerprinted local-only content. An
-/// unreadable fingerprint store counts as private, so nothing leaves by mistake.
-fn is_private(shared: &Shared, cfg: &Config, body: &Value) -> bool {
-    if !cfg.features.privacy_routing {
+/// Whether privacy routing applies (`checked`: any config layer of the request turned it
+/// on) and the body holds fingerprinted local-only content. An unreadable fingerprint
+/// store counts as private, so nothing leaves by mistake.
+fn is_private(shared: &Shared, checked: bool, body: &Value) -> bool {
+    if !checked {
         return false;
     }
     let text = body_text(body).join("\n");
@@ -297,21 +299,18 @@ fn is_private(shared: &Shared, cfg: &Config, body: &Value) -> bool {
     }
 }
 
-/// The model id sent to Anthropic for `target`: the requested one when it is the same
-/// family, else the target's (a bare `haiku` uses `proxy.haiku_model` when set).
-fn claude_model(cfg: &Config, target: &Target, requested: &str) -> Option<String> {
+/// The Claude family (`haiku`, `sonnet`, `opus`) whose model must replace the requested one
+/// for `target`, or the target's own model id: `None` when the requested model is already of
+/// the target's family.
+fn cross_family(target: &Target, requested: &str) -> Option<Result<&'static str, String>> {
     if router::alias_from_model(requested) == router::alias_from_model(&target.name) {
         return None;
     }
     Some(match target.name.as_str() {
-        "haiku" => cfg
-            .proxy
-            .haiku_model
-            .clone()
-            .unwrap_or_else(|| "claude-haiku-4-5".to_owned()),
-        "sonnet" => "claude-sonnet-4-5".to_owned(),
-        "opus" => "claude-opus-4-1".to_owned(),
-        other => other.to_owned(),
+        "haiku" => Ok("haiku"),
+        "sonnet" => Ok("sonnet"),
+        "opus" => Ok("opus"),
+        other => Err(other.to_owned()),
     })
 }
 
@@ -329,13 +328,13 @@ struct Parsed {
 
 fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box<Response<Body>>> {
     let headers = header_pairs(headers);
-    if !authorized(shared, &headers) {
+    let Some(repo_dir) = authorized(shared, &headers) else {
         return Err(Box::new(error_response(
             401,
             "authentication_error",
             UNAUTHORIZED,
         )));
-    }
+    };
     let body: Value = serde_json::from_slice(raw).map_err(|_| {
         Box::new(error_response(
             400,
@@ -350,7 +349,18 @@ fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box
             "the request body must be a JSON object",
         )));
     }
-    let cfg = shared.config();
+    // The config of the repo the run started in: its routes, mode, pin and privacy.
+    let resolved = shared.config_for(repo_dir.as_deref()).map_err(|e| {
+        tracing::warn!(error = %e, "could not load the run's config");
+        Box::new(error_response(
+            500,
+            "api_error",
+            &format!("turbid could not load the config for this run ({e:#}); fix it and retry"),
+        ))
+    })?;
+    let mut cfg = resolved.config.clone();
+    // Fail closed: a layer that turned privacy routing on keeps it on for this request.
+    cfg.features.privacy_routing = resolved.privacy_checked();
     Ok(Parsed {
         class: class_of(&headers),
         agent_type: header(&headers, "x-claude-code-agent-type").map(str::to_owned),
@@ -360,7 +370,7 @@ fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        private: is_private(shared, &cfg, &body),
+        private: is_private(shared, cfg.features.privacy_routing, &body),
         headers,
         body,
         cfg,
@@ -657,7 +667,10 @@ impl Job {
             };
             match attempt {
                 Attempt::Done { status } => {
+                    // A pinned answer says nothing about where the session belongs once
+                    // the pin is gone.
                     if (200..300).contains(&status)
+                        && self.decision.rule != "pin"
                         && let Some(s) = &self.p.session
                     {
                         self.shared.routing.touch_sticky(s, self.p.class, &target);
@@ -860,7 +873,17 @@ impl Job {
             )));
         };
         let mut body = self.p.body.clone();
-        if let Some(m) = claude_model(&self.p.cfg, target, &self.p.model)
+        let model = match cross_family(target, &self.p.model) {
+            None => None,
+            Some(Err(id)) => Some(id),
+            Some(Ok(family)) => {
+                self.shared
+                    .routing
+                    .claude_model(&self.p.cfg, &backend, family)
+                    .await
+            }
+        };
+        if let Some(m) = model
             && let Some(obj) = body.as_object_mut()
         {
             obj.insert("model".into(), Value::String(m));
@@ -907,10 +930,66 @@ impl Job {
             let _ = self.sink.chunk(error_event(f.kind, &f.message)).await;
             return Attempt::Broken(f);
         }
+        let mut parser = SseParser::new();
+        // An `error` event a 2xx stream carried, passed on to Claude Code.
+        let mut streamed_error: Option<Failure> = None;
+        // A 2xx stream is held until its first event that is not a ping: when that is an
+        // `error`, the next candidate may still take the request.
+        let mut held: Vec<Bytes> = Vec::new();
+        if is_sse && (200..300).contains(&status) {
+            let mut first: Option<(String, Value)> = None;
+            while first.is_none() {
+                let Some(chunk) = raw.body.next().await else {
+                    break;
+                };
+                let Ok(chunk) = chunk else {
+                    held.clear();
+                    break;
+                };
+                for ev in parser.push(&chunk) {
+                    let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
+                    usage.see(&ev.event, &data, self.started);
+                    if first.is_none() && ev.event != "ping" {
+                        first = Some((ev.event, data));
+                    } else if first.is_some() && ev.event == "error" {
+                        streamed_error.get_or_insert_with(|| stream_failure(&data));
+                    }
+                }
+                held.push(chunk);
+            }
+            match first {
+                Some((event, data)) if event == "error" => {
+                    let f = stream_failure(&data);
+                    if !last {
+                        return Attempt::Retry(f);
+                    }
+                    streamed_error.get_or_insert(f);
+                }
+                Some(_) => {}
+                None => {
+                    let f = Failure::overloaded(
+                        "Anthropic ended its answer before sending anything".to_owned(),
+                    );
+                    if !last {
+                        return Attempt::Retry(f);
+                    }
+                    if !self.sink.head_sent {
+                        let _ = self.sink.fail(&f).await;
+                        return Attempt::Broken(f);
+                    }
+                    let _ = self.sink.chunk(error_event(f.kind, &f.message)).await;
+                    return Attempt::Broken(f);
+                }
+            }
+        }
         if self.sink.head(status, raw.headers.clone()).await.is_err() {
             return Attempt::Gone;
         }
-        let mut parser = SseParser::new();
+        for chunk in held {
+            if self.sink.chunk(chunk).await.is_err() {
+                return Attempt::Gone;
+            }
+        }
         let mut kept: Vec<u8> = Vec::new();
         while let Some(chunk) = raw.body.next().await {
             let chunk = match chunk {
@@ -925,6 +1004,9 @@ impl Job {
                 for ev in parser.push(&chunk) {
                     let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
                     usage.see(&ev.event, &data, self.started);
+                    if ev.event == "error" {
+                        streamed_error.get_or_insert_with(|| stream_failure(&data));
+                    }
                 }
             } else if kept.len() + chunk.len() <= USAGE_SCAN_LIMIT {
                 kept.extend_from_slice(&chunk);
@@ -932,6 +1014,9 @@ impl Job {
             if self.sink.chunk(chunk).await.is_err() {
                 return Attempt::Gone;
             }
+        }
+        if let Some(f) = streamed_error {
+            return Attempt::Broken(f);
         }
         if !is_sse && let Ok(msg) = serde_json::from_slice::<Value>(&kept) {
             usage.see_message(&msg);
@@ -1021,6 +1106,19 @@ impl Job {
         );
         record(&self.shared, t);
     }
+}
+
+/// What an Anthropic `error` event inside a stream says, as a failure.
+fn stream_failure(data: &Value) -> Failure {
+    let kind = data
+        .pointer("/error/type")
+        .and_then(Value::as_str)
+        .unwrap_or("api_error");
+    let message = data
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("no message");
+    Failure::overloaded(format!("Anthropic sent an error event ({kind}: {message})"))
 }
 
 async fn call_claude(
@@ -1146,24 +1244,15 @@ mod tests {
     }
 
     #[test]
-    fn claude_model_keeps_the_requested_family() {
-        let cfg = Config::default();
+    fn cross_family_targets_need_another_model() {
         let haiku: Target = "claude:haiku".parse().unwrap();
-        assert_eq!(claude_model(&cfg, &haiku, "claude-haiku-4-5"), None);
-        assert_eq!(
-            claude_model(&cfg, &haiku, "claude-sonnet-4-5").as_deref(),
-            Some("claude-haiku-4-5")
-        );
-        let mut cfg = Config::default();
-        cfg.proxy.haiku_model = Some("my-haiku".into());
-        assert_eq!(
-            claude_model(&cfg, &haiku, "claude-opus-4-1").as_deref(),
-            Some("my-haiku")
-        );
+        assert_eq!(cross_family(&haiku, "claude-haiku-4-5"), None);
+        assert_eq!(cross_family(&haiku, "claude-sonnet-4-5"), Some(Ok("haiku")));
         let full: Target = "claude:claude-sonnet-4-5-20250929".parse().unwrap();
+        assert_eq!(cross_family(&full, "claude-sonnet-4-5"), None);
         assert_eq!(
-            claude_model(&cfg, &full, "claude-haiku-4-5").as_deref(),
-            Some("claude-sonnet-4-5-20250929")
+            cross_family(&full, "claude-haiku-4-5"),
+            Some(Err("claude-sonnet-4-5-20250929".to_owned()))
         );
     }
 

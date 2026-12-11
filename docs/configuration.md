@@ -117,7 +117,7 @@ Local agents exposed over MCP (ADR-016), such as `explore` and `review`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `local_only` | `[]` | Globs, `vault:<glob>` or `tag:<name>` that must stay local (ADR-019) |
-| `allow_summaries` | `false` | Let `local_summarize` return its summary of local-only content to Claude |
+| `allow_summaries` | `false` | Let `local_summarize`, and local agent runs that read local-only content, return their answer to Claude (answers quoting fingerprinted content are still withheld) |
 
 A path glob matches repo-relative paths (`secrets/**`); a glob without `/`, such as `*.pem`,
 also matches that file name in any folder. `vault:<glob>` matches vault note paths and
@@ -132,7 +132,17 @@ The local Anthropic-compatible proxy Claude Code talks to in API-key mode (`auth
 | `listen` | `"127.0.0.1:4791"` | Loopback `host:port` the proxy listens on (`127.0.0.1`, `[::1]` or `localhost`) |
 | `upstream` | `"https://api.anthropic.com"` | Anthropic API base URL for `claude:` targets |
 | `api_key_env` | `"ANTHROPIC_API_KEY"` | Environment variable that holds the Anthropic API key |
-| `haiku_model` | none | Model Claude Code should use for its Haiku alias |
+| `models.haiku` | none | Model id for Haiku: what Claude Code's Haiku alias is set to, and what the proxy sends to Anthropic when a `claude:haiku` target serves a request for another family |
+| `models.sonnet` | none | Model id the proxy sends to Anthropic for a `claude:sonnet` target serving another family |
+| `models.opus` | none | Model id the proxy sends to Anthropic for a `claude:opus` target serving another family |
+| `haiku_model` | none | Older name of `models.haiku`, still read when `models.haiku` is not set |
+
+A family without a model set gets the newest model of that family in Anthropic's
+`GET /v1/models` list (which lists newest first; the daemon keeps it for an hour), and when the
+list cannot be read, `claude-haiku-4-5`, `claude-sonnet-4-5` or `claude-opus-4-5`.
+`turbid config check` reports an empty model id or one with spaces, and a `haiku_model` that
+differs from `models.haiku`. The whole `[proxy]` table, `models` included, is ignored in an
+untrusted repo file.
 
 ### `[quota]`
 

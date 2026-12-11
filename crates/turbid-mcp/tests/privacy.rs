@@ -216,7 +216,7 @@ async fn an_agent_answer_quoting_a_local_only_file_is_withheld() {
 }
 
 #[tokio::test]
-async fn an_agent_answer_that_does_not_quote_passes_through() {
+async fn an_agent_answer_after_reading_a_local_only_file_is_withheld_without_quoting() {
     let f = fixture();
     let fake = Fake::new(vec![
         tool_use("tu_1", "read", json!({"path": "secrets/db.md"})),
@@ -230,10 +230,50 @@ async fn an_agent_answer_that_does_not_quote_passes_through() {
     )
     .await;
     let out = result_text(&r);
+    assert_eq!(r.is_error, Some(false), "{out}");
+    assert_withheld(&out, "secrets/db.md");
+    assert!(!out.contains("rotates weekly"), "{out}");
+}
+
+#[tokio::test]
+async fn with_allow_summaries_an_agent_answer_that_does_not_quote_passes_through() {
+    let f = fixture();
+    let fake = Fake::new(vec![
+        tool_use("tu_1", "read", json!({"path": "secrets/db.md"})),
+        text("the password rotates weekly; see secrets/db.md:1"),
+    ]);
+    let client = connect(server(&f, fake, resolved(true, true))).await;
+    let r = call(
+        &client,
+        "local_explore",
+        json!({"question": "db password?"}),
+    )
+    .await;
+    let out = result_text(&r);
     assert!(
         out.starts_with("the password rotates weekly; see secrets/db.md:1"),
         "{out}"
     );
+}
+
+#[tokio::test]
+async fn a_short_local_only_secret_echoed_by_an_agent_is_withheld() {
+    let f = fixture();
+    fs::write(
+        f.repo.path().join("secrets/prod.env"),
+        "DB_PASSWORD=hunter2-prod-Xk29 owner=payments team\n",
+    )
+    .unwrap();
+    let fake = Fake::new(vec![
+        tool_use("tu_1", "read", json!({"path": "secrets/prod.env"})),
+        text("it is DB_PASSWORD=hunter2-prod-Xk29"),
+    ]);
+    // allow_summaries on: only the quote itself keeps the answer back.
+    let client = connect(server(&f, fake, resolved(true, true))).await;
+    let r = call(&client, "local_explore", json!({"question": "db?"})).await;
+    let out = result_text(&r);
+    assert_withheld(&out, "secrets/prod.env");
+    assert!(!out.contains("hunter2"), "{out}");
 }
 
 #[tokio::test]
@@ -277,6 +317,32 @@ async fn summarizing_a_local_only_file_withholds_the_summary_by_default() {
         fake.requests().is_empty(),
         "no summary is computed to be thrown away"
     );
+}
+
+#[tokio::test]
+async fn summarizing_a_local_only_file_by_another_path_is_withheld_too() {
+    let f = fixture();
+    std::os::unix::fs::symlink(
+        f.repo.path().join("secrets/db.md"),
+        f.repo.path().join("src/notes.md"),
+    )
+    .unwrap();
+    let absolute = f.repo.path().join("secrets/db.md").display().to_string();
+    for path in [
+        "src/../secrets/db.md",
+        "./secrets/db.md",
+        &absolute,
+        "src/notes.md",
+    ] {
+        let fake = Fake::new(vec![text("rotated weekly by the platform team")]);
+        let client = connect(server(&f, fake.clone(), resolved(true, false))).await;
+        let r = call(&client, "local_summarize", json!({"path": path})).await;
+        let out = result_text(&r);
+        assert_eq!(r.is_error, Some(false), "{path}: {out}");
+        assert_withheld(&out, "secrets/db.md");
+        assert!(!out.contains("rotated weekly"), "{path}: {out}");
+        assert!(fake.requests().is_empty(), "{path}");
+    }
 }
 
 #[tokio::test]
@@ -418,7 +484,8 @@ async fn the_agents_vault_search_records_local_only_notes() {
         json!({"question": "warehouse plan?"}),
     )
     .await;
-    assert!(result_text(&r).starts_with("nothing to report"));
+    // The run saw a local-only note, so its answer stays here (allow_summaries is off).
+    assert_withheld(&result_text(&r), "vault:private/plan.md");
     // The local model saw the hit (it stays on this machine) ...
     let reqs = fake.requests();
     let result = &reqs[1].body["messages"].as_array().unwrap().last().unwrap()["content"][0];

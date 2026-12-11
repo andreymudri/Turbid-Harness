@@ -209,6 +209,8 @@ pub fn is_secret(rel: &Path) -> bool {
 pub struct Sandbox {
     root: PathBuf,
     privacy: Option<Arc<PrivacyGuard>>,
+    /// Local-only files `read` or `grep` returned content from (shared by clones).
+    local_only_read: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl Sandbox {
@@ -223,6 +225,7 @@ impl Sandbox {
         Ok(Self {
             root,
             privacy: None,
+            local_only_read: Arc::default(),
         })
     }
 
@@ -242,12 +245,30 @@ impl Sandbox {
         let Some(guard) = &self.privacy else {
             return Ok(());
         };
-        guard.record_file(rel, text).map(|_| ()).map_err(|e| {
+        let recorded = guard.record_file(rel, text).map_err(|e| {
             ToolError(format!(
                 "could not record privacy fingerprints for {}: {e:#}; check the turbid data directory",
                 rel.display()
             ))
-        })
+        })?;
+        if recorded {
+            self.local_only_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(rel.to_string_lossy().into_owned());
+        }
+        Ok(())
+    }
+
+    /// The local-only files (root-relative) whose content `read` or `grep` returned so far,
+    /// by this sandbox or any clone of it. Always empty without a guard.
+    pub fn local_only_read(&self) -> Vec<String> {
+        self.local_only_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Run built-in tool `name` with its JSON `input`.
@@ -264,6 +285,13 @@ impl Sandbox {
                 "unknown tool {other:?}; available tools are read, grep, glob and list"
             )),
         }
+    }
+
+    /// The canonical root-relative form of `path` (relative to the root, or absolute), with
+    /// `..` and symlinks resolved: the path privacy labels are matched against. Fails as
+    /// `read` would (outside the root, missing, or secret-looking).
+    pub fn relative(&self, path: &str) -> Result<PathBuf, ToolError> {
+        self.resolve(path).map(|(_, rel)| rel)
     }
 
     /// Resolve `path` (relative to the root, or absolute) to a canonical path inside the
@@ -839,6 +867,41 @@ mod tests {
             guard.store().contains(&body).unwrap().as_deref(),
             Some("secrets/db.md")
         );
+    }
+
+    #[test]
+    fn a_local_only_file_read_by_another_path_is_recorded_by_its_canonical_path() {
+        for spelling in ["dotdot", "absolute", "symlink", "grep-symlink"] {
+            let (d, _data, sb, guard) = guarded();
+            std::os::unix::fs::symlink(d.path().join("secrets"), d.path().join("src/linked"))
+                .unwrap();
+            let absolute = d.path().join("secrets/db.md").display().to_string();
+            let path = match spelling {
+                "dotdot" => "src/../secrets/db.md".to_owned(),
+                "absolute" => absolute,
+                _ => "src/linked/db.md".to_owned(),
+            };
+            assert_eq!(
+                sb.relative(&path).unwrap(),
+                Path::new("secrets/db.md"),
+                "{path}"
+            );
+            let out = if spelling == "grep-symlink" {
+                sb.call(
+                    "grep",
+                    &json!({"pattern": "Thursday", "path": "src/linked"}),
+                )
+                .unwrap()
+            } else {
+                sb.call("read", &json!({"path": path})).unwrap()
+            };
+            assert!(out.contains("Thursday"), "{spelling}: {out}");
+            assert_eq!(
+                guard.store().contains(SECRET).unwrap().as_deref(),
+                Some("secrets/db.md"),
+                "{spelling}"
+            );
+        }
     }
 
     #[test]

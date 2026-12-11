@@ -34,6 +34,18 @@ fn forwarded_response_header(name: &str) -> bool {
         || name.starts_with("anthropic-ratelimit-")
 }
 
+/// The newest model id of Claude `family` (`haiku`, `sonnet` or `opus`) in `ids`, a list as
+/// `GET /v1/models` returns it (newest first): the first `claude-` id with `family` as one of
+/// its `-`-separated parts.
+pub fn newest_of_family(ids: &[String], family: &str) -> Option<String> {
+    ids.iter()
+        .find(|id| {
+            let id = id.to_ascii_lowercase();
+            id.starts_with("claude-") && id.split('-').any(|part| part == family)
+        })
+        .cloned()
+}
+
 pub struct AnthropicBackend {
     pub name: String,
     pub upstream: String,
@@ -435,6 +447,32 @@ mod tests {
         let h = backend(&server.uri()).health().await.unwrap();
         assert!(!h.ok);
         assert_eq!(h.detail.as_deref(), Some("Anthropic answered 503"));
+    }
+
+    #[test]
+    fn newest_of_family_takes_the_first_listed_id_of_the_family() {
+        let ids: Vec<String> = [
+            "claude-sonnet-4-6",
+            "claude-opus-4-7-20261001",
+            "claude-opus-4-5-20251101",
+            "claude-3-5-haiku-20241022",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            newest_of_family(&ids, "opus").as_deref(),
+            Some("claude-opus-4-7-20261001")
+        );
+        assert_eq!(
+            newest_of_family(&ids, "sonnet").as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(
+            newest_of_family(&ids, "haiku").as_deref(),
+            Some("claude-3-5-haiku-20241022")
+        );
+        assert_eq!(newest_of_family(&ids, "mythos"), None);
+        assert_eq!(newest_of_family(&["haiku-like".into()], "haiku"), None);
     }
 
     #[tokio::test]

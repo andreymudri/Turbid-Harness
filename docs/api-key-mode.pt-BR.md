@@ -57,13 +57,20 @@ O `turbid run --api-key`:
 1. para com erro quando a variável da chave não está definida ou está vazia;
 2. garante que um daemon responde e que o proxy dele escuta em `proxy.listen` (ele liga o modo
    API key num daemon em execução quando precisa);
-3. registra no daemon um token aleatório novo (32 bytes, em 64 dígitos hexadecimais);
+3. registra no daemon um token aleatório novo (32 bytes, em 64 dígitos hexadecimais), junto com
+   o diretório em que foi iniciado;
 4. abre o `claude` com `ANTHROPIC_BASE_URL=http://<endereço do proxy>`,
    `ANTHROPIC_AUTH_TOKEN=<token>`, `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` e
-   `ANTHROPIC_DEFAULT_HAIKU_MODEL` (`proxy.haiku_model`, senão `claude-haiku-4-5`), e sem
+   `ANTHROPIC_DEFAULT_HAIKU_MODEL` (`proxy.models.haiku`, senão o Haiku mais novo da lista de
+   modelos da Anthropic, senão `claude-haiku-4-5`), e sem
    `ANTHROPIC_API_KEY` nem a variável da chave, para que o Claude Code nunca veja a chave;
 5. registra as ferramentas MCP como no modo assinatura;
 6. retira o token quando o `claude` termina.
+
+O proxy roteia as requisições de cada token pela config do diretório em que o `turbid run` foi
+iniciado, não pela do daemon: o arquivo do usuário, o `.turbid.toml` daquele repo (as chaves que
+exigem confiança só quando ele é confiável) e os ajustes ao vivo. As `routes`, o `mode`, o `pin`
+e a privacidade daquele repo valem mesmo quando o daemon foi iniciado em outro lugar.
 
 O `turbid run --api-key --dry-run` mostra esse ambiente (com um token de exemplo) e a linha de
 comando do `claude` sem iniciar nada.
@@ -109,7 +116,9 @@ A decisão segue esta ordem:
    rota casa, a requisição vai para `claude:<apelido do modelo pedido>` (regra `default`).
 3. **Cache sticky** (`features.cache_sticky`). O alvo que esta sessão usou para esta classe nos
    últimos 5 minutos passa para a frente enquanto estiver disponível, para o cache de prompt da
-   Anthropic continuar quente (regra `sticky`).
+   Anthropic continuar quente (regra `sticky`). Uma requisição com pin não deixa sticky para
+   trás, e definir ou limpar um pin esquece os alvos sticky da sessão (de todas as sessões, para
+   o pin global), então o `turbid route auto` volta de fato às regras.
 4. **Cota** (`features.quota_routing`). Quando a fração usada da janela de rate limit da
    Anthropic chega a `quota.threshold` (padrão 0.8) e a classe está em `quota.classes` (padrão
    `auxiliary`, `compaction`, `subagent`), os candidatos locais passam para a frente (regra
@@ -144,9 +153,10 @@ Erros locais são reescritos do jeito que a Anthropic diria: estouro de contexto
 
 Para um alvo `claude:` a requisição vai para `proxy.upstream` com a API key em `x-api-key`, e a
 resposta da Anthropic passa sem mudança. Quando o apelido do alvo (`haiku`, `sonnet`, `opus`) é
-diferente do apelido do modelo pedido, o modelo vira `claude-haiku-4-5` (ou
-`proxy.haiku_model`), `claude-sonnet-4-5` ou `claude-opus-4-1`; outro nome de alvo é enviado como
-está escrito.
+diferente do apelido do modelo pedido, o modelo vira `proxy.models.<apelido>` quando definido
+(`proxy.haiku_model` também vale para o Haiku), senão o modelo mais novo dessa família na lista
+`GET /v1/models` da Anthropic (guardada por uma hora), senão `claude-haiku-4-5`,
+`claude-sonnet-4-5` ou `claude-opus-4-5`; outro nome de alvo é enviado como está escrito.
 
 ### Fallback
 
@@ -155,6 +165,11 @@ assume a requisição de forma transparente; um 429 ou 5xx da Anthropic também 
 enquanto houver candidato. O trace fica com o veredito `escalated`, cita o primeiro alvo e
 registra o que atendeu. Depois que algum conteúdo foi enviado, uma falha encerra o stream com um
 evento `error` da Anthropic, já que bytes enviados não voltam.
+
+Um stream 200 da Anthropic cujo primeiro evento (fora os `ping`) é um `error` também cai para o
+próximo candidato enquanto houver um; o proxy segura o stream até esse primeiro evento. Sem
+candidato, ele passa como veio. Todo evento `error` que chega ao Claude Code deixa o trace com o
+veredito `failed`.
 
 ### count_tokens
 
@@ -202,16 +217,40 @@ as probes do alvo selecionado.
 Com `features.privacy_routing` ligada e rótulos em `privacy.local_only` (globs de caminho,
 `vault:<glob>` ou `tag:<nome>`), o turbid tira impressões digitais do conteúdo só-local que as
 próprias ferramentas dele leem: arquivos lidos ou buscados pelos agentes locais e pelo
-`local_summarize`, e notas do vault lidas pelo turbid. O armazenamento, `fingerprints.db`, guarda
-hashes de janelas de 12 palavras e o nome da origem, nunca o texto.
+`local_summarize`, e notas do vault lidas pelo turbid. Um rótulo de caminho é comparado com o
+caminho canônico do arquivo dentro do repo, então `src/../secrets/db.md`, um caminho absoluto ou
+um symlink para o arquivo conta como `secrets/db.md`. O armazenamento, `fingerprints.db`, guarda
+o nome da origem e hashes, nunca o texto:
 
-O proxy confere cada requisição contra esse armazenamento. Uma requisição que carrega conteúdo
-com impressão digital (pelo menos três janelas iguais) só pode ir para um alvo local; quando
-nenhum alvo local pode atender, o Claude Code recebe um 400 `invalid_request_error` e nada é
-enviado à Anthropic. As ferramentas MCP também seguram esse conteúdo longe do Claude.
+- um hash por janela de 12 palavras do texto (em minúsculas, espaços colapsados);
+- um hash por linha de pelo menos 8 caracteres (aparada, espaços colapsados, em minúsculas);
+- um hash por token separado por espaço de pelo menos 12 caracteres que tenha um dígito ou um
+  símbolo, como `DB_PASSWORD=hunter2-prod-Xk29`.
 
-Só o conteúdo que as ferramentas do turbid leram ganha impressão digital. Um arquivo que o Claude
-Code lê com as próprias ferramentas, e que o turbid nunca viu, não é reconhecido.
+O proxy confere cada requisição contra esse armazenamento quando qualquer camada de config
+daquela requisição (o arquivo do usuário, o do repo ou um ajuste ao vivo) define
+`features.privacy_routing = true`, mesmo que uma camada posterior a desligue: a privacidade falha
+fechada. Uma requisição carrega conteúdo com impressão digital quando divide pelo menos três
+janelas de 12 palavras com uma origem, tem uma das linhas dela como linha própria, ou tem um dos
+tokens dela. Essa requisição só pode ir para um alvo local; quando nenhum alvo local pode
+atender, o Claude Code recebe um 400 `invalid_request_error` e nada é enviado à Anthropic.
+
+As ferramentas MCP também seguram esse conteúdo longe do Claude. A resposta de uma execução de
+agente local que leu um arquivo só-local (ou recebeu uma nota só-local do vault entre os
+resultados da busca) é retida, citando o conteúdo ou não, a menos que `privacy.allow_summaries`
+esteja ligada; com ela ligada, só são retidas as respostas que carregam conteúdo com impressão
+digital.
+
+A detecção tem limites:
+
+- Só o conteúdo que as ferramentas do turbid leram ganha impressão digital. Um arquivo que o
+  Claude Code lê com as próprias ferramentas, e que o turbid nunca viu, não é reconhecido.
+- Um trecho menor que três janelas (umas 14 palavras seguidas) só é reconhecido por uma linha
+  inteira ou um token marcante. Um segredo curto feito só de letras, ou com menos de 12
+  caracteres, dentro de uma linha maior não é reconhecido; nem conteúdo reescrito, traduzido,
+  recodificado ou quebrado em linhas de outro jeito.
+- Linhas curtas também ganham impressão digital, então uma linha comum de um arquivo só-local
+  (um título, uma tag de fechamento) também mantém na máquina a requisição que a contém.
 
 ## Traces e `turbid why`
 
@@ -243,7 +282,10 @@ pode propor:
 
 Uma proposta é um diff do arquivo que tem as rotas (o `.turbid.toml` do repositório quando as
 rotas vêm dele, senão o `config.toml`), com a justificativa e os ids de trace que a sustentam.
-Nada muda até você aprovar:
+Ela parte das rotas desse arquivo como ele está no disco (das carregadas só quando o arquivo não
+tem nenhuma), então rotas que você adicionou à mão ficam, e reescreve só as entradas
+`[[routes]]`: comentários, layout e todas as outras chaves ficam como estão. Nada muda até você
+aprovar:
 
 ```sh
 turbid proposals                 # lista

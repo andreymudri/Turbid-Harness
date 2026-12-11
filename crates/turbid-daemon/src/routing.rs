@@ -1,7 +1,7 @@
 //! The router's view of the daemon (ADR-003, ADR-019, ADR-020): backend health, GPU pause,
 //! scorecards, the Anthropic quota snapshot, cache-sticky sessions and live pins.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,9 +23,19 @@ use crate::state::{Shared, lock, now_ms, read, server_key};
 pub(crate) const STICKY_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// The live-layer key prefix under which `turbid run` registers a per-run proxy token:
-/// `proxy.tokens.<lowercase hex sha256 of the token>` set to `true` (or `false` to forget
-/// it). These keys are kept in memory only, never in the config.
+/// `proxy.tokens.<lowercase hex sha256 of the token>` set to the directory the run started
+/// in (a string, or `{"repo_dir": "<dir>"}`), to `true` for no directory (the daemon's own
+/// config), or to `false` to forget it. These keys are kept in memory only, never in the
+/// config.
 pub(crate) const TOKEN_KEY_PREFIX: &str = "proxy.tokens.";
+
+/// How long Anthropic's model list is reused, and how long a failure to read it is.
+const MODELS_TTL: Duration = Duration::from_secs(60 * 60);
+const MODELS_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// Anthropic's model ids for an upstream id, read at an instant; `None` ids when reading
+/// them failed.
+type ModelList = (String, Instant, Option<Vec<String>>);
 
 /// Most sticky entries kept; expired ones are dropped first, then everything.
 const STICKY_MAX: usize = 4096;
@@ -52,13 +62,17 @@ pub(crate) struct RoutingState {
     /// `(session, class) -> (target, last used)`.
     pub sticky: Mutex<HashMap<(String, RequestClass), (Target, Instant)>>,
     pub quota: Mutex<Quota>,
-    /// sha256 (hex) of the per-run tokens the proxy accepts.
-    pub tokens: Mutex<HashSet<String>>,
+    /// sha256 (hex) of the per-run tokens the proxy accepts, each with the directory its
+    /// run started in (whose config its requests get), if any.
+    pub tokens: Mutex<HashMap<String, Option<String>>>,
     /// Where the proxy listens, while it runs.
     pub proxy_addr: Mutex<Option<SocketAddr>>,
     /// The Anthropic upstream, built for `(upstream, key env, key hash)`.
     anthropic: Mutex<Option<(String, Arc<dyn Backend>)>>,
     fingerprints: Mutex<Option<Arc<FingerprintStore>>>,
+    /// Anthropic's model ids (newest first) for an upstream id, when read; `None` when
+    /// reading them failed.
+    claude_models: tokio::sync::Mutex<Option<ModelList>>,
 }
 
 pub(crate) fn sha256_hex(text: &str) -> String {
@@ -77,30 +91,59 @@ pub(crate) fn is_token_hash(hash: &str) -> bool {
 }
 
 impl RoutingState {
-    /// Registers (`true`) or forgets (`false`) the token whose sha256 is `hash`.
+    /// Registers the token whose sha256 is `hash`: with the run's directory (a string or
+    /// `{"repo_dir": "<dir>"}`), without one (`true`), or forgets it (`false`).
     pub fn set_token(&self, hash: &str, value: &Value) -> anyhow::Result<()> {
         if !is_token_hash(hash) {
             anyhow::bail!(
                 "proxy.tokens.<hash> takes the lowercase hex sha256 of the token (64 characters)"
             );
         }
-        match value.as_bool() {
-            Some(true) => {
-                lock(&self.tokens).insert(hash.to_owned());
-            }
-            Some(false) => {
+        let dir = match value {
+            Value::Bool(false) => {
                 lock(&self.tokens).remove(hash);
+                return Ok(());
             }
-            None => anyhow::bail!("proxy.tokens.<hash> takes true or false"),
+            Value::Bool(true) => None,
+            Value::String(d) => Some(d.clone()),
+            Value::Object(o) => match o.get("repo_dir") {
+                Some(Value::String(d)) => Some(d.clone()),
+                Some(Value::Null) | None => None,
+                Some(_) => anyhow::bail!("proxy.tokens.<hash>.repo_dir takes a directory path"),
+            },
+            _ => anyhow::bail!(
+                "proxy.tokens.<hash> takes true, false, the run's directory, or {{\"repo_dir\": \"<dir>\"}}"
+            ),
+        };
+        if let Some(d) = &dir
+            && !std::path::Path::new(d).is_absolute()
+        {
+            anyhow::bail!("proxy.tokens.<hash> needs an absolute directory, not {d}");
         }
+        lock(&self.tokens).insert(hash.to_owned(), dir);
         Ok(())
     }
 
-    pub fn token_ok(&self, token: &str) -> bool {
-        lock(&self.tokens).contains(&sha256_hex(token))
+    /// `None` when `token` is not registered, else the directory its run started in.
+    pub fn token_repo(&self, token: &str) -> Option<Option<String>> {
+        lock(&self.tokens).get(&sha256_hex(token)).cloned()
     }
 
+    #[cfg(test)]
+    pub fn token_ok(&self, token: &str) -> bool {
+        self.token_repo(token).is_some()
+    }
+
+    /// Sets or clears a pin, and forgets the stickiness it would leave behind: that
+    /// session's sticky entries, or every session's for the global pin.
     pub fn set_pin(&self, session: Option<String>, target: Option<Target>) {
+        {
+            let mut sticky = lock(&self.sticky);
+            match &session {
+                Some(s) => sticky.retain(|(k, _), _| k != s),
+                None => sticky.clear(),
+            }
+        }
         let mut pins = lock(&self.pins);
         match target {
             Some(t) => {
@@ -213,6 +256,64 @@ impl RoutingState {
             }
         }
     }
+}
+
+impl RoutingState {
+    /// The model id sent to Anthropic for Claude `family` under `cfg`: `proxy.models`, else
+    /// the newest id of that family in Anthropic's `GET /v1/models` (read through `backend`,
+    /// cached for an hour), else the fallback alias.
+    pub async fn claude_model(
+        &self,
+        cfg: &Config,
+        backend: &Arc<dyn Backend>,
+        family: &str,
+    ) -> Option<String> {
+        if let Some(m) = cfg.proxy.model_for(family) {
+            return Some(m);
+        }
+        let fallback = turbid_core::config::fallback_claude_model(family)?;
+        let id = upstream_id(cfg);
+        let mut slot = self.claude_models.lock().await;
+        let fresh = slot.as_ref().is_some_and(|(have, at, ids)| {
+            *have == id
+                && at.elapsed()
+                    < if ids.is_some() {
+                        MODELS_TTL
+                    } else {
+                        MODELS_RETRY
+                    }
+        });
+        if !fresh {
+            let ids =
+                match tokio::time::timeout(Duration::from_secs(10), backend.list_models()).await {
+                    Ok(Ok(models)) => Some(models.into_iter().map(|m| m.name).collect()),
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "could not read Anthropic's model list");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!("Anthropic's model list did not come in time");
+                        None
+                    }
+                };
+            *slot = Some((id, Instant::now(), ids));
+        }
+        let listed = slot
+            .as_ref()
+            .and_then(|(_, _, ids)| ids.as_deref())
+            .and_then(|ids| turbid_backends::anthropic::newest_of_family(ids, family));
+        Some(listed.unwrap_or_else(|| fallback.to_owned()))
+    }
+}
+
+/// Identifies the Anthropic upstream `cfg` talks to (URL, key variable and key hash).
+fn upstream_id(cfg: &Config) -> String {
+    format!(
+        "{}|{}|{}",
+        cfg.proxy.upstream,
+        cfg.proxy.api_key_env,
+        api_key(cfg).as_deref().map(sha256_hex).unwrap_or_default()
+    )
 }
 
 /// The API key from the variable named in `proxy.api_key_env`, when set and not empty.
@@ -394,10 +495,23 @@ mod tests {
         r.set_token(&hash, &Value::Bool(true)).unwrap();
         assert!(r.token_ok("secret-token"));
         assert!(!r.token_ok("other"));
+        assert_eq!(r.token_repo("secret-token"), Some(None));
         r.set_token(&hash, &Value::Bool(false)).unwrap();
         assert!(!r.token_ok("secret-token"));
         assert!(r.set_token("abc", &Value::Bool(true)).is_err());
         assert!(r.set_token(&hash, &Value::from(1)).is_err());
+        assert!(r.set_token(&hash, &Value::from("relative/dir")).is_err());
+        r.set_token(&hash, &Value::from("/work/repo")).unwrap();
+        assert_eq!(
+            r.token_repo("secret-token"),
+            Some(Some("/work/repo".into()))
+        );
+        r.set_token(&hash, &serde_json::json!({"repo_dir": "/work/other"}))
+            .unwrap();
+        assert_eq!(
+            r.token_repo("secret-token"),
+            Some(Some("/work/other".into()))
+        );
     }
 
     #[test]
@@ -427,6 +541,15 @@ mod tests {
         r.set_pin(Some("s".into()), Some(t.clone()));
         assert_eq!(r.pins().len(), 2);
         r.set_pin(None, None);
-        assert_eq!(r.pins(), vec![(Some("s".to_owned()), t)]);
+        assert_eq!(r.pins(), vec![(Some("s".to_owned()), t.clone())]);
+
+        // Setting or clearing a pin forgets the stickiness of that session (all for global).
+        r.touch_sticky("s", RequestClass::Auxiliary, &t);
+        r.touch_sticky("other", RequestClass::Auxiliary, &t);
+        r.set_pin(Some("s".into()), None);
+        assert_eq!(r.sticky("s", RequestClass::Auxiliary), None);
+        assert_eq!(r.sticky("other", RequestClass::Auxiliary), Some(t.clone()));
+        r.set_pin(None, Some(t.clone()));
+        assert_eq!(r.sticky("other", RequestClass::Auxiliary), None);
     }
 }
