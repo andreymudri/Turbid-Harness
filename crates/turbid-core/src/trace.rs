@@ -3,7 +3,7 @@
 //! Metadata only: one row per [`TraceRecord`], never prompt or response text. The store is
 //! `Send` but not `Sync`; callers share it behind a `Mutex`.
 
-use crate::protocol::{TraceRecord, Verdict};
+use crate::protocol::{Signals, TraceRecord, Verdict};
 use crate::types::RequestClass;
 use anyhow::Context as _;
 use rusqlite::{OptionalExtension as _, Row, params};
@@ -13,7 +13,7 @@ use std::path::Path;
 
 const COLUMNS: &str = "id, ts_ms, session, class, agent_type, origin, target, rule, reason, \
     tokens_in, tokens_out, ttft_ms, duration_ms, verdict, detail, escalated_to, cost_avoided_usd, \
-    guard";
+    guard, signals";
 
 pub struct TraceStore {
     conn: rusqlite::Connection,
@@ -97,6 +97,14 @@ impl TraceStore {
                 COMMIT;",
             )?;
         }
+        if version < 3 {
+            self.conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE traces ADD COLUMN signals TEXT;
+                PRAGMA user_version = 3;
+                COMMIT;",
+            )?;
+        }
         Ok(())
     }
 
@@ -104,7 +112,7 @@ impl TraceStore {
         self.conn.execute(
             &format!(
                 "INSERT OR REPLACE INTO traces ({COLUMNS}) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
             ),
             params![
                 r.id,
@@ -125,6 +133,7 @@ impl TraceStore {
                 r.escalated_to,
                 r.cost_avoided_usd,
                 r.guard,
+                signals_json(&r.signals)?,
             ],
         )?;
         Ok(())
@@ -203,6 +212,24 @@ fn enum_from<T: DeserializeOwned>(row: &Row<'_>, idx: usize) -> rusqlite::Result
     })
 }
 
+/// `None` for default signals, so rows without any signal keep a NULL column.
+fn signals_json(s: &Signals) -> anyhow::Result<Option<String>> {
+    if *s == Signals::default() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(s)?))
+}
+
+fn signals_from(row: &Row<'_>, idx: usize) -> rusqlite::Result<Signals> {
+    let raw: Option<String> = row.get(idx)?;
+    match raw {
+        None => Ok(Signals::default()),
+        Some(text) => serde_json::from_str(&text).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+        }),
+    }
+}
+
 fn from_row(row: &Row<'_>) -> rusqlite::Result<TraceRecord> {
     Ok(TraceRecord {
         id: row.get(0)?,
@@ -223,7 +250,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<TraceRecord> {
         escalated_to: row.get(15)?,
         cost_avoided_usd: row.get(16)?,
         guard: row.get(17)?,
-        signals: Default::default(),
+        signals: signals_from(row, 18)?,
     })
 }
 
@@ -313,7 +340,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 3);
         drop(store);
         // Reopening an existing database is fine.
         TraceStore::open(&path).unwrap();
@@ -378,6 +405,79 @@ mod tests {
         drop(store);
         // Opening again does not migrate twice.
         TraceStore::open(&path).unwrap();
+    }
+
+    #[test]
+    fn signals_round_trip_with_every_field_set() {
+        use crate::protocol::{PrefixMissCause, PrefixReuse, Signals};
+        let dir = tempfile::tempdir().unwrap();
+        let store = TraceStore::open(&dir.path().join("t.db")).unwrap();
+        let mut r = rec("sig", 10, "local:x", Verdict::Ok);
+        r.signals = Signals {
+            served_context: Some(4096),
+            served_below_config: true,
+            truncation_suspected: true,
+            command_risk: Some(
+                "blocked destructive: deletes outside the workspace (h:1a2b3c4d)".into(),
+            ),
+            schema_dropped: vec!["patternProperties".into(), "not".into()],
+            prefix: Some(PrefixReuse {
+                reused_tokens: 10,
+                total_tokens: 900,
+                cause: Some(PrefixMissCause::ToolsChanged),
+                reported_cache_read: Some(8),
+            }),
+        };
+        store.insert(&r).unwrap();
+        assert_eq!(store.by_id("sig").unwrap(), Some(r.clone()));
+        assert_eq!(store.recent(1).unwrap(), vec![r]);
+    }
+
+    #[test]
+    fn a_version_2_database_gains_the_signals_column_and_reads_default_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE traces (
+                    id TEXT PRIMARY KEY NOT NULL, ts_ms INTEGER NOT NULL, session TEXT,
+                    class TEXT NOT NULL, agent_type TEXT, origin TEXT, target TEXT NOT NULL,
+                    rule TEXT, reason TEXT NOT NULL, tokens_in INTEGER NOT NULL,
+                    tokens_out INTEGER NOT NULL, ttft_ms INTEGER, duration_ms INTEGER NOT NULL,
+                    verdict TEXT NOT NULL, detail TEXT, escalated_to TEXT,
+                    cost_avoided_usd REAL NOT NULL, guard TEXT
+                );
+                INSERT INTO traces VALUES ('old', 1, NULL, 'auxiliary', NULL, NULL, 'local:x',
+                    NULL, 'r', 1, 2, NULL, 3, 'ok', NULL, NULL, 0.0, NULL);
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let store = TraceStore::open(&path).unwrap();
+        let old = store.by_id("old").unwrap().unwrap();
+        assert_eq!(old.signals, Default::default());
+        let mut r = rec("new", 5, "local:x", Verdict::Ok);
+        r.signals.truncation_suspected = true;
+        store.insert(&r).unwrap();
+        assert_eq!(store.by_id("new").unwrap(), Some(r));
+        drop(store);
+        TraceStore::open(&path).unwrap();
+    }
+
+    #[test]
+    fn default_signals_read_back_as_default_even_when_stored_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TraceStore::open(&dir.path().join("t.db")).unwrap();
+        store.insert(&rec("a", 1, "local:x", Verdict::Ok)).unwrap();
+        store
+            .conn
+            .execute("UPDATE traces SET signals = NULL WHERE id='a'", [])
+            .unwrap();
+        assert_eq!(
+            store.by_id("a").unwrap().unwrap().signals,
+            Default::default()
+        );
     }
 
     #[test]
