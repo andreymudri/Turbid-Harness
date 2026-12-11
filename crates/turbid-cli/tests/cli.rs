@@ -675,7 +675,16 @@ fn run_dry_run_prints_argv_and_files() {
         !out.contains("name: turbid-delegate"),
         "frontmatter kept:\n{out}"
     );
-    assert!(out.contains("' --version\n"), "{out}");
+    // The bundled plugin's --plugin-dir sits between the skill and claude's own arguments.
+    let plugin_dir = env.paths().data_dir.join("claude-plugin");
+    assert!(
+        out.contains(&format!(
+            "' --plugin-dir {} --version\n",
+            plugin_dir.display()
+        )),
+        "{out}"
+    );
+    assert!(!plugin_dir.exists());
     // Generated files are shown, not written.
     assert!(out.contains(&format!("{}:", mcp.display())), "{out}");
     assert!(out.contains("\"mcpServers\""), "{out}");

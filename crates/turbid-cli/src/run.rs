@@ -20,6 +20,73 @@ use turbid_core::paths::Paths;
 /// The delegation skill, frontmatter included (installed by `turbid init --install-skill`).
 pub const SKILL: &str = include_str!("../../../assets/skills/turbid-delegate/SKILL.md");
 
+/// The bundled Claude Code plugin with the `/turbid:*` slash commands: (path inside the
+/// plugin directory, content).
+pub const CLAUDE_PLUGIN: [(&str, &str); 6] = [
+    (
+        ".claude-plugin/plugin.json",
+        include_str!("../../../assets/claude-plugin/.claude-plugin/plugin.json"),
+    ),
+    (
+        "commands/status.md",
+        include_str!("../../../assets/claude-plugin/commands/status.md"),
+    ),
+    (
+        "commands/why.md",
+        include_str!("../../../assets/claude-plugin/commands/why.md"),
+    ),
+    (
+        "commands/pin.md",
+        include_str!("../../../assets/claude-plugin/commands/pin.md"),
+    ),
+    (
+        "commands/auto.md",
+        include_str!("../../../assets/claude-plugin/commands/auto.md"),
+    ),
+    (
+        "commands/proposals.md",
+        include_str!("../../../assets/claude-plugin/commands/proposals.md"),
+    ),
+];
+
+/// Mode of the plugin's files: claude only reads them.
+const PLUGIN_FILE_MODE: u32 = 0o644;
+
+/// Where `turbid run` keeps the bundled plugin: `<data_dir>/claude-plugin`.
+pub fn plugin_dir(paths: &Paths) -> PathBuf {
+    paths.data_dir.join("claude-plugin")
+}
+
+/// Writes the bundled plugin to `dir`, rewriting only files whose content or mode differs.
+pub fn write_plugin(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    // The plugin lives in the data directory, which stays private to the user.
+    if let Some(data_dir) = dir.parent() {
+        fsutil::create_private_dir(data_dir)?;
+    }
+    for (rel, content) in CLAUDE_PLUGIN {
+        let path = dir.join(rel);
+        let same = std::fs::read(&path).is_ok_and(|b| b == content.as_bytes())
+            && std::fs::metadata(&path)
+                .is_ok_and(|m| m.permissions().mode() & 0o777 == PLUGIN_FILE_MODE);
+        if same {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "could not create {}; check that {} is writable",
+                    parent.display(),
+                    dir.display()
+                )
+            })?;
+        }
+        fsutil::write_atomic(&path, content.as_bytes(), PLUGIN_FILE_MODE)?;
+        fsutil::set_mode(&path, PLUGIN_FILE_MODE)?;
+    }
+    Ok(())
+}
+
 /// How long a freshly started daemon gets to answer.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// The supervisor gives up after this many restarts within [`RESTART_WINDOW`].
@@ -38,6 +105,9 @@ pub struct RunArgs {
     /// key (the same as `auth = "api-key"` in the config)
     #[arg(long)]
     pub api_key: bool,
+    /// Do not load turbid's `/turbid:*` slash commands (the bundled plugin) into claude
+    #[arg(long)]
+    pub no_plugin: bool,
     /// Arguments passed to claude unchanged; put them after `--`
     #[arg(
         trailing_var_arg = true,
@@ -203,6 +273,7 @@ impl Launch {
         exe: &Path,
         claude: PathBuf,
         delegate: bool,
+        plugin: Option<&Path>,
         user_args: &[String],
     ) -> Self {
         let exe = exe.display().to_string();
@@ -217,6 +288,10 @@ impl Launch {
         if delegate {
             argv.push("--append-system-prompt".to_owned());
             argv.push(skill_body().to_owned());
+        }
+        if let Some(dir) = plugin {
+            argv.push("--plugin-dir".to_owned());
+            argv.push(dir.display().to_string());
         }
         argv.extend(user_args.iter().cloned());
         Self {
@@ -302,11 +377,13 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     let claude = find_claude()?;
     let exe = std::env::current_exe()
         .context("could not find the turbid executable; run turbid by its full path")?;
+    let plugin = (!args.no_plugin).then(|| plugin_dir(&paths));
     let mut launch = Launch::new(
         &paths,
         &exe,
         claude,
         config.features.local_agents,
+        plugin.as_deref(),
         &args.claude_args,
     );
     if args.dry_run {
@@ -354,6 +431,9 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
         });
     }
     launch.write_files(&paths.runtime_dir)?;
+    if let Some(dir) = &plugin {
+        write_plugin(dir)?;
+    }
 
     let token = launch.api_key.as_ref().map(|a| a.token.clone());
     let supervisor = daemon.map(|child| {
@@ -652,12 +732,53 @@ mod tests {
             Path::new("/bin/turbid"),
             "claude".into(),
             false,
+            None,
             &[],
         );
         launch.write_files(&paths.runtime_dir).unwrap();
         assert_eq!(mode(&paths.runtime_dir), 0o700);
         assert_eq!(mode(&launch.mcp_path), 0o600);
         assert_eq!(mode(&launch.settings_path), 0o600);
+    }
+
+    #[test]
+    fn plugin_commands_have_front_matter_and_run_turbid() {
+        for (rel, text) in CLAUDE_PLUGIN {
+            if !rel.starts_with("commands/") {
+                continue;
+            }
+            let front = text
+                .strip_prefix("---\n")
+                .and_then(|rest| rest.split_once("\n---\n"))
+                .map(|(f, _)| f)
+                .unwrap_or_else(|| panic!("{rel} has no front matter"));
+            assert!(front.contains("description: "), "{rel}");
+            assert!(front.contains("allowed-tools: Bash(turbid:*)"), "{rel}");
+            assert!(text.contains("!`turbid "), "{rel}");
+        }
+        let manifest: serde_json::Value = serde_json::from_str(CLAUDE_PLUGIN[0].1).unwrap();
+        assert_eq!(manifest["name"], "turbid");
+        assert_eq!(manifest["version"], "0.3.0");
+    }
+
+    #[test]
+    fn write_plugin_restores_changed_files_and_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = dir.path().join("claude-plugin");
+        write_plugin(&plugin).unwrap();
+        let status = plugin.join("commands/status.md");
+        std::fs::write(&status, "changed").unwrap();
+        std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_plugin(&plugin).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&status).unwrap(),
+            CLAUDE_PLUGIN[1].1
+        );
+        assert_eq!(
+            std::fs::metadata(&status).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 
     #[test]
