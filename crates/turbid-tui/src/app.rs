@@ -153,6 +153,7 @@ impl App {
             Event::Incident(i) => self.last_incident = Some(i),
             // The caller refetches the status; nothing to change locally.
             Event::ConfigChanged => {}
+            Event::ProbeFinished(_) | Event::ProposalCreated(_) => {}
         }
     }
 
@@ -352,6 +353,8 @@ mod tests {
             backends: vec![],
             gpu_paused: None,
             repo_file: None,
+            proxy: None,
+            pins: vec![],
         }
     }
 

@@ -365,6 +365,17 @@ async fn handle(shared: Arc<Shared>, stream: UnixStream) {
                 stream_events(rx, lines, w).await;
                 return;
             }
+            Method::Pin { .. }
+            | Method::Why { .. }
+            | Method::Probe { .. }
+            | Method::Scorecards
+            | Method::Proposals
+            | Method::DecideProposal { .. }
+            | Method::Tune => err(
+                id,
+                RpcErrorCode::BadRequest,
+                "this daemon does not implement that method yet; update turbid",
+            ),
             Method::Shutdown => {
                 let sent = send(&mut w, &ok(id, Value::Null)).await;
                 shared.request_stop();

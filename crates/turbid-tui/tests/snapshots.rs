@@ -68,6 +68,8 @@ fn status(backends: Vec<BackendStatus>) -> StatusReport {
         backends,
         gpu_paused: None,
         repo_file: Some("/home/andrey/code/turbid/.turbid.toml".to_owned()),
+        proxy: None,
+        pins: vec![],
     }
 }
 

@@ -454,6 +454,8 @@ mod tests {
             backends: vec![],
             gpu_paused: None,
             repo_file: None,
+            proxy: None,
+            pins: vec![],
         };
         let r2 = report.clone();
         let f = fake(
