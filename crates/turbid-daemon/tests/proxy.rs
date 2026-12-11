@@ -955,14 +955,13 @@ async fn a_pin_set_over_rpc_overrides_the_rules_until_cleared() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn m3_methods_are_refused_until_implemented_and_status_carries_m3_fields() {
+async fn shadow_methods_are_refused_until_implemented_and_status_carries_m3_fields() {
     let ollama = ollama_mock().await;
     let anthropic = anthropic_mock().await;
     let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
     let mut c = p.conn().await;
+    // Shadow replay is answered from T8 on.
     for method in [
-        json!({"method": "incidents", "params": {"state": "open"}}),
-        json!({"method": "set_incident_state", "params": {"id": "i-0123abcd", "state": "dismissed"}}),
         json!({"method": "shadow", "params": {"target": "local:qwen", "class": "auxiliary"}}),
         json!({"method": "shadow_runs"}),
     ] {
@@ -973,6 +972,15 @@ async fn m3_methods_are_refused_until_implemented_and_status_carries_m3_fields()
             "{method}: {r}"
         );
     }
+    // Incidents are answered since T7.
+    let r = c
+        .call(json!({"method": "incidents", "params": {"state": "open"}}))
+        .await;
+    assert_eq!(r["result"], json!([]), "{r}");
+    let r = c
+        .call(json!({"method": "set_incident_state", "params": {"id": "i-0123abcd", "state": "dismissed"}}))
+        .await;
+    assert_eq!(r["error"]["code"], "bad_request", "{r}");
     let s = c.call(json!({"method": "status"})).await;
     assert_eq!(s["result"]["escalations"], json!([]), "{s}");
     assert_eq!(s["result"]["open_incidents"], json!(0), "{s}");

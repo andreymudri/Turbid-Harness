@@ -9,7 +9,16 @@
 //! targets go to Anthropic with the API key. A failure before any content was sent falls
 //! back to the next candidate; after that the stream ends with an Anthropic `error` event.
 //! Errors keep Anthropic's shape. Traces hold metadata only, never prompt or answer text.
+//!
+//! From M3 (ADR-005, ADR-007, ADR-012, ADR-013): every local answer runs through the stream
+//! guard ([`turbid_core::guard`]); a guard failure before any content reached Claude Code
+//! tries the next candidate, one after content ends the turn with an `error` event and
+//! sends the session's next `escalation.cooloff_turns` turns of that class to Claude.
+//! Plugin hooks run around routing and local calls, traces go to `event` plugins and the
+//! OTLP exporter, Claude-served answers are captured with `capture.enabled`, and failures
+//! Turbid did not handle are recorded as incidents (redacted, no prompt text).
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,11 +37,17 @@ use serde_json::{Value, json};
 use turbid_backends::backend::{Backend, BackendError, RawResponse};
 use turbid_backends::sse::SseParser;
 use turbid_core::config::{AuthMode, Config};
+use turbid_core::guard::{
+    Guard, GuardFailure, GuardLimits, GuardOut, GuardVerdict, check_message, repair_message,
+};
+use turbid_core::incident::{IncidentKind, redact, unknown_fields};
+use turbid_core::plugin::{RequestParams, RouteParams, StreamEndParams};
 use turbid_core::protocol::{Event, TraceRecord, Verdict};
 use turbid_core::router::{self, Decision, RouteError, RouteInput};
 use turbid_core::types::{RequestClass, Target, TargetKind};
 
-use crate::routing::{View, local_backend, priority, session_id};
+use crate::plugins::PluginHost;
+use crate::routing::{ESCALATION_RULE, local_backend, priority, session_id};
 use crate::state::{InflightGuard, Shared, lock, now_ms};
 
 /// Silence on a local stream after which a `ping` frame is sent.
@@ -41,6 +56,22 @@ pub(crate) const PING_EVERY: Duration = Duration::from_secs(5);
 const BODY_LIMIT: usize = 64 * 1024 * 1024;
 /// Most bytes of a non-streaming Claude answer kept to read its usage.
 const USAGE_SCAN_LIMIT: usize = 4 * 1024 * 1024;
+/// Most chars of a panic message kept in its incident.
+const PANIC_MESSAGE_CHARS: usize = 300;
+/// SSE event names of the Anthropic Messages stream; anything else from a local backend is
+/// an `unparsed_event` incident (and is passed on).
+const KNOWN_EVENTS: &[&str] = &[
+    "message_start",
+    "content_block_start",
+    "content_block_delta",
+    "content_block_stop",
+    "message_delta",
+    "message_stop",
+    "ping",
+    "error",
+];
+/// Highest content block index the capture assembler keeps.
+const MAX_BLOCKS: usize = 4096;
 
 const UNAUTHORIZED: &str = "this proxy accepts only the per-run token `turbid run --api-key` gives Claude Code; start Claude Code through turbid run";
 
@@ -377,9 +408,11 @@ fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box
     })
 }
 
-fn route(shared: &Shared, p: &Parsed) -> Result<Decision, RouteError> {
-    let view = View::new(shared, &p.cfg);
-    router::decide(
+/// Routes `p`; `turn` uses up a turn of a live escalation cool-off (see
+/// [`crate::routing::decide`]).
+fn route(shared: &Shared, p: &Parsed, turn: bool) -> Result<Decision, RouteError> {
+    crate::routing::decide(
+        shared,
         &p.cfg,
         &RouteInput {
             class: p.class,
@@ -388,7 +421,7 @@ fn route(shared: &Shared, p: &Parsed) -> Result<Decision, RouteError> {
             model: &p.model,
             private: p.private,
         },
-        &view,
+        turn,
     )
 }
 
@@ -404,7 +437,7 @@ async fn count_tokens(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    if let Ok(d) = route(&shared, &p)
+    if let Ok(d) = route(&shared, &p, false)
         && d.target.kind == TargetKind::Local
         && let Ok((backend, _)) = local_backend(&shared, &p.cfg, &d.target.name)
         && backend.capabilities().count_tokens
@@ -465,14 +498,16 @@ async fn messages(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    let decision = match route(&shared, &p) {
+    let trace_id = uuid::Uuid::new_v4().simple().to_string();
+    record_unknown_fields(&shared, &p.body, &trace_id);
+    let decision = match route(&shared, &p, true) {
         Ok(d) => d,
         Err(e) => {
             let (failure, rule) = match &e {
                 RouteError::PrivacyBlocked => (Failure::invalid(e.to_string()), "privacy"),
                 RouteError::NoTarget { .. } => (Failure::overloaded(e.to_string()), "none"),
             };
-            let mut t = trace_base(&p, started);
+            let mut t = trace_base(&p, started, &trace_id);
             t.target = "none".to_owned();
             t.rule = Some(rule.to_owned());
             t.reason = e.to_string();
@@ -482,9 +517,32 @@ async fn messages(
             return error_response(failure.status, failure.kind, &failure.message);
         }
     };
+    let plugins = shared.plugins();
+    let decision = match &plugins {
+        Some(host) => match plugin_route(host, &p, decision).await {
+            Ok(d) => d,
+            Err(vetoed) => {
+                let (decision, failure) = *vetoed;
+                let mut t = trace_base(&p, started, &trace_id);
+                t.target = decision.target.to_string();
+                t.rule = Some(decision.rule.clone());
+                t.reason = format!("{}; a route plugin vetoed every candidate", decision.reason);
+                t.verdict = Verdict::Failed;
+                t.detail = Some(failure.message.clone());
+                record(&shared, t);
+                return error_response(failure.status, failure.kind, &failure.message);
+            }
+        },
+        None => decision,
+    };
 
     let (tx, mut rx) = mpsc::channel::<Out>(32);
     let stream = p.body.get("stream").and_then(Value::as_bool) == Some(true);
+    // What the trace says if the handler panics.
+    let mut panic_trace = trace_base(&p, started, &trace_id);
+    panic_trace.target = decision.target.to_string();
+    panic_trace.rule = Some(decision.rule.clone());
+    panic_trace.reason = decision.reason.clone();
     let job = Job {
         shared: shared.clone(),
         p,
@@ -495,8 +553,21 @@ async fn messages(
             tx,
             head_sent: false,
         },
+        trace_id,
+        plugins,
+        guard_note: None,
+        repaired: false,
+        escalated: None,
     };
-    tokio::spawn(job.run());
+    let handle = tokio::spawn(job.run());
+    let s = shared.clone();
+    tokio::spawn(async move {
+        if let Err(e) = handle.await
+            && e.is_panic()
+        {
+            record_handler_panic(&s, e.into_panic(), panic_trace);
+        }
+    });
 
     let Some(Out::Head { status, headers }) = rx.next().await else {
         return error_response(
@@ -522,6 +593,92 @@ async fn messages(
         }
     }
     r
+}
+
+/// Records each top-level request field outside Anthropic's documented Messages fields as
+/// an `unknown_field` incident named by the field; the request is still served.
+fn record_unknown_fields(shared: &Shared, body: &Value, trace_id: &str) {
+    let fields = unknown_fields(body);
+    if fields.is_empty() {
+        return;
+    }
+    let fixture = redact(body);
+    for field in fields {
+        shared.record_incident_traced(
+            IncidentKind::UnknownField,
+            &field,
+            &format!("a Claude Code request has the unknown field {field}"),
+            Some(fixture.clone()),
+            Some(trace_id),
+        );
+    }
+}
+
+/// Runs the `route` plugins over the decision's candidates. A veto (an empty list) is the
+/// failure to answer with, along with the decision it overruled.
+async fn plugin_route(
+    host: &PluginHost,
+    p: &Parsed,
+    decision: Decision,
+) -> Result<Decision, Box<(Decision, Failure)>> {
+    let mut candidates = vec![decision.target.clone()];
+    candidates.extend(decision.fallbacks.iter().cloned());
+    let chosen = host
+        .route(RouteParams {
+            class: p.class,
+            agent_type: p.agent_type.clone(),
+            session: p.session.clone(),
+            candidates: candidates.clone(),
+            rule: Some(decision.rule.clone()),
+        })
+        .await;
+    if chosen.is_empty() {
+        let failure = Failure::overloaded(format!(
+            "no available target for {:?}: a route plugin vetoed every candidate",
+            p.class
+        ));
+        return Err(Box::new((decision, failure)));
+    }
+    if chosen == candidates {
+        return Ok(decision);
+    }
+    let mut chosen = chosen.into_iter();
+    let Some(target) = chosen.next() else {
+        return Ok(decision);
+    };
+    Ok(Decision {
+        target,
+        fallbacks: chosen.collect(),
+        reason: format!("{}; a route plugin changed the candidates", decision.reason),
+        rule: decision.rule,
+    })
+}
+
+/// A proxy request task panicked (its join error): record a `panic` incident (message
+/// only, cut short) and a failed trace. When no answer had started, the client gets a 500
+/// `api_error`; the daemon goes on serving.
+fn record_handler_panic(
+    shared: &Shared,
+    payload: Box<dyn std::any::Any + Send>,
+    mut trace: TraceRecord,
+) {
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic with a non-text payload".to_owned());
+    let message: String = message.chars().take(PANIC_MESSAGE_CHARS).collect();
+    tracing::error!(panic = %message, "a proxy request handler panicked");
+    shared.record_incident_traced(
+        IncidentKind::Panic,
+        "proxy request handler",
+        "a proxy request handler panicked",
+        Some(json!({"message": message, "task": "proxy request handler"})),
+        Some(&trace.id),
+    );
+    trace.verdict = Verdict::Failed;
+    trace.detail = Some("the request handler panicked".to_owned());
+    record(shared, trace);
 }
 
 /// The client went away.
@@ -649,6 +806,34 @@ struct Job {
     started: Instant,
     stream: bool,
     sink: Sink,
+    /// The id the request's trace gets (incidents and `stream_end` name it).
+    trace_id: String,
+    plugins: Option<PluginHost>,
+    /// The guard's verdict detail on the last local answer, for the trace.
+    guard_note: Option<String>,
+    /// The served local answer was repaired by the guard.
+    repaired: bool,
+    /// The Claude target a cool-off started by this request sends the session to.
+    escalated: Option<Target>,
+}
+
+/// What forwarding guard output decided.
+enum Flow {
+    Go,
+    Gone,
+    Fail(GuardFailure),
+}
+
+/// What a local model did wrong, for the error Claude Code sees. Names no answer text.
+fn failure_phrase(f: &GuardFailure) -> &'static str {
+    match f {
+        GuardFailure::MalformedToolInput { .. }
+        | GuardFailure::SchemaViolation { .. }
+        | GuardFailure::UnknownTool { .. } => "an invalid tool call",
+        GuardFailure::RepeatedToolCall { .. } => "the same tool call over and over",
+        GuardFailure::TextLoop => "text in a loop",
+        GuardFailure::EmptyAnswer => "an empty answer",
+    }
 }
 
 impl Job {
@@ -669,8 +854,10 @@ impl Job {
                 Attempt::Done { status } => {
                     // A pinned answer says nothing about where the session belongs once
                     // the pin is gone.
+                    // Nor does an answer an escalation cool-off sent to Claude.
                     if (200..300).contains(&status)
                         && self.decision.rule != "pin"
+                        && self.decision.rule != ESCALATION_RULE
                         && let Some(s) = &self.p.session
                     {
                         self.shared.routing.touch_sticky(s, self.p.class, &target);
@@ -742,37 +929,268 @@ impl Job {
         };
         let mut body = self.p.body.clone();
         set_local_model(&mut body, &self.p.cfg, &name);
+        if let Some(host) = self.plugins.clone() {
+            let rewrite = host.request(RequestParams {
+                class: self.p.class,
+                body: body.clone(),
+            });
+            if let Ok(Some(new)) = self.with_pings(rewrite).await {
+                body = new;
+            }
+        }
         let headers = self.p.headers.clone();
         let call = backend.messages_raw(body, &headers);
         let raw = match self.with_pings(call).await {
             Err(Gone) => return Attempt::Gone,
-            Ok(Err(e)) => return Attempt::Retry(reword(&name, &e)),
+            Ok(Err(e)) => {
+                self.backend_incident(&name, &e);
+                return Attempt::Retry(reword(&name, &e));
+            }
             Ok(Ok(r)) => r,
         };
         let result = if !(200..300).contains(&raw.status) {
+            let status = raw.status;
+            let text = raw.collect().await.unwrap_or_default();
+            self.backend_incident(
+                &name,
+                &BackendError::Status {
+                    status,
+                    body: String::from_utf8_lossy(&text).into_owned(),
+                },
+            );
             Attempt::Retry(Failure::overloaded(format!(
                 "local model {name} is unavailable"
             )))
-        } else if self.stream {
-            self.local_stream(&name, raw, usage).await
         } else {
-            self.local_json(&name, raw, usage).await
+            let attempt = if self.stream {
+                self.local_stream(target, raw, usage).await
+            } else {
+                self.local_json(target, raw, usage).await
+            };
+            self.stream_end(target, &attempt).await;
+            attempt
         };
         drop(permit);
         result
     }
 
-    /// Re-frames a local SSE stream event by event, putting the requested model name into
-    /// `message_start` and sending pings over silences.
+    /// A local backend error that is not a reworded context overflow nor an unreachable
+    /// server: an incident with the redacted request, the status and the redacted error.
+    fn backend_incident(&self, name: &str, e: &BackendError) {
+        let (status, signature, error) = match e {
+            BackendError::ContextExceeded { .. } | BackendError::Unreachable(_) => return,
+            BackendError::Status { status, body } => {
+                (json!(status), format!("{name} {status}"), body.as_str())
+            }
+            BackendError::Invalid(m) => (Value::Null, format!("{name} invalid"), m.as_str()),
+        };
+        // Error bodies may quote the prompt: only their redacted JSON shape is kept.
+        let error = serde_json::from_str::<Value>(error).map_or_else(
+            |_| json!(format!("<{} bytes, not JSON>", error.len())),
+            |v| redact(&v),
+        );
+        self.shared.record_incident_traced(
+            IncidentKind::BackendError,
+            &signature,
+            &format!("local backend {name} failed: {signature}"),
+            Some(json!({"request": redact(&self.p.body), "status": status, "error": error})),
+            Some(&self.trace_id),
+        );
+    }
+
+    /// A guard for this request: its `tools`, `[escalation]` limits, and the tool calls of
+    /// the conversation so far.
+    fn guard(&self) -> Guard {
+        let tools = self.tools();
+        let mut g = Guard::new(&tools, GuardLimits::from_escalation(&self.p.cfg.escalation));
+        if let Some(messages) = self.p.body.get("messages").and_then(Value::as_array) {
+            g.seed(messages);
+        }
+        g
+    }
+
+    fn tools(&self) -> Vec<Value> {
+        self.p
+            .body
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The Claude target a cool-off sends this session to: the route's first Claude
+    /// candidate, else `claude:<requested family>`.
+    fn claude_target(&self) -> Target {
+        std::iter::once(&self.decision.target)
+            .chain(&self.decision.fallbacks)
+            .find(|t| t.kind == TargetKind::Claude)
+            .cloned()
+            .unwrap_or_else(|| Target {
+                kind: TargetKind::Claude,
+                name: router::alias_from_model(&self.p.model),
+            })
+    }
+
+    /// Starts a cool-off of `escalation.cooloff_turns` turns sending this session's
+    /// requests of this class to Claude, and broadcasts `Escalated`. Nothing happens
+    /// without a session, with 0 turns, or for local-only content. Returns the turns.
+    fn start_cooloff(&mut self, from: &Target, reason: &str) -> Option<u32> {
+        let turns = self.p.cfg.escalation.cooloff_turns;
+        let session = self.p.session.clone()?;
+        if turns == 0 || self.p.private {
+            return None;
+        }
+        let to = self.claude_target();
+        lock(&self.shared.cooloffs).start(Some(&session), self.p.class, turns, to.clone());
+        tracing::info!(session = %session, from = %from, to = %to, turns, "escalated to Claude");
+        self.shared.broadcast(Event::Escalated {
+            session: Some(session),
+            class: self.p.class,
+            from: from.clone(),
+            to: to.clone(),
+            reason: reason.to_owned(),
+        });
+        self.escalated = Some(to);
+        Some(turns)
+    }
+
+    /// Tells the `stream_end` plugins how a local answer ended; one asking to escalate
+    /// starts a cool-off (unless this request already started one).
+    async fn stream_end(&mut self, target: &Target, attempt: &Attempt) {
+        let Some(host) = self.plugins.clone() else {
+            return;
+        };
+        let verdict = match attempt {
+            Attempt::Done { .. } if self.repaired => "repaired",
+            Attempt::Done { .. } => "ok",
+            Attempt::Gone => "gone",
+            Attempt::Retry(_) | Attempt::Broken(_) => "failed",
+        };
+        let escalate = host
+            .stream_end(StreamEndParams {
+                trace_id: self.trace_id.clone(),
+                class: self.p.class,
+                target: target.clone(),
+                verdict: verdict.to_owned(),
+                guard: self.guard_note.clone(),
+            })
+            .await;
+        if escalate && self.escalated.is_none() {
+            self.start_cooloff(target, "a stream_end plugin asked to escalate");
+        }
+    }
+
+    /// The guard rejected a local answer: record a `guard_failure` incident; before any
+    /// content reached Claude Code the next candidate may try, after it the stream ends
+    /// with an `error` event and a cool-off starts.
+    async fn guard_failed(
+        &mut self,
+        target: &Target,
+        f: GuardFailure,
+        content_sent: bool,
+    ) -> Attempt {
+        let name = &target.name;
+        self.guard_note = Some(f.to_string());
+        self.repaired = false;
+        self.shared.record_incident_traced(
+            IncidentKind::GuardFailure,
+            &format!("{name}: {f}"),
+            &format!("local model {name}: {f}"),
+            Some(json!({
+                "request": redact(&self.p.body),
+                "failure": serde_json::to_value(&f).unwrap_or(Value::Null),
+            })),
+            Some(&self.trace_id),
+        );
+        let what = failure_phrase(&f);
+        if !content_sent {
+            return Attempt::Retry(Failure::overloaded(format!(
+                "local model {name} produced {what}"
+            )));
+        }
+        let message = match self.start_cooloff(target, &format!("guard: {f}")) {
+            Some(turns) => format!(
+                "local model {name} produced {what}; Turbid will use Claude for the next {turns} turns"
+            ),
+            None => format!("local model {name} produced {what}"),
+        };
+        let failure = Failure::overloaded(message);
+        let _ = self
+            .sink
+            .chunk(error_event(failure.kind, &failure.message))
+            .await;
+        Attempt::Broken(failure)
+    }
+
+    /// Sends what the guard released. `message_start` (and pings) wait in `pending` until
+    /// the first content event, so a failure before content can still fall back; frames
+    /// released together (a held tool block) go out as one chunk.
+    async fn forward(
+        &mut self,
+        outs: Vec<GuardOut>,
+        pending: &mut Vec<Bytes>,
+        content_sent: &mut bool,
+        stopped: &mut bool,
+    ) -> Flow {
+        let mut batch: Vec<u8> = Vec::new();
+        let mut failed = None;
+        for o in outs {
+            let (event, mut data) = match o {
+                GuardOut::Emit(e, d) => (e, d),
+                GuardOut::Fail(f) => {
+                    failed = Some(f);
+                    break;
+                }
+            };
+            if event == "message_start"
+                && !self.p.model.is_empty()
+                && let Some(m) = data.get_mut("message").and_then(Value::as_object_mut)
+            {
+                m.insert("model".into(), Value::String(self.p.model.clone()));
+            }
+            let frame = sse_frame(&event, &data.to_string());
+            if event == "message_stop" {
+                *stopped = true;
+            }
+            if !*content_sent {
+                if event == "message_start" || event == "ping" {
+                    pending.push(frame);
+                    continue;
+                }
+                *content_sent = true;
+                for p in pending.drain(..) {
+                    batch.extend_from_slice(&p);
+                }
+            }
+            batch.extend_from_slice(&frame);
+        }
+        if !batch.is_empty()
+            && (self.sink.sse_head().await.is_err()
+                || self.sink.chunk(Bytes::from(batch)).await.is_err())
+        {
+            return Flow::Gone;
+        }
+        match failed {
+            Some(f) => Flow::Fail(f),
+            None => Flow::Go,
+        }
+    }
+
+    /// Re-frames a local SSE stream event by event through the guard, putting the
+    /// requested model name into `message_start` and sending pings over silences.
     async fn local_stream(
         &mut self,
-        name: &str,
+        target: &Target,
         mut raw: RawResponse,
         usage: &mut Usage,
     ) -> Attempt {
+        let name = target.name.clone();
+        let mut guard = self.guard();
         let mut parser = SseParser::new();
+        let mut pending: Vec<Bytes> = Vec::new();
         let mut content_sent = false;
         let mut stopped = false;
+        let mut unparsed: HashSet<String> = HashSet::new();
         loop {
             let next = match tokio::time::timeout(PING_EVERY, raw.body.next()).await {
                 Err(_) => {
@@ -787,7 +1205,8 @@ impl Job {
                 None => break,
                 Some(Ok(c)) => c,
                 Some(Err(e)) => {
-                    let f = reword(name, &e);
+                    self.backend_incident(&name, &e);
+                    let f = reword(&name, &e);
                     if !content_sent {
                         return Attempt::Retry(f);
                     }
@@ -796,8 +1215,13 @@ impl Job {
                 }
             };
             for ev in parser.push(&chunk) {
-                let mut data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
-                if ev.event == "error" {
+                let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
+                let kind = if ev.event.is_empty() {
+                    data.get("type").and_then(Value::as_str).unwrap_or_default()
+                } else {
+                    ev.event.as_str()
+                };
+                if kind == "error" {
                     let f = Failure::overloaded(format!("local model {name} is unavailable"));
                     if !content_sent {
                         return Attempt::Retry(f);
@@ -805,27 +1229,38 @@ impl Job {
                     let _ = self.sink.chunk(error_event(f.kind, &f.message)).await;
                     return Attempt::Broken(f);
                 }
-                usage.see(&ev.event, &data, self.started);
-                let frame = if ev.event == "message_start" && !self.p.model.is_empty() {
-                    if let Some(m) = data.get_mut("message").and_then(Value::as_object_mut) {
-                        m.insert("model".into(), Value::String(self.p.model.clone()));
-                    }
-                    sse_frame(&ev.event, &data.to_string())
-                } else {
-                    sse_frame(&ev.event, &ev.data)
-                };
-                if ev.event == "message_stop" {
-                    stopped = true;
+                if !KNOWN_EVENTS.contains(&kind) && unparsed.insert(kind.to_owned()) {
+                    self.shared.record_incident_traced(
+                        IncidentKind::UnparsedEvent,
+                        &format!("{name} sse {kind}"),
+                        &format!("local backend {name} sent the unknown SSE event {kind}"),
+                        Some(json!({"event": kind, "data": redact(&data)})),
+                        Some(&self.trace_id),
+                    );
                 }
-                if ev.event != "ping" {
-                    content_sent = true;
-                }
-                if self.sink.sse_head().await.is_err() || self.sink.chunk(frame).await.is_err() {
-                    return Attempt::Gone;
+                usage.see(kind, &data, self.started);
+                let outs = guard.push(&ev.event, &data);
+                match self
+                    .forward(outs, &mut pending, &mut content_sent, &mut stopped)
+                    .await
+                {
+                    Flow::Go => {}
+                    Flow::Gone => return Attempt::Gone,
+                    Flow::Fail(f) => return self.guard_failed(target, f, content_sent).await,
                 }
             }
         }
+        let outs = guard.finish();
+        match self
+            .forward(outs, &mut pending, &mut content_sent, &mut stopped)
+            .await
+        {
+            Flow::Go => {}
+            Flow::Gone => return Attempt::Gone,
+            Flow::Fail(f) => return self.guard_failed(target, f, content_sent).await,
+        }
         if stopped {
+            self.note_verdict(guard.verdict());
             return Attempt::Done { status: 200 };
         }
         let f = Failure::overloaded(format!("local model {name} ended its answer early"));
@@ -836,17 +1271,49 @@ impl Job {
         Attempt::Broken(f)
     }
 
-    /// A whole local JSON answer, with the requested model name put back.
-    async fn local_json(&mut self, name: &str, raw: RawResponse, usage: &mut Usage) -> Attempt {
+    /// Keeps a served answer's guard verdict for the trace.
+    fn note_verdict(&mut self, v: GuardVerdict) {
+        match v {
+            GuardVerdict::Ok => {}
+            GuardVerdict::Repaired(detail) => {
+                self.guard_note = Some(detail);
+                self.repaired = true;
+            }
+            GuardVerdict::Failed(f) => self.guard_note = Some(f.to_string()),
+        }
+    }
+
+    /// A whole local JSON answer, checked by the guard's rules (a leaked tool call is
+    /// repaired, a failure falls back) and with the requested model name put back.
+    async fn local_json(
+        &mut self,
+        target: &Target,
+        raw: RawResponse,
+        usage: &mut Usage,
+    ) -> Attempt {
+        let name = target.name.clone();
         let bytes = match raw.collect().await {
             Ok(b) => b,
-            Err(e) => return Attempt::Retry(reword(name, &e)),
+            Err(e) => return Attempt::Retry(reword(&name, &e)),
         };
         let Ok(mut msg) = serde_json::from_slice::<Value>(&bytes) else {
+            self.backend_incident(
+                &name,
+                &BackendError::Invalid("the answer is not JSON".to_owned()),
+            );
             return Attempt::Retry(Failure::overloaded(format!(
                 "local model {name} is unavailable"
             )));
         };
+        let tools = self.tools();
+        match check_message(&tools, &msg) {
+            GuardVerdict::Failed(f) => return self.guard_failed(target, f, false).await,
+            GuardVerdict::Repaired(detail) => {
+                repair_message(&tools, &mut msg);
+                self.note_verdict(GuardVerdict::Repaired(detail));
+            }
+            GuardVerdict::Ok => {}
+        }
         usage.see_message(&msg);
         usage.ttft_ms = Some(elapsed_ms(self.started));
         if !self.p.model.is_empty()
@@ -931,6 +1398,9 @@ impl Job {
             return Attempt::Broken(f);
         }
         let mut parser = SseParser::new();
+        // Claude's answer, folded from its events when it may be captured.
+        let mut answer =
+            (self.p.cfg.capture.enabled && (200..300).contains(&status)).then(Assembler::default);
         // An `error` event a 2xx stream carried, passed on to Claude Code.
         let mut streamed_error: Option<Failure> = None;
         // A 2xx stream is held until its first event that is not a ping: when that is an
@@ -949,6 +1419,9 @@ impl Job {
                 for ev in parser.push(&chunk) {
                     let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
                     usage.see(&ev.event, &data, self.started);
+                    if let Some(a) = answer.as_mut() {
+                        a.see(&ev.event, &data);
+                    }
                     if first.is_none() && ev.event != "ping" {
                         first = Some((ev.event, data));
                     } else if first.is_some() && ev.event == "error" {
@@ -1004,6 +1477,9 @@ impl Job {
                 for ev in parser.push(&chunk) {
                     let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
                     usage.see(&ev.event, &data, self.started);
+                    if let Some(a) = answer.as_mut() {
+                        a.see(&ev.event, &data);
+                    }
                     if ev.event == "error" {
                         streamed_error.get_or_insert_with(|| stream_failure(&data));
                     }
@@ -1018,11 +1494,30 @@ impl Job {
         if let Some(f) = streamed_error {
             return Attempt::Broken(f);
         }
+        let mut whole = None;
         if !is_sse && let Ok(msg) = serde_json::from_slice::<Value>(&kept) {
             usage.see_message(&msg);
             usage.ttft_ms = Some(elapsed_ms(self.started));
+            whole = Some(msg);
+        }
+        if let Some(a) = answer {
+            let msg = if is_sse { a.message() } else { whole };
+            if let Some(msg) = msg {
+                self.capture(&msg);
+            }
         }
         Attempt::Done { status }
+    }
+
+    /// Saves the request and Claude's answer to the capture store (ADR-012); a failure to
+    /// write is only logged.
+    fn capture(&self, answer: &Value) {
+        let store = self.shared.capture_store();
+        let store =
+            turbid_core::shadow::CaptureStore::new(store.dir, self.p.cfg.capture.max_per_class);
+        if let Err(e) = store.save(self.p.class, &self.p.body, answer) {
+            tracing::warn!(error = %e, "could not save a capture");
+        }
     }
 
     // -- traces --
@@ -1035,7 +1530,7 @@ impl Job {
         status: u16,
         detail: Option<String>,
     ) {
-        let mut t = trace_base(&self.p, self.started);
+        let mut t = trace_base(&self.p, self.started, &self.trace_id);
         t.rule = Some(self.decision.rule.clone());
         t.tokens_in = usage.tokens_in;
         t.tokens_out = usage.tokens_out;
@@ -1047,11 +1542,16 @@ impl Job {
                 / 1e6
                 + f64::from(usage.tokens_out) * pricing.reference_output_per_mtok / 1e6;
         }
+        t.guard = self.guard_note.clone();
         let mut reason = self.decision.reason.clone();
         match failed.first() {
             None => {
                 t.target = served.to_string();
-                t.verdict = if ok { Verdict::Ok } else { Verdict::Failed };
+                t.verdict = match (ok, self.repaired) {
+                    (true, true) => Verdict::Repaired,
+                    (true, false) => Verdict::Ok,
+                    (false, _) => Verdict::Failed,
+                };
                 t.detail = detail;
             }
             Some((first, _)) => {
@@ -1080,12 +1580,20 @@ impl Job {
     }
 
     fn finish_failed(&self, failed: &[(Target, Failure)], usage: &Usage, last: Option<Target>) {
-        let mut t = trace_base(&self.p, self.started);
+        let mut t = trace_base(&self.p, self.started, &self.trace_id);
         t.rule = Some(self.decision.rule.clone());
         t.tokens_in = usage.tokens_in;
         t.tokens_out = usage.tokens_out;
         t.ttft_ms = usage.ttft_ms;
-        t.verdict = Verdict::Failed;
+        t.guard = self.guard_note.clone();
+        // A turn the guard ended mid-stream that started a cool-off is an escalation.
+        t.verdict = match &self.escalated {
+            Some(to) => {
+                t.escalated_to = Some(to.to_string());
+                Verdict::Escalated
+            }
+            None => Verdict::Failed,
+        };
         let first = failed
             .first()
             .map(|(t, _)| t.clone())
@@ -1129,10 +1637,10 @@ async fn call_claude(
     backend.messages_raw(body, headers).await
 }
 
-/// A trace for `p` with no outcome yet. Metadata only.
-fn trace_base(p: &Parsed, started: Instant) -> TraceRecord {
+/// A trace for `p` with no outcome yet, with id `id`. Metadata only.
+fn trace_base(p: &Parsed, started: Instant, id: &str) -> TraceRecord {
     TraceRecord {
-        id: uuid::Uuid::new_v4().simple().to_string(),
+        id: id.to_owned(),
         ts_ms: now_ms(),
         session: p.session.clone(),
         class: p.class,
@@ -1150,6 +1658,116 @@ fn trace_base(p: &Parsed, started: Instant) -> TraceRecord {
         escalated_to: None,
         cost_avoided_usd: 0.0,
         guard: None,
+    }
+}
+
+/// Folds an Anthropic SSE stream back into the Messages API `message` it carried, for the
+/// capture store.
+#[derive(Default)]
+struct Assembler {
+    message: Option<Value>,
+    blocks: Vec<Value>,
+    /// Joined `input_json_delta`s per block.
+    json: Vec<String>,
+}
+
+impl Assembler {
+    fn index(data: &Value) -> Option<usize> {
+        let i = usize::try_from(data.get("index")?.as_u64()?).ok()?;
+        (i < MAX_BLOCKS).then_some(i)
+    }
+
+    fn see(&mut self, event: &str, data: &Value) {
+        match event {
+            "message_start" => self.message = data.get("message").cloned(),
+            "content_block_start" => {
+                let Some(i) = Self::index(data) else { return };
+                if self.blocks.len() <= i {
+                    self.blocks.resize(i + 1, Value::Null);
+                    self.json.resize(i + 1, String::new());
+                }
+                self.blocks[i] = data.get("content_block").cloned().unwrap_or(Value::Null);
+            }
+            "content_block_delta" => {
+                let Some(i) = Self::index(data).filter(|i| *i < self.blocks.len()) else {
+                    return;
+                };
+                let delta = &data["delta"];
+                let append = |block: &mut Value, key: &str, more: Option<&str>| {
+                    if let (Some(more), Some(obj)) = (more, block.as_object_mut()) {
+                        let mut text = obj
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        text.push_str(more);
+                        obj.insert(key.to_owned(), Value::String(text));
+                    }
+                };
+                match delta["type"].as_str() {
+                    Some("text_delta") => {
+                        append(&mut self.blocks[i], "text", delta["text"].as_str())
+                    }
+                    Some("thinking_delta") => {
+                        append(&mut self.blocks[i], "thinking", delta["thinking"].as_str());
+                    }
+                    Some("signature_delta") => {
+                        append(
+                            &mut self.blocks[i],
+                            "signature",
+                            delta["signature"].as_str(),
+                        );
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(p) = delta["partial_json"].as_str() {
+                            self.json[i].push_str(p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let Some(i) = Self::index(data).filter(|i| *i < self.blocks.len()) else {
+                    return;
+                };
+                if !self.json[i].trim().is_empty()
+                    && let Ok(input) = serde_json::from_str::<Value>(&self.json[i])
+                    && let Some(obj) = self.blocks[i].as_object_mut()
+                {
+                    obj.insert("input".into(), input);
+                }
+            }
+            "message_delta" => {
+                let Some(msg) = self.message.as_mut().and_then(Value::as_object_mut) else {
+                    return;
+                };
+                if let Some(delta) = data.get("delta").and_then(Value::as_object) {
+                    for (k, v) in delta {
+                        msg.insert(k.clone(), v.clone());
+                    }
+                }
+                if let Some(usage) = data.get("usage").and_then(Value::as_object) {
+                    let entry = msg
+                        .entry("usage")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Some(u) = entry.as_object_mut() {
+                        for (k, v) in usage {
+                            u.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The assembled message, when the stream began with `message_start`.
+    fn message(self) -> Option<Value> {
+        let mut msg = self.message?;
+        let blocks: Vec<Value> = self.blocks.into_iter().filter(|b| !b.is_null()).collect();
+        msg.as_object_mut()?
+            .insert("content".into(), Value::Array(blocks));
+        Some(msg)
     }
 }
 

@@ -12,9 +12,14 @@ use turbid_backends::backend::{Backend, Health};
 use turbid_backends::gpu::{GpuProbe, NvidiaSmi};
 use turbid_backends::scheduler::Scheduler;
 use turbid_core::config::{self, BackendConfig, Resolved, Sources};
-use turbid_core::incident::{IncidentKind, IncidentLog, Versions};
+use turbid_core::guard::CooloffMap;
+use turbid_core::incident::{Incident, IncidentKind, IncidentLog, IncidentState, Versions};
 use turbid_core::paths::Paths;
 use turbid_core::protocol::{BackendStatus, Event, IncidentSummary, StatusReport};
+use turbid_core::shadow::CaptureStore;
+
+use crate::otel::{OtelExporter, OtelOptions};
+use crate::plugins::PluginHost;
 use turbid_core::trace::TraceStore;
 use turbid_core::trust::{self, TrustStore};
 
@@ -71,6 +76,27 @@ pub(crate) struct Shared {
     pub probe_lock: tokio::sync::Mutex<()>,
     /// Held while the tuner runs or a proposal is decided.
     pub tune_lock: tokio::sync::Mutex<()>,
+    /// Escalation cool-offs by (session, class), in memory only.
+    pub cooloffs: Mutex<CooloffMap>,
+    /// Claude-served requests and answers kept for shadow replay (`capture.enabled`).
+    pub captures: RwLock<CaptureStore>,
+    /// The plugin hooks and OTLP exporter of the daemon's own config.
+    pub hooks: RwLock<Hooks>,
+}
+
+/// The running plugins and exporter, with the config they were started from.
+#[derive(Default)]
+pub(crate) struct Hooks {
+    plugins: Option<(config::Plugins, PluginHost)>,
+    otel: Option<(OtelKey, OtelExporter)>,
+}
+
+/// What the exporter was started from: its config and the backend kinds it names.
+type OtelKey = (config::OtelConfig, Vec<(String, config::BackendKind)>);
+
+/// `<data_dir>/captures`: the capture store (ADR-012).
+pub(crate) fn captures_dir(paths: &Paths) -> PathBuf {
+    paths.data_dir.join("captures")
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -167,6 +193,7 @@ impl Shared {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (stop, _) = watch::channel(false);
         let built_from_config = injected.is_none();
+        let paths_for_captures = paths.clone();
         let this = Arc::new(Self {
             incidents: IncidentLog::new(&paths.incidents_dir()),
             paths,
@@ -192,13 +219,60 @@ impl Shared {
             routing: crate::routing::RoutingState::default(),
             probe_lock: tokio::sync::Mutex::new(()),
             tune_lock: tokio::sync::Mutex::new(()),
+            cooloffs: Mutex::new(CooloffMap::new()),
+            captures: RwLock::new(CaptureStore::new(
+                captures_dir(&paths_for_captures),
+                resolved.config.capture.max_per_class,
+            )),
+            hooks: RwLock::new(Hooks::default()),
             resolved: RwLock::new(Resolved::default()),
         });
         if built_from_config {
             this.install_backends(&resolved.config);
         }
         *write(&this.resolved) = resolved;
+        this.restart_hooks();
         Ok(this)
+    }
+
+    /// (Re)starts the plugin host and the OTLP exporter when the parts of the daemon's
+    /// config they read changed. Must be called inside a tokio runtime.
+    pub fn restart_hooks(&self) {
+        let cfg = self.config();
+        write(&self.captures).max_per_class = cfg.capture.max_per_class;
+        let mut hooks = write(&self.hooks);
+        if hooks.plugins.as_ref().map(|(c, _)| c) != Some(&cfg.plugins) {
+            // The resolved config already dropped plugins of an untrusted repo file.
+            hooks.plugins = Some((cfg.plugins.clone(), PluginHost::start(&cfg.plugins, true)));
+        }
+        if cfg.features.otel {
+            let kinds: Vec<(String, config::BackendKind)> = cfg
+                .backends
+                .iter()
+                .map(|(n, b)| (n.clone(), b.kind))
+                .collect();
+            let key: OtelKey = (cfg.otel.clone(), kinds);
+            if hooks.otel.as_ref().map(|(k, _)| k) != Some(&key) {
+                let opts = OtelOptions {
+                    kinds: key.1.iter().cloned().collect(),
+                    ..OtelOptions::default()
+                };
+                let exporter = OtelExporter::start_with(&cfg.otel, opts);
+                hooks.otel = Some((key, exporter));
+            }
+        } else {
+            hooks.otel = None;
+        }
+    }
+
+    /// The running plugin host, when plugins are configured.
+    pub fn plugins(&self) -> Option<PluginHost> {
+        read(&self.hooks).plugins.as_ref().map(|(_, h)| h.clone())
+    }
+
+    /// The capture store.
+    pub fn capture_store(&self) -> CaptureStore {
+        read(&self.captures).clone()
     }
 
     /// The instance serving backend `name` as `cfg` describes it, built on first use and
@@ -306,8 +380,18 @@ impl Shared {
         self.stop.send_replace(true);
     }
 
-    /// Sends an event to subscribers; having none is fine.
+    /// Sends an event to subscribers; having none is fine. A trace also goes to the
+    /// `event` plugins and, with `features.otel`, to the OTLP exporter.
     pub fn broadcast(&self, event: Event) {
+        if let Event::Trace(t) = &event {
+            let hooks = read(&self.hooks);
+            if let Some((_, plugins)) = &hooks.plugins {
+                plugins.event(t);
+            }
+            if let Some((_, exporter)) = &hooks.otel {
+                exporter.export(t);
+            }
+        }
         let _ = self.events.send(event);
     }
 
@@ -394,9 +478,25 @@ impl Shared {
             repo_file: resolved.repo_file.map(|p| p.display().to_string()),
             proxy: lock(&self.routing.proxy_addr).map(|a| a.to_string()),
             pins: self.routing.pins(),
-            // Filled once the daemon tracks cool-offs and incidents (T7).
-            escalations: Vec::new(),
-            open_incidents: 0,
+            escalations: lock(&self.cooloffs).views(),
+            open_incidents: self.open_incidents(),
+        }
+    }
+
+    /// Incidents in the `open` state; an unreadable folder counts none.
+    fn open_incidents(&self) -> u32 {
+        match self.incidents.list() {
+            Ok(all) => {
+                let open = all
+                    .iter()
+                    .filter(|i| i.state == IncidentState::Open)
+                    .count();
+                u32::try_from(open).unwrap_or(u32::MAX)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the incidents");
+                0
+            }
         }
     }
 
@@ -408,16 +508,38 @@ impl Shared {
         title: &str,
         fixture: Option<serde_json::Value>,
     ) {
+        self.record_incident_traced(kind, signature, title, fixture, None);
+    }
+
+    /// [`Shared::record_incident`] naming the trace that hit it. A repeat of a signature
+    /// only bumps its count.
+    pub fn record_incident_traced(
+        &self,
+        kind: IncidentKind,
+        signature: &str,
+        title: &str,
+        fixture: Option<serde_json::Value>,
+        trace_id: Option<&str>,
+    ) -> Option<Incident> {
         match self
             .incidents
-            .record(kind, signature, title, versions(), fixture)
+            .record_traced(kind, signature, title, versions(), fixture, trace_id)
         {
-            Ok(i) => self.broadcast(Event::Incident(IncidentSummary {
-                id: i.id,
-                title: i.title,
-                count: i.count,
-            })),
-            Err(e) => tracing::warn!(error = %e, "could not record an incident"),
+            Ok(i) => {
+                self.broadcast(Event::Incident(IncidentSummary {
+                    id: i.id.clone(),
+                    title: i.title.clone(),
+                    count: i.count,
+                }));
+                self.broadcast(Event::IncidentRecorded {
+                    incident: i.clone(),
+                });
+                Some(i)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not record an incident");
+                None
+            }
         }
     }
 
@@ -441,6 +563,7 @@ impl Shared {
         *write(&self.resolved) = resolved;
         lock(&self.repo_configs).clear();
         drop(sources);
+        self.restart_hooks();
         self.broadcast(Event::ConfigChanged);
         Ok(())
     }
@@ -462,6 +585,7 @@ impl Shared {
         *write(&self.resolved) = resolved;
         lock(&self.repo_configs).clear();
         drop(sources);
+        self.restart_hooks();
         self.broadcast(Event::ConfigChanged);
         Ok(())
     }
