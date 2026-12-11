@@ -354,6 +354,8 @@ pub enum BackendKind {
     LlamaCpp,
     Vllm,
     Sglang,
+    /// `lm-studio`; `lmstudio` is accepted too.
+    #[serde(alias = "lmstudio")]
     LmStudio,
     Anthropic,
 }
@@ -1058,6 +1060,18 @@ to = ["local:qwen8b", "claude:haiku"]
 match = { class = "main" }
 to = ["claude:opus"]
 "#;
+
+    #[test]
+    fn lm_studio_parses_with_or_without_the_dash() {
+        for spelling in ["lm-studio", "lmstudio"] {
+            let text = format!("kind = \"{spelling}\"\nurl = \"http://127.0.0.1:1234\"\n");
+            let b: BackendConfig = toml::from_str(&text).unwrap();
+            assert_eq!(b.kind, BackendKind::LmStudio, "{spelling}");
+        }
+        // Written back in the canonical spelling.
+        let v = toml::Value::try_from(BackendKind::LmStudio).unwrap();
+        assert_eq!(v.as_str(), Some("lm-studio"));
+    }
 
     #[test]
     fn defaults_when_no_files_exist() {

@@ -91,7 +91,7 @@ Nenhum backend por padrão; `turbid init` escreve um para o servidor que encontr
 
 | Chave | Padrão | Significado |
 | --- | --- | --- |
-| `kind` | obrigatório | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` ou `anthropic` |
+| `kind` | obrigatório | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` (`lmstudio` também é aceito) ou `anthropic` |
 | `url` | obrigatório | URL base `http://` ou `https://` do servidor |
 | `model` | nenhum | Nome do modelo que o servidor deve usar |
 | `context` | nenhum | Contexto que o servidor está configurado para servir, em tokens |

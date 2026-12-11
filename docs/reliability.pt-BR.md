@@ -299,7 +299,7 @@ como o Ollama:
 | --- | --- | --- | --- |
 | `vllm` | [vLLM](https://docs.vllm.ai) | `http://127.0.0.1:8000` | `GET /health` |
 | `sglang` | [SGLang](https://docs.sglang.ai) | `http://127.0.0.1:30000` | `GET /health` |
-| `lm-studio` | [LM Studio](https://lmstudio.ai) | `http://127.0.0.1:1234` | `GET /v1/models` |
+| `lm-studio` (ou `lmstudio`) | [LM Studio](https://lmstudio.ai) | `http://127.0.0.1:1234` | `GET /v1/models` |
 
 ```toml
 [backends.big]

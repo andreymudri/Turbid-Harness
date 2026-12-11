@@ -88,7 +88,7 @@ No backends by default; `turbid init` writes one for the server it finds.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `kind` | required | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` or `anthropic` |
+| `kind` | required | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` (`lmstudio` is accepted too) or `anthropic` |
 | `url` | required | `http://` or `https://` base URL of the server |
 | `model` | none | Model name the server should use |
 | `context` | none | Context the server is configured to serve, in tokens |
