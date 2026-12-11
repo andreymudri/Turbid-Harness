@@ -19,6 +19,7 @@ turbid-mcp = { path = "crates/turbid-mcp" }
 turbid-tui = { path = "crates/turbid-tui" }
 
 anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"] }
 ignore = "0.4.35"
 listenfd = "1.0.2"
 regex = "1.13.2"
