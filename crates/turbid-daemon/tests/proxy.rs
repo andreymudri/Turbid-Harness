@@ -1494,3 +1494,34 @@ async fn privacy_is_checked_when_any_layer_turns_it_on() {
     assert!(messages_received(&anthropic).await.is_empty());
     p.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_local_only_secret_never_reaches_anthropic() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_mock().await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.features = "privacy_routing = true".into();
+    let p = start(&setup, |paths| {
+        FingerprintStore::open(&paths.data_dir.join("fingerprints.db"))
+            .unwrap()
+            .record(
+                "secrets/prod.env",
+                "DB_PASSWORD=hunter2-prod-Xk29 owner=payments team\n",
+            )
+            .unwrap();
+    })
+    .await;
+    let (status, body) = p
+        .ask(
+            "main",
+            &request_body(
+                "claude-sonnet-4-5",
+                "why does DB_PASSWORD=hunter2-prod-Xk29 fail?",
+                true,
+            ),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(messages_received(&anthropic).await.is_empty());
+    p.stop().await;
+}

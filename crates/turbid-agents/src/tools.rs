@@ -209,6 +209,8 @@ pub fn is_secret(rel: &Path) -> bool {
 pub struct Sandbox {
     root: PathBuf,
     privacy: Option<Arc<PrivacyGuard>>,
+    /// Local-only files `read` or `grep` returned content from (shared by clones).
+    local_only_read: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl Sandbox {
@@ -223,6 +225,7 @@ impl Sandbox {
         Ok(Self {
             root,
             privacy: None,
+            local_only_read: Arc::default(),
         })
     }
 
@@ -242,12 +245,30 @@ impl Sandbox {
         let Some(guard) = &self.privacy else {
             return Ok(());
         };
-        guard.record_file(rel, text).map(|_| ()).map_err(|e| {
+        let recorded = guard.record_file(rel, text).map_err(|e| {
             ToolError(format!(
                 "could not record privacy fingerprints for {}: {e:#}; check the turbid data directory",
                 rel.display()
             ))
-        })
+        })?;
+        if recorded {
+            self.local_only_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(rel.to_string_lossy().into_owned());
+        }
+        Ok(())
+    }
+
+    /// The local-only files (root-relative) whose content `read` or `grep` returned so far,
+    /// by this sandbox or any clone of it. Always empty without a guard.
+    pub fn local_only_read(&self) -> Vec<String> {
+        self.local_only_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Run built-in tool `name` with its JSON `input`.

@@ -204,18 +204,38 @@ on. On the TUI Probes screen (`3`), `r` re-probes the selected target.
 With `features.privacy_routing` on and `privacy.local_only` labels set (path globs,
 `vault:<glob>` or `tag:<name>`), turbid fingerprints the local-only content its own tools read:
 files read or grepped by the local agents and `local_summarize`, and vault notes read through
-turbid. The store, `fingerprints.db`, holds hashes of 12-word windows and the source's name,
-never the text.
+turbid. A path label is matched against the file's canonical path inside the repo, so
+`src/../secrets/db.md`, an absolute path or a symlink to the file counts as `secrets/db.md`.
+The store, `fingerprints.db`, holds the source's name and hashes, never the text:
+
+- one hash per 12-word window of the text (lowercased, whitespace collapsed);
+- one hash per line of at least 8 characters (trimmed, whitespace collapsed, lowercased);
+- one hash per whitespace-separated token of at least 12 characters that holds a digit or a
+  symbol, such as `DB_PASSWORD=hunter2-prod-Xk29`.
 
 The proxy checks every request against the store when any config layer of that request (the
 user file, the repo file or a live override) sets `features.privacy_routing = true`, even when
-a later layer turns it off again: privacy fails closed. A request that carries fingerprinted content
-(at least three matching windows) may only go to a local target; when no local target can take
-it, Claude Code gets a 400 `invalid_request_error` and nothing is sent to Anthropic. The MCP
-tools hold such content back from Claude as well.
+a later layer turns it off again: privacy fails closed. A request carries fingerprinted content
+when it shares at least three 12-word windows with a source, holds one of its lines as a line
+of its own, or holds one of its tokens. Such a request may only go to a local target; when no
+local target can take it, Claude Code gets a 400 `invalid_request_error` and nothing is sent to
+Anthropic.
 
-Only content that turbid's tools have read is fingerprinted. A file Claude Code reads with its
-own tools, which turbid never saw, is not recognised.
+The MCP tools hold such content back from Claude as well. An answer from a local agent run
+that read a local-only file (or got a local-only vault note among its search hits) is withheld
+whether or not it quotes the content, unless `privacy.allow_summaries` is on; with it on, only
+answers that carry fingerprinted content are withheld.
+
+Detection has limits:
+
+- Only content that turbid's tools have read is fingerprinted. A file Claude Code reads with
+  its own tools, which turbid never saw, is not recognised.
+- A fragment shorter than three windows (about 14 consecutive words) is recognised only through
+  a whole line or a distinctive token. A short secret made only of letters, or under 12
+  characters, inside a longer line is not recognised; nor is content that was reworded,
+  translated, re-encoded or split across lines differently.
+- Short lines are fingerprinted too, so a common line of a local-only file (a heading, a
+  closing tag) also keeps a request that holds it on the machine.
 
 ## Traces and `turbid why`
 

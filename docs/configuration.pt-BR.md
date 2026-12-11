@@ -120,7 +120,7 @@ Agentes locais expostos por MCP (ADR-016), como `explore` e `review`.
 | Chave | Padrão | Significado |
 | --- | --- | --- |
 | `local_only` | `[]` | Globs, `vault:<glob>` ou `tag:<nome>` que devem ficar locais (ADR-019) |
-| `allow_summaries` | `false` | Permite que `local_summarize` devolva ao Claude o resumo de conteúdo só local |
+| `allow_summaries` | `false` | Permite que `local_summarize`, e execuções de agentes locais que leram conteúdo só local, devolvam a resposta ao Claude (respostas que citam conteúdo com impressão digital continuam retidas) |
 
 Um glob de caminho casa com caminhos relativos ao repositório (`secrets/**`); um glob sem `/`,
 como `*.pem`, também casa com esse nome de arquivo em qualquer pasta. `vault:<glob>` casa com

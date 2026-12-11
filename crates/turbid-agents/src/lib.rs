@@ -47,6 +47,9 @@ pub struct AgentOutcome {
     pub stopped: StopReason,
     /// Tool calls recovered from the model's text (see [`repair`]) and executed.
     pub repaired: u32,
+    /// Local-only files (repo-relative) the agent's tools returned content from; empty
+    /// without a privacy guard.
+    pub local_only: Vec<String>,
 }
 
 /// A tool the agent can call that lives outside this crate, e.g. `vault_search` (T9 wraps
@@ -123,18 +126,21 @@ pub async fn run(
 
     loop {
         if steps >= spec.max_steps {
-            return Ok(stopped(
-                partial,
-                format!(
-                    "stopped: step budget of {} reached before a final answer",
-                    spec.max_steps
-                ),
-                StopReason::StepBudget,
-                steps,
-                tool_calls,
-                trace_ids,
-                repaired,
-            ));
+            return Ok(AgentOutcome {
+                local_only: sandbox.local_only_read(),
+                ..stopped(
+                    partial,
+                    format!(
+                        "stopped: step budget of {} reached before a final answer",
+                        spec.max_steps
+                    ),
+                    StopReason::StepBudget,
+                    steps,
+                    tool_calls,
+                    trace_ids,
+                    repaired,
+                )
+            });
         }
         let mut body = json!({
             "system": spec.system,
@@ -239,6 +245,7 @@ pub async fn run(
                 trace_ids,
                 stopped: StopReason::Done,
                 repaired,
+                local_only: sandbox.local_only_read(),
             });
         }
 
@@ -306,15 +313,18 @@ pub async fn run(
         messages.push(json!({"role": "user", "content": results}));
 
         if bad_streak >= spec.max_bad_tool_calls.max(1) {
-            return Ok(stopped(
-                partial,
-                format!("stopped: {bad_streak} malformed or failing tool calls in a row"),
-                StopReason::BadToolCalls,
-                steps,
-                tool_calls,
-                trace_ids,
-                repaired,
-            ));
+            return Ok(AgentOutcome {
+                local_only: sandbox.local_only_read(),
+                ..stopped(
+                    partial,
+                    format!("stopped: {bad_streak} malformed or failing tool calls in a row"),
+                    StopReason::BadToolCalls,
+                    steps,
+                    tool_calls,
+                    trace_ids,
+                    repaired,
+                )
+            });
         }
     }
 }
@@ -340,6 +350,7 @@ fn stopped(
         trace_ids,
         stopped: reason,
         repaired,
+        local_only: Vec::new(),
     }
 }
 

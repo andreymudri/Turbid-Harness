@@ -6,9 +6,11 @@
 //!
 //! Privacy routing (ADR-019): with `features.privacy_routing` on and a [`PrivacyGuard`] set,
 //! no tool hands local-only content back to Claude verbatim. An answer carrying fingerprinted
-//! content becomes [`withheld`]; `local_summarize` of local-only input returns the notice and,
-//! only when `privacy.allow_summaries` is on, the summary; vault notes matching a `vault:` or
-//! `tag:` label are withheld, and search hits on them list only the path.
+//! content becomes [`withheld`]; `local_summarize` of local-only input (its label matched on
+//! the canonical path) returns the notice and, only when `privacy.allow_summaries` is on, the
+//! summary; so does a local agent run that read a local-only file or vault note, quoted or
+//! not; vault notes matching a `vault:` or `tag:` label are withheld, and search hits on them
+//! list only the path.
 
 use crate::manifest::{Manifest, load_all};
 use crate::vault::{READ_TOOLS, Vault, note_tags, parse_hits};
@@ -321,16 +323,34 @@ impl TurbidMcp {
             session: self.session.clone(),
             privacy: self.privacy().cloned(),
         };
+        let vault_local_only: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let external: Vec<Arc<dyn ExternalTool>> = match vault {
             Some(v) => vec![Arc::new(VaultSearch {
                 vault: v.clone(),
                 incidents: self.incidents.clone(),
                 privacy: self.privacy().cloned(),
+                local_only: vault_local_only.clone(),
             })],
             None => Vec::new(),
         };
         let started = Instant::now();
         let outcome = turbid_agents::run(self.inference.as_ref(), &spec, &task, &external).await?;
+        // An answer made from local-only content stays here, quoted or not, unless
+        // privacy.allow_summaries lets summaries of it through.
+        if self.privacy().is_some() && !config.privacy.allow_summaries {
+            let mut sources = outcome.local_only.clone();
+            sources.extend(
+                vault_local_only
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .cloned(),
+            );
+            if !sources.is_empty() {
+                sources.dedup();
+                return Ok(withheld(&sources));
+            }
+        }
         let repaired = if outcome.repaired > 0 {
             format!(", {} repaired", outcome.repaired)
         } else {
@@ -851,6 +871,8 @@ struct VaultSearch {
     vault: Arc<Vault>,
     incidents: Incidents,
     privacy: Option<Arc<PrivacyGuard>>,
+    /// `vault:<note>` for every local-only note among the hits so far.
+    local_only: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -876,8 +898,16 @@ impl ExternalTool for VaultSearch {
             Ok(out) => {
                 if let Some(guard) = &self.privacy {
                     for hit in parse_hits(&out, u32::MAX) {
-                        if let Err(e) = note_privacy(&self.vault, guard, &hit.path).await {
-                            tracing::warn!(error = %e, "could not check a vault hit for local-only content");
+                        match note_privacy(&self.vault, guard, &hit.path).await {
+                            Ok(true) => self
+                                .local_only
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(format!("vault:{}", hit.path)),
+                            Ok(false) => {}
+                            Err(e) => {
+                                tracing::warn!(error = %e, "could not check a vault hit for local-only content");
+                            }
                         }
                     }
                 }

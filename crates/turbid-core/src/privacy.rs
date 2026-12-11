@@ -6,7 +6,15 @@
 //! `vault:<glob>` over vault note paths, or `tag:<name>` for vault notes with that tag.
 //!
 //! Fingerprints are 64-bit hashes of 12-word windows of the text (lowercased, whitespace
-//! collapsed): the store never holds the text itself, only hashes and the source's name.
+//! collapsed), plus markers for short content: a hash of every line of at least
+//! [`MIN_LINE_CHARS`] characters and of every whitespace-separated token of at least
+//! [`MIN_TOKEN_CHARS`] characters holding a digit or a symbol. The store never holds the text
+//! itself, only hashes and the source's name.
+//!
+//! A checked text matches a source when it shares [`MIN_MATCHES`] windows with it, or any
+//! one marker: one of its own lines equals a recorded line, or one of its tokens equals a
+//! recorded token. Shorter fragments, reworded content and secrets made only of letters
+//! under 12 characters inside a longer line are not recognised.
 
 use anyhow::Context as _;
 use globset::GlobBuilder;
@@ -20,6 +28,10 @@ use std::sync::Mutex;
 pub const SHINGLE_WORDS: usize = 12;
 /// Matching windows needed before [`FingerprintStore::contains`] reports a source.
 pub const MIN_MATCHES: usize = 3;
+/// Shortest line (trimmed, whitespace collapsed) recorded as a marker.
+pub const MIN_LINE_CHARS: usize = 8;
+/// Shortest token recorded as a marker; it must also hold a digit or a symbol.
+pub const MIN_TOKEN_CHARS: usize = 12;
 
 /// Whether a repo-relative `path` matches one of the path globs in `labels`. `vault:` and
 /// `tag:` labels never match a file path.
@@ -81,6 +93,58 @@ pub fn shingles(text: &str) -> Vec<i64> {
         .collect()
 }
 
+fn hash64(kind: &str, text: &str) -> i64 {
+    let mut h = Sha256::new();
+    h.update(kind.as_bytes());
+    h.update([0u8]);
+    h.update(text.as_bytes());
+    let digest = h.finalize();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(first)
+}
+
+/// A line as a marker: trimmed, without the `<n>\t` the read tool puts first, whitespace
+/// collapsed and lowercased; `None` when it is too short or holds no letter or digit.
+fn marker_line(line: &str) -> Option<String> {
+    let t = line.trim();
+    let t = match t.split_once('\t') {
+        Some((n, rest)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => rest,
+        _ => t,
+    };
+    let norm = t
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    (norm.chars().count() >= MIN_LINE_CHARS && norm.chars().any(char::is_alphanumeric))
+        .then_some(norm)
+}
+
+/// A token as a marker: surrounding quotes and punctuation removed, lowercased; `None`
+/// when it is too short or holds no digit and no symbol.
+fn marker_token(token: &str) -> Option<String> {
+    let t = token.trim_matches(|c: char| "\"'`()[]{}<>,;:.!?".contains(c));
+    let distinctive = t
+        .chars()
+        .any(|c| c.is_ascii_digit() || !c.is_alphanumeric());
+    (t.chars().count() >= MIN_TOKEN_CHARS && distinctive).then(|| t.to_lowercase())
+}
+
+/// Hashes of the line and token markers of `text`, deduplicated.
+pub fn markers(text: &str) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    let lines = text
+        .lines()
+        .filter_map(marker_line)
+        .map(|l| hash64("line", &l));
+    let tokens = text
+        .split_whitespace()
+        .filter_map(marker_token)
+        .map(|t| hash64("token", &t));
+    lines.chain(tokens).filter(|h| seen.insert(*h)).collect()
+}
+
 /// SQLite store of fingerprints of local-only content (mode 0600). Safe to share between
 /// threads; several processes may open the same file.
 pub struct FingerprintStore {
@@ -132,7 +196,14 @@ impl FingerprintStore {
                 ts_ms INTEGER NOT NULL,
                 PRIMARY KEY (hash, source)
             ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS fingerprints_ts_ms ON fingerprints (ts_ms);",
+            CREATE INDEX IF NOT EXISTS fingerprints_ts_ms ON fingerprints (ts_ms);
+            CREATE TABLE IF NOT EXISTS markers (
+                hash INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                ts_ms INTEGER NOT NULL,
+                PRIMARY KEY (hash, source)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS markers_ts_ms ON markers (ts_ms);",
         )
         .with_context(|| {
             format!(
@@ -160,7 +231,8 @@ impl FingerprintStore {
     /// `vault:<note>`). Recording the same text again refreshes its age.
     pub fn record(&self, source: &str, text: &str) -> anyhow::Result<()> {
         let hashes = shingles(text);
-        if hashes.is_empty() {
+        let marks = markers(text);
+        if hashes.is_empty() && marks.is_empty() {
             return Ok(());
         }
         let now = crate::probe::now_ms();
@@ -173,19 +245,42 @@ impl FingerprintStore {
             for h in hashes {
                 stmt.execute(params![h, source, now])?;
             }
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO markers (hash, source, ts_ms) VALUES (?1, ?2, ?3)",
+            )?;
+            for h in marks {
+                stmt.execute(params![h, source, now])?;
+            }
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// The source `text` carries content from, when at least [`MIN_MATCHES`] of its windows
-    /// match one source (the source with the most matches wins).
+    /// The source `text` carries content from: one whose line or token marker `text`
+    /// holds, else one with at least [`MIN_MATCHES`] matching windows (the source with the
+    /// most matches wins).
     pub fn contains(&self, text: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.conn();
+        {
+            let mut stmt = conn.prepare_cached("SELECT source FROM markers WHERE hash = ?1")?;
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for h in markers(text) {
+                let rows = stmt.query_map(params![h], |r| r.get::<_, String>(0))?;
+                for source in rows {
+                    *counts.entry(source?).or_default() += 1;
+                }
+            }
+            if let Some((s, _)) = counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            {
+                return Ok(Some(s));
+            }
+        }
         let hashes = shingles(text);
         if hashes.len() < MIN_MATCHES {
             return Ok(None);
         }
-        let conn = self.conn();
         let mut stmt = conn.prepare_cached("SELECT source FROM fingerprints WHERE hash = ?1")?;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for h in hashes {
@@ -207,10 +302,13 @@ impl FingerprintStore {
     }
 
     fn prune_before(&self, cutoff_ms: i64) -> anyhow::Result<usize> {
-        Ok(self.conn().execute(
+        let conn = self.conn();
+        let windows = conn.execute(
             "DELETE FROM fingerprints WHERE ts_ms < ?1",
             params![cutoff_ms],
-        )?)
+        )?;
+        let marks = conn.execute("DELETE FROM markers WHERE ts_ms < ?1", params![cutoff_ms])?;
+        Ok(windows + marks)
     }
 }
 
@@ -305,6 +403,51 @@ mod tests {
     }
 
     #[test]
+    fn short_secrets_are_found_by_their_lines_and_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FingerprintStore::open(&dir.path().join("fp.db")).unwrap();
+        store
+            .record(
+                "secrets/prod.env",
+                "DB_PASSWORD=hunter2-prod-Xk29 owner=payments team\nregion = eu-west\n",
+            )
+            .unwrap();
+        // The distinctive token, quoted inside a sentence.
+        assert_eq!(
+            store
+                .contains("why does `DB_PASSWORD=hunter2-prod-Xk29` fail to connect?")
+                .unwrap()
+                .as_deref(),
+            Some("secrets/prod.env")
+        );
+        // A whole line, as the read tool shows it (line number and tab first).
+        assert_eq!(
+            store
+                .contains("file contents:\n   2\tregion = eu-west\n")
+                .unwrap()
+                .as_deref(),
+            Some("secrets/prod.env")
+        );
+        // A short line from the file, as its own line in a bigger body.
+        assert_eq!(
+            store
+                .contains("context\nDB_PASSWORD=hunter2-prod-Xk29 owner=payments team\nmore")
+                .unwrap()
+                .as_deref(),
+            Some("secrets/prod.env")
+        );
+        // Common words alone match nothing.
+        assert_eq!(
+            store.contains("the payments team owns the region").unwrap(),
+            None
+        );
+        assert_eq!(
+            store.contains("hunter2 is a famous password").unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn the_store_never_holds_the_text_and_is_private() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fp.db");
@@ -331,7 +474,7 @@ mod tests {
         assert!(other.contains(SECRET).unwrap().is_some());
         assert_eq!(store.prune(1).unwrap(), 0);
         let removed = store.prune_before(crate::probe::now_ms() + 1).unwrap();
-        assert_eq!(removed, shingles(SECRET).len());
+        assert_eq!(removed, shingles(SECRET).len() + markers(SECRET).len());
         assert_eq!(store.contains(SECRET).unwrap(), None);
     }
 

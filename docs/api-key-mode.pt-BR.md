@@ -208,19 +208,40 @@ as probes do alvo selecionado.
 Com `features.privacy_routing` ligada e rótulos em `privacy.local_only` (globs de caminho,
 `vault:<glob>` ou `tag:<nome>`), o turbid tira impressões digitais do conteúdo só-local que as
 próprias ferramentas dele leem: arquivos lidos ou buscados pelos agentes locais e pelo
-`local_summarize`, e notas do vault lidas pelo turbid. O armazenamento, `fingerprints.db`, guarda
-hashes de janelas de 12 palavras e o nome da origem, nunca o texto.
+`local_summarize`, e notas do vault lidas pelo turbid. Um rótulo de caminho é comparado com o
+caminho canônico do arquivo dentro do repo, então `src/../secrets/db.md`, um caminho absoluto ou
+um symlink para o arquivo conta como `secrets/db.md`. O armazenamento, `fingerprints.db`, guarda
+o nome da origem e hashes, nunca o texto:
+
+- um hash por janela de 12 palavras do texto (em minúsculas, espaços colapsados);
+- um hash por linha de pelo menos 8 caracteres (aparada, espaços colapsados, em minúsculas);
+- um hash por token separado por espaço de pelo menos 12 caracteres que tenha um dígito ou um
+  símbolo, como `DB_PASSWORD=hunter2-prod-Xk29`.
 
 O proxy confere cada requisição contra esse armazenamento quando qualquer camada de config
 daquela requisição (o arquivo do usuário, o do repo ou um ajuste ao vivo) define
 `features.privacy_routing = true`, mesmo que uma camada posterior a desligue: a privacidade falha
-fechada. Uma requisição que carrega conteúdo
-com impressão digital (pelo menos três janelas iguais) só pode ir para um alvo local; quando
-nenhum alvo local pode atender, o Claude Code recebe um 400 `invalid_request_error` e nada é
-enviado à Anthropic. As ferramentas MCP também seguram esse conteúdo longe do Claude.
+fechada. Uma requisição carrega conteúdo com impressão digital quando divide pelo menos três
+janelas de 12 palavras com uma origem, tem uma das linhas dela como linha própria, ou tem um dos
+tokens dela. Essa requisição só pode ir para um alvo local; quando nenhum alvo local pode
+atender, o Claude Code recebe um 400 `invalid_request_error` e nada é enviado à Anthropic.
 
-Só o conteúdo que as ferramentas do turbid leram ganha impressão digital. Um arquivo que o Claude
-Code lê com as próprias ferramentas, e que o turbid nunca viu, não é reconhecido.
+As ferramentas MCP também seguram esse conteúdo longe do Claude. A resposta de uma execução de
+agente local que leu um arquivo só-local (ou recebeu uma nota só-local do vault entre os
+resultados da busca) é retida, citando o conteúdo ou não, a menos que `privacy.allow_summaries`
+esteja ligada; com ela ligada, só são retidas as respostas que carregam conteúdo com impressão
+digital.
+
+A detecção tem limites:
+
+- Só o conteúdo que as ferramentas do turbid leram ganha impressão digital. Um arquivo que o
+  Claude Code lê com as próprias ferramentas, e que o turbid nunca viu, não é reconhecido.
+- Um trecho menor que três janelas (umas 14 palavras seguidas) só é reconhecido por uma linha
+  inteira ou um token marcante. Um segredo curto feito só de letras, ou com menos de 12
+  caracteres, dentro de uma linha maior não é reconhecido; nem conteúdo reescrito, traduzido,
+  recodificado ou quebrado em linhas de outro jeito.
+- Linhas curtas também ganham impressão digital, então uma linha comum de um arquivo só-local
+  (um título, uma tag de fechamento) também mantém na máquina a requisição que a contém.
 
 ## Traces e `turbid why`
 

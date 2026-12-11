@@ -271,7 +271,8 @@ fn default_max_steps() -> u32 {
 pub struct Privacy {
     /// Globs, `vault:<glob>` or `tag:<name>` (ADR-019).
     pub local_only: Vec<String>,
-    /// Whether `local_summarize` may return its summary of local-only content to Claude.
+    /// Whether `local_summarize`, and local agent runs that read local-only content, may
+    /// return their answer to Claude (answers quoting fingerprinted content stay withheld).
     pub allow_summaries: bool,
 }
 
