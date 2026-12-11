@@ -28,8 +28,20 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const WAIT: Duration = Duration::from_secs(15);
 
-/// An environment variable every `cargo test` run sets; it stands in for the API key.
-const KEY_ENV: &str = "CARGO_PKG_NAME";
+/// The variable holding the test API key: PATH, which is set in a test run whether it
+/// comes from cargo or the test binary is run directly, so no test has to change the
+/// process environment (a variable only cargo sets, such as CARGO_PKG_NAME, made the proxy
+/// answer a misleading 529 when the binary ran outside cargo).
+const KEY_ENV: &str = "PATH";
+
+/// Fails with the reason when [`KEY_ENV`] is unset or empty: the daemon would have no API
+/// key and answer Claude-bound requests with errors that look like proxy bugs.
+fn assert_key_env() {
+    assert!(
+        std::env::var_os(KEY_ENV).is_some_and(|v| !v.is_empty()),
+        "{KEY_ENV} must be set: these tests use its value as the Anthropic API key"
+    );
+}
 
 /// Claude's captured answer, and what an agreeing local model says.
 const CLAUDE_TEXT: &str = "The config file sets the proxy port to 8080 for local use.";
@@ -240,6 +252,7 @@ struct Daemon {
 }
 
 async fn start(setup: Setup, prep: impl FnOnce(&Paths)) -> Daemon {
+    assert_key_env();
     let home = tempfile::tempdir().unwrap();
     let paths = Paths::under(home.path().to_path_buf());
     std::fs::create_dir_all(&paths.config_dir).unwrap();
