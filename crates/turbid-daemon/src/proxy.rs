@@ -48,7 +48,7 @@ use turbid_core::router::{self, Decision, RouteError, RouteInput};
 use turbid_core::types::{RequestClass, Target, TargetKind};
 
 use crate::plugins::PluginHost;
-use crate::routing::{ESCALATION_RULE, local_backend, priority, session_id};
+use crate::routing::{ESCALATION_RULE, RunToken, local_backend, priority, session_id};
 use crate::state::{InflightGuard, Shared, lock, now_ms};
 
 /// Silence on a local stream after which a `ping` frame is sent.
@@ -245,15 +245,15 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// `None` unless the request carries a registered per-run token; else the directory that
-/// run started in, whose config the request gets.
-fn authorized(shared: &Shared, headers: &[(String, String)]) -> Option<Option<String>> {
+/// `None` unless the request carries a registered per-run token; else what that run
+/// registered (its directory, whose config the request gets, and whether it is local-only).
+fn authorized(shared: &Shared, headers: &[(String, String)]) -> Option<RunToken> {
     let bearer = header(headers, "authorization").and_then(|v| {
         v.strip_prefix("Bearer ")
             .or_else(|| v.strip_prefix("bearer "))
     });
     let token = bearer.or_else(|| header(headers, "x-api-key"))?;
-    shared.routing.token_repo(token.trim())
+    shared.routing.token_run(token.trim())
 }
 
 fn class_of(headers: &[(String, String)]) -> RequestClass {
@@ -356,11 +356,13 @@ struct Parsed {
     model: String,
     private: bool,
     cfg: Config,
+    /// The run is local-only (`turbid run --local`): this target, and never Anthropic.
+    local_only: Option<Target>,
 }
 
 fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box<Response<Body>>> {
     let headers = header_pairs(headers);
-    let Some(repo_dir) = authorized(shared, &headers) else {
+    let Some(run) = authorized(shared, &headers) else {
         return Err(Box::new(error_response(
             401,
             "authentication_error",
@@ -382,7 +384,7 @@ fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box
         )));
     }
     // The config of the repo the run started in: its routes, mode, pin and privacy.
-    let resolved = shared.config_for(repo_dir.as_deref()).map_err(|e| {
+    let resolved = shared.config_for(run.repo_dir.as_deref()).map_err(|e| {
         tracing::warn!(error = %e, "could not load the run's config");
         Box::new(error_response(
             500,
@@ -406,6 +408,7 @@ fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box
         headers,
         body,
         cfg,
+        local_only: run.local_only,
     })
 }
 
@@ -423,6 +426,7 @@ fn route(shared: &Shared, p: &Parsed, turn: bool) -> Result<Decision, RouteError
             private: p.private,
         },
         turn,
+        p.local_only.as_ref(),
     )
 }
 
@@ -439,13 +443,15 @@ async fn count_tokens(
         Err(r) => return *r,
     };
     let decision = route(&shared, &p, false);
-    // A request routed to a local model stays on this machine: its tokens are estimated
-    // rather than counted by Anthropic.
-    let local = decision
-        .as_ref()
-        .is_ok_and(|d| d.target.kind == TargetKind::Local);
+    // Only a request routed to Claude is counted by Anthropic. Anything else (a local
+    // target, a pin, a local-only run, a routing error) stays on this machine and is
+    // estimated when the local backend cannot count.
+    let to_claude = p.local_only.is_none()
+        && decision
+            .as_ref()
+            .is_ok_and(|d| d.target.kind == TargetKind::Claude);
     if let Ok(d) = &decision
-        && local
+        && d.target.kind == TargetKind::Local
         && let Ok((backend, _)) = local_backend(&shared, &p.cfg, &d.target.name)
         && backend.capabilities().count_tokens
     {
@@ -458,7 +464,7 @@ async fn count_tokens(
         }
     }
     if !p.private
-        && !local
+        && to_claude
         && let Some(anthropic) = shared.routing.anthropic(&p.cfg)
     {
         match anthropic.count_tokens(p.body.clone()).await {
@@ -514,6 +520,7 @@ async fn messages(
             let (failure, rule) = match &e {
                 RouteError::PrivacyBlocked => (Failure::invalid(e.to_string()), "privacy"),
                 RouteError::NoTarget { .. } => (Failure::overloaded(e.to_string()), "none"),
+                RouteError::Config(_) => (Failure::invalid(e.to_string()), "config"),
             };
             let mut t = trace_base(&p, started, &trace_id);
             t.target = "none".to_owned();
@@ -1052,7 +1059,12 @@ impl Job {
     fn start_cooloff(&mut self, from: &Target, reason: &str) -> Option<u32> {
         let turns = self.p.cfg.escalation.cooloff_turns;
         let session = self.p.session.clone()?;
-        if turns == 0 || self.p.private || self.decision.rule == "pin" {
+        if turns == 0
+            || self.p.private
+            || self.p.local_only.is_some()
+            || self.decision.rule == "pin"
+            || self.decision.rule == crate::routing::LOCAL_ONLY_RULE
+        {
             return None;
         }
         let to = self.claude_target();

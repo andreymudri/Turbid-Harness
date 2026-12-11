@@ -544,7 +544,12 @@ fn pin(
             );
         }
     }
+    // A pin is the user's choice: it also ends the escalation cool-offs it covers.
+    lock(&shared.cooloffs).clear(session.as_deref());
     shared.routing.set_pin(session, target);
+    if let Err(e) = shared.routing.save_pins(&shared.pins_file()) {
+        tracing::warn!(error = %e, "could not save the pins; they last until the daemon restarts");
+    }
     shared.broadcast(Event::ConfigChanged);
     ok(id, Value::Null)
 }

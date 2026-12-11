@@ -917,6 +917,14 @@ impl CooloffMap {
         Some(to)
     }
 
+    /// Forgets the cool-offs of `session`, or every cool-off for `None` (a global pin).
+    pub fn clear(&mut self, session: Option<&str>) {
+        match session {
+            Some(s) => self.map.retain(|(k, _), _| k != s),
+            None => self.map.clear(),
+        }
+    }
+
     /// Every live cool-off, sorted by session then class.
     pub fn views(&self) -> Vec<EscalationView> {
         let mut views: Vec<EscalationView> = self

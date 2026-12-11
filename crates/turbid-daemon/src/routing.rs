@@ -62,9 +62,9 @@ pub(crate) struct RoutingState {
     /// `(session, class) -> (target, last used)`.
     pub sticky: Mutex<HashMap<(String, RequestClass), (Target, Instant)>>,
     pub quota: Mutex<Quota>,
-    /// sha256 (hex) of the per-run tokens the proxy accepts, each with the directory its
-    /// run started in (whose config its requests get), if any.
-    pub tokens: Mutex<HashMap<String, Option<String>>>,
+    /// sha256 (hex) of the per-run tokens the proxy accepts, each with what its run
+    /// registered: the directory it started in and whether it is local-only.
+    pub tokens: Mutex<HashMap<String, RunToken>>,
     /// Where the proxy listens, while it runs.
     pub proxy_addr: Mutex<Option<SocketAddr>>,
     /// The Anthropic upstream, built for `(upstream, key env, key hash)`.
@@ -73,6 +73,16 @@ pub(crate) struct RoutingState {
     /// Anthropic's model ids (newest first) for an upstream id, when read; `None` when
     /// reading them failed.
     claude_models: tokio::sync::Mutex<Option<ModelList>>,
+}
+
+/// What a `turbid run` registered with its proxy token.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RunToken {
+    /// The directory the run started in, whose config its requests get.
+    pub repo_dir: Option<String>,
+    /// `turbid run --local`: every request of this run goes to this local target and
+    /// nothing is ever sent to Anthropic, whatever pins, cool-offs or rules say.
+    pub local_only: Option<Target>,
 }
 
 pub(crate) fn sha256_hex(text: &str) -> String {
@@ -92,13 +102,15 @@ pub(crate) fn is_token_hash(hash: &str) -> bool {
 
 impl RoutingState {
     /// Registers the token whose sha256 is `hash`: with the run's directory (a string or
-    /// `{"repo_dir": "<dir>"}`), without one (`true`), or forgets it (`false`).
+    /// `{"repo_dir": "<dir>", "local_only": "local:<backend>"}`), without one (`true`), or
+    /// forgets it (`false`).
     pub fn set_token(&self, hash: &str, value: &Value) -> anyhow::Result<()> {
         if !is_token_hash(hash) {
             anyhow::bail!(
                 "proxy.tokens.<hash> takes the lowercase hex sha256 of the token (64 characters)"
             );
         }
+        let mut local_only = None;
         let dir = match value {
             Value::Bool(false) => {
                 lock(&self.tokens).remove(hash);
@@ -106,11 +118,32 @@ impl RoutingState {
             }
             Value::Bool(true) => None,
             Value::String(d) => Some(d.clone()),
-            Value::Object(o) => match o.get("repo_dir") {
-                Some(Value::String(d)) => Some(d.clone()),
-                Some(Value::Null) | None => None,
-                Some(_) => anyhow::bail!("proxy.tokens.<hash>.repo_dir takes a directory path"),
-            },
+            Value::Object(o) => {
+                local_only = match o.get("local_only") {
+                    Some(Value::String(t)) => {
+                        let t: Target = t
+                            .parse()
+                            .map_err(|e| anyhow::anyhow!("proxy.tokens.<hash>.local_only: {e}"))?;
+                        if t.kind != TargetKind::Local {
+                            anyhow::bail!(
+                                "proxy.tokens.<hash>.local_only takes a local target (local:<backend>), not {t}"
+                            );
+                        }
+                        Some(t)
+                    }
+                    Some(Value::Null) | None => None,
+                    Some(_) => {
+                        anyhow::bail!("proxy.tokens.<hash>.local_only takes \"local:<backend>\"")
+                    }
+                };
+                match o.get("repo_dir") {
+                    Some(Value::String(d)) => Some(d.clone()),
+                    Some(Value::Null) | None => None,
+                    Some(_) => {
+                        anyhow::bail!("proxy.tokens.<hash>.repo_dir takes a directory path")
+                    }
+                }
+            }
             _ => anyhow::bail!(
                 "proxy.tokens.<hash> takes true, false, the run's directory, or {{\"repo_dir\": \"<dir>\"}}"
             ),
@@ -120,18 +153,24 @@ impl RoutingState {
         {
             anyhow::bail!("proxy.tokens.<hash> needs an absolute directory, not {d}");
         }
-        lock(&self.tokens).insert(hash.to_owned(), dir);
+        lock(&self.tokens).insert(
+            hash.to_owned(),
+            RunToken {
+                repo_dir: dir,
+                local_only,
+            },
+        );
         Ok(())
     }
 
-    /// `None` when `token` is not registered, else the directory its run started in.
-    pub fn token_repo(&self, token: &str) -> Option<Option<String>> {
+    /// `None` when `token` is not registered, else what its run registered.
+    pub fn token_run(&self, token: &str) -> Option<RunToken> {
         lock(&self.tokens).get(&sha256_hex(token)).cloned()
     }
 
     #[cfg(test)]
     pub fn token_ok(&self, token: &str) -> bool {
-        self.token_repo(token).is_some()
+        self.token_run(token).is_some()
     }
 
     /// Sets or clears a pin, and forgets the stickiness it would leave behind: that
@@ -153,6 +192,43 @@ impl RoutingState {
                 pins.remove(&session);
             }
         }
+    }
+
+    /// Writes the live pins to `path`, so a daemon that restarts (`turbid run` restarts a
+    /// crashed one) keeps them instead of silently routing by the rules.
+    pub fn save_pins(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let pins: Vec<Value> = self
+            .pins()
+            .into_iter()
+            .map(|(s, t)| serde_json::json!({"session": s, "target": t.to_string()}))
+            .collect();
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&pins)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Reads the pins [`Self::save_pins`] wrote; a missing file is no pins.
+    pub fn load_pins(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let text = match std::fs::read(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let pins: Vec<Value> = serde_json::from_slice(&text)?;
+        let mut map = lock(&self.pins);
+        for p in pins {
+            let session = p.get("session").and_then(Value::as_str).map(str::to_owned);
+            let Some(target) = p
+                .get("target")
+                .and_then(Value::as_str)
+                .and_then(|t| t.parse::<Target>().ok())
+            else {
+                continue;
+            };
+            map.insert(session, target);
+        }
+        Ok(())
     }
 
     pub fn pins(&self) -> Vec<(Option<String>, Target)> {
@@ -385,12 +461,16 @@ pub(crate) fn session_id(headers: &[(String, String)], body: &Value) -> Option<S
         })
 }
 
+/// The rule name of a request of a local-only run (`turbid run --local`).
+pub(crate) const LOCAL_ONLY_RULE: &str = "local-only";
+
 /// The rule name of a turn sent to Claude by an escalation cool-off.
 pub(crate) const ESCALATION_RULE: &str = "escalation";
 
 /// [`router::decide`] for one proxied request, with escalation cool-offs (ADR-005): a live
 /// cool-off for the request's (session, class) sends it to the cool-off's Claude target
-/// with rule `escalation`, ahead of the rules and stickiness. Pins still win, and a request
+/// with rule `escalation`, ahead of the rules and stickiness. Pins still win (even a pin
+/// whose target is down, and `mode = "pin"`), and a request
 /// carrying local-only content is never sent to Claude this way. `turn` uses up one turn of
 /// the cool-off; requests that are not turns (`count_tokens`) pass false and see no
 /// cool-off. The other candidates of the route stay as fallbacks.
@@ -399,10 +479,40 @@ pub(crate) fn decide(
     cfg: &Config,
     input: &RouteInput,
     turn: bool,
+    local_only: Option<&Target>,
 ) -> Result<Decision, RouteError> {
     let view = View::new(shared, cfg);
+    // A local-only run (`turbid run --local`): its local target alone, no fallback, no
+    // cool-off, no pin or rule can change it.
+    if let Some(t) = local_only {
+        let known = cfg.backends.contains_key(&t.name)
+            || (shared.injected && read(&shared.backends).contains_key(&t.name));
+        if !known {
+            return Err(RouteError::Config(format!(
+                "this run is local-only (turbid run --local) but there is no backend named {}; nothing is sent to Claude",
+                t.name
+            )));
+        }
+        if !view.available(t) {
+            return Err(RouteError::NoTarget {
+                class: input.class,
+                detail: format!(
+                    "{t} is not available and this run is local-only (turbid run --local), so nothing is sent to Claude; check the backend and retry"
+                ),
+            });
+        }
+        return Ok(Decision {
+            target: t.clone(),
+            fallbacks: Vec::new(),
+            rule: LOCAL_ONLY_RULE.to_owned(),
+            reason: format!("this run is local-only (turbid run --local): {t}"),
+        });
+    }
     let base = router::decide(cfg, input, &view);
-    if !turn || input.private || base.as_ref().is_ok_and(|d| d.rule == "pin") {
+    let pinned = input.session.is_some_and(|s| view.pin(Some(s)).is_some())
+        || view.pin(None).is_some()
+        || cfg.mode == turbid_core::config::Mode::Pin;
+    if !turn || input.private || pinned {
         return base;
     }
     let Some(to) = lock(&shared.cooloffs).take(input.session, input.class) else {
@@ -538,6 +648,21 @@ mod tests {
     }
 
     #[test]
+    fn pins_round_trip_through_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pins.json");
+        let r = RoutingState::default();
+        r.load_pins(&file).unwrap();
+        assert!(r.pins().is_empty());
+        r.set_pin(None, Some("local:qwen".parse().unwrap()));
+        r.set_pin(Some("s1".into()), Some("claude:opus".parse().unwrap()));
+        r.save_pins(&file).unwrap();
+        let again = RoutingState::default();
+        again.load_pins(&file).unwrap();
+        assert_eq!(again.pins(), r.pins());
+    }
+
+    #[test]
     fn tokens_are_kept_by_hash() {
         let r = RoutingState::default();
         let hash = sha256_hex("secret-token");
@@ -545,7 +670,7 @@ mod tests {
         r.set_token(&hash, &Value::Bool(true)).unwrap();
         assert!(r.token_ok("secret-token"));
         assert!(!r.token_ok("other"));
-        assert_eq!(r.token_repo("secret-token"), Some(None));
+        assert_eq!(r.token_run("secret-token"), Some(RunToken::default()));
         r.set_token(&hash, &Value::Bool(false)).unwrap();
         assert!(!r.token_ok("secret-token"));
         assert!(r.set_token("abc", &Value::Bool(true)).is_err());
@@ -553,14 +678,29 @@ mod tests {
         assert!(r.set_token(&hash, &Value::from("relative/dir")).is_err());
         r.set_token(&hash, &Value::from("/work/repo")).unwrap();
         assert_eq!(
-            r.token_repo("secret-token"),
-            Some(Some("/work/repo".into()))
+            r.token_run("secret-token").unwrap().repo_dir,
+            Some("/work/repo".into())
         );
         r.set_token(&hash, &serde_json::json!({"repo_dir": "/work/other"}))
             .unwrap();
         assert_eq!(
-            r.token_repo("secret-token"),
-            Some(Some("/work/other".into()))
+            r.token_run("secret-token").unwrap().repo_dir,
+            Some("/work/other".into())
+        );
+        r.set_token(
+            &hash,
+            &serde_json::json!({"repo_dir": "/work/other", "local_only": "local:qwen"}),
+        )
+        .unwrap();
+        let run = r.token_run("secret-token").unwrap();
+        assert_eq!(run.local_only, Some("local:qwen".parse().unwrap()));
+        assert!(
+            r.set_token(&hash, &serde_json::json!({"local_only": "claude:opus"}))
+                .is_err()
+        );
+        assert!(
+            r.set_token(&hash, &serde_json::json!({"local_only": 3}))
+                .is_err()
         );
     }
 

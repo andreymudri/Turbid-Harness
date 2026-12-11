@@ -1588,3 +1588,38 @@ async fn a_pinned_local_session_never_cools_off_to_claude() {
     assert!(messages_received(&anthropic).await.is_empty());
     p.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pin_ends_a_cooloff_even_when_its_backend_is_down() {
+    let ollama = ollama_sse(text_then_bad_tool()).await;
+    let anthropic = anthropic_mock().await;
+    let p = start(&config(
+        &ollama.uri(),
+        &anthropic.uri(),
+        "",
+        &format!(
+            "[escalation]\ncooloff_turns = 3\n\n[backends.off]\nkind = \"ollama\"\nurl = \"http://127.0.0.1:9\"\nenabled = false\n\n{}",
+            route(&["main"], MAIN_LOCAL_FIRST)
+        ),
+    ))
+    .await;
+    // An unpinned local failure starts a cool-off to Claude.
+    let (status, _) = p.ask("main", Some("s1"), &request("go", true)).await;
+    assert_eq!(status, 200);
+    assert_eq!(p.status().await["escalations"][0]["session"], "s1");
+    // The user pins the session to a local model that happens to be down.
+    let mut c = p.conn().await;
+    let r = c
+        .call(json!({"method": "pin", "params": {"session": "s1", "target": "local:off"}}))
+        .await;
+    assert!(r.get("error").is_none(), "{r}");
+    let s = p.status().await;
+    assert!(
+        s["escalations"].as_array().is_none_or(|a| a.is_empty()),
+        "{s}"
+    );
+    let (status, body) = p.ask("main", Some("s1"), &request("go", true)).await;
+    assert_eq!(status, 529, "{body}");
+    assert!(messages_received(&anthropic).await.is_empty());
+    p.stop().await;
+}
