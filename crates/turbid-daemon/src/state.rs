@@ -383,6 +383,8 @@ impl Shared {
                 .collect(),
             gpu_paused: lock(&self.gpu_paused).clone(),
             repo_file: resolved.repo_file.map(|p| p.display().to_string()),
+            proxy: None,
+            pins: Vec::new(),
         }
     }
 
