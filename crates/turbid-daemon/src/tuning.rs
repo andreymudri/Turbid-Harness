@@ -64,8 +64,8 @@ fn diff_key(p: &Proposal) -> String {
     crate::routing::sha256_hex(&p.diff)
 }
 
-/// One tuner run: proposals from the last 7 days of traces, the scorecards and the current
-/// file text. New proposals (not a duplicate of a stored one by id or by diff) are saved and
+/// One tuner run: proposals from the last 7 days of traces, the scorecards, the shadow runs
+/// and the current file text. New proposals (not a duplicate of a stored one by id or by diff) are saved and
 /// broadcast, and returned.
 pub(crate) async fn tune(shared: &Arc<Shared>) -> Result<Vec<Proposal>, RpcError> {
     let _one_at_a_time = shared.tune_lock.lock().await;
@@ -84,6 +84,9 @@ pub(crate) async fn tune(shared: &Arc<Shared>) -> Result<Vec<Proposal>, RpcError
     let cards = crate::probes::store(shared)
         .all()
         .map_err(|e| internal("read the scorecards", &e))?;
+    let shadows = crate::shadow::store(shared)
+        .all()
+        .map_err(|e| internal("read the shadow runs", &e))?;
     let store = store(shared);
     store
         .mark_stale(target, &text)
@@ -92,7 +95,7 @@ pub(crate) async fn tune(shared: &Arc<Shared>) -> Result<Vec<Proposal>, RpcError
         .list()
         .map_err(|e| internal("read the proposals", &e))?;
     let mut out = Vec::new();
-    for mut p in turbid_core::tuner::propose(&traces, &cards, &text, &resolved.config) {
+    for mut p in turbid_core::tuner::propose(&traces, &cards, &shadows, &text, &resolved.config) {
         p.target_file = target;
         let duplicate = existing.iter().chain(out.iter()).any(|e| {
             e.id == p.id || (e.target_file == p.target_file && diff_key(e) == diff_key(&p))

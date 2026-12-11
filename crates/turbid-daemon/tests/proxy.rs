@@ -19,7 +19,8 @@ use tokio::task::JoinHandle;
 use turbid_core::paths::Paths;
 use turbid_core::privacy::FingerprintStore;
 use turbid_core::probe::{Scorecard, ScorecardStore};
-use turbid_core::protocol::{TraceRecord, Verdict};
+use turbid_core::protocol::{ShadowRun, TraceRecord, Verdict};
+use turbid_core::shadow::ShadowRunStore;
 use turbid_core::trace::TraceStore;
 use turbid_core::types::RequestClass;
 use turbid_daemon::{DaemonOptions, run};
@@ -280,6 +281,23 @@ fn card(target: &str, passed: &[RequestClass]) -> Scorecard {
 
 fn scorecards(paths: &Paths) -> ScorecardStore {
     ScorecardStore::new(paths.data_dir.join("scorecards.json"))
+}
+
+/// Saves a passing shadow run of `target` on `class`, which the tuner needs (with
+/// `probes.required`, the default) before it proposes sending that class local.
+fn passing_shadow(paths: &Paths, target: &str, class: RequestClass) {
+    ShadowRunStore::new(paths.data_dir.join("shadow_runs.json"))
+        .save(&ShadowRun {
+            id: format!("s-{target}-{class:?}"),
+            target: target.parse().unwrap(),
+            class,
+            ts_ms: now_ms(),
+            samples: 20,
+            agreed: 20,
+            agreement: 1.0,
+            details: Vec::new(),
+        })
+        .unwrap();
 }
 
 fn all_classes() -> Vec<RequestClass> {
@@ -955,23 +973,23 @@ async fn a_pin_set_over_rpc_overrides_the_rules_until_cleared() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shadow_methods_are_refused_until_implemented_and_status_carries_m3_fields() {
+async fn shadow_methods_answer_and_status_carries_m3_fields() {
     let ollama = ollama_mock().await;
     let anthropic = anthropic_mock().await;
     let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
     let mut c = p.conn().await;
-    // Shadow replay is answered from T8 on.
-    for method in [
-        json!({"method": "shadow", "params": {"target": "local:qwen", "class": "auxiliary"}}),
-        json!({"method": "shadow_runs"}),
-    ] {
-        let r = c.call(method.clone()).await;
-        assert_eq!(r["error"]["code"], "bad_request", "{method}: {r}");
-        assert_eq!(
-            r["error"]["message"], "this daemon does not implement that method yet; update turbid",
-            "{method}: {r}"
-        );
-    }
+    // Shadow replay is answered since T8 (tests/shadow.rs covers runs).
+    let r = c
+        .call(json!({"method": "shadow", "params": {"target": "local:qwen", "class": "auxiliary"}}))
+        .await;
+    assert_eq!(r["error"]["code"], "bad_request", "{r}");
+    assert_eq!(
+        r["error"]["message"],
+        "there are no captured auxiliary requests to replay; turn on capture.enabled and let Claude serve some first",
+        "{r}"
+    );
+    let r = c.call(json!({"method": "shadow_runs"})).await;
+    assert_eq!(r["result"], json!([]), "{r}");
     // Incidents are answered since T7.
     let r = c
         .call(json!({"method": "incidents", "params": {"state": "open"}}))
@@ -1250,6 +1268,7 @@ async fn tune_proposes_and_approval_writes_the_file_and_reloads() {
         scorecards(paths)
             .save(&card("local:qwen", &all_classes()))
             .unwrap();
+        passing_shadow(paths, "local:qwen", RequestClass::Auxiliary);
         let store = TraceStore::open(&paths.traces_db()).unwrap();
         for i in 0..25 {
             store.insert(&claude_trace(i)).unwrap();
@@ -1311,6 +1330,7 @@ async fn a_proposal_whose_file_changed_is_stale_and_not_applied() {
         scorecards(paths)
             .save(&card("local:qwen", &all_classes()))
             .unwrap();
+        passing_shadow(paths, "local:qwen", RequestClass::Auxiliary);
         let store = TraceStore::open(&paths.traces_db()).unwrap();
         for i in 0..25 {
             store.insert(&claude_trace(i)).unwrap();
@@ -1648,6 +1668,7 @@ async fn approving_a_proposal_keeps_routes_and_comments_added_by_hand() {
         scorecards(paths)
             .save(&card("local:qwen", &all_classes()))
             .unwrap();
+        passing_shadow(paths, "local:qwen", RequestClass::Auxiliary);
         let store = TraceStore::open(&paths.traces_db()).unwrap();
         for i in 0..25 {
             store.insert(&claude_trace(i)).unwrap();

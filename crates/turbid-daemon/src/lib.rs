@@ -6,8 +6,9 @@
 //! `scorecards.json` (probe results), `proposals/` (Tuner proposals) and `fingerprints.db`
 //! (fingerprints of local-only content, read by the proxy for privacy routing).
 //!
-//! From M3: [`plugins::PluginHost`] runs the plugin hooks (ADR-007) and
-//! [`otel::OtelExporter`] exports traces as OTLP/HTTP JSON spans (ADR-023).
+//! From M3: [`plugins::PluginHost`] runs the plugin hooks (ADR-007),
+//! [`otel::OtelExporter`] exports traces as OTLP/HTTP JSON spans (ADR-023), and shadow
+//! replay (ADR-012) keeps its runs in `shadow_runs.json` under the data directory.
 
 mod infer;
 pub mod otel;
@@ -16,6 +17,7 @@ mod probes;
 mod proxy;
 mod routing;
 mod server;
+mod shadow;
 mod state;
 mod tuning;
 
