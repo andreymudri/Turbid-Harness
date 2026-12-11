@@ -131,6 +131,7 @@ even when turbid is not on Claude Code's `PATH`.
 | `/turbid:status` | `turbid statusline`: the local backend, local calls today, escalations and open incidents |
 | `/turbid:why [trace-id]` | `turbid why`: where a request went and why (the latest without an id) |
 | `/turbid:pin <target>` | `turbid route pin <target>` (API-key mode) |
+| `/turbid:local <backend>` | `turbid route pin local:<backend>` (API-key mode; see "Keeping a task off Claude" in [api-key-mode.md](api-key-mode.md)) |
 | `/turbid:auto` | `turbid route auto`: back to routing by the rules (API-key mode) |
 | `/turbid:proposals` | `turbid proposals list`; approving or rejecting stays with you |
 

@@ -438,8 +438,14 @@ async fn count_tokens(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    if let Ok(d) = route(&shared, &p, false)
-        && d.target.kind == TargetKind::Local
+    let decision = route(&shared, &p, false);
+    // A request routed to a local model stays on this machine: its tokens are estimated
+    // rather than counted by Anthropic.
+    let local = decision
+        .as_ref()
+        .is_ok_and(|d| d.target.kind == TargetKind::Local);
+    if let Ok(d) = &decision
+        && local
         && let Ok((backend, _)) = local_backend(&shared, &p.cfg, &d.target.name)
         && backend.capabilities().count_tokens
     {
@@ -452,6 +458,7 @@ async fn count_tokens(
         }
     }
     if !p.private
+        && !local
         && let Some(anthropic) = shared.routing.anthropic(&p.cfg)
     {
         match anthropic.count_tokens(p.body.clone()).await {
@@ -1040,11 +1047,12 @@ impl Job {
 
     /// Starts a cool-off of `escalation.cooloff_turns` turns sending this session's
     /// requests of this class to Claude, and broadcasts `Escalated`. Nothing happens
-    /// without a session, with 0 turns, or for local-only content. Returns the turns.
+    /// without a session, with 0 turns, for local-only content, or for a pinned request:
+    /// a pin is the user's choice and is never overridden. Returns the turns.
     fn start_cooloff(&mut self, from: &Target, reason: &str) -> Option<u32> {
         let turns = self.p.cfg.escalation.cooloff_turns;
         let session = self.p.session.clone()?;
-        if turns == 0 || self.p.private {
+        if turns == 0 || self.p.private || self.decision.rule == "pin" {
             return None;
         }
         let to = self.claude_target();

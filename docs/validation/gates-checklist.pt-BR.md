@@ -14,9 +14,34 @@ verificações que dependem de você, na ordem que destrava mais coisas.
 - [ ] `turbid probe local:<nome>` no `richardyoung/qwen3-8b-abliterated:Q4_K_M`. Anote quais
       classes passam. Na placa de 8 GB, `compaction` pode falhar pelo tamanho do contexto; é esperado.
 
+## Seu uso real: tarefas que os modelos de nuvem recusam
+
+Este é o gate principal de uso real. Você usa o modelo local para o que o Claude não faz, e
+escolhe o local você mesmo antes de começar. O Turbid não detecta recusas e não reenvia nada por
+conta própria (não existe código para isso, e nada assim vem ligado por padrão).
+
+- [ ] Crie uma pasta para esse trabalho com um `.turbid.toml` contendo `mode = "pin"` e
+      `pin = "local:<backend>"`, e rode `turbid trust` nela. (Ou, para algo pontual,
+      `/turbid:local <backend>` antes do primeiro prompt; esse pin ao vivo some se o daemon
+      reiniciar.)
+- [ ] Use de verdade com `turbid run --api-key` a partir dessa pasta, por um dia ou uma semana das
+      suas tarefas normais. Passa quando tudo isto vale:
+      - `turbid traces` e `turbid why` mostram toda requisição dessas sessões com alvo
+        `local:<backend>` e regra `pin`, inclusive as pequenas de `auxiliary` (títulos, resumos);
+      - o console da Anthropic não mostra uso desse período vindo dessas sessões;
+      - uma chamada de ferramenta ruim do modelo local termina o turno com erro e nunca diz
+        "Turbid will use Claude";
+      - o modelo abliterated ainda chama ferramentas bem o bastante para suas tarefas (anote quais
+        falham).
+- [ ] Tire a confiança da pasta (`turbid untrust`) e mande uma requisição: o esperado é um erro que
+      cita `mode = "pin"`, e não uma resposta do Claude.
+- [ ] Lembre: depois de `/turbid:auto`, o histórico da mesma sessão vai para onde as regras
+      apontarem. Comece uma sessão nova para trabalho na nuvem.
+
 ## M1: modo assinatura
 
-- [ ] Um dia inteiro de trabalho com `turbid run` na sua assinatura. Passa se: nenhuma sessão
+- [ ] Opcional, só se você também quiser que o Claude delegue trabalho de código: um dia de
+      trabalho com `turbid run` na sua assinatura. Passa se: nenhuma sessão
       quebrar, e o Claude delegar pelo menos parte da exploração ao `local_explore` (veja `turbid traces`).
 - [ ] Opcional, gasta tokens: adicione um secret `ANTHROPIC_API_KEY` ao repositório e rode o job
       `delegation-check` do CI manualmente. Ele verifica se o Claude Code headless chama as
@@ -30,7 +55,8 @@ verificações que dependem de você, na ordem que destrava mais coisas.
 
 ## M2: modo chave de API
 
-- [ ] `turbid run --api-key` por um dia com `auxiliary` e `compaction` roteados para o Qwen3 8B.
+- [ ] Opcional, só para código misturando nuvem e local: `turbid run --api-key` por um dia com
+      `auxiliary` e `compaction` roteados para o Qwen3 8B.
       Passa se: nenhuma sessão quebrar, e `turbid why` explicar cada rota.
 - [ ] Confira se o Claude Code realmente envia `x-claude-code-request-class` (o Traffic mostra
       classes além de `main`).
@@ -41,8 +67,8 @@ verificações que dependem de você, na ordem que destrava mais coisas.
 
 ## M3: confiabilidade e autorreparo
 
-- [ ] Os comandos `/turbid:status`, `/turbid:why`, `/turbid:pin`, `/turbid:auto` e
-      `/turbid:proposals` dentro de uma sessão real do `turbid run`.
+- [ ] Os comandos `/turbid:status`, `/turbid:why`, `/turbid:pin`, `/turbid:local`, `/turbid:auto`
+      e `/turbid:proposals` dentro de uma sessão real do `turbid run`.
 - [ ] Transforme um incidente real num PR de correção mergeado: aponte `self_repair.repo` para o
       seu checkout do Turbid-Harness, rode `turbid improve <id>`, revise o PR em rascunho (primeiro
       o teste que falha, depois a correção) e faça o merge você mesmo. Precisa de `claude` e `gh`
