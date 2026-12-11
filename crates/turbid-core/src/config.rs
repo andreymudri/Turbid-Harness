@@ -374,6 +374,11 @@ pub struct BackendConfig {
     pub slots: u32,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// For `vllm`, `sglang` and `lm-studio`: an environment variable holding a key sent as
+    /// `Authorization: Bearer <key>` (nothing is sent when it is unset or empty). Not used by
+    /// the other kinds; `anthropic` reads `proxy.api_key_env`.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
 }
 
 fn one() -> u32 {
@@ -1060,6 +1065,18 @@ to = ["local:qwen8b", "claude:haiku"]
 match = { class = "main" }
 to = ["claude:opus"]
 "#;
+
+    #[test]
+    fn backends_may_name_an_api_key_env() {
+        let b: BackendConfig = toml::from_str(
+            "kind = \"vllm\"\nurl = \"http://h:8000\"\napi_key_env = \"VLLM_KEY\"\n",
+        )
+        .unwrap();
+        assert_eq!(b.api_key_env.as_deref(), Some("VLLM_KEY"));
+        let b: BackendConfig =
+            toml::from_str("kind = \"vllm\"\nurl = \"http://h:8000\"\n").unwrap();
+        assert_eq!(b.api_key_env, None);
+    }
 
     #[test]
     fn lm_studio_parses_with_or_without_the_dash() {

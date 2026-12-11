@@ -228,8 +228,8 @@ pub fn from_config_with_key_env(
     })
 }
 
-/// A [`crate::compat::CompatBackend`] for `cfg`. `BackendConfig` has no per-backend key
-/// setting, so it is built without `api_key_env` and sends no `Authorization` header.
+/// A [`crate::compat::CompatBackend`] for `cfg`, sending `cfg.api_key_env`'s value as a
+/// bearer key when that variable is set.
 fn compat(
     name: &str,
     cfg: &turbid_core::config::BackendConfig,
@@ -243,7 +243,7 @@ fn compat(
         cfg.model.clone(),
         cfg.context,
         cfg.slots,
-        None,
+        cfg.api_key_env.clone(),
     )?))
 }
 
@@ -518,6 +518,7 @@ mod tests {
             context: Some(8192),
             slots: 2,
             enabled: true,
+            api_key_env: None,
         }
     }
 
@@ -573,6 +574,38 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn compat_backends_send_the_configured_api_key_env_as_a_bearer() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"type": "message"})))
+            .mount(&server)
+            .await;
+        let mut c = cfg(BackendKind::Vllm);
+        c.url = server.uri();
+        // PATH is always set; the key is its value.
+        c.api_key_env = Some("PATH".into());
+        let b = from_config("gpu", &c).unwrap();
+        b.messages(json!({"messages": []})).await.unwrap();
+        c.api_key_env = None;
+        let b = from_config("gpu", &c).unwrap();
+        b.messages(json!({"messages": []})).await.unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        let key = std::env::var("PATH").unwrap();
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("Bearer {key}")
+        );
+        assert!(reqs[1].headers.get("authorization").is_none());
     }
 
     #[test]

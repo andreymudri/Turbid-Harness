@@ -828,6 +828,7 @@ class = ["auxiliary"]
                 context: None,
                 slots: 1,
                 enabled: true,
+                api_key_env: None,
             },
         );
         c

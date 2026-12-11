@@ -97,6 +97,7 @@ Nenhum backend por padrão; `turbid init` escreve um para o servidor que encontr
 | `context` | nenhum | Contexto que o servidor está configurado para servir, em tokens |
 | `slots` | `1` | Quantas requisições ele roda ao mesmo tempo (no mínimo 1) |
 | `enabled` | `true` | Use `false` para manter um backend declarado mas sem uso |
+| `api_key_env` | nenhum | `vllm`, `sglang`, `lm-studio`: variável de ambiente cujo valor vai como `Authorization: Bearer <chave>` (nada quando não definida ou vazia) |
 
 ### `[[routes]]`
 

@@ -300,5 +300,6 @@ slots = 4
 them like any other backend. Turbid lists their models from `GET /v1/models` and does not load
 or unload models on them. Token counts use the server's `/v1/messages/count_tokens` when it
 serves one. `tool_choice` is passed on to vLLM and SGLang; LM Studio does not get it.
-A server that needs an API key is not supported yet: Turbid sends these servers no
-`Authorization` header.
+For a server that needs an API key, set `api_key_env` on the backend to the name of an
+environment variable holding it; Turbid then sends `Authorization: Bearer <key>` (nothing when
+the variable is unset or empty).

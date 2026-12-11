@@ -314,5 +314,6 @@ O `turbid init` também procura esses servidores nas portas padrão, e o `turbid
 eles como qualquer outro backend. O Turbid lista os modelos deles pelo `GET /v1/models` e não
 carrega nem descarrega modelos neles. A contagem de tokens usa o `/v1/messages/count_tokens` do
 servidor quando ele oferece um. O `tool_choice` é repassado ao vLLM e ao SGLang; o LM Studio
-não recebe. Servidores que exigem uma API key ainda não são suportados: o Turbid não manda
-cabeçalho `Authorization` para esses servidores.
+não recebe. Para um servidor que exige uma API key, defina `api_key_env` no backend com o nome
+de uma variável de ambiente que guarda a chave; o Turbid então manda
+`Authorization: Bearer <chave>` (nada quando a variável não está definida ou está vazia).

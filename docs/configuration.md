@@ -94,6 +94,7 @@ No backends by default; `turbid init` writes one for the server it finds.
 | `context` | none | Context the server is configured to serve, in tokens |
 | `slots` | `1` | How many requests it runs at once (at least 1) |
 | `enabled` | `true` | Set `false` to keep a backend declared but unused |
+| `api_key_env` | none | `vllm`, `sglang`, `lm-studio`: environment variable whose value is sent as `Authorization: Bearer <key>` (nothing when unset or empty) |
 
 ### `[[routes]]`
 
