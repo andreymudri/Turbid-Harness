@@ -10,6 +10,7 @@ pub mod fsutil;
 pub mod guard;
 pub mod incident;
 pub mod paths;
+pub mod plugin;
 pub mod privacy;
 pub mod probe;
 pub mod protocol;
