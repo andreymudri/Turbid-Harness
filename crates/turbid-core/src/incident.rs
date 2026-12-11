@@ -36,6 +36,8 @@ pub enum IncidentKind {
     GuardFailure,
     /// An error Turbid had no handling for.
     UnhandledError,
+    /// A local server cut a prompt to its served context (numbers only, never text).
+    ContextTruncated,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,6 +566,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(IncidentKind::UnhandledError).unwrap(),
             json!("unhandled_error")
+        );
+        assert_eq!(
+            serde_json::to_value(IncidentKind::ContextTruncated).unwrap(),
+            json!("context_truncated")
+        );
+        assert_eq!(
+            serde_json::from_value::<IncidentKind>(json!("context_truncated")).unwrap(),
+            IncidentKind::ContextTruncated
         );
     }
 

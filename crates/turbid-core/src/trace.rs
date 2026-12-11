@@ -223,6 +223,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<TraceRecord> {
         escalated_to: row.get(15)?,
         cost_avoided_usd: row.get(16)?,
         guard: row.get(17)?,
+        signals: Default::default(),
     })
 }
 
@@ -269,6 +270,7 @@ mod tests {
             escalated_to: None,
             cost_avoided_usd: 0.5,
             guard: None,
+            signals: Default::default(),
         }
     }
 
