@@ -19,7 +19,7 @@ use turbid_core::probe::Scorecard;
 use turbid_core::protocol::{ShadowRun, StatusReport, TraceRecord, Verdict};
 use turbid_core::trust::TrustStore;
 use turbid_core::tuner::{Proposal, ProposalTarget};
-use turbid_core::types::{RequestClass, Target};
+use turbid_core::types::{RequestClass, Target, TargetKind};
 
 // ---- output ----
 
@@ -1140,31 +1140,82 @@ pub enum RouteCmd {
         /// Pin only this Claude Code session
         #[arg(long, value_name = "SESSION")]
         session: Option<String>,
+        /// Replace a live local pin with a Claude one (sends those sessions' history to Claude)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Pin every request (or one session's) to a local backend; with no name, the only
+    /// enabled one
+    Local {
+        /// A backend from `backends` in the config
+        backend: Option<String>,
+        /// Pin only this Claude Code session
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
     },
     /// Go back to routing by the rules, for every session (or one)
     Auto {
         /// Unpin only this Claude Code session
         #[arg(long, value_name = "SESSION")]
         session: Option<String>,
+        /// Also clear a local pin (the next turn of those sessions may go to Claude)
+        #[arg(long)]
+        force: bool,
     },
 }
 
-/// `route pin|auto`: live in the running daemon, gone when it restarts.
+/// `route pin|local|auto`: live in the running daemon, kept across its restarts.
+///
+/// A live local pin is the user's promise that those sessions stay on this machine, so it
+/// is not replaced by a Claude pin or cleared without `--force`: either would send those
+/// sessions' whole history to Claude on their next turn.
 pub async fn route(cmd: RouteCmd) -> anyhow::Result<ExitCode> {
     let style = Style::detect();
     let paths = Paths::resolve()?;
     let client = connect(&paths, "turbid-cli").await?;
-    let (session, target) = match cmd {
-        RouteCmd::Pin { target, session } => (session, Some(target)),
-        RouteCmd::Auto { session } => (session, None),
+    let (session, target, force) = match cmd {
+        RouteCmd::Pin {
+            target,
+            session,
+            force,
+        } => (session, Some(target), force),
+        RouteCmd::Local { backend, session } => {
+            let cwd = cwd()?;
+            let resolved = load_config(&paths, &cwd)?;
+            let t =
+                crate::run::local_target(&resolved.config, Some(backend.as_deref().unwrap_or("")))?
+                    .ok_or_else(|| anyhow::anyhow!("no local backend to pin"))?;
+            (session, Some(t), false)
+        }
+        RouteCmd::Auto { session, force } => (session, None, force),
     };
+    let wants_claude = target.as_ref().is_none_or(|t| t.kind == TargetKind::Claude);
+    if wants_claude && !force {
+        let pins = client.status().await?.pins;
+        let local: Vec<String> = pins
+            .iter()
+            // Only the pin this command replaces or clears: a session pin still beats the
+            // global one, so other pins keep their sessions where they are.
+            .filter(|(s, t)| t.kind == TargetKind::Local && *s == session)
+            .map(|(s, t)| match s {
+                Some(s) => format!("session {s} -> {t}"),
+                None => format!("every session -> {t}"),
+            })
+            .collect();
+        if !local.is_empty() {
+            anyhow::bail!(
+                "a local pin is live ({}); leaving it would send those sessions' history to Claude on their next turn. Start a new session for cloud work, or add --force",
+                local.join(", ")
+            );
+        }
+    }
     client.pin(session.as_deref(), target.clone()).await?;
     let who = match &session {
         Some(s) => format!("session {s}"),
         None => "every session".to_owned(),
     };
     let text = match target {
-        Some(t) => format!("pinned {who} to {t} until `turbid route auto` or a daemon restart"),
+        Some(t) => format!("pinned {who} to {t} until `turbid route auto`"),
         None => format!("{who} routes by the rules again"),
     };
     style.line(Mark::Ok, &text);

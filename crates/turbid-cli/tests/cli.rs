@@ -1646,8 +1646,19 @@ async fn route_pin_and_auto_change_the_live_pins() {
         .ok();
     assert!(out.contains("s1"), "{out}");
     assert_eq!(pins().await, vec![(None, "local:qwen".parse().unwrap())]);
-    run_async(env.cmd(&["route", "auto"])).await.ok();
+    // A live local pin is neither cleared nor replaced by a Claude pin without --force.
+    let out = run_async(env.cmd(&["route", "auto"])).await;
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("--force"), "{}", out.stderr());
+    let out = run_async(env.cmd(&["route", "pin", "claude:opus"])).await;
+    assert_eq!(out.code(), 1);
+    assert_eq!(pins().await, vec![(None, "local:qwen".parse().unwrap())]);
+    run_async(env.cmd(&["route", "auto", "--force"])).await.ok();
     assert!(pins().await.is_empty());
+    // `route local` with one backend needs no name.
+    let out = run_async(env.cmd(&["route", "local"])).await.ok();
+    assert!(out.contains("local:qwen"), "{out}");
+    run_async(env.cmd(&["route", "auto", "--force"])).await.ok();
 
     let out = run_async(env.cmd(&["route", "pin", "local:nope"])).await;
     assert_eq!(out.code(), 1);
