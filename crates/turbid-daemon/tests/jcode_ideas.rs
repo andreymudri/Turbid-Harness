@@ -16,6 +16,8 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::task::JoinHandle;
 use turbid_core::incident::{IncidentKind, IncidentLog};
 use turbid_core::paths::Paths;
+use turbid_core::probe::{Scorecard, ScorecardStore};
+use turbid_core::types::RequestClass;
 use turbid_daemon::{DaemonOptions, run};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -66,6 +68,23 @@ fn sse(msg: &Value) -> String {
         .iter()
         .map(|b| String::from_utf8(b.to_vec()).unwrap())
         .collect()
+}
+
+/// An SSE body from `(event, data)` frames written by hand.
+fn sse_frames(frames: &[Value]) -> String {
+    frames
+        .iter()
+        .map(|d| format!("event: {}\ndata: {d}\n\n", d["type"].as_str().unwrap()))
+        .collect()
+}
+
+/// A `tool_use` block for `Bash` at `index` whose input arrives as `partial_json`.
+fn streamed_bash(index: u32, partial_json: &str) -> Vec<Value> {
+    vec![
+        json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": format!("toolu_{index}"), "name": "Bash", "input": {}}}),
+        json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": partial_json}}),
+        json!({"type": "content_block_stop", "index": index}),
+    ]
 }
 
 fn bash_tool() -> Value {
@@ -172,6 +191,17 @@ async fn messages_received(server: &MockServer) -> Vec<Request> {
         .collect()
 }
 
+/// How many times `server` was asked for `/api/ps`.
+async fn ps_reads(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == "/api/ps")
+        .count()
+}
+
 async fn anything_received(server: &MockServer) -> usize {
     server.received_requests().await.unwrap_or_default().len()
 }
@@ -204,14 +234,22 @@ struct Proxy {
     events: Conn,
     /// A local-only run token (`local:qwen`).
     token: String,
+    /// A plain token: requests go where `[[routes]]` sends their class.
+    routed_token: String,
 }
 
 async fn start(config: String) -> Proxy {
+    start_with(config, |_| {}).await
+}
+
+/// [`start`], with `prep` run on the data directory before the daemon starts.
+async fn start_with(config: String, prep: impl FnOnce(&Paths)) -> Proxy {
     let home = tempfile::tempdir().unwrap();
     let paths = Paths::under(home.path().to_path_buf());
     std::fs::create_dir_all(&paths.config_dir).unwrap();
     std::fs::create_dir_all(&paths.data_dir).unwrap();
     std::fs::write(paths.user_config(), config).unwrap();
+    prep(&paths);
     let handle = tokio::spawn(run(DaemonOptions {
         paths: paths.clone(),
         start_dir: home.path().to_path_buf(),
@@ -244,6 +282,15 @@ async fn start(config: String) -> Proxy {
         .call(json!({"method": "set_live", "params": {"key": format!("proxy.tokens.{hash}"), "value": {"local_only": "local:qwen"}}}))
         .await;
     assert!(r.get("error").is_none(), "{r}");
+    let routed_token = format!("tok-{}", uuid::Uuid::new_v4().simple());
+    let hash: String = Sha256::digest(routed_token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let r = c
+        .call(json!({"method": "set_live", "params": {"key": format!("proxy.tokens.{hash}"), "value": true}}))
+        .await;
+    assert!(r.get("error").is_none(), "{r}");
     let mut events = Conn::open(&paths.control_socket()).await;
     events.hello().await;
     let r = events.call(json!({"method": "subscribe"})).await;
@@ -256,6 +303,7 @@ async fn start(config: String) -> Proxy {
         http: reqwest::Client::new(),
         events,
         token,
+        routed_token,
     }
 }
 
@@ -275,24 +323,56 @@ impl Proxy {
         (status, r.text().await.unwrap())
     }
 
+    /// Sends `body` as an `auxiliary` request routed by `[[routes]]`: `(status, text)`.
+    async fn ask_routed(&self, body: &Value) -> (u16, String) {
+        let r = self
+            .http
+            .post(format!("{}/v1/messages", self.base))
+            .header("authorization", format!("Bearer {}", self.routed_token))
+            .header("x-claude-code-request-class", "auxiliary")
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        (status, r.text().await.unwrap())
+    }
+
     /// The next trace the daemon broadcast, as JSON.
     async fn trace(&mut self) -> Value {
         self.events.event_of_kind("trace").await
     }
 
-    /// Sends small requests until a trace knows the served context (the proxy learns it in
-    /// the background after an answer); returns that trace.
-    async fn warm_up(&mut self, text: &str) -> Value {
-        for _ in 0..50 {
-            let (status, text) = self.ask(&body("You are Claude Code.", text, false)).await;
-            assert_eq!(status, 200, "{text}");
+    /// Sends small requests until a trace knows the served context; returns that trace.
+    /// The proxy reads `/api/ps` in the background, so after a request that did not know
+    /// it this waits until `local` has been asked at least once before sending the next
+    /// one, instead of guessing a delay. Fails with the traces seen when it never comes.
+    async fn warm_up(&mut self, local: &MockServer, text: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = Vec::new();
+        loop {
+            let (status, answer) = self.ask(&body("You are Claude Code.", text, false)).await;
+            assert_eq!(status, 200, "{answer}");
             let t = self.trace().await;
             if !t["signals"]["served_context"].is_null() {
                 return t;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            seen.push(t);
+            while ps_reads(local).await == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the proxy never read /api/ps: {seen:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The read is recorded before its answer reaches the cache: a request sent in
+            // between misses it, the next one does not.
+            assert!(
+                Instant::now() < deadline,
+                "the served context was never learned: {seen:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        panic!("the served context was never learned");
     }
 
     fn incidents(&self) -> Vec<turbid_core::incident::Incident> {
@@ -376,7 +456,7 @@ async fn a_prompt_over_the_served_context_is_too_long_up_front() {
     answers_json(&local, text_message(120)).await;
     let anthropic = anthropic_mock().await;
     let mut p = start(toml(&local.uri(), &anthropic.uri(), "", "")).await;
-    let warm = p.warm_up("hi").await;
+    let warm = p.warm_up(&local, "hi").await;
     assert_eq!(warm["signals"]["served_context"], 4096, "{warm}");
     assert_eq!(warm["signals"]["served_below_config"], true, "{warm}");
     let before = messages_received(&local).await.len();
@@ -402,7 +482,7 @@ async fn input_tokens_at_the_served_limit_mark_truncation_and_an_incident() {
     let anthropic = anthropic_mock().await;
     let mut p = start(toml(&local.uri(), &anthropic.uri(), "", "")).await;
     // The first answers come before the served context is known: nothing to compare.
-    let t = p.warm_up(PROMPT_MARKER).await;
+    let t = p.warm_up(&local, PROMPT_MARKER).await;
     assert_eq!(t["signals"]["truncation_suspected"], true, "{t}");
     assert!(!t.to_string().contains(PROMPT_MARKER), "{t}");
     let found: Vec<_> = p
@@ -412,6 +492,9 @@ async fn input_tokens_at_the_served_limit_mark_truncation_and_an_incident() {
         .collect();
     assert_eq!(found.len(), 1, "{found:?}");
     let i = &found[0];
+    // Only the request that first knew the served context was flagged.
+    assert_eq!(i.count, 1, "{i:?}");
+    assert_eq!(i.trace_id.as_deref(), t["id"].as_str(), "{i:?}");
     let all = serde_json::to_string(i).unwrap();
     assert!(!all.contains(PROMPT_MARKER), "{all}");
     assert!(!all.contains("Claude Code"), "{all}");
@@ -421,6 +504,86 @@ async fn input_tokens_at_the_served_limit_mark_truncation_and_an_incident() {
     assert_eq!(fx["configured"], 16384, "{fx}");
     assert!(fx["estimate"].as_u64().is_some(), "{fx}");
     p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_served_from_the_cache_is_not_mistaken_for_a_truncated_one() {
+    let local = ollama(16384).await;
+    // Anthropic usage: `input_tokens` counts only the uncached part of the prompt.
+    let mut msg = text_message(200);
+    msg["usage"]["cache_read_input_tokens"] = json!(9800);
+    answers_json(&local, msg).await;
+    let anthropic = anthropic_mock().await;
+    let mut p = start(toml(&local.uri(), &anthropic.uri(), "", "")).await;
+
+    // About 10 000 tokens: under the configured 16384 and the served 16384.
+    let big = "x".repeat(40_000);
+    for _ in 0..2 {
+        let (status, text) = p.ask(&body("You are Claude Code.", &big, false)).await;
+        assert_eq!(status, 200, "{text}");
+        let t = p.trace().await;
+        assert_eq!(t["signals"]["truncation_suspected"], false, "{t}");
+    }
+    assert!(
+        !p.incidents()
+            .iter()
+            .any(|i| i.kind == IncidentKind::ContextTruncated),
+        "{:?}",
+        p.incidents()
+    );
+    p.stop().await;
+}
+
+/// A local attempt that failed says nothing about the Claude answer that replaced it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fallback_to_claude_does_not_carry_the_local_attempts_signals() {
+    let local = ollama(16384).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&local)
+        .await;
+    let anthropic = anthropic_mock().await;
+    let routes =
+        "[[routes]]\nmatch.class = [\"auxiliary\"]\nto = [\"local:qwen\", \"claude:haiku\"]\n";
+    let mut p = start_with(toml(&local.uri(), &anthropic.uri(), "", routes), |paths| {
+        ScorecardStore::new(paths.data_dir.join("scorecards.json"))
+            .save(&Scorecard {
+                target: "local:qwen".parse().unwrap(),
+                model: Some("qwen3:8b".into()),
+                ts_ms: chrono_now_ms(),
+                results: Vec::new(),
+                passed_classes: vec![RequestClass::Auxiliary],
+            })
+            .unwrap();
+    })
+    .await;
+
+    let mut req = body("You are Claude Code.", "hi", false);
+    req["model"] = json!("claude-haiku-4-5");
+    let (status, text) = p.ask_routed(&req).await;
+    assert_eq!(status, 200, "{text}");
+    // The local attempt really happened, with a schema keyword dropped for it.
+    assert_eq!(messages_received(&local).await.len(), 1);
+    assert_eq!(messages_received(&anthropic).await.len(), 1);
+    let t = p.trace().await;
+    assert_eq!(t["escalated_to"], "claude:haiku", "{t}");
+    assert_eq!(
+        t["signals"],
+        serde_json::to_value(turbid_core::protocol::Signals::default()).unwrap(),
+        "{t}"
+    );
+    p.stop().await;
+}
+
+fn chrono_now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -460,6 +623,91 @@ async fn a_streamed_destructive_bash_call_is_blocked_and_the_turn_ends() {
     assert!(risk.starts_with("blocked destructive: "), "{risk}");
     assert!(risk.contains("(h:"), "{risk}");
     assert!(!t.to_string().contains("MARKER_7f3e"), "{t}");
+    p.stop().await;
+}
+
+/// The guard failing later in the same stream does not lose the record of the block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_call_stays_in_the_trace_when_a_later_call_is_malformed() {
+    let local = ollama(16384).await;
+    let mut frames = vec![json!({"type": "message_start", "message": {
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "qwen3:8b",
+        "content": [], "stop_reason": null, "stop_sequence": null,
+        "usage": {"input_tokens": 120, "output_tokens": 1}
+    }})];
+    frames.extend(streamed_bash(0, &json!({"command": DANGER}).to_string()));
+    frames.extend(streamed_bash(1, "{\"command\": "));
+    frames.push(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"output_tokens": 9}}));
+    frames.push(json!({"type": "message_stop"}));
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_frames(&frames)),
+        )
+        .mount(&local)
+        .await;
+    let anthropic = anthropic_mock().await;
+    let mut p = start(toml(&local.uri(), &anthropic.uri(), "", "")).await;
+
+    let _ = p.ask(&body("You are Claude Code.", "clean up", true)).await;
+    let t = p.trace().await;
+    assert!(
+        t["guard"].as_str().unwrap_or_default().contains("Bash"),
+        "the second call failed the guard: {t}"
+    );
+    let risk = t["signals"]["command_risk"].as_str().unwrap_or_default();
+    assert!(risk.starts_with("blocked destructive: "), "{t}");
+    assert!(!t.to_string().contains("MARKER_7f3e"), "{t}");
+    assert_eq!(anything_received(&anthropic).await, 0);
+    p.stop().await;
+}
+
+/// `action = "warn"`: the call goes through and the trace says it was rated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_warned_destructive_call_is_forwarded_and_marked() {
+    let local = ollama(16384).await;
+    answers_sse(&local, &bash_message(DANGER)).await;
+    let anthropic = anthropic_mock().await;
+    let extra = "[command_risk]\naction = \"warn\"\n";
+    let mut p = start(toml(&local.uri(), &anthropic.uri(), "", extra)).await;
+
+    let (status, text) = p.ask(&body("You are Claude Code.", "clean up", true)).await;
+    assert_eq!(status, 200, "{text}");
+    let f = frames(&text);
+    assert!(
+        f.iter()
+            .any(|(_, d)| d["content_block"]["type"] == "tool_use"),
+        "{text}"
+    );
+    let t = p.trace().await;
+    let risk = t["signals"]["command_risk"].as_str().unwrap_or_default();
+    assert!(risk.starts_with("warned destructive: "), "{t}");
+    assert!(risk.contains("(h:"), "{risk}");
+    assert!(!t.to_string().contains("MARKER_7f3e"), "{t}");
+    p.stop().await;
+}
+
+/// `action = "off"`: the call goes through and nothing is rated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_command_risk_off_a_destructive_call_is_forwarded_unrated() {
+    let local = ollama(16384).await;
+    answers_sse(&local, &bash_message(DANGER)).await;
+    let anthropic = anthropic_mock().await;
+    let extra = "[command_risk]\naction = \"off\"\n";
+    let mut p = start(toml(&local.uri(), &anthropic.uri(), "", extra)).await;
+
+    let (status, text) = p.ask(&body("You are Claude Code.", "clean up", true)).await;
+    assert_eq!(status, 200, "{text}");
+    let f = frames(&text);
+    assert!(
+        f.iter()
+            .any(|(_, d)| d["content_block"]["type"] == "tool_use"),
+        "{text}"
+    );
+    let t = p.trace().await;
+    assert!(t["signals"]["command_risk"].is_null(), "{t}");
     p.stop().await;
 }
 

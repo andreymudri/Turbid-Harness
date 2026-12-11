@@ -1,7 +1,8 @@
 //! Served context: the context a local server really serves (Ollama's `/api/ps`
 //! `context_length`, llama.cpp's `/props` `n_ctx`, read through
 //! [`Backend::served_context`]), cached per backend, so the up-front prompt limit becomes
-//! `min(configured, served)`; and the check that flags an answer whose input tokens suggest
+//! `min(configured, served)` (the last known value, even past the TTL, see
+//! [`ServedContext::last_known`]); and the check that flags an answer whose input tokens suggest
 //! the server truncated the prompt.
 //! Idea from jcode (MIT, (c) 2025 Jeremy Huang).
 
@@ -22,11 +23,23 @@ const NEAR_LIMIT: u32 = 32;
 /// Below this many estimated prompt tokens, the char/4 estimate is too noisy to compare.
 const MIN_ESTIMATE: u64 = 1024;
 
+/// One backend's cache entry.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    /// What the last read answered (`None`: unknown, e.g. the model was not loaded).
+    served: Option<u32>,
+    /// When that read happened.
+    at: Instant,
+    /// The latest value a read did answer, kept across stale entries and empty or failed
+    /// reads until [`ServedContext::invalidate`].
+    last_known: Option<u32>,
+}
+
 /// Served-context cache, per backend name. Refreshed at most every `TTL` and after a
 /// request that suggested truncation.
 #[derive(Debug, Default)]
 pub struct ServedContext {
-    entries: Mutex<HashMap<String, (Option<u32>, Instant)>>,
+    entries: Mutex<HashMap<String, Entry>>,
 }
 
 impl ServedContext {
@@ -34,7 +47,7 @@ impl ServedContext {
         Self::default()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Option<u32>, Instant)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -44,8 +57,8 @@ impl ServedContext {
     fn fresh_at(&self, backend: &str, now: Instant) -> Option<Option<u32>> {
         self.lock()
             .get(backend)
-            .filter(|(_, at)| now.saturating_duration_since(*at) < TTL)
-            .map(|(served, _)| *served)
+            .filter(|e| now.saturating_duration_since(e.at) < TTL)
+            .map(|e| e.served)
     }
 
     /// Cached value, without I/O; `None` when unknown or stale.
@@ -57,15 +70,39 @@ impl ServedContext {
         self.fresh_at(backend, now).flatten()
     }
 
+    /// The last value the server answered, even when stale, without I/O, and whether a
+    /// refresh is due (the entry is older than [`TTL`] or missing). A request after a long
+    /// pause still gets the limit last seen instead of none.
+    pub fn last_known(&self, backend: &str) -> (Option<u32>, bool) {
+        self.last_known_at(backend, Instant::now())
+    }
+
+    fn last_known_at(&self, backend: &str, now: Instant) -> (Option<u32>, bool) {
+        match self.lock().get(backend) {
+            Some(e) => (e.last_known, now.saturating_duration_since(e.at) >= TTL),
+            None => (None, true),
+        }
+    }
+
     pub fn set(&self, backend: &str, served: Option<u32>) {
         self.set_at(backend, served, Instant::now());
     }
 
     fn set_at(&self, backend: &str, served: Option<u32>, now: Instant) {
-        self.lock().insert(backend.to_owned(), (served, now));
+        let mut entries = self.lock();
+        let last_known = served.or_else(|| entries.get(backend).and_then(|e| e.last_known));
+        entries.insert(
+            backend.to_owned(),
+            Entry {
+                served,
+                at: now,
+                last_known,
+            },
+        );
     }
 
-    /// Mark stale so the next `refresh` asks the server.
+    /// Forget the backend's entry, last known value included, so the next `refresh` asks
+    /// the server.
     pub fn invalidate(&self, backend: &str) {
         self.lock().remove(backend);
     }
@@ -153,6 +190,38 @@ mod tests {
         assert_eq!(c.get_at("other", t0), None);
         c.invalidate("qwen");
         assert_eq!(c.get_at("qwen", t0), None);
+    }
+
+    #[test]
+    fn the_last_known_value_outlives_the_ttl_and_says_it_is_stale() {
+        let c = ServedContext::new();
+        let t0 = Instant::now();
+        assert_eq!(c.last_known_at("qwen", t0), (None, true), "unknown is due");
+        c.set_at("qwen", Some(4096), t0);
+        assert_eq!(c.last_known_at("qwen", t0), (Some(4096), false));
+        // A pause longer than the TTL: still the last value, marked for a refresh.
+        assert_eq!(
+            c.last_known_at("qwen", t0 + TTL + Duration::from_secs(600)),
+            (Some(4096), true)
+        );
+        assert_eq!(c.get_at("qwen", t0 + TTL), None, "get keeps the TTL");
+    }
+
+    #[test]
+    fn an_empty_read_keeps_the_last_known_value_until_invalidated() {
+        let c = ServedContext::new();
+        let t0 = Instant::now();
+        c.set_at("qwen", Some(4096), t0);
+        // The model was unloaded, so the server reported nothing: the fresh entry says
+        // unknown, the last known value stays.
+        let t1 = t0 + TTL + Duration::from_secs(1);
+        c.set_at("qwen", None, t1);
+        assert_eq!(c.get_at("qwen", t1), None);
+        assert_eq!(c.last_known_at("qwen", t1), (Some(4096), false));
+        c.set_at("qwen", Some(8192), t1);
+        assert_eq!(c.last_known_at("qwen", t1), (Some(8192), false));
+        c.invalidate("qwen");
+        assert_eq!(c.last_known_at("qwen", t1), (None, true));
     }
 
     /// A backend whose `served_context` answers `served` and counts the calls.
