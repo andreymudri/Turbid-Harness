@@ -37,18 +37,23 @@ use futures::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use turbid_backends::backend::{Backend, BackendError, RawResponse};
 use turbid_backends::sse::SseParser;
+use turbid_core::command_risk::workspace_from_system;
 use turbid_core::config::{AuthMode, Config};
 use turbid_core::guard::{
-    Guard, GuardFailure, GuardLimits, GuardOut, GuardVerdict, check_message, repair_message,
+    Guard, GuardFailure, GuardLimits, GuardOut, GuardVerdict, RiskPolicy, check_message,
+    repair_message, screen_message,
 };
 use turbid_core::incident::{IncidentKind, redact, safe_name, unknown_fields};
 use turbid_core::plugin::{RequestParams, RouteParams, StreamEndParams};
-use turbid_core::protocol::{Event, TraceRecord, Verdict};
+use turbid_core::protocol::{Event, Signals, TraceRecord, Verdict};
 use turbid_core::router::{self, Decision, RouteError, RouteInput};
+use turbid_core::schema_dialect::{Dialect, normalize, rejected_keyword};
 use turbid_core::types::{RequestClass, Target, TargetKind};
 
 use crate::plugins::PluginHost;
+use crate::prefix_cache::PrefixMonitor;
 use crate::routing::{ESCALATION_RULE, RunToken, local_backend, priority, session_id};
+use crate::served_ctx::{effective_limit, truncation_suspected};
 use crate::state::{InflightGuard, Shared, lock, now_ms};
 
 /// Silence on a local stream after which a `ping` frame is sent.
@@ -226,6 +231,24 @@ fn reword(name: &str, e: &BackendError) -> Failure {
         ),
         _ => Failure::overloaded(format!("local model {name} is unavailable")),
     }
+}
+
+/// The schema keyword a local backend's 400 blames, when a retry without it is worth one:
+/// the schema is normalized for the backend (`dialect`), this request was not retried yet,
+/// and the keyword is not already learned (dropping it again would change nothing).
+fn rejected_schema_keyword(
+    dialect: Option<Dialect>,
+    e: &BackendError,
+    learned: &[String],
+    retried: bool,
+) -> Option<String> {
+    if retried || dialect.is_none_or(|d| d == Dialect::Passthrough) {
+        return None;
+    }
+    let BackendError::Status { status: 400, body } = e else {
+        return None;
+    };
+    rejected_keyword(body).filter(|k| !learned.contains(k))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -574,6 +597,7 @@ async fn messages(
         guard_note: None,
         repaired: false,
         escalated: None,
+        signals: Signals::default(),
     };
     // The handler's panic is recorded once, here through its join error with the trace id;
     // the process-wide panic hook leaves it alone.
@@ -802,6 +826,8 @@ struct Usage {
     tokens_in: u32,
     tokens_out: u32,
     ttft_ms: Option<u32>,
+    /// `cache_read_input_tokens`, when the answer reported it.
+    cache_read: Option<u32>,
 }
 
 fn as_u32(v: Option<&Value>) -> Option<u32> {
@@ -820,6 +846,9 @@ impl Usage {
                 if let Some(n) = as_u32(data.pointer("/message/usage/output_tokens")) {
                     self.tokens_out = n;
                 }
+                if let Some(n) = as_u32(data.pointer("/message/usage/cache_read_input_tokens")) {
+                    self.cache_read = Some(n);
+                }
             }
             "content_block_delta" if self.ttft_ms.is_none() => {
                 self.ttft_ms = Some(elapsed_ms(started));
@@ -831,6 +860,9 @@ impl Usage {
                 if let Some(n) = as_u32(data.pointer("/usage/input_tokens")) {
                     self.tokens_in = n;
                 }
+                if let Some(n) = as_u32(data.pointer("/usage/cache_read_input_tokens")) {
+                    self.cache_read = Some(n);
+                }
             }
             _ => {}
         }
@@ -841,6 +873,9 @@ impl Usage {
         }
         if let Some(n) = as_u32(msg.pointer("/usage/output_tokens")) {
             self.tokens_out = n;
+        }
+        if let Some(n) = as_u32(msg.pointer("/usage/cache_read_input_tokens")) {
+            self.cache_read = Some(n);
         }
     }
 }
@@ -865,6 +900,8 @@ struct Job {
     repaired: bool,
     /// The Claude target a cool-off started by this request sends the session to.
     escalated: Option<Target>,
+    /// What the jcode-derived checks found about the local attempt, for the trace.
+    signals: Signals,
 }
 
 /// What forwarding guard output decided.
@@ -978,16 +1015,42 @@ impl Job {
                 )));
             }
         };
+        let features = &self.p.cfg.features;
+        let (served_on, dialects_on, prefix_on) = (
+            features.served_context,
+            features.schema_dialects,
+            features.prefix_monitor,
+        );
+        let configured = self.p.cfg.backends.get(&name).and_then(|b| b.context);
+        // What the server really serves, as last learned (no I/O here); refreshed in the
+        // background after the answer.
+        let served = if served_on {
+            self.shared.served.get(&name)
+        } else {
+            None
+        };
+        if served.is_some() {
+            self.signals.served_context = served;
+            self.signals.served_below_config =
+                matches!((configured, served), (Some(c), Some(s)) if s < c);
+        }
+        let est = estimate_tokens(&self.p.body);
         // A request that cannot fit the local model's window fails up front, with the
         // words Claude Code reacts to ("prompt is too long"), instead of after a long wait
         // for the backend to truncate or refuse it.
-        if let Some(limit) = self.p.cfg.backends.get(&name).and_then(|b| b.context) {
-            let est = estimate_tokens(&self.p.body);
-            if est > u64::from(limit) {
-                return Attempt::Retry(Failure::invalid(format!(
-                    "prompt is too long: about {est} tokens > {limit} maximum for local model {name}; run /compact or raise backends.{name}.context"
-                )));
-            }
+        if let Some(limit) = effective_limit(configured, served)
+            && est > u64::from(limit)
+        {
+            let fix = if configured.is_some_and(|c| c > limit) {
+                format!(
+                    "the server serves only {limit} tokens of context; run /compact or see turbid doctor"
+                )
+            } else {
+                format!("run /compact or raise backends.{name}.context")
+            };
+            return Attempt::Retry(Failure::invalid(format!(
+                "prompt is too long: about {est} tokens > {limit} maximum for local model {name}; {fix}"
+            )));
         }
         let session = self.p.session.clone();
         let acquire = scheduler.acquire(priority(self.p.class), session.as_deref());
@@ -1000,51 +1063,151 @@ impl Job {
             }
             Ok(Ok(p)) => p,
         };
-        let mut body = self.p.body.clone();
-        set_local_model(&mut body, &self.p.cfg, &name);
+        let mut base = self.p.body.clone();
+        set_local_model(&mut base, &self.p.cfg, &name);
         if let Some(host) = self.plugins.clone() {
             let rewrite = host.request(RequestParams {
                 class: self.p.class,
-                body: body.clone(),
+                body: base.clone(),
             });
             if let Ok(Some(new)) = self.with_pings(rewrite).await {
-                body = new;
+                base = new;
             }
         }
-        let headers = self.p.headers.clone();
-        let call = backend.messages_raw(body, &headers);
-        let raw = match self.with_pings(call).await {
-            Err(Gone) => return Attempt::Gone,
-            Ok(Err(e)) => {
-                self.backend_incident(&name, &e);
-                return Attempt::Retry(reword(&name, &e));
-            }
-            Ok(Ok(r)) => r,
-        };
-        let result = if !(200..300).contains(&raw.status) {
-            let status = raw.status;
-            let text = raw.collect().await.unwrap_or_default();
-            self.backend_incident(
-                &name,
-                &BackendError::Status {
-                    status,
-                    body: String::from_utf8_lossy(&text).into_owned(),
-                },
-            );
-            Attempt::Retry(Failure::overloaded(format!(
-                "local model {name} is unavailable"
-            )))
+        // The backend gets tool schemas in its dialect; the guard keeps the original ones.
+        let dialect = if dialects_on {
+            self.p
+                .cfg
+                .backends
+                .get(&name)
+                .map(|b| Dialect::for_kind(&b.kind))
         } else {
-            let attempt = if self.stream {
-                self.local_stream(target, raw, usage).await
-            } else {
-                self.local_json(target, raw, usage).await
-            };
-            self.stream_end(target, &attempt).await;
-            attempt
+            None
         };
+        let mut learned = match dialect {
+            Some(_) => self.shared.quirks.learned(&name),
+            None => Vec::new(),
+        };
+        let mut body = self.local_body(&base, dialect, &learned);
+        let min_missed = self.p.cfg.prefix_cache.min_missed_tokens;
+        let mut prefix = prefix_on.then(|| {
+            self.shared
+                .prefix
+                .observe(session.as_deref(), &name, &body, min_missed)
+        });
+        let headers = self.p.headers.clone();
+        let mut retried = false;
+        let raw = loop {
+            let call = backend.messages_raw(body.clone(), &headers);
+            // `answered`: the backend answered with an error status instead of the call
+            // failing; Claude Code then hears only that the model is unavailable.
+            let (e, answered) = match self.with_pings(call).await {
+                Err(Gone) => return Attempt::Gone,
+                Ok(Err(e)) => (e, false),
+                Ok(Ok(r)) if (200..300).contains(&r.status) => break r,
+                Ok(Ok(r)) => {
+                    let status = r.status;
+                    let text = r.collect().await.unwrap_or_default();
+                    let body = String::from_utf8_lossy(&text).into_owned();
+                    (BackendError::Status { status, body }, true)
+                }
+            };
+            // A schema keyword the backend refuses: remember it and try once without it.
+            if let Some(keyword) = rejected_schema_keyword(dialect, &e, &learned, retried) {
+                tracing::info!(backend = %name, keyword = %keyword, "a local backend rejected a schema keyword; retrying without it");
+                if let Err(err) = self.shared.quirks.learn(&name, &keyword) {
+                    tracing::warn!(error = %err, "could not save a learned schema keyword");
+                }
+                learned.push(keyword);
+                retried = true;
+                body = self.local_body(&base, dialect, &learned);
+                if prefix_on {
+                    // The server sees the retried body: that is the shape to compare with
+                    // next time. This request's estimate stays the one made before sending.
+                    let _ =
+                        self.shared
+                            .prefix
+                            .observe(session.as_deref(), &name, &body, min_missed);
+                }
+                continue;
+            }
+            self.backend_incident(&name, &e);
+            return Attempt::Retry(if answered {
+                Failure::overloaded(format!("local model {name} is unavailable"))
+            } else {
+                reword(&name, &e)
+            });
+        };
+        let attempt = if self.stream {
+            self.local_stream(target, raw, usage).await
+        } else {
+            self.local_json(target, raw, usage).await
+        };
+        self.stream_end(target, &attempt).await;
+        if let Some(reuse) = prefix.as_mut() {
+            if let Some(n) = usage.cache_read {
+                PrefixMonitor::reported(reuse, &json!({ "cache_read_input_tokens": n }));
+            }
+            self.signals.prefix = prefix;
+        }
+        if served_on {
+            if matches!(attempt, Attempt::Done { .. })
+                && usage.tokens_in > 0
+                && truncation_suspected(usage.tokens_in, served, est)
+            {
+                self.context_truncated(&name, est, usage.tokens_in, served, configured);
+            }
+            // Learn the served context for the next request without delaying this one.
+            let shared = self.shared.clone();
+            let b = backend.clone();
+            let n = name.clone();
+            tokio::spawn(async move {
+                shared.served.refresh(&n, b.as_ref()).await;
+            });
+        }
         drop(permit);
-        result
+        attempt
+    }
+
+    /// `base` with its tool schemas normalized for `dialect` (unchanged without one);
+    /// notes the dropped keywords for the trace.
+    fn local_body(&mut self, base: &Value, dialect: Option<Dialect>, learned: &[String]) -> Value {
+        let mut body = base.clone();
+        if let Some(d) = dialect
+            && let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut)
+        {
+            let describe = self.p.cfg.schema_dialects.describe_dropped;
+            self.signals.schema_dropped = normalize(tools, d, learned, describe);
+        }
+        body
+    }
+
+    /// The answer's input tokens suggest the server cut the prompt: mark the trace, forget
+    /// the served context so it is read again, and record a `context_truncated` incident
+    /// holding numbers only.
+    fn context_truncated(
+        &mut self,
+        name: &str,
+        estimate: u64,
+        input_tokens: u32,
+        served: Option<u32>,
+        configured: Option<u32>,
+    ) {
+        self.signals.truncation_suspected = true;
+        self.shared.served.invalidate(name);
+        self.shared.record_incident_traced(
+            IncidentKind::ContextTruncated,
+            &format!("{name} context_truncated"),
+            &format!("local model {name}: a local server cut a prompt to its served context"),
+            Some(json!({
+                "estimate": estimate,
+                "input_tokens": input_tokens,
+                "served": served,
+                "configured": configured,
+                "local_only": self.kept_local(),
+            })),
+            Some(&self.trace_id),
+        );
     }
 
     /// A local backend error that is not a reworded context overflow nor an unreachable
@@ -1084,7 +1247,27 @@ impl Job {
         if let Some(messages) = self.p.body.get("messages").and_then(Value::as_array) {
             g.seed(messages);
         }
-        g
+        match self.risk_policy() {
+            Some(policy) => g.with_command_risk(policy),
+            None => g,
+        }
+    }
+
+    /// The command-risk check for this request's local answer (`features.command_risk`):
+    /// Claude Code's `Bash` plus `command_risk.extra_tools`, in the working directory the
+    /// system prompt names.
+    fn risk_policy(&self) -> Option<RiskPolicy> {
+        if !self.p.cfg.features.command_risk {
+            return None;
+        }
+        let cfg = &self.p.cfg.command_risk;
+        let mut tools = vec!["Bash".to_owned()];
+        tools.extend(cfg.extra_tools.iter().cloned());
+        Some(RiskPolicy {
+            action: cfg.action,
+            tools,
+            workspace: self.p.body.get("system").and_then(workspace_from_system),
+        })
     }
 
     fn tools(&self) -> Vec<Value> {
@@ -1355,6 +1538,7 @@ impl Job {
             }
         }
         let outs = guard.finish();
+        self.signals.command_risk = guard.command_risk();
         match self
             .forward(outs, &mut pending, &mut content_sent, &mut stopped)
             .await
@@ -1417,6 +1601,9 @@ impl Job {
                 self.note_verdict(GuardVerdict::Repaired(detail));
             }
             GuardVerdict::Ok => {}
+        }
+        if let Some(policy) = self.risk_policy() {
+            self.signals.command_risk = screen_message(&mut msg, &policy);
         }
         usage.see_message(&msg);
         usage.ttft_ms = Some(elapsed_ms(self.started));
@@ -1647,6 +1834,7 @@ impl Job {
                 + f64::from(usage.tokens_out) * pricing.reference_output_per_mtok / 1e6;
         }
         t.guard = self.guard_note.clone();
+        t.signals = self.signals.clone();
         let mut reason = self.decision.reason.clone();
         match failed.first() {
             None => {
@@ -1690,6 +1878,7 @@ impl Job {
         t.tokens_out = usage.tokens_out;
         t.ttft_ms = usage.ttft_ms;
         t.guard = self.guard_note.clone();
+        t.signals = self.signals.clone();
         // A turn the guard ended mid-stream that started a cool-off is an escalation.
         t.verdict = match &self.escalated {
             Some(to) => {

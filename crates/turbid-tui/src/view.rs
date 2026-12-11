@@ -14,7 +14,9 @@ use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Ta
 use turbid_core::config::{AuthMode, BackendKind, Features, Mode, SelfRepair, SelfUpdate};
 use turbid_core::incident::{Incident, IncidentState};
 use turbid_core::probe::Scorecard;
-use turbid_core::protocol::{BackendStatus, ShadowRun, StatusReport, TraceRecord, Verdict};
+use turbid_core::protocol::{
+    BackendStatus, ShadowRun, Signals, StatusReport, TraceRecord, Verdict,
+};
 use turbid_core::tuner::{Proposal, ProposalState, ProposalTarget};
 use turbid_core::types::{RequestClass, Target};
 
@@ -819,6 +821,9 @@ fn why_lines(app: &App, theme: &Theme, compact: bool, width: u16) -> Vec<Line<'s
         };
         lines.extend(kv("guard", g.clone(), style));
     }
+    for (key, value) in signal_rows(&t.signals) {
+        lines.extend(kv(key, value, theme.warn));
+    }
     if let Some(e) = &t.escalated_to {
         // "escalated" fills the 9-column label and would run into the value.
         lines.extend(kv("moved to", e.clone(), theme.claude));
@@ -833,6 +838,66 @@ fn why_lines(app: &App, theme: &Theme, compact: bool, width: u16) -> Vec<Line<'s
         lines.push(Line::styled(format!("id {}", t.id), theme.dim));
     }
     lines
+}
+
+/// The trace-detail rows for the local-model checks that found something: `(label, value)`,
+/// labels at most 9 chars to fit the key column.
+fn signal_rows(s: &Signals) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    if let Some(n) = s.served_context {
+        let value = if s.served_below_config {
+            format!("{n} · below the configured context")
+        } else {
+            n.to_string()
+        };
+        rows.push(("served", value));
+    }
+    if s.truncation_suspected {
+        rows.push((
+            "truncated",
+            "suspected · the server may have cut the prompt".to_owned(),
+        ));
+    }
+    if let Some(r) = &s.command_risk {
+        rows.push(("risk", r.clone()));
+    }
+    if !s.schema_dropped.is_empty() {
+        rows.push(("schema", format!("dropped {}", s.schema_dropped.join(", "))));
+    }
+    if let Some(p) = &s.prefix {
+        let mut value = match p.cause {
+            Some(cause) => format!(
+                "miss · {} · {} of {} tokens reprocessed",
+                serde_json::to_value(cause)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+                p.total_tokens.saturating_sub(p.reused_tokens),
+                p.total_tokens
+            ),
+            None => format!("reused {} of {} tokens", p.reused_tokens, p.total_tokens),
+        };
+        if let Some(n) = p.reported_cache_read {
+            value.push_str(&format!(" · server cached {n}"));
+        }
+        rows.push(("prefix", value));
+    }
+    rows
+}
+
+/// The short marker the compact trace line ends with when a check flagged the request:
+/// `trunc?` (truncation suspected), `risk` (a rated shell command), `miss` (a prefix-cache
+/// miss with a cause).
+fn signal_marker(s: &Signals) -> Option<String> {
+    let marks: Vec<&str> = [
+        (s.truncation_suspected, "trunc?"),
+        (s.command_risk.is_some(), "risk"),
+        (s.prefix.as_ref().is_some_and(|p| p.cause.is_some()), "miss"),
+    ]
+    .into_iter()
+    .filter_map(|(set, mark)| set.then_some(mark))
+    .collect();
+    (!marks.is_empty()).then(|| marks.join(" "))
 }
 
 /// `  key      value`, with the value word-wrapped under itself when it is longer than
@@ -1000,7 +1065,7 @@ fn compact_trace(t: &TraceRecord, app: &App, theme: &Theme, selected: bool) -> L
     let marker = if selected { "▸" } else { " " };
     let mut verdict = verdict_span(t.verdict, theme);
     verdict.content = format!("{:<11}", verdict.content).into();
-    let line = Line::from(vec![
+    let mut line = Line::from(vec![
         Span::styled(marker, theme.local),
         Span::styled(fmt_clock(t.ts_ms, app.utc_offset_s), theme.dim),
         Span::raw(" "),
@@ -1022,6 +1087,10 @@ fn compact_trace(t: &TraceRecord, app: &App, theme: &Theme, selected: bool) -> L
         ),
         Span::styled(format!("{:>7}", fmt_ms(t.duration_ms)), theme.text),
     ]);
+    if let Some(mark) = signal_marker(&t.signals) {
+        line.spans
+            .push(Span::styled(format!(" {mark}"), theme.warn));
+    }
     if selected {
         line.style(theme.selected)
     } else {
@@ -2084,5 +2153,70 @@ mod tests {
         assert_eq!(fmt_clock(1_796_935_200_000, 0), "20:40:00");
         assert_eq!(fmt_clock(1_796_935_200_000, -3 * 3600), "17:40:00");
         assert_eq!(truncate("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn signals_give_detail_rows_and_compact_markers_only_when_set() {
+        use turbid_core::protocol::{PrefixMissCause, PrefixReuse, Signals};
+        let none = Signals::default();
+        assert!(signal_rows(&none).is_empty());
+        assert_eq!(signal_marker(&none), None);
+        let s = Signals {
+            served_context: Some(4096),
+            served_below_config: true,
+            truncation_suspected: true,
+            command_risk: Some(
+                "blocked destructive: deletes outside the workspace (h:1a2b3c4d)".into(),
+            ),
+            schema_dropped: vec!["patternProperties".into(), "not".into()],
+            prefix: Some(PrefixReuse {
+                reused_tokens: 100,
+                total_tokens: 21000,
+                cause: Some(PrefixMissCause::SystemChanged),
+                reported_cache_read: None,
+            }),
+        };
+        let rows: Vec<(&str, String)> = signal_rows(&s);
+        assert_eq!(
+            rows,
+            vec![
+                ("served", "4096 · below the configured context".to_owned()),
+                (
+                    "truncated",
+                    "suspected · the server may have cut the prompt".to_owned()
+                ),
+                (
+                    "risk",
+                    "blocked destructive: deletes outside the workspace (h:1a2b3c4d)".to_owned()
+                ),
+                ("schema", "dropped patternProperties, not".to_owned()),
+                (
+                    "prefix",
+                    "miss · system_changed · 20900 of 21000 tokens reprocessed".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(signal_marker(&s).as_deref(), Some("trunc? risk miss"));
+        let hit = Signals {
+            served_context: Some(32768),
+            prefix: Some(PrefixReuse {
+                reused_tokens: 18200,
+                total_tokens: 21000,
+                cause: None,
+                reported_cache_read: Some(18000),
+            }),
+            ..Signals::default()
+        };
+        assert_eq!(
+            signal_rows(&hit),
+            vec![
+                ("served", "32768".to_owned()),
+                (
+                    "prefix",
+                    "reused 18200 of 21000 tokens · server cached 18000".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(signal_marker(&hit), None);
     }
 }

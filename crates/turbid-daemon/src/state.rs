@@ -16,6 +16,7 @@ use turbid_core::guard::CooloffMap;
 use turbid_core::incident::{Incident, IncidentKind, IncidentLog, IncidentState, Versions};
 use turbid_core::paths::Paths;
 use turbid_core::protocol::{BackendStatus, Event, IncidentSummary, StatusReport};
+use turbid_core::schema_dialect::QuirkStore;
 use turbid_core::shadow::CaptureStore;
 
 use crate::otel::{OtelExporter, OtelOptions};
@@ -82,6 +83,12 @@ pub(crate) struct Shared {
     pub captures: RwLock<CaptureStore>,
     /// The plugin hooks and OTLP exporter of the daemon's own config.
     pub hooks: RwLock<Hooks>,
+    /// The context each local backend really serves, cached (`features.served_context`).
+    pub served: crate::served_ctx::ServedContext,
+    /// Prompt shapes per (session, local backend) (`features.prefix_monitor`).
+    pub prefix: crate::prefix_cache::PrefixMonitor,
+    /// Schema keywords each backend was seen to reject (`features.schema_dialects`).
+    pub quirks: QuirkStore,
 }
 
 /// The running plugins and exporter, with the config they were started from.
@@ -93,6 +100,11 @@ pub(crate) struct Hooks {
 
 /// What the exporter was started from: its config and the backend kinds it names.
 type OtelKey = (config::OtelConfig, Vec<(String, config::BackendKind)>);
+
+/// `<data_dir>/schema-quirks.json`: the schema keywords each backend rejected.
+pub(crate) fn quirks_file(paths: &Paths) -> PathBuf {
+    paths.data_dir.join("schema-quirks.json")
+}
 
 /// `<data_dir>/captures`: the capture store (ADR-012).
 pub(crate) fn captures_dir(paths: &Paths) -> PathBuf {
@@ -230,6 +242,9 @@ impl Shared {
                 resolved.config.capture.max_per_class,
             )),
             hooks: RwLock::new(Hooks::default()),
+            served: crate::served_ctx::ServedContext::new(),
+            prefix: crate::prefix_cache::PrefixMonitor::new(),
+            quirks: QuirkStore::open(quirks_file(&paths_for_captures)),
             resolved: RwLock::new(Resolved::default()),
         });
         if built_from_config {
