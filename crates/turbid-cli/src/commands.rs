@@ -16,7 +16,7 @@ use turbid_core::fsutil;
 use turbid_core::incident::{Incident, IncidentLog, IncidentState};
 use turbid_core::paths::{Paths, REPO_CONFIG};
 use turbid_core::probe::Scorecard;
-use turbid_core::protocol::{ShadowRun, StatusReport, TraceRecord, Verdict};
+use turbid_core::protocol::{ShadowRun, Signals, StatusReport, TraceRecord, Verdict};
 use turbid_core::trust::TrustStore;
 use turbid_core::tuner::{Proposal, ProposalTarget};
 use turbid_core::types::{RequestClass, Target, TargetKind};
@@ -1346,7 +1346,63 @@ pub async fn why(trace_id: Option<String>) -> anyhow::Result<ExitCode> {
     for line in &report.explanation {
         println!("  {line}");
     }
+    // The configured context of the served backend, to compare with what it serves.
+    let configured = t
+        .target
+        .strip_prefix("local:")
+        .filter(|_| t.signals.served_below_config)
+        .and_then(|name| {
+            let resolved = load_config(&paths, &cwd().ok()?).ok()?;
+            resolved.config.backends.get(name)?.context
+        });
+    for line in signal_lines(&t.signals, configured) {
+        println!("  {line}");
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What the local-model checks found about a request, one line per signal that is set.
+/// `configured`: the backend's `context` from the config, when known.
+pub fn signal_lines(s: &Signals, configured: Option<u32>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(n) = s.served_context {
+        out.push(if s.served_below_config {
+            let config = configured.map_or_else(
+                || "less than the configured context".to_owned(),
+                |c| format!("config says {c}"),
+            );
+            format!("served context: {n} ({config}) — see turbid doctor")
+        } else {
+            format!("served context: {n}")
+        });
+    }
+    if s.truncation_suspected {
+        out.push("truncation suspected".to_owned());
+    }
+    if let Some(r) = &s.command_risk {
+        out.push(format!("command risk: {r}"));
+    }
+    if !s.schema_dropped.is_empty() {
+        out.push(format!("schema: dropped {}", s.schema_dropped.join(", ")));
+    }
+    if let Some(p) = &s.prefix {
+        let mut line = match p.cause {
+            Some(cause) => format!(
+                "prefix cache miss: {}, {} tokens reprocessed",
+                wire_name(&cause),
+                p.total_tokens.saturating_sub(p.reused_tokens)
+            ),
+            None => format!(
+                "prefix cache: reused {} of {} tokens",
+                p.reused_tokens, p.total_tokens
+            ),
+        };
+        if let Some(n) = p.reported_cache_read {
+            line.push_str(&format!(" (server reported {n} cached)"));
+        }
+        out.push(line);
+    }
+    out
 }
 
 /// Prints rows under a header, columns padded to their widest cell (the last one is not).
@@ -2016,6 +2072,58 @@ pub async fn daemon_stop() -> anyhow::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_prints_only_the_signals_that_are_set() {
+        use turbid_core::protocol::{PrefixMissCause, PrefixReuse, Signals};
+        assert!(signal_lines(&Signals::default(), Some(16384)).is_empty());
+        let s = Signals {
+            served_context: Some(4096),
+            served_below_config: true,
+            truncation_suspected: true,
+            command_risk: Some(
+                "blocked destructive: deletes outside the workspace (h:1a2b3c4d)".into(),
+            ),
+            schema_dropped: vec!["patternProperties".into(), "not".into()],
+            prefix: Some(PrefixReuse {
+                reused_tokens: 100,
+                total_tokens: 21000,
+                cause: Some(PrefixMissCause::SystemChanged),
+                reported_cache_read: None,
+            }),
+        };
+        assert_eq!(
+            signal_lines(&s, Some(16384)),
+            vec![
+                "served context: 4096 (config says 16384) — see turbid doctor",
+                "truncation suspected",
+                "command risk: blocked destructive: deletes outside the workspace (h:1a2b3c4d)",
+                "schema: dropped patternProperties, not",
+                "prefix cache miss: system_changed, 20900 tokens reprocessed",
+            ]
+        );
+        assert_eq!(
+            signal_lines(&s, None)[0],
+            "served context: 4096 (less than the configured context) — see turbid doctor"
+        );
+        let hit = Signals {
+            served_context: Some(32768),
+            prefix: Some(PrefixReuse {
+                reused_tokens: 18200,
+                total_tokens: 21000,
+                cause: None,
+                reported_cache_read: Some(18000),
+            }),
+            ..Signals::default()
+        };
+        assert_eq!(
+            signal_lines(&hit, Some(16384)),
+            vec![
+                "served context: 32768",
+                "prefix cache: reused 18200 of 21000 tokens (server reported 18000 cached)",
+            ]
+        );
+    }
 
     #[test]
     fn since_parses_durations_and_timestamps() {
