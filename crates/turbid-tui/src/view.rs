@@ -1,7 +1,10 @@
 //! Drawing. [`draw`] renders the whole screen from an [`App`]; it reads no clock, file or
 //! socket, so a given `App` and terminal size always draw the same frame.
 
-use crate::app::{App, PROBE_CLASSES, Screen, Totals, is_kept_local, proposal_state_label};
+use crate::app::{
+    App, PROBE_CLASSES, Screen, Totals, cites_shadow_run, incident_kind_label,
+    incident_state_label, is_kept_local, proposal_state_label,
+};
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -9,8 +12,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use turbid_core::config::{AuthMode, BackendKind, Features, Mode, SelfRepair, SelfUpdate};
+use turbid_core::incident::{Incident, IncidentState};
 use turbid_core::probe::Scorecard;
-use turbid_core::protocol::{BackendStatus, StatusReport, TraceRecord, Verdict};
+use turbid_core::protocol::{BackendStatus, ShadowRun, StatusReport, TraceRecord, Verdict};
 use turbid_core::tuner::{Proposal, ProposalState, ProposalTarget};
 use turbid_core::types::{RequestClass, Target};
 
@@ -49,13 +53,14 @@ fn full(frame: &mut Frame, area: Rect, app: &App, status: &StatusReport, theme: 
     ])
     .areas(area);
     header_line(frame, header, status, theme, false);
-    tab_line(frame, tabs, app.screen, theme);
+    tab_line(frame, tabs, app.screen, status.open_incidents, theme);
     frame.render_widget(Paragraph::new(notices), notice_area);
     match app.screen {
         Screen::Overview => overview(frame, body, app, status, theme),
         Screen::Traffic => traffic(frame, body, app, theme),
         Screen::Probes => probes(frame, body, app, theme),
         Screen::Proposals => proposals(frame, body, app, theme),
+        Screen::Incidents => incidents(frame, body, app, theme),
     }
     footer_line(frame, footer, app, theme);
 }
@@ -98,7 +103,7 @@ fn header_line(frame: &mut Frame, area: Rect, s: &StatusReport, theme: &Theme, c
     frame.render_widget(Paragraph::new(right), r);
 }
 
-fn tab_line(frame: &mut Frame, area: Rect, screen: Screen, theme: &Theme) {
+fn tab_line(frame: &mut Frame, area: Rect, screen: Screen, open_incidents: u32, theme: &Theme) {
     let tab = |label: &'static str, active: bool| {
         if active {
             Span::styled(label, theme.tab_active)
@@ -114,7 +119,17 @@ fn tab_line(frame: &mut Frame, area: Rect, screen: Screen, theme: &Theme) {
         tab(" 3 Probes ", screen == Screen::Probes),
         Span::raw(" "),
         tab(" 4 Proposals ", screen == Screen::Proposals),
+        Span::raw(" "),
+        tab(" 5 Incidents ", screen == Screen::Incidents),
     ]);
+    let mut line = line;
+    if open_incidents > 0 {
+        line.push_span(Span::raw(" "));
+        line.push_span(Span::styled(
+            format!(" {open_incidents} open "),
+            theme.banner,
+        ));
+    }
     let [tabs, _] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     frame.render_widget(Paragraph::new(line), tabs);
 }
@@ -143,7 +158,22 @@ fn notices(app: &App, status: &StatusReport, theme: &Theme) -> Vec<Line<'static>
 }
 
 fn footer_line(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    let line = if let Some(c) = &app.confirm {
+    let line = if let Some(id) = &app.confirm_dismiss {
+        Line::from(vec![
+            Span::styled(format!(" dismiss incident {id}? "), theme.banner),
+            Span::raw("  "),
+            Span::styled("y", theme.key),
+            Span::styled(" confirm  ", theme.dim),
+            Span::styled("any other key", theme.key),
+            Span::styled(" cancels", theme.dim),
+        ])
+    } else if let Some(command) = &app.improve_hint {
+        Line::from(vec![
+            Span::styled("to draft a fix, run ", theme.dim),
+            Span::styled(command.clone(), theme.local.patch(theme.bright)),
+            Span::styled("  (the TUI does not start it)", theme.dim),
+        ])
+    } else if let Some(c) = &app.confirm {
         let (verb, file) = match app.proposals.iter().find(|p| p.id == c.id) {
             Some(p) if c.approve => (
                 "approve",
@@ -176,13 +206,22 @@ fn footer_line(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         } else {
             "pause local"
         };
-        let mut keys: Vec<(&str, &str)> = vec![("1-4", "screens")];
+        let mut keys: Vec<(&str, &str)> = vec![("1-5", "screens")];
         match app.screen {
             Screen::Traffic if !app.compact => keys.extend([("↑↓", "select"), ("/", "filter")]),
             Screen::Traffic => keys.push(("/", "filter")),
             Screen::Probes => keys.extend([("↑↓", "select"), ("r", "re-probe")]),
             Screen::Proposals => {
                 keys.extend([("↑↓", "select"), ("a", "approve"), ("x", "reject")]);
+            }
+            Screen::Incidents if !app.compact => keys.extend([
+                ("↑↓", "select"),
+                ("pgup pgdn", "scroll"),
+                ("d", "dismiss"),
+                ("i", "improve"),
+            ]),
+            Screen::Incidents => {
+                keys.extend([("↑↓", "select"), ("d", "dismiss"), ("i", "improve")])
             }
             Screen::Overview => {}
         }
@@ -246,25 +285,67 @@ fn overview(frame: &mut Frame, area: Rect, app: &App, status: &StatusReport, the
         theme,
     );
 
-    let today_height = if app.last_incident.is_some() { 9 } else { 7 };
+    let today_height = 7 + today_extra_lines(app);
     let routing = routing_lines(status, theme);
     let routing_height = if routing.is_empty() {
         0
     } else {
         routing.len() as u16 + 2
     };
-    let [today_area, routing_area, features_area] = Layout::vertical([
+    let escalations = escalation_lines(status, theme);
+    let escalations_height = if escalations.is_empty() {
+        0
+    } else {
+        escalations.len() as u16 + 2
+    };
+    let [today_area, escalations_area, routing_area, features_area] = Layout::vertical([
         Constraint::Length(today_height),
+        Constraint::Length(escalations_height),
         Constraint::Length(routing_height),
         Constraint::Fill(1),
     ])
     .areas(right);
     today(frame, today_area, app, theme);
+    if !escalations.is_empty() {
+        let block = panel("Escalations", theme).padding(ratatui::widgets::Padding::horizontal(1));
+        frame.render_widget(Paragraph::new(escalations).block(block), escalations_area);
+    }
     if !routing.is_empty() {
         let block = panel("Routing", theme).padding(ratatui::widgets::Padding::horizontal(1));
         frame.render_widget(Paragraph::new(routing).block(block), routing_area);
     }
     features(frame, features_area, &status.features, theme);
+}
+
+/// One line per live cool-off: session, class, turns left. Nothing when there is none.
+fn escalation_lines(status: &StatusReport, theme: &Theme) -> Vec<Line<'static>> {
+    status
+        .escalations
+        .iter()
+        .map(|e| {
+            Line::from(vec![
+                Span::styled("↑ ", theme.claude),
+                Span::styled(format!("{:<6} ", truncate(&e.session, 6)), theme.dim),
+                Span::styled(format!("{:<10} ", class_name(e.class)), theme.text),
+                Span::styled(turns_left(e.turns_left), theme.claude),
+            ])
+        })
+        .collect()
+}
+
+fn turns_left(n: u32) -> String {
+    format!("{n} turn{} left", if n == 1 { "" } else { "s" })
+}
+
+/// Lines the Today panel adds under the totals for the last incident and escalation.
+fn today_extra_lines(app: &App) -> u16 {
+    let incident = u16::from(app.last_incident.is_some());
+    let escalation = u16::from(app.last_escalation.is_some());
+    if incident + escalation == 0 {
+        0
+    } else {
+        1 + incident + escalation
+    }
 }
 
 /// The proxy address and active pins; nothing when there is no proxy and no pin.
@@ -446,11 +527,21 @@ fn today(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             vec![Span::styled(fmt_usd(t.cost_avoided_usd), theme.bright)],
         ),
     ];
-    if let Some(i) = &app.last_incident {
+    if app.last_incident.is_some() || app.last_escalation.is_some() {
         lines.push(Line::default());
+    }
+    if let Some(i) = &app.last_incident {
         lines.push(Line::from(vec![
             Span::styled("! ", theme.warn),
             Span::styled(format!("incident {} ×{}", i.title, i.count), theme.text),
+        ]));
+    }
+    if let Some(e) = &app.last_escalation {
+        let to = e.to.to_string();
+        lines.push(Line::from(vec![
+            Span::styled("↑ ", theme.claude),
+            Span::styled(format!("{} to ", class_name(e.class)), theme.text),
+            Span::styled(to.clone(), theme.target(&to)),
         ]));
     }
     let block = panel("Today", theme).padding(ratatui::widgets::Padding::horizontal(1));
@@ -720,8 +811,17 @@ fn why_lines(app: &App, theme: &Theme, compact: bool, width: u16) -> Vec<Line<'s
         };
         lines.extend(kv("detail", d.clone(), style));
     }
+    if let Some(g) = &t.guard {
+        let style = if t.verdict == Verdict::Failed {
+            theme.fail
+        } else {
+            theme.warn
+        };
+        lines.extend(kv("guard", g.clone(), style));
+    }
     if let Some(e) = &t.escalated_to {
-        lines.extend(kv("escalated", e.clone(), theme.claude));
+        // "escalated" fills the 9-column label and would run into the value.
+        lines.extend(kv("moved to", e.clone(), theme.claude));
     }
     if !compact {
         if is_kept_local(t) {
@@ -809,6 +909,7 @@ fn compact(frame: &mut Frame, area: Rect, app: &App, status: &StatusReport, them
         Screen::Traffic => compact_traffic(app, body, theme),
         Screen::Probes => compact_probes(app, body, theme),
         Screen::Proposals => compact_proposals(app, body, theme),
+        Screen::Incidents => compact_incidents(app, body, theme),
     };
     frame.render_widget(Paragraph::new(lines), body);
     footer_line(frame, footer, app, theme);
@@ -863,6 +964,23 @@ fn compact_overview(
         Span::styled(fmt_usd(t.cost_avoided_usd), theme.bright),
         Span::styled(" avoided", theme.dim),
     ]));
+    if status.open_incidents > 0 {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(
+                    " {} open incident{} ",
+                    status.open_incidents,
+                    if status.open_incidents == 1 { "" } else { "s" }
+                ),
+                theme.banner,
+            ),
+            Span::styled(" press 5 to see them", theme.dim),
+        ]));
+    }
+    if !status.escalations.is_empty() {
+        lines.push(rule("escalations", area.width, theme));
+        lines.extend(escalation_lines(status, theme));
+    }
     if let Some(routing) = routing_summary(status, theme) {
         lines.push(rule("routing", area.width, theme));
         lines.push(routing);
@@ -1232,7 +1350,7 @@ fn proposals(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let (detail_title, lines) = match app.selected_proposal() {
         Some(p) => (
             format!("Proposal {}", p.id),
-            proposal_detail(p, theme, detail.width.saturating_sub(4), false),
+            proposal_detail(app, p, theme, detail.width.saturating_sub(4), false),
         ),
         None => ("Proposal".to_owned(), Vec::new()),
     };
@@ -1283,7 +1401,13 @@ fn diff_line(line: &str, theme: &Theme) -> Line<'static> {
     Line::styled(line.to_owned(), style)
 }
 
-fn proposal_detail(p: &Proposal, theme: &Theme, width: u16, compact: bool) -> Vec<Line<'static>> {
+fn proposal_detail(
+    app: &App,
+    p: &Proposal,
+    theme: &Theme,
+    width: u16,
+    compact: bool,
+) -> Vec<Line<'static>> {
     let width = usize::from(width);
     let mut lines: Vec<Line<'static>> = Vec::new();
     if !compact {
@@ -1319,10 +1443,67 @@ fn proposal_detail(p: &Proposal, theme: &Theme, width: u16, compact: bool) -> Ve
             .into_iter()
             .map(|l| Line::styled(l, theme.text)),
     );
+    if cites_shadow_run(p) {
+        if !compact {
+            lines.push(Line::default());
+        }
+        lines.extend(shadow_evidence(
+            app.shadow_run_cited_by(p),
+            theme,
+            width,
+            compact,
+        ));
+    }
     if !compact {
         lines.push(Line::default());
     }
     lines.extend(p.diff.lines().map(|l| diff_line(l, theme)));
+    lines
+}
+
+/// The shadow run a proposal cites: agreement, then (full layout) every disagreement.
+fn shadow_evidence(
+    run: Option<&ShadowRun>,
+    theme: &Theme,
+    width: usize,
+    compact: bool,
+) -> Vec<Line<'static>> {
+    let Some(run) = run else {
+        return vec![Line::styled(
+            "shadow run not loaded; press r to refresh",
+            theme.dim,
+        )];
+    };
+    let mut lines = wrap_kv(
+        "shadow",
+        &format!("{} · {} · {}", run.id, run.target, class_name(run.class)),
+        theme.text,
+        width,
+        theme,
+    );
+    lines.extend(wrap_kv(
+        "agreed",
+        &format!(
+            "{} of {} ({:.0}%)",
+            run.agreed,
+            run.samples,
+            run.agreement * 100.0
+        ),
+        theme.bright,
+        width,
+        theme,
+    ));
+    if !compact {
+        for d in run.details.iter().filter(|d| !d.agreed) {
+            lines.extend(wrap_kv(
+                &format!("✗ {}", truncate(&d.capture_id, 6)),
+                &d.reason,
+                theme.warn,
+                width,
+                theme,
+            ));
+        }
+    }
     lines
 }
 
@@ -1360,7 +1541,234 @@ fn compact_proposals(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'static>>
     }
     if let Some(p) = app.selected_proposal() {
         lines.push(rule(&truncate(&p.title, 60), area.width, theme));
-        lines.extend(proposal_detail(p, theme, area.width, true));
+        lines.extend(proposal_detail(app, p, theme, area.width, true));
+    }
+    lines.truncate(usize::from(area.height));
+    lines
+}
+
+// ---------------------------------------------------------------------------------------
+// Incidents
+
+fn incident_state_span(s: IncidentState, theme: &Theme) -> Span<'static> {
+    let style = match s {
+        IncidentState::Open => theme.warn,
+        IncidentState::Drafted => theme.local,
+        IncidentState::Fixed => theme.ok,
+        IncidentState::Dismissed => theme.dim,
+    };
+    Span::styled(incident_state_label(s), style)
+}
+
+fn incidents(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let [list, detail] =
+        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .spacing(1)
+            .areas(area);
+    let title = incidents_title(app);
+    if app.incidents.is_empty() {
+        frame.render_widget(
+            Paragraph::new(empty_incidents(theme))
+                .wrap(Wrap { trim: false })
+                .block(panel(&title, theme)),
+            list,
+        );
+    } else {
+        let right = |s: &'static str| Cell::from(Line::from(s).alignment(Alignment::Right));
+        let header = Row::new(vec![
+            Cell::from(""),
+            Cell::from("kind"),
+            Cell::from("title"),
+            right("count"),
+            right("seen"),
+            Cell::from("state"),
+        ])
+        .style(theme.dim);
+        let rows = app.incidents.iter().enumerate().map(|(i, x)| {
+            let marker = if i == app.incident_selected {
+                "▸"
+            } else {
+                " "
+            };
+            Row::new(vec![
+                Cell::from(Span::styled(marker, theme.local)),
+                Cell::from(Span::styled(incident_kind_label(x.kind), theme.dim)),
+                Cell::from(Span::styled(x.title.clone(), theme.text)),
+                Cell::from(
+                    Line::styled(format!("×{}", x.count), theme.text).alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::styled(fmt_age(app.now_ms, x.last_seen_ms), theme.dim)
+                        .alignment(Alignment::Right),
+                ),
+                Cell::from(incident_state_span(x.state, theme)),
+            ])
+        });
+        let widths = [
+            Constraint::Length(1),
+            Constraint::Length(15),
+            Constraint::Fill(1),
+            Constraint::Length(5),
+            Constraint::Length(6),
+            Constraint::Length(9),
+        ];
+        let table = Table::new(rows, widths)
+            .header(header)
+            .column_spacing(1)
+            .row_highlight_style(theme.selected)
+            .block(panel(&title, theme));
+        let mut state = TableState::new().with_selected(Some(app.incident_selected));
+        frame.render_stateful_widget(table, list, &mut state);
+    }
+    let (detail_title, lines) = match app.selected_incident() {
+        Some(i) => (
+            format!("Incident {}", i.id),
+            incident_detail(app, i, theme, detail.width.saturating_sub(4), false),
+        ),
+        None => ("Incident".to_owned(), Vec::new()),
+    };
+    let scroll = app
+        .incident_scroll
+        .min(u16::try_from(lines.len().saturating_sub(1)).unwrap_or(u16::MAX));
+    let block = panel(&detail_title, theme).padding(ratatui::widgets::Padding::horizontal(1));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0))
+            .block(block),
+        detail,
+    );
+}
+
+fn incidents_title(app: &App) -> String {
+    let open = app
+        .incidents
+        .iter()
+        .filter(|i| i.state == IncidentState::Open)
+        .count();
+    format!("Incidents · {} · {open} open", app.incidents.len())
+}
+
+fn empty_incidents(theme: &Theme) -> Vec<Line<'static>> {
+    vec![
+        Line::styled("No incidents.", theme.bright),
+        Line::styled(
+            "When Turbid meets something it cannot handle, it shows up here with a redacted fixture.",
+            theme.dim,
+        ),
+    ]
+}
+
+/// Title, state, versions and trace id, then the redacted fixture pretty-printed.
+fn incident_detail(
+    app: &App,
+    i: &Incident,
+    theme: &Theme,
+    width: u16,
+    compact: bool,
+) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    let kv = |k: &str, v: &str, style: Style| wrap_kv(k, v, style, width, theme);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if !compact {
+        lines.extend(
+            wrap_words(&i.title, width)
+                .into_iter()
+                .map(|l| Line::styled(l, theme.bright)),
+        );
+    }
+    lines.push(Line::from(vec![
+        Span::styled(incident_kind_label(i.kind), theme.text),
+        Span::styled(" · ", theme.dim),
+        incident_state_span(i.state, theme),
+        Span::styled(format!(" · ×{}", i.count), theme.text),
+    ]));
+    if !compact {
+        lines.push(Line::default());
+    }
+    lines.extend(kv(
+        "seen",
+        &format!(
+            "first {} ago · last {} ago",
+            fmt_age(app.now_ms, i.first_seen_ms),
+            fmt_age(app.now_ms, i.last_seen_ms)
+        ),
+        theme.text,
+    ));
+    lines.extend(kv(
+        "trace",
+        i.trace_id.as_deref().unwrap_or("–"),
+        if i.trace_id.is_some() {
+            theme.text
+        } else {
+            theme.dim
+        },
+    ));
+    let v = &i.versions;
+    lines.extend(kv(
+        "versions",
+        &format!(
+            "turbid {} · claude {} · backend {}",
+            if v.turbid.is_empty() {
+                "–"
+            } else {
+                &v.turbid
+            },
+            v.claude_code.as_deref().unwrap_or("–"),
+            v.backend.as_deref().unwrap_or("–")
+        ),
+        theme.text,
+    ));
+    if !compact {
+        lines.extend(kv("sig", &i.signature, theme.dim));
+        lines.push(Line::default());
+        lines.push(Line::styled("fixture (redacted)", theme.bright));
+    }
+    match i
+        .fixture
+        .as_ref()
+        .and_then(|f| serde_json::to_string_pretty(f).ok())
+    {
+        Some(json) => lines.extend(json.lines().map(|l| Line::styled(l.to_owned(), theme.text))),
+        None => lines.push(Line::styled("no fixture recorded", theme.dim)),
+    }
+    lines
+}
+
+fn compact_incidents(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = vec![rule(&incidents_title(app), area.width, theme)];
+    if app.incidents.is_empty() {
+        lines.extend(empty_incidents(theme));
+        return lines;
+    }
+    let room = 4.min(app.incidents.len());
+    let start = app.incident_selected.saturating_sub(room - 1);
+    let title_width = usize::from(area.width).saturating_sub(1 + 15 + 6 + 10);
+    for (i, x) in app.incidents.iter().enumerate().skip(start).take(room) {
+        let selected = i == app.incident_selected;
+        let mut state = incident_state_span(x.state, theme);
+        state.content = format!("{:<10}", state.content).into();
+        let line = Line::from(vec![
+            Span::styled(if selected { "▸" } else { " " }, theme.local),
+            Span::styled(format!("{:<15}", incident_kind_label(x.kind)), theme.dim),
+            Span::styled(
+                format!("{:<title_width$}", truncate(&x.title, title_width)),
+                theme.text,
+            ),
+            Span::styled(format!("{:>5} ", format!("×{}", x.count)), theme.text),
+            state,
+        ]);
+        lines.push(if selected {
+            line.style(theme.selected)
+        } else {
+            line
+        });
+    }
+    if let Some(i) = app.selected_incident() {
+        lines.push(rule(&truncate(&i.title, 60), area.width, theme));
+        let detail = incident_detail(app, i, theme, area.width, true);
+        let skip = usize::from(app.incident_scroll).min(detail.len().saturating_sub(1));
+        lines.extend(detail.into_iter().skip(skip));
     }
     lines.truncate(usize::from(area.height));
     lines
@@ -1485,11 +1893,12 @@ fn help(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     } else {
         "pause local models; Claude does the work"
     };
-    let keys: [(&str, &str); 14] = [
+    let keys: [(&str, &str); 18] = [
         ("1", "Overview"),
         ("2", "Traffic"),
         ("3", "Probes"),
         ("4", "Proposals"),
+        ("5", "Incidents"),
         ("tab", "switch screen"),
         ("↑↓ j k", "select a row"),
         ("/", "filter requests (Traffic)"),
@@ -1497,6 +1906,9 @@ fn help(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         ("r", "refresh now"),
         ("r", "re-probe the selected target (Probes)"),
         ("a x", "approve / reject, then y (Proposals)"),
+        ("d", "dismiss, then y (Incidents)"),
+        ("i", "show the turbid improve command (Incidents)"),
+        ("pgup pgdn", "scroll the incident detail"),
         ("esc", "dismiss an error"),
         ("?", "this help"),
         ("q", "quit"),
@@ -1505,14 +1917,14 @@ fn help(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         .iter()
         .map(|(k, what)| {
             Line::from(vec![
-                Span::styled(format!("  {k:<8}"), theme.key),
+                Span::styled(format!("  {k:<10}"), theme.key),
                 Span::styled((*what).to_owned(), theme.text),
             ])
         })
         .collect();
     lines.push(Line::default());
     lines.push(Line::styled("  Any key closes this help.", theme.dim));
-    let width = 56.min(area.width);
+    let width = 60.min(area.width);
     let height = (lines.len() as u16 + 2).min(area.height);
     let rect = Rect::new(
         area.x + (area.width - width) / 2,

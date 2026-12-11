@@ -102,6 +102,7 @@ fn resolved(privacy_routing: bool, allow_summaries: bool) -> Resolved {
             context: None,
             slots: 1,
             enabled: true,
+            api_key_env: None,
         },
     );
     r.config.features.privacy_routing = privacy_routing;

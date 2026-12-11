@@ -3409,6 +3409,7 @@ dependencies = [
  "turbid-daemon",
  "turbid-mcp",
  "turbid-tui",
+ "uuid",
  "which",
  "wiremock",
 ]

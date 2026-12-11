@@ -6,7 +6,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use turbid_backends::backend::BackendError;
 use turbid_backends::scheduler::SchedError;
-use turbid_core::incident::{IncidentKind, redact};
+use turbid_core::incident::{IncidentKind, redact, safe_name};
 use turbid_core::protocol::{
     Event, InferRequest, InferResponse, RpcError, RpcErrorCode, TraceRecord, Verdict,
 };
@@ -215,6 +215,7 @@ fn record_trace(
         detail,
         escalated_to: None,
         cost_avoided_usd,
+        guard: None,
     };
     if let Err(e) = lock(&shared.traces).insert(&record) {
         tracing::warn!(error = %e, "could not write a trace");
@@ -259,10 +260,12 @@ fn check_unknown_fields(shared: &Shared, body: &Value) {
         if !lock(&shared.seen_unknown_fields).insert(key.clone()) {
             continue;
         }
+        // The backend named this field: only a short plain name is shown.
+        let shown = safe_name(key, "field");
         shared.record_incident(
             IncidentKind::UnknownField,
-            key,
-            &format!("backend response has an unknown field {key}"),
+            &shown,
+            &format!("backend response has an unknown field {shown}"),
             Some(redact(body)),
         );
     }

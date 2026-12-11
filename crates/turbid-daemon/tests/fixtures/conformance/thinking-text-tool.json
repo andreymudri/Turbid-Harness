@@ -1,0 +1,217 @@
+{
+  "name": "thinking-text-tool",
+  "request": {
+    "headers": {
+      "anthropic-version": "2023-06-01",
+      "x-claude-code-request-class": "subagent"
+    },
+    "body": {
+      "model": "claude-sonnet-4-5",
+      "max_tokens": 2048,
+      "stream": true,
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a Claude Code subagent."
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "What does a.rs do?"
+            }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "name": "read",
+          "description": "read a file",
+          "input_schema": {
+            "type": "object",
+            "required": [
+              "path"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ],
+      "thinking": {
+        "type": "enabled",
+        "budget_tokens": 1024
+      }
+    }
+  },
+  "backend": {
+    "kind": "local",
+    "status": 200,
+    "sse": [
+      [
+        "message_start",
+        {
+          "type": "message_start",
+          "message": {
+            "id": "msg_l",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "model": "qwen3:8b",
+            "stop_reason": null,
+            "stop_sequence": null,
+            "usage": {
+              "input_tokens": 50,
+              "output_tokens": 0
+            }
+          }
+        }
+      ],
+      [
+        "content_block_start",
+        {
+          "type": "content_block_start",
+          "index": 0,
+          "content_block": {
+            "type": "thinking",
+            "thinking": ""
+          }
+        }
+      ],
+      [
+        "content_block_delta",
+        {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "thinking_delta",
+            "thinking": "I should read it."
+          }
+        }
+      ],
+      [
+        "content_block_delta",
+        {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "signature_delta",
+            "signature": "sig"
+          }
+        }
+      ],
+      [
+        "content_block_stop",
+        {
+          "type": "content_block_stop",
+          "index": 0
+        }
+      ],
+      [
+        "content_block_start",
+        {
+          "type": "content_block_start",
+          "index": 1,
+          "content_block": {
+            "type": "text",
+            "text": ""
+          }
+        }
+      ],
+      [
+        "content_block_delta",
+        {
+          "type": "content_block_delta",
+          "index": 1,
+          "delta": {
+            "type": "text_delta",
+            "text": "Reading a.rs."
+          }
+        }
+      ],
+      [
+        "content_block_stop",
+        {
+          "type": "content_block_stop",
+          "index": 1
+        }
+      ],
+      [
+        "content_block_start",
+        {
+          "type": "content_block_start",
+          "index": 2,
+          "content_block": {
+            "type": "tool_use",
+            "id": "toolu_2",
+            "name": "read",
+            "input": {}
+          }
+        }
+      ],
+      [
+        "content_block_delta",
+        {
+          "type": "content_block_delta",
+          "index": 2,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "{\"path\": \"a.rs\"}"
+          }
+        }
+      ],
+      [
+        "content_block_stop",
+        {
+          "type": "content_block_stop",
+          "index": 2
+        }
+      ],
+      [
+        "message_delta",
+        {
+          "type": "message_delta",
+          "delta": {
+            "stop_reason": "tool_use",
+            "stop_sequence": null
+          },
+          "usage": {
+            "output_tokens": 9
+          }
+        }
+      ],
+      [
+        "message_stop",
+        {
+          "type": "message_stop"
+        }
+      ]
+    ]
+  },
+  "expect": {
+    "status": 200,
+    "events": [
+      "message_start",
+      "content_block_start",
+      "content_block_delta",
+      "content_block_delta",
+      "content_block_stop",
+      "content_block_start",
+      "content_block_delta",
+      "content_block_stop",
+      "content_block_start",
+      "content_block_delta",
+      "content_block_stop",
+      "message_delta",
+      "message_stop"
+    ],
+    "verdict": "ok",
+    "target": "local:qwen",
+    "backend_requests": 1
+  }
+}

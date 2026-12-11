@@ -6,6 +6,7 @@
 //! listed in [`Method`].
 
 use crate::config::{AuthMode, Features, Mode};
+use crate::incident::{Incident, IncidentState};
 use crate::probe::Scorecard;
 use crate::tuner::Proposal;
 use crate::types::{Priority, RequestClass, Target};
@@ -61,8 +62,28 @@ pub enum Method {
     DecideProposal { id: String, approve: bool },
     /// -> `Vec<Proposal>`, the proposals this run created
     Tune,
+    /// -> `Vec<Incident>`, newest first; only those in `state` when it is set
+    Incidents {
+        #[serde(default)]
+        state: Option<IncidentState>,
+    },
+    /// -> [`Incident`] in its new state
+    SetIncidentState { id: String, state: IncidentState },
+    /// -> `String`, the id of the [`ShadowRun`] it started in the background; replays the
+    /// newest `n` captured requests of `class` (default `shadow.min_samples`) against `target`
+    Shadow {
+        target: Target,
+        class: RequestClass,
+        #[serde(default)]
+        n: Option<u32>,
+    },
+    /// -> `Vec<ShadowRun>`, newest first
+    ShadowRuns,
 }
 
+// `Event::Trace` (a 280-byte `TraceRecord`) outweighs a response; a message lives for one
+// line, and boxing it would change every `ServerMessage::Event` constructor.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ServerMessage {
@@ -108,12 +129,62 @@ pub struct EventEnvelope {
 pub enum Event {
     Trace(TraceRecord),
     Backend(BackendStatus),
-    GpuPaused { reason: String },
+    GpuPaused {
+        reason: String,
+    },
     GpuResumed,
     Incident(IncidentSummary),
     ConfigChanged,
     ProbeFinished(Scorecard),
     ProposalCreated(Proposal),
+    /// An incident was recorded or recurred. A struct variant: [`Incident`] has its own
+    /// `kind` field, which would collide with this enum's `kind` tag.
+    IncidentRecorded {
+        incident: Incident,
+    },
+    /// A session's requests of `class` go to `to` for the next cool-off turns.
+    Escalated {
+        session: Option<String>,
+        class: RequestClass,
+        from: Target,
+        to: Target,
+        reason: String,
+    },
+    ShadowFinished(ShadowRun),
+}
+
+/// One shadow replay: captured Claude-served requests of `class` sent to `target` and
+/// scored against Claude's answers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowRun {
+    pub id: String,
+    pub target: Target,
+    pub class: RequestClass,
+    /// Unix milliseconds.
+    pub ts_ms: i64,
+    pub samples: u32,
+    pub agreed: u32,
+    /// `agreed / samples`, 0.0 to 1.0.
+    pub agreement: f64,
+    pub details: Vec<ShadowSample>,
+}
+
+/// The verdict on one replayed capture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowSample {
+    pub capture_id: String,
+    pub agreed: bool,
+    /// Why it agreed or not, without prompt or answer text.
+    pub reason: String,
+}
+
+/// A live cool-off: `session`'s requests of `class` go to `to` for `turns_left` more turns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EscalationView {
+    pub session: String,
+    pub class: RequestClass,
+    pub turns_left: u32,
+    pub to: Target,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -138,6 +209,12 @@ pub struct StatusReport {
     /// Live pins: `(session, target)`, a `None` session pinning every session.
     #[serde(default)]
     pub pins: Vec<(Option<String>, Target)>,
+    /// Live cool-offs after a guard failure.
+    #[serde(default)]
+    pub escalations: Vec<EscalationView>,
+    /// Incidents in the `open` state.
+    #[serde(default)]
+    pub open_incidents: u32,
 }
 
 /// Why a request went where it did.
@@ -221,6 +298,9 @@ pub struct TraceRecord {
     pub escalated_to: Option<String>,
     /// What this request would have cost on Claude, in USD.
     pub cost_avoided_usd: f64,
+    /// The stream guard's verdict detail, such as the failure reason; never prompt text.
+    #[serde(default)]
+    pub guard: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -416,6 +496,182 @@ mod tests {
         };
         let s = serde_json::to_string(&w).unwrap();
         assert_eq!(serde_json::from_str::<WhyReport>(&s).unwrap(), w);
+    }
+
+    #[test]
+    fn m3_methods_wire_shape_is_stable() {
+        use crate::incident::IncidentState;
+        let t: Target = "local:qwen8b".parse().unwrap();
+        let cases = [
+            (
+                Method::Incidents {
+                    state: Some(IncidentState::Open),
+                },
+                r#"{"id":1,"method":{"method":"incidents","params":{"state":"open"}}}"#,
+            ),
+            (
+                Method::Incidents { state: None },
+                r#"{"id":1,"method":{"method":"incidents","params":{"state":null}}}"#,
+            ),
+            (
+                Method::SetIncidentState {
+                    id: "i-0123abcd".into(),
+                    state: IncidentState::Dismissed,
+                },
+                r#"{"id":1,"method":{"method":"set_incident_state","params":{"id":"i-0123abcd","state":"dismissed"}}}"#,
+            ),
+            (
+                Method::Shadow {
+                    target: t.clone(),
+                    class: RequestClass::Auxiliary,
+                    n: Some(5),
+                },
+                r#"{"id":1,"method":{"method":"shadow","params":{"target":"local:qwen8b","class":"auxiliary","n":5}}}"#,
+            ),
+            (
+                Method::ShadowRuns,
+                r#"{"id":1,"method":{"method":"shadow_runs"}}"#,
+            ),
+        ];
+        for (method, expect) in cases {
+            assert_eq!(wire(method), expect);
+        }
+        let req: RpcRequest =
+            serde_json::from_str(r#"{"id":2,"method":{"method":"incidents","params":{}}}"#)
+                .unwrap();
+        assert_eq!(req.method, Method::Incidents { state: None });
+        let req: RpcRequest = serde_json::from_str(
+            r#"{"id":2,"method":{"method":"shadow","params":{"target":"local:qwen8b","class":"compaction"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            req.method,
+            Method::Shadow {
+                target: t,
+                class: RequestClass::Compaction,
+                n: None
+            }
+        );
+    }
+
+    fn shadow_run() -> ShadowRun {
+        ShadowRun {
+            id: "s-1".into(),
+            target: "local:qwen8b".parse().unwrap(),
+            class: RequestClass::Auxiliary,
+            ts_ms: 9,
+            samples: 2,
+            agreed: 1,
+            agreement: 0.5,
+            details: vec![
+                ShadowSample {
+                    capture_id: "c-1".into(),
+                    agreed: true,
+                    reason: "same tools".into(),
+                },
+                ShadowSample {
+                    capture_id: "c-2".into(),
+                    agreed: false,
+                    reason: "empty answer".into(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn m3_events_wire_shape_is_stable() {
+        use crate::incident::{Incident, IncidentKind, IncidentState, Versions};
+        let incident = Incident {
+            id: "i-0123abcd".into(),
+            kind: IncidentKind::GuardFailure,
+            signature: "schema_violation:read".into(),
+            title: "t".into(),
+            first_seen_ms: 1,
+            last_seen_ms: 2,
+            count: 1,
+            versions: Versions::default(),
+            fixture: None,
+            state: IncidentState::Open,
+            trace_id: Some("t1".into()),
+        };
+        let e = Event::IncidentRecorded {
+            incident: incident.clone(),
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert!(
+            s.starts_with(r#"{"kind":"incident_recorded","incident":{"id":"i-0123abcd","kind":"guard_failure""#),
+            "{s}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), e);
+
+        let e = Event::Escalated {
+            session: Some("s1".into()),
+            class: RequestClass::Subagent,
+            from: "local:qwen8b".parse().unwrap(),
+            to: "claude:sonnet".parse().unwrap(),
+            reason: "invalid tool call".into(),
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert_eq!(
+            s,
+            r#"{"kind":"escalated","session":"s1","class":"subagent","from":"local:qwen8b","to":"claude:sonnet","reason":"invalid tool call"}"#
+        );
+        assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), e);
+
+        let e = Event::ShadowFinished(shadow_run());
+        let s = serde_json::to_string(&e).unwrap();
+        assert_eq!(
+            s,
+            r#"{"kind":"shadow_finished","id":"s-1","target":"local:qwen8b","class":"auxiliary","ts_ms":9,"samples":2,"agreed":1,"agreement":0.5,"details":[{"capture_id":"c-1","agreed":true,"reason":"same tools"},{"capture_id":"c-2","agreed":false,"reason":"empty answer"}]}"#
+        );
+        assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), e);
+    }
+
+    #[test]
+    fn status_report_reads_m2_lines_and_carries_escalations_and_incidents() {
+        let m2 = r#"{"daemon_version":"0.2.0","uptime_s":1,"mode":"auto","auth":"api-key","features":{},"backends":[],"gpu_paused":null,"repo_file":null,"proxy":null,"pins":[]}"#;
+        let mut r: StatusReport = serde_json::from_str(m2).unwrap();
+        assert!(r.escalations.is_empty());
+        assert_eq!(r.open_incidents, 0);
+
+        r.escalations = vec![EscalationView {
+            session: "s1".into(),
+            class: RequestClass::Subagent,
+            turns_left: 2,
+            to: "claude:sonnet".parse().unwrap(),
+        }];
+        r.open_incidents = 3;
+        let s = serde_json::to_string(&r).unwrap();
+        assert!(
+            s.contains(r#""escalations":[{"session":"s1","class":"subagent","turns_left":2,"to":"claude:sonnet"}]"#),
+            "{s}"
+        );
+        assert!(s.contains(r#""open_incidents":3"#), "{s}");
+        assert_eq!(serde_json::from_str::<StatusReport>(&s).unwrap(), r);
+    }
+
+    #[test]
+    fn trace_record_guard_is_optional_on_the_wire() {
+        let m2 = serde_json::json!({
+            "id": "t1", "ts_ms": 1, "session": null, "class": "auxiliary", "agent_type": null,
+            "origin": null, "target": "local:qwen8b", "rule": null, "reason": "r",
+            "tokens_in": 1, "tokens_out": 1, "ttft_ms": null, "duration_ms": 4, "verdict": "ok",
+            "detail": null, "escalated_to": null, "cost_avoided_usd": 0.0
+        });
+        let mut t: TraceRecord = serde_json::from_value(m2).unwrap();
+        assert_eq!(t.guard, None);
+        t.guard = Some("repaired: leaked <tool_call> turned into tool_use".into());
+        t.verdict = Verdict::Repaired;
+        let s = serde_json::to_string(&t).unwrap();
+        assert!(s.contains(r#""guard":"repaired: leaked"#), "{s}");
+        assert_eq!(serde_json::from_str::<TraceRecord>(&s).unwrap(), t);
+    }
+
+    #[test]
+    fn shadow_run_round_trips() {
+        let run = shadow_run();
+        let s = serde_json::to_string(&run).unwrap();
+        assert_eq!(serde_json::from_str::<ShadowRun>(&s).unwrap(), run);
     }
 
     #[test]

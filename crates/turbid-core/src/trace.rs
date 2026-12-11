@@ -12,7 +12,8 @@ use serde::de::DeserializeOwned;
 use std::path::Path;
 
 const COLUMNS: &str = "id, ts_ms, session, class, agent_type, origin, target, rule, reason, \
-    tokens_in, tokens_out, ttft_ms, duration_ms, verdict, detail, escalated_to, cost_avoided_usd";
+    tokens_in, tokens_out, ttft_ms, duration_ms, verdict, detail, escalated_to, cost_avoided_usd, \
+    guard";
 
 pub struct TraceStore {
     conn: rusqlite::Connection,
@@ -88,6 +89,14 @@ impl TraceStore {
                 COMMIT;",
             )?;
         }
+        if version < 2 {
+            self.conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE traces ADD COLUMN guard TEXT;
+                PRAGMA user_version = 2;
+                COMMIT;",
+            )?;
+        }
         Ok(())
     }
 
@@ -95,7 +104,7 @@ impl TraceStore {
         self.conn.execute(
             &format!(
                 "INSERT OR REPLACE INTO traces ({COLUMNS}) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
             ),
             params![
                 r.id,
@@ -115,6 +124,7 @@ impl TraceStore {
                 r.detail,
                 r.escalated_to,
                 r.cost_avoided_usd,
+                r.guard,
             ],
         )?;
         Ok(())
@@ -212,6 +222,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<TraceRecord> {
         detail: row.get(14)?,
         escalated_to: row.get(15)?,
         cost_avoided_usd: row.get(16)?,
+        guard: row.get(17)?,
     })
 }
 
@@ -257,6 +268,7 @@ mod tests {
             detail: None,
             escalated_to: None,
             cost_avoided_usd: 0.5,
+            guard: None,
         }
     }
 
@@ -299,7 +311,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 1);
+        assert_eq!(v, 2);
         drop(store);
         // Reopening an existing database is fine.
         TraceStore::open(&path).unwrap();
@@ -313,6 +325,7 @@ mod tests {
         r.detail = Some("context exceeded".into());
         r.escalated_to = Some("claude:sonnet".into());
         r.origin = Some("local_explore".into());
+        r.guard = Some("schema_violation: read misses path".into());
         store.insert(&r).unwrap();
         assert_eq!(store.by_id("a").unwrap(), Some(r));
         assert_eq!(store.by_id("missing").unwrap(), None);
@@ -328,6 +341,41 @@ mod tests {
             (class.as_str(), verdict.as_str()),
             ("subagent", "escalated")
         );
+    }
+
+    #[test]
+    fn a_version_1_database_gains_the_guard_column_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            // The M2 schema, as `migrate` wrote it at user_version 1.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE traces (
+                    id TEXT PRIMARY KEY NOT NULL, ts_ms INTEGER NOT NULL, session TEXT,
+                    class TEXT NOT NULL, agent_type TEXT, origin TEXT, target TEXT NOT NULL,
+                    rule TEXT, reason TEXT NOT NULL, tokens_in INTEGER NOT NULL,
+                    tokens_out INTEGER NOT NULL, ttft_ms INTEGER, duration_ms INTEGER NOT NULL,
+                    verdict TEXT NOT NULL, detail TEXT, escalated_to TEXT,
+                    cost_avoided_usd REAL NOT NULL
+                );
+                INSERT INTO traces VALUES ('old', 1, NULL, 'auxiliary', NULL, NULL, 'local:x',
+                    NULL, 'r', 1, 2, NULL, 3, 'ok', NULL, NULL, 0.0);
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let store = TraceStore::open(&path).unwrap();
+        let old = store.by_id("old").unwrap().unwrap();
+        assert_eq!(old.guard, None);
+        assert_eq!(old.tokens_out, 2);
+        let mut r = rec("new", 5, "local:x", Verdict::Failed);
+        r.guard = Some("text_loop".into());
+        store.insert(&r).unwrap();
+        assert_eq!(store.by_id("new").unwrap(), Some(r));
+        drop(store);
+        // Opening again does not migrate twice.
+        TraceStore::open(&path).unwrap();
     }
 
     #[test]

@@ -152,7 +152,9 @@ o modelo local não envia nada (ou a requisição espera vaga) o proxy envia um 
 5 segundos.
 
 Erros locais são reescritos do jeito que a Anthropic diria: estouro de contexto vira um 400
-`invalid_request_error` com as contagens de tokens, outro 4xx vira um 400
+`invalid_request_error` com as contagens de tokens (`prompt is too long: N tokens > M maximum`,
+lidas pelo texto do servidor, seja qual for a ordem em que ele as dá; quando o servidor não dá a
+contagem, N fica um acima do limite), outro 4xx vira um 400
 `invalid_request_error`, e o resto um 529 `overloaded_error`.
 
 ### Alvos Claude
@@ -282,7 +284,9 @@ Ele lê os traces dos últimos 7 dias e os scorecards e, com pelo menos 20 trace
 pode propor:
 
 - mandar primeiro para um alvo local uma classe que foi para o Claude, quando esse alvo tem um
-  scorecard recente e aprovado para a classe e falha em menos de 2% das outras requisições dele;
+  scorecard recente e aprovado para a classe, falha em menos de 2% das outras requisições dele e
+  tem um shadow replay recente e aprovado da classe (veja
+  [reliability.pt-BR.md](reliability.pt-BR.md));
 - tirar um alvo local da rota de uma classe quando ele falhou ou escalou pelo menos 10% dela;
 - transformar em regra um pin que toda requisição de uma classe usou.
 
