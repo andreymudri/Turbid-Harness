@@ -556,12 +556,21 @@ fn turbid_checkout(env: &Env) -> PathBuf {
 /// A fake `claude` that records its argv (one per line) and working directory, prints a
 /// pull request URL like `gh pr create` would, and exits with `code`.
 fn fake_claude(env: &Env, code: i32) -> (PathBuf, PathBuf) {
+    fake_claude_saying(
+        env,
+        code,
+        "opened https://github.com/andreymudri/Turbid-Harness/pull/42",
+    )
+}
+
+/// A fake claude that records its argv and cwd, prints `line` and exits with `code`.
+fn fake_claude_saying(env: &Env, code: i32, line: &str) -> (PathBuf, PathBuf) {
     let record = env.dir.path().join("claude-argv");
     let script = env.script(
         "fake-claude",
         &format!(
             "pwd > '{rec}.cwd'\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{rec}'\n\
-             echo 'opened https://github.com/andreymudri/Turbid-Harness/pull/42'\nexit {code}",
+             echo '{line}'\nexit {code}",
             rec = record.display()
         ),
     );
@@ -736,6 +745,40 @@ fn improve_keeps_the_incident_open_when_claude_fails() {
     );
     // The worktree stays for a look at what happened.
     assert!(env.tmp().join(format!("improve-{}", incident.id)).is_dir());
+}
+
+#[test]
+fn improve_keeps_the_incident_open_when_claude_opens_no_pull_request() {
+    let env = Env::new();
+    let (claude, _) = fake_claude_saying(&env, 0, "I gave up; nothing was pushed");
+    let repo = turbid_checkout(&env);
+    let vault = fake_vault(&env, "vault_search,vault_learn", true);
+    let extra = vault
+        .as_ref()
+        .map(|(v, _)| format!("\n{v}"))
+        .unwrap_or_default();
+    env.write_user_config(&improve_config(&repo, &claude, &extra));
+    let incident = record_incident(&env, "frobnicate");
+    let out = env.run(&["improve", &incident.id, "--yes"]);
+    assert_ne!(out.code(), 0, "{}", out.stdout());
+    let all = format!("{}{}", out.stdout(), out.stderr());
+    assert!(all.contains("no pull request"), "{all}");
+    let worktree = all
+        .lines()
+        .find(|l| l.contains("worktree") && l.contains("improve-"))
+        .unwrap_or_default();
+    assert!(!worktree.is_empty(), "the worktree is not named: {all}");
+    assert_eq!(
+        env.incidents().get(&incident.id).unwrap().unwrap().state,
+        IncidentState::Open
+    );
+    if let Some((_, log)) = vault {
+        let calls = vault_calls(&log);
+        assert!(
+            calls.iter().all(|c| c["name"] != "vault_learn"),
+            "{calls:?}"
+        );
+    }
 }
 
 #[test]

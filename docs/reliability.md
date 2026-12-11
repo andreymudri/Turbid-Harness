@@ -156,7 +156,8 @@ For each incident it:
    branch and open a **draft** pull request linking the incident, and never merge, never push to
    the base branch and never mark the pull request ready;
 5. prints Claude's output, and the pull request URL when one was printed. When Claude exits 0
-   the incident becomes `drafted`; otherwise it stays `open`.
+   and printed a pull request URL, the incident becomes `drafted`. Otherwise it stays `open`,
+   `improve` warns naming the worktree, files no learning and exits non-zero.
 
 The worktree stays in place for you to review either way. `--dry-run` prints the worktree,
 branch, fixture path and the exact `git` and `claude` commands without creating or running

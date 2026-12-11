@@ -167,7 +167,9 @@ Para cada incidente ele:
    incidente, e nunca fazer merge, nunca dar push no branch base e nunca marcar o pull request
    como pronto;
 5. mostra a saída do Claude, e a URL do pull request quando uma foi impressa. Quando o Claude
-   sai com 0, o incidente vira `drafted`; senão ele continua `open`.
+   sai com 0 e imprimiu a URL de um pull request, o incidente vira `drafted`. Senão ele
+   continua `open`, o `improve` avisa citando a worktree, não registra aprendizado e sai com
+   código diferente de zero.
 
 A worktree fica no lugar para você revisar, nos dois casos. O `--dry-run` mostra a worktree, o
 branch, o caminho da fixture e os comandos `git` e `claude` exatos sem criar nem rodar nada.

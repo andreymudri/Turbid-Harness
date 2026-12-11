@@ -274,7 +274,7 @@ Com `vault.learn` ligado, o turbid registra um aprendizado:
 | --- | --- | --- |
 | `turbid proposals approve <id>` | `Turbid: <título da proposta>` | A justificativa, a contagem de evidências e o diff |
 | `turbid probe <alvo>` de um modelo sem scorecard anterior | `Turbid: probe of <modelo> on <alvo>` | Quantos casos passaram, as classes para as quais ele pode ser roteado e uma linha por caso |
-| `turbid improve` quando o Claude sai com 0 | `Turbid self-repair: <id do incidente> (<tipo>)` | O id, o tipo e a contagem do incidente, o branch e a URL do pull request |
+| `turbid improve` quando o Claude sai com 0 e imprime a URL de um pull request | `Turbid self-repair: <id do incidente> (<tipo>)` | O id, o tipo e a contagem do incidente, o branch e a URL do pull request |
 
 Toda vez, o turbid primeiro pede ao vault-mcp uma prévia e mostra ela, depois pergunta
 `file this learning in the vault? [y/N]`. Só `y` (ou `yes`) registra; com `--yes` naquele

@@ -300,7 +300,16 @@ pub async fn run(args: ImproveArgs) -> anyhow::Result<ExitCode> {
     for plan in &plans {
         plan.print();
         match draft(plan, &style).await {
-            Ok(pr) => {
+            Ok(None) => {
+                let msg = format!(
+                    "claude exited 0 for {} but printed no pull request URL, so no fix was drafted; the incident stays open and the worktree {} is left for a look",
+                    plan.incident.id,
+                    plan.worktree.display()
+                );
+                style.line(Mark::Warn, &msg);
+                failures.push(msg);
+            }
+            Ok(Some(pr)) => {
                 let drafted = source
                     .set_state(&plan.incident.id, IncidentState::Drafted)
                     .await;
@@ -310,10 +319,7 @@ pub async fn run(args: ImproveArgs) -> anyhow::Result<ExitCode> {
                         &format!("could not mark {} drafted ({e:#})", plan.incident.id),
                     );
                 }
-                let pr_text = pr.as_deref().map_or_else(
-                    || "no pull request URL was printed".to_owned(),
-                    str::to_owned,
-                );
+                let pr_text = pr;
                 style.line(
                     Mark::Ok,
                     &format!(
@@ -349,7 +355,8 @@ pub async fn run(args: ImproveArgs) -> anyhow::Result<ExitCode> {
 }
 
 /// Makes the worktree, writes the fixture and runs claude in it; the PR URL claude printed,
-/// if any. An error says what failed; the worktree stays either way.
+/// if any (`None` means nothing was drafted). An error says what failed; the worktree stays
+/// either way.
 async fn draft(plan: &Plan, style: &Style) -> anyhow::Result<Option<String>> {
     let out = tokio::process::Command::new("git")
         .args(plan.git_args())
