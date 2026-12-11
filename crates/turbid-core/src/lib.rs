@@ -7,12 +7,16 @@
 pub mod client;
 pub mod config;
 pub mod fsutil;
+pub mod guard;
 pub mod incident;
+pub mod otlp;
 pub mod paths;
+pub mod plugin;
 pub mod privacy;
 pub mod probe;
 pub mod protocol;
 pub mod router;
+pub mod shadow;
 pub mod trace;
 pub mod trust;
 pub mod tuner;
