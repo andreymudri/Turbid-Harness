@@ -6,13 +6,17 @@ Este guia mostra como instalar o turbid, apontá-lo para um servidor de modelos 
 com o Claude Code. Todas as chaves de configuração estão em
 [configuration.pt-BR.md](configuration.pt-BR.md). Para rotear cada requisição do Claude Code
 para um modelo local ou para o Claude com uma API key da Anthropic, veja
-[api-key-mode.pt-BR.md](api-key-mode.pt-BR.md).
+[api-key-mode.pt-BR.md](api-key-mode.pt-BR.md). O stream guard, os incidentes, o
+`turbid improve`, o shadow replay e a exportação OpenTelemetry estão em
+[reliability.pt-BR.md](reliability.pt-BR.md); os plugins, em [plugins.pt-BR.md](plugins.pt-BR.md).
 
 ## O que você precisa
 
 - Linux e um toolchain Rust (1.97 ou mais novo) para compilar o turbid.
-- Um servidor de modelos local: [Ollama](https://ollama.com) em `http://127.0.0.1:11434` ou um
-  servidor llama.cpp em `http://127.0.0.1:8080`, com pelo menos um modelo baixado.
+- Um servidor de modelos local: [Ollama](https://ollama.com) em `http://127.0.0.1:11434`, um
+  servidor llama.cpp em `http://127.0.0.1:8080`, [vLLM](https://docs.vllm.ai) em `:8000`,
+  [SGLang](https://docs.sglang.ai) em `:30000` ou [LM Studio](https://lmstudio.ai) em `:1234`,
+  com pelo menos um modelo disponível.
 - O [Claude Code](https://docs.anthropic.com/en/docs/claude-code), logado com a sua assinatura.
   O turbid abre o Claude Code para você e nunca mexe no login dele.
 
@@ -30,15 +34,15 @@ Isso compila o binário `turbid` em `~/.cargo/bin`.
 turbid init
 ```
 
-O `init` procura o Ollama em `127.0.0.1:11434` e o llama.cpp em `127.0.0.1:8080`, escolhe o
-maior modelo que encontrar (um modelo já carregado tem preferência) e cria
+O `init` procura o Ollama em `127.0.0.1:11434`, o llama.cpp em `127.0.0.1:8080`, o vLLM em
+`:8000`, o SGLang em `:30000` e o LM Studio em `:1234`, escolhe o maior modelo que encontrar (um modelo já carregado tem preferência) e cria
 `~/.config/turbid/config.toml` com um backend e os agentes `explore` e `review` ligados a ele.
 Cada bloco do arquivo vem comentado.
 
 | Flag | O que faz |
 | --- | --- |
 | `--yes`, `-y` | Aceita o servidor e o modelo detectados sem perguntar |
-| `--detect-url <URL>` | Procura este servidor em vez dos dois endereços padrão |
+| `--detect-url <URL>` | Procura este servidor em vez dos endereços padrão |
 | `--force` | Substitui um `config.toml` existente (e o `.turbid.toml`, com `--repo`); sem ela o `init` se recusa a sobrescrever |
 | `--repo` | Cria também um `.turbid.toml` inicial no diretório atual, com uma rota para tarefas de fundo |
 | `--install-skill` | Copia também a skill de delegação para `~/.claude/skills/turbid-delegate/SKILL.md` |
@@ -64,7 +68,12 @@ O `doctor` mostra uma linha por verificação, marcada com `✓`, `!` ou `✗` (
 - a GPU e qualquer outro processo que a esteja ocupando;
 - o `claude` no `PATH` e a versão dele;
 - um `ANTHROPIC_BASE_URL` em `~/.claude/settings.json`, que conflita com o modo assinatura;
-- o vault-mcp, quando `features.vault` está ligado;
+- o vault-mcp, quando `features.vault` está ligado, e se ele oferece `vault_learn` quando
+  `vault.learn` está ligado;
+- o `self_repair.repo`, quando definido: um checkout git do Turbid-Harness para o
+  `turbid improve`;
+- com `features.otel`, se um coletor responde em `otel.endpoint` (só um aviso);
+- se todo executável em `[plugins]` existe e pode ser executado;
 - o daemon, e se as units do systemd estão instaladas;
 - no modo API key (`auth = "api-key"`): se a variável da API key está definida, se o proxy está
   escutando e se todo alvo local usado nas rotas tem um scorecard recente.
@@ -90,11 +99,15 @@ Use `turbid run` onde você digitaria `claude`. Ele:
    `~/.local/share/turbid/daemon.log`);
 2. gera uma config MCP que registra o `turbid mcp` e um arquivo de settings que define a status
    line do turbid;
-3. abre o `claude` com esses arquivos e com a skill de delegação anexada ao system prompt (isso
+3. grava o plugin do turbid para o Claude Code (os slash commands `/turbid:*`, veja
+   [Slash commands no Claude Code](#slash-commands-no-claude-code)) em
+   `~/.local/share/turbid/claude-plugin/` e passa ele com `--plugin-dir`, a não ser que você
+   use `--no-plugin`;
+4. abre o `claude` com esses arquivos e com a skill de delegação anexada ao system prompt (isso
    é pulado quando `features.local_agents` está desligado);
-4. reinicia o daemon se ele morrer enquanto o Claude Code está aberto, e registra um incidente
+5. reinicia o daemon se ele morrer enquanto o Claude Code está aberto, e registra um incidente
    quando isso acontece;
-5. sai com o mesmo código de saída do Claude Code. O daemon continua rodando; o
+6. sai com o mesmo código de saída do Claude Code. O daemon continua rodando; o
    `turbid daemon stop` encerra ele.
 
 O `claude` vem do `PATH`, ou de `TURBID_CLAUDE_BIN` quando essa variável está definida.
@@ -106,26 +119,50 @@ ele fala com o proxy do turbid, que manda cada requisição para um modelo local
 conforme as suas rotas. Veja [api-key-mode.pt-BR.md](api-key-mode.pt-BR.md).
 
 A status line no rodapé do Claude Code mostra se o daemon do turbid responde, o backend local,
-quantas chamadas locais rodaram hoje e quanto elas economizaram (estimativa). Quando nenhum
-daemon responde, ela mostra `turbid: no daemon`.
+quantas chamadas locais rodaram hoje e quanto elas economizaram (estimativa) e, quando houver,
+as sessões escaladas para o Claude e os incidentes abertos, por exemplo
+`· 1 escalated to Claude (subagent 2 turns left) · 3 open incidents`. Quando nenhum daemon
+responde, ela mostra `turbid: no daemon`.
+
+## Slash commands no Claude Code
+
+O `turbid run` carrega um pequeno plugin do Claude Code chamado `turbid`, com cinco slash
+commands. Cada um roda um comando `turbid` e pede ao Claude para relatar o resultado; eles só
+podem rodar o próprio `turbid`.
+
+| Comando | Roda |
+| --- | --- |
+| `/turbid:status` | `turbid statusline`: o backend local, as chamadas locais de hoje, as escalações e os incidentes abertos |
+| `/turbid:why [id-do-trace]` | `turbid why`: para onde uma requisição foi e por quê (a mais recente, sem id) |
+| `/turbid:pin <alvo>` | `turbid route pin <alvo>` (modo API key) |
+| `/turbid:auto` | `turbid route auto`: volta a rotear pelas regras (modo API key) |
+| `/turbid:proposals` | `turbid proposals list`; aprovar ou rejeitar continua com você |
+
+O `turbid run --no-plugin` abre o Claude Code sem eles.
 
 ## O painel: `turbid`
 
-Rode `turbid` sem comando para abrir a TUI. Ela tem quatro telas: Overview (backends, o
-endereço do proxy e os pins ativos), Traffic (requisições, com a regra e o motivo da
-selecionada), Probes (aprovação ou falha de cada alvo local por classe, e a idade) e Proposals
-(as propostas do tuner, com a justificativa, a evidência e o diff da selecionada).
+Rode `turbid` sem comando para abrir a TUI. Ela tem cinco telas: Overview (backends, o
+endereço do proxy, os pins ativos, as escalações com os turnos restantes e a contagem de
+incidentes abertos), Traffic (requisições, com a regra, o motivo e o veredito do guard da
+selecionada), Probes (aprovação ou falha de cada alvo local por classe, e a idade), Proposals
+(as propostas do tuner, com a justificativa, a evidência e o diff da selecionada, e o shadow
+run que uma proposta cita) e Incidents (tipo, título, contagem, última vez visto e estado; as
+versões, o id do trace e a fixture redigida do selecionado).
 
 | Tecla | Ação |
 | --- | --- |
-| `1` / `2` / `3` / `4` | Overview / Traffic / Probes / Proposals |
+| `1` / `2` / `3` / `4` / `5` | Overview / Traffic / Probes / Proposals / Incidents |
 | `Tab` / `Shift-Tab` | Próxima tela / tela anterior |
 | `↑` `↓` ou `j` `k` | Seleciona uma requisição (Traffic) |
 | `PgUp` `PgDn`, `Home` `End` ou `g` `G` | Pula pela lista (Traffic) |
 | `/` | Filtra requisições (Traffic); `Enter` mantém o filtro, `Esc` limpa |
-| `↑` `↓` | Seleciona um alvo (Probes) ou uma proposta (Proposals) |
+| `↑` `↓` | Seleciona um alvo (Probes), uma proposta (Proposals) ou um incidente (Incidents) |
 | `r` | Roda de novo as probes do alvo selecionado (Probes) |
 | `a` / `x`, depois `y` | Aprova / rejeita a proposta aberta selecionada (Proposals); qualquer outra tecla cancela |
+| `d`, depois `y` | Descarta o incidente aberto ou drafted selecionado (Incidents); qualquer outra tecla cancela |
+| `i` | Mostra o comando `turbid improve <id>` do incidente selecionado (Incidents); a TUI nunca roda ele |
+| `PgUp` `PgDn` | Rola o detalhe do incidente (Incidents) |
 | `p` | Pausa os modelos locais (o Claude faz o trabalho) ou retoma |
 | `r` | Atualiza agora (nas outras telas) |
 | `Esc` | Fecha uma mensagem de erro |
@@ -208,6 +245,45 @@ por quê.
 Todos precisam do daemon rodando. Os detalhes estão em
 [api-key-mode.pt-BR.md](api-key-mode.pt-BR.md).
 
+## Incidentes, auto-reparo e shadow replay
+
+| Comando | O que faz |
+| --- | --- |
+| `turbid incidents [list\|show <id>\|dismiss <id>]` | Lista os incidentes (coisas que o turbid não soube tratar), mostra um com a fixture redigida, ou descarta um. Funciona sem daemon |
+| `turbid improve [ids…] [--all] [--dry-run] [--yes]` | Rascunha um pull request de correção para um incidente com o Claude Code headless numa worktree separada; nunca faz merge |
+| `turbid shadow <local:backend> --class <classe> [-n N]` | Reenvia requisições capturadas do Claude de uma classe para um alvo local e mostra o quanto ele concordou (precisa de `capture.enabled`) |
+| `turbid shadow runs` | Todos os shadow runs, do mais novo para o mais antigo |
+
+O `shadow` precisa do daemon rodando. Como cada um funciona, e o que fica guardado em disco,
+está em [reliability.pt-BR.md](reliability.pt-BR.md).
+
+## Aprendizados
+
+O turbid pode registrar o que aprende como notas no seu vault, pela ferramenta `vault_learn` do
+vault-mcp. Isso vem **desligado**: nada é gravado no vault até você definir
+
+```toml
+[vault]
+learn = true
+learn_domain = "turbid"   # o padrão: o domínio onde as notas ficam
+```
+
+Com `vault.learn` ligado, o turbid registra um aprendizado:
+
+| Depois de | Título | Corpo |
+| --- | --- | --- |
+| `turbid proposals approve <id>` | `Turbid: <título da proposta>` | A justificativa, a contagem de evidências e o diff |
+| `turbid probe <alvo>` de um modelo sem scorecard anterior | `Turbid: probe of <modelo> on <alvo>` | Quantos casos passaram, as classes para as quais ele pode ser roteado e uma linha por caso |
+| `turbid improve` quando o Claude sai com 0 | `Turbid self-repair: <título do incidente>` | O id, o tipo e a contagem do incidente, o branch e a URL do pull request |
+
+Toda vez, o turbid primeiro pede ao vault-mcp uma prévia e mostra ela, depois pergunta
+`file this learning in the vault? [y/N]`. Só `y` (ou `yes`) registra; com `--yes` naquele
+comando ele registra sem perguntar. Quando o vault-mcp não está disponível ou não oferece
+`vault_learn`, o turbid mostra um aviso e não registra nada; o comando em si já fez o trabalho
+dele. O fallback só-leitura que busca direto em `vault.path` nunca grava: aprendizados precisam
+do vault-mcp. O `turbid doctor` diz se o vault-mcp oferece `vault_learn` quando `vault.learn`
+está ligado.
+
 ## Config do repositório e confiança
 
 Um repositório pode ter um `.turbid.toml` (procurado do diretório atual para cima). Rotas, modo
@@ -268,6 +344,10 @@ ativo, o `turbid daemon stop` derruba o daemon só até a próxima conexão; o
 | Config do usuário | `~/.config/turbid/config.toml` |
 | Manifestos de ferramentas | `~/.config/turbid/tools/` |
 | Traces, confianças, incidentes, log do daemon | `~/.local/share/turbid/` |
+| Incidentes | `incidents/` em `~/.local/share/turbid/`, um arquivo JSON cada |
+| Capturas (só com `capture.enabled`), shadow runs | `captures/<classe>/` (arquivos 0600) e `shadow_runs.json` em `~/.local/share/turbid/` |
+| O plugin do Claude Code que o `turbid run` carrega | `claude-plugin/` em `~/.local/share/turbid/` |
+| Plugins | Onde o `[plugins]` apontar; `~/.config/turbid/plugins/` é um bom lugar |
 | Scorecards das probes, propostas do tuner, impressões digitais do conteúdo só-local | `scorecards.json`, `proposals/` e `fingerprints.db` em `~/.local/share/turbid/` |
 | Socket de controle | `$XDG_RUNTIME_DIR/turbid/turbid.sock`, ou `~/.local/share/turbid/run/turbid.sock` quando `XDG_RUNTIME_DIR` não está definido |
 | Arquivo de pid do daemon (`pid` no `turbid daemon status --json`) | `turbid.pid` ao lado do socket de controle |
@@ -291,4 +371,7 @@ Comece pelo `turbid doctor`: ele cobre a maioria dos problemas e mostra a corre�
 - **Você não usa vault.** `turbid feature vault off` cala o aviso do vault.
 - **Problemas no modo API key.** Veja a lista de problemas em
   [api-key-mode.pt-BR.md](api-key-mode.pt-BR.md#resolvendo-problemas).
+- **O Claude Code recebeu um `overloaded_error` e depois o Claude respondeu.** O stream guard
+  barrou uma resposta local ruim e escalou; `turbid why` e `turbid incidents` mostram o que
+  aconteceu. Veja [reliability.pt-BR.md](reliability.pt-BR.md#escalonamento-e-cool-off).
 - **Mais detalhes.** Acrescente `--verbose` a qualquer comando para ver logs de debug no stderr.
