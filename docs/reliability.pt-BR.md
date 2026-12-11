@@ -411,13 +411,18 @@ O que você vê: o `turbid why` mostra uma linha como `command risk: blocked des
 outside the workspace (h:1a2b3c4d)` ou `command risk: warned caution: installs packages
 (h:…)`, da pior chamada da resposta; o detalhe do trace na TUI ganha a linha `risk` e a linha
 compacta termina com `risk`. O trace guarda o nível, a categoria e os 8 primeiros dígitos hexa
-do SHA-256 do comando, nunca o comando (ADR-009). O comando só aparece no aviso que o Claude Code
+do SHA-256 do comando, nunca o comando (ADR-009). O rótulo `h:xxxxxxxx` é um prefixo curto de SHA-256, sem salt,
+então quem tiver o banco de traces consegue reconhecer um comando comum calculando o hash dele
+(o banco tem modo 0600). O comando só aparece no aviso que o Claude Code
 recebe.
 
 Limites: **isso não é um sandbox.** A checagem classifica o texto do comando com regras fixas.
 Ela não olha dentro de um script que o modelo escreveu antes e depois roda (`bash cleanup.sh` é
-seguro para ela), nem no código rodado por um interpretador (`python3 -c "import shutil;
-shutil.rmtree(…)"` é seguro para ela), nem nos alvos do `make`. Ela não confere as ferramentas
+seguro para ela), nem no código rodado por um interpretador além de alguns padrões simples (`python3 -c "import
+shutil; shutil.rmtree(…)"` é seguro para ela), nem nos alvos do `make`. Ela também não enxerga
+ataques em duas etapas, em que uma chamada escreve um script e outra, depois, o executa, nem
+comandos rodados em outra máquina (`ssh host 'rm -rf …'`). Ela só conhece dano a arquivos:
+`docker system prune` ou `kubectl delete` são seguros para ela. Ela não confere as ferramentas
 `Write` e `Edit` do Claude Code. Os pedidos de permissão do próprio Claude Code continuam valendo
 por cima dela; mantenha eles ligados com um modelo local.
 

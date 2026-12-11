@@ -37,15 +37,22 @@ const CLI_RUNS: usize = 20;
 const STREAM_EVENTS: usize = 20;
 const DEFAULT_TOLERANCE: f64 = 2.0;
 
-/// The metric names, in the order they are reported.
-const METRICS: [&str; 6] = [
+/// Rounds of the overhead measurement; each metric keeps its best (minimum) round, which
+/// cuts jitter on shared machines.
+const ROUNDS: usize = 3;
+
+/// The gated metrics: a baseline entry here fails the run when the metric is missing from the
+/// results or above `baseline * tolerance`. p95 latency is not gated: on shared CI runners it
+/// moves by several times between quiet runs.
+const GATED: [&str; 4] = [
     "proxy_overhead_p50_us",
-    "proxy_overhead_p95_us",
     "stream_overhead_p50_us",
-    "stream_overhead_p95_us",
     "rss_growth_kb_500",
     "cli_startup_ms",
 ];
+
+/// Reported and written to the baseline, never failing.
+const ADVISORY: [&str; 2] = ["proxy_overhead_p95_us", "stream_overhead_p95_us"];
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -368,6 +375,16 @@ fn percentile(sorted: &[u64], p: usize) -> u64 {
     sorted[rank - 1]
 }
 
+/// Best (minimum) `(p50, p95)` over [`ROUNDS`] rounds of [`overhead`].
+async fn best_overhead(p: &Proxy, mock: &str, stream: bool) -> (u64, u64) {
+    let mut best = (u64::MAX, u64::MAX);
+    for _ in 0..ROUNDS {
+        let (p50, p95) = overhead(p, mock, stream).await;
+        best = (best.0.min(p50), best.1.min(p95));
+    }
+    best
+}
+
 /// `(p50, p95)` in microseconds of per-request overhead: wall time through the proxy minus
 /// wall time of the same request sent straight to the mock, measured back to back.
 async fn overhead(p: &Proxy, mock: &str, stream: bool) -> (u64, u64) {
@@ -470,17 +487,29 @@ fn baseline_path() -> PathBuf {
     workspace_dir().join("bench").join("baseline.json")
 }
 
-/// Metrics above `baseline * tolerance`, one line each. A metric missing from the measured
-/// set (skipped) or from the baseline is not compared.
+/// Gated metrics that fail, one line each: above `baseline * tolerance`, or in the baseline
+/// but missing from the measured set. Advisory metrics are printed, never failing.
 fn regressions(measured: &Map<String, Value>, baseline: &Value) -> Vec<String> {
     let tolerance = baseline["tolerance"]
         .as_f64()
         .expect("bench/baseline.json has no numeric \"tolerance\"");
-    METRICS
+    for name in ADVISORY {
+        if let (Some(got), Some(base)) = (
+            measured.get(name).and_then(Value::as_f64),
+            baseline["advisory"].get(name).and_then(Value::as_f64),
+        ) {
+            println!("bench: advisory {name}: {got} (baseline {base}, not gated)");
+        }
+    }
+    GATED
         .iter()
         .filter_map(|name| {
-            let got = measured.get(*name)?.as_f64()?;
             let base = baseline["metrics"].get(*name)?.as_f64()?;
+            let Some(got) = measured.get(*name).and_then(Value::as_f64) else {
+                return Some(format!(
+                    "{name}: in the baseline but missing from the results"
+                ));
+            };
             let limit = base * tolerance;
             (got > limit).then(|| {
                 format!("{name}: {got} is above the limit {limit} (baseline {base} x {tolerance})")
@@ -496,7 +525,17 @@ fn write_baseline(measured: &Map<String, Value>) {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v["tolerance"].as_f64())
         .unwrap_or(DEFAULT_TOLERANCE);
-    let doc = json!({"tolerance": tolerance, "metrics": measured});
+    let pick = |names: &[&str]| -> Map<String, Value> {
+        names
+            .iter()
+            .filter_map(|n| Some((n.to_string(), measured.get(*n)?.clone())))
+            .collect()
+    };
+    let doc = json!({
+        "tolerance": tolerance,
+        "metrics": pick(&GATED),
+        "advisory": pick(&ADVISORY),
+    });
     std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap() + "\n").unwrap();
     println!("bench: wrote a new baseline to {}", path.display());
 }
@@ -516,20 +555,27 @@ async fn bench_against_the_baseline() {
                 .unwrap();
             measured.insert("cli_startup_ms".into(), json!((ms * 100.0).round() / 100.0));
         }
-        None => println!(
-            "bench: skipping cli_startup_ms: no turbid binary under {}; run `cargo build --release -p turbid-cli` first",
-            target_dir().display()
-        ),
+        None => {
+            let msg = format!(
+                "no turbid binary under {}; run `cargo build --release -p turbid-cli` first",
+                target_dir().display()
+            );
+            assert!(
+                std::env::var("TURBID_BENCH_REQUIRE_CLI").as_deref() != Ok("1"),
+                "TURBID_BENCH_REQUIRE_CLI=1: {msg}"
+            );
+            println!("bench: skipping cli_startup_ms: {msg}");
+        }
     }
 
     let local = local_mock().await;
     let anthropic = anthropic_mock().await;
     let p = start(&local.uri(), &anthropic.uri()).await;
 
-    let (p50, p95) = overhead(&p, &local.uri(), false).await;
+    let (p50, p95) = best_overhead(&p, &local.uri(), false).await;
     measured.insert("proxy_overhead_p50_us".into(), json!(p50));
     measured.insert("proxy_overhead_p95_us".into(), json!(p95));
-    let (p50, p95) = overhead(&p, &local.uri(), true).await;
+    let (p50, p95) = best_overhead(&p, &local.uri(), true).await;
     measured.insert("stream_overhead_p50_us".into(), json!(p50));
     measured.insert("stream_overhead_p95_us".into(), json!(p95));
     measured.insert("rss_growth_kb_500".into(), json!(rss_growth(&p).await));
@@ -559,4 +605,43 @@ async fn bench_against_the_baseline() {
         worse.join("\n")
     );
     println!("bench: every metric is within its baseline limit");
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    fn baseline() -> Value {
+        json!({
+            "tolerance": 4.0,
+            "metrics": {"proxy_overhead_p50_us": 100, "cli_startup_ms": 3},
+            "advisory": {"proxy_overhead_p95_us": 100}
+        })
+    }
+
+    fn measured(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn p95_is_advisory_and_never_fails() {
+        let m = measured(json!({
+            "proxy_overhead_p50_us": 100, "cli_startup_ms": 3, "proxy_overhead_p95_us": 99999
+        }));
+        assert!(regressions(&m, &baseline()).is_empty());
+    }
+
+    #[test]
+    fn a_gated_metric_above_the_limit_fails() {
+        let m = measured(json!({"proxy_overhead_p50_us": 401, "cli_startup_ms": 3}));
+        assert_eq!(regressions(&m, &baseline()).len(), 1);
+    }
+
+    #[test]
+    fn a_gated_baseline_metric_missing_from_the_results_fails() {
+        let m = measured(json!({"proxy_overhead_p50_us": 100}));
+        let w = regressions(&m, &baseline());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("cli_startup_ms") && w[0].contains("missing"));
+    }
 }

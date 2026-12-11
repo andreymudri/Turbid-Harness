@@ -392,13 +392,18 @@ What you see: `turbid why` prints a line such as `command risk: blocked destruct
 outside the workspace (h:1a2b3c4d)` or `command risk: warned caution: installs packages
 (h:…)`, for the worst call of the answer; the TUI's trace detail has a `risk` row and the
 compact line ends with `risk`. The trace holds the level, the category and the first 8 hex
-digits of the command's SHA-256, never the command (ADR-009). The command appears only in the
+digits of the command's SHA-256, never the command (ADR-009). The `h:xxxxxxxx` label is a short, unsalted SHA-256 prefix, so
+someone who has the trace database can recognise a common command by hashing it (the database
+is mode 0600). The command appears only in the
 notice Claude Code gets.
 
 Limits: **this is not a sandbox.** It rates command text with fixed rules. It does not look
 inside a script the model wrote earlier and then runs (`bash cleanup.sh` is safe to it), nor
-into code run by an interpreter (`python3 -c "import shutil; shutil.rmtree(…)"` is safe to it),
-nor at `make` targets. It does not check Claude Code's `Write` and `Edit` tools. Claude Code's
+into code run by an interpreter beyond a few simple patterns (`python3 -c "import shutil;
+shutil.rmtree(…)"` is safe to it), nor at `make` targets. It cannot see two-step attacks, where
+one call writes a script and a later call runs it, or commands run on another machine
+(`ssh host 'rm -rf …'`). It only knows file damage: `docker system prune` or `kubectl delete`
+are safe to it. It does not check Claude Code's `Write` and `Edit` tools. Claude Code's
 own permission prompts still apply on top of it; keep them on for a local model.
 
 ## Schema dialects
