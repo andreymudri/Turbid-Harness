@@ -62,7 +62,40 @@ O Claude Code é iniciado enxuto:
 - as ferramentas `WebFetch` e `WebSearch` ficam desligadas;
 - sem a skill de delegação;
 - `CLAUDE_CODE_MAX_CONTEXT_TOKENS` recebe o `context` do backend, para o Claude Code compactar
-  antes de a janela encher.
+  antes de a janela encher. Com `features.served_context` ligado (o padrão), o `turbid run`
+  antes pergunta ao servidor quanto ele serve de verdade (o Ollama só sabe enquanto o modelo
+  está carregado; a espera é de no máximo 2 s) e usa esse valor quando ele é menor, mostrando uma
+  linha como
+  `turbid: qwen serves 4096 tokens of context, less than the configured 16384; see turbid doctor`.
+  Quando o servidor não informa, vale o `context` configurado.
+
+## Comandos destrutivos são bloqueados
+
+Numa execução só-local, quem escreve os seus comandos de shell é um modelo local, muitas vezes
+um modelo abliterado: um modelo sem as recusas, que é justamente o motivo de você rodá-lo
+localmente. Nada num modelo assim o impede de responder a um "limpa isso aí" com `rm -rf ~`, e o
+Claude Code roda a chamada de `Bash` que receber, dentro das suas configurações de permissão.
+Por isso, com `features.command_risk` ligado (o padrão), toda chamada de `Bash` do modelo local
+é classificada antes, e com o padrão `command_risk.action = "block"` uma chamada destrutiva
+nunca chega ao Claude Code: ele recebe no lugar um aviso que cita o comando, e o turno termina
+quando aquela era a única chamada de ferramenta. Apagar fora do workspace ou o workspace inteiro,
+`git push --force`, `git reset --hard`, sobrescrever arquivos fora do workspace, mandar um
+download direto para um shell e `sudo` em volta de um comando arriscado são destrutivos; apagar
+dentro do workspace ou em `/tmp` e instalar pacotes só ficam marcados. O `turbid why` mostra a
+categoria, nunca o comando. As regras completas e os limites estão em
+[reliability.pt-BR.md](reliability.pt-BR.md#risco-de-comandos); é uma checagem do texto do
+comando, não um sandbox.
+
+Para mudar isso, na sua config ou no `.turbid.toml` do repositório:
+
+```toml
+[command_risk]
+action = "warn"     # let destructive calls through, but mark them in the trace
+# action = "off"    # no check at all
+```
+
+`turbid feature command_risk off` também desliga a checagem. Quando o Turbid bloquear um comando
+que você quer mesmo rodar, rode ele você mesmo: o aviso mostra qual é.
 
 ## O que não é coberto
 
@@ -84,8 +117,10 @@ O Claude Code é iniciado enxuto:
 
 A primeira requisição do próprio Claude Code, o system prompt mais os schemas das ferramentas,
 tem uns 15 a 20 mil tokens. Um backend com `context = 8192` não comporta isso. O Turbid estima
-cada requisição contra `backends.<nome>.context` e responde `prompt is too long` antes de chamar o
-backend. Rode `turbid doctor --local` para conferir.
+cada requisição contra `backends.<nome>.context`, ou contra o contexto que o servidor serve de
+verdade quando ele é menor e o Turbid já leu esse valor (veja
+[reliability.pt-BR.md](reliability.pt-BR.md#contexto-servido-e-truncamento)), e responde
+`prompt is too long` antes de chamar o backend. Rode `turbid doctor --local` para conferir.
 
 Para o Ollama em 8 GB, sirva uma janela maior usando menos memória:
 

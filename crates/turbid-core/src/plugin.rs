@@ -285,6 +285,7 @@ mod tests {
                 escalated_to: None,
                 cost_avoided_usd: 0.0,
                 guard: None,
+                signals: Default::default(),
             },
         };
         let s = serde_json::to_string(&e).unwrap();

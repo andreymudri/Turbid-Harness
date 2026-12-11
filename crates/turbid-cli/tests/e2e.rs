@@ -284,7 +284,10 @@ async fn local_explore_runs_through_daemon_and_mcp_and_is_traced() {
         .nth(1)
         .unwrap();
     let body = String::from_utf8_lossy(&second.body);
-    assert!(body.contains("src/lib.rs:1"), "{body}");
+    assert!(
+        body.contains(r"src/lib.rs:\n  1: pub fn configure_widgets"),
+        "{body}"
+    );
 
     let traces = explore_traces(&env).await;
     assert_eq!(traces.len(), 2, "{traces:#?}");

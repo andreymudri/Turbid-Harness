@@ -707,6 +707,8 @@ pub fn incident_kind_label(k: IncidentKind) -> &'static str {
         IncidentKind::VaultError => "vault_error",
         IncidentKind::GuardFailure => "guard_failure",
         IncidentKind::UnhandledError => "unhandled_error",
+        // A local server cut a prompt to its served context.
+        IncidentKind::ContextTruncated => "context_truncated",
     }
 }
 
@@ -763,6 +765,7 @@ mod tests {
             escalated_to: None,
             cost_avoided_usd: 0.5,
             guard: None,
+            signals: Default::default(),
         }
     }
 

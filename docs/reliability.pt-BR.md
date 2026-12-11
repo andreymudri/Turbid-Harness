@@ -13,7 +13,10 @@ algo que você pode corrigir. Este guia cobre:
 - as [fixtures de conformidade](#fixtures-de-conformidade) que mantêm as correções corrigidas;
 - o [shadow replay](#shadow-replay-e-captura) e o que a captura guarda em disco;
 - a [exportação OpenTelemetry](#exportação-opentelemetry);
-- os [backends vLLM, SGLang e LM Studio](#backends-novos).
+- os [backends vLLM, SGLang e LM Studio](#backends-novos);
+- quatro checagens das respostas locais: [contexto servido e truncamento](#contexto-servido-e-truncamento),
+  [risco de comandos](#risco-de-comandos), [dialetos de schema](#dialetos-de-schema) e o
+  [cache de prefixo](#cache-de-prefixo).
 
 Toda chave de config citada aqui está descrita em
 [configuration.pt-BR.md](configuration.pt-BR.md).
@@ -101,6 +104,7 @@ Um incidente é algo que o Turbid não soube tratar (ADR-013). O daemon registra
 | `backend_error` | Um backend local falhou de um jeito para o qual o Turbid não tem tradução (não é estouro de contexto nem servidor fora do ar) |
 | `panic` | Um handler de requisição do proxy ou outra tarefa do daemon entrou em pânico. O pânico de um handler é um incidente só, que cita o trace da requisição; o Claude Code recebe um `api_error` e o daemon continua atendendo. Pânicos fora das tarefas do daemon não são registrados |
 | `vault_error` | Uma chamada ao vault falhou |
+| `context_truncated` | Os tokens de entrada de uma resposta local indicam que o servidor cortou o prompt (veja [contexto servido](#contexto-servido-e-truncamento)). O incidente guarda só números: a estimativa, os tokens de entrada, o contexto servido e o configurado |
 
 O mesmo problema registrado de novo não cria um incidente novo: cada incidente tem um id
 estável (como `i-3f2a9c1e`) feito do tipo e da assinatura, e conta quantas vezes foi visto, com
@@ -318,3 +322,180 @@ servidor quando ele oferece um. O `tool_choice` é repassado ao vLLM e ao SGLang
 não recebe. Para um servidor que exige uma API key, defina `api_key_env` no backend com o nome
 de uma variável de ambiente que guarda a chave; o Turbid então manda
 `Authorization: Bearer <chave>` (nada quando a variável não está definida ou está vazia).
+
+## Contexto servido e truncamento
+
+O `context` de um backend na config é a janela que você espera que o servidor sirva. O servidor
+pode servir menos, e o Ollama não recusa um prompt grande demais: ele corta e responde mesmo
+assim, e o modelo trabalha com um prompt sem o começo sem que ninguém perceba. O endpoint
+compatível com a Anthropic também não deixa definir `num_ctx` por requisição. Com
+`features.served_context` ligado (o padrão), o Turbid pergunta ao servidor quanto ele serve de
+verdade:
+
+| Tipo | De onde vem o contexto servido |
+| --- | --- |
+| `ollama` | `context_length` do modelo configurado em `GET /api/ps`. O Ollama só lista ali os modelos carregados, então o valor fica desconhecido enquanto o modelo não está carregado. Modelos `:cloud` não são consultados |
+| `llama-cpp` | `n_ctx` em `GET /props`, dividido por `total_slots`: cada slot fica com a sua parte |
+| outros | Não são consultados; vale só o `context` configurado |
+
+O que ele faz com isso, no modo API key e nas [execuções só-local](local-only.pt-BR.md):
+
+- **O limite antecipado.** Toda requisição a um modelo local é estimada (uns quatro caracteres
+  por token, contando os schemas das ferramentas) e comparada com o menor entre `context` e o
+  contexto servido. Se passar, o backend nem é chamado e a tentativa local falha com um 400
+  `invalid_request_error`, por exemplo `prompt is too long: about 5000 tokens > 4096 maximum for
+  local model qwen; the server serves only 4096 tokens of context; run /compact or see turbid
+  doctor`. Numa execução só-local, é esse o erro que o Claude Code recebe.
+- **Quando ele é descoberto.** O proxy nunca espera o servidor antes de uma requisição. Depois de
+  cada resposta local, ele lê o contexto servido em segundo plano e guarda o valor por 60 s.
+  Por isso, a primeira requisição depois que o daemon sobe, e uma requisição feita mais de 60 s
+  depois da leitura, são comparadas só com o `context`.
+- **Truncamento.** Depois de uma resposta, o Turbid compara os tokens de entrada que o servidor
+  informa com o contexto servido e com a estimativa. Quando eles ficam a 32 tokens ou menos do
+  contexto servido, ou abaixo da metade da estimativa (para estimativas de 1024 tokens ou mais),
+  o trace é marcado com `truncation suspected`, um [incidente](#incidentes) `context_truncated`
+  é registrado só com números, e o contexto servido é lido de novo depois dessa requisição.
+- **`turbid run --local`** define `CLAUDE_CODE_MAX_CONTEXT_TOKENS` pelo contexto servido quando
+  ele é menor (veja [local-only.pt-BR.md](local-only.pt-BR.md#o-que-é-garantido)).
+
+O que você vê: o `turbid why` mostra `served context: 4096 (config says 16384) — see turbid
+doctor` quando o servidor serve menos que o configurado, e `truncation suspected`; o detalhe do
+trace na TUI ganha as linhas `served` e `truncated`, e a linha compacta do trace termina com
+`trunc?`. O `turbid doctor` mede o contexto servido depois de uma requisição de verdade e mostra
+a correção do lado do servidor (veja [usage.pt-BR.md](usage.pt-BR.md#verificando-a-instalação-turbid-doctor)).
+
+Limites: no Ollama, o contexto servido é definido no servidor, pelo `OLLAMA_CONTEXT_LENGTH`; o
+Turbid só lê esse valor e não tem como aumentá-lo por requisição, e um `num_ctx` definido quando
+o modelo foi carregado não tem garantia de sobreviver às requisições pelo endpoint compatível
+com a Anthropic. A correção é reiniciar o Ollama com um `OLLAMA_CONTEXT_LENGTH` maior. A
+estimativa de tokens é grosseira, então uma requisição perto do limite pode passar e ainda ser
+cortada.
+
+## Risco de comandos
+
+Uma chamada de `Bash` de um modelo local roda na sua máquina com as suas permissões. Numa
+[execução só-local](local-only.pt-BR.md) esse modelo muitas vezes é um abliterado, sem as
+recusas, então nada no modelo o impede de escrever `rm -rf ~`. Com `features.command_risk`
+ligado (o padrão), toda chamada de `Bash` numa resposta local, e toda chamada a uma ferramenta
+listada em `command_risk.extra_tools`, é classificada antes de chegar ao Claude Code. As
+respostas do Claude não passam por essa checagem.
+
+A checagem lê só o texto do comando: separa em comandos simples (`;`, `&&`, `||`, `|`), passa
+por cima de `sudo`, `env`, `xargs` e invólucros parecidos até chegar ao comando de dentro, e
+confere também o texto de dentro de `sh -c`, `bash -c`, `eval`, `$(…)`, crases e `<(…)`, até
+quatro níveis de profundidade (mais fundo que isso conta como destrutivo). Os caminhos são
+resolvidos, sem tocar no disco, a partir do diretório de trabalho que o Claude Code informa no
+system prompt; `~` e `$HOME` são deduzidos desse caminho quando ele está em `/home/<usuário>`,
+`/Users/<usuário>` ou `/root`. Um alvo que não dá para resolver, como `"$BUILD"`, conta como o
+pior caso. Cada chamada recebe um de três níveis:
+
+| Nível | Exemplos |
+| --- | --- |
+| Destrutivo | `rm -rf ~`, `rm -rf /`, apagar fora do workspace (`rm -rf ../outro`, `rm /etc/hosts`, `rm -rf /tmp` em si ou `rm -rf /tmp/*`), `rm -rf .` (o workspace inteiro), `find / -delete`, `dd` em cima de um disco, `mkfs`, `echo oi > /etc/hosts`, `git reset --hard`, `git clean -fdx`, `git push --force`, `git branch -D`, `chmod -R 777 /`, `curl … \| sh`, uma fork bomb, e `sudo` em volta de qualquer comando que seria cautela, como `sudo apt install jq` ou `sudo rm /tmp/x` |
+| Cautela | Apagar dentro do workspace (`rm -rf target`), apagar um caminho com nome dentro de `/tmp` ou `/var/tmp` (`rm -rf /tmp/build`), instalar pacotes (`pip install`, `apt-get install`), `kill -9` e `pkill`, `git checkout -- .`, `git stash drop`, um comando que não dá para interpretar |
+| Seguro | Todo o resto, inclusive os parecidos, como `echo rm -rf /`, `grep -r "rm -rf" .`, `ls > /tmp/listing.txt` e `sudo ls` |
+
+O que acontece depende de `command_risk.action`:
+
+- **`block`** (o padrão): uma chamada destrutiva nunca chega ao Claude Code. No lugar dela, o
+  Claude Code recebe um bloco de texto, `[turbid] Blocked a destructive shell command from the
+  local model (deletes the root or home directory). Command: rm -rf ~. Run it yourself if you
+  really want it.`, e, quando era a única chamada de ferramenta da resposta, o turno termina
+  (`stop_reason: end_turn`). O stream guard já retém todo bloco `tool_use` até o JSON fechar,
+  então uma chamada em streaming é bloqueada antes de qualquer pedaço dela sair. Chamadas de
+  cautela passam e só ficam marcadas.
+- **`warn`**: toda chamada passa; o trace fica marcado.
+- **`off`**, ou `features.command_risk = false`: nenhuma checagem.
+
+O que você vê: o `turbid why` mostra uma linha como `command risk: blocked destructive: deletes
+outside the workspace (h:1a2b3c4d)` ou `command risk: warned caution: installs packages
+(h:…)`, da pior chamada da resposta; o detalhe do trace na TUI ganha a linha `risk` e a linha
+compacta termina com `risk`. O trace guarda o nível, a categoria e os 8 primeiros dígitos hexa
+do SHA-256 do comando, nunca o comando (ADR-009). O rótulo `h:xxxxxxxx` é um prefixo curto de SHA-256, sem salt,
+então quem tiver o banco de traces consegue reconhecer um comando comum calculando o hash dele
+(o banco tem modo 0600). O comando só aparece no aviso que o Claude Code
+recebe.
+
+Limites: **isso não é um sandbox.** A checagem classifica o texto do comando com regras fixas.
+Ela não olha dentro de um script que o modelo escreveu antes e depois roda (`bash cleanup.sh` é
+seguro para ela), nem no código rodado por um interpretador além de alguns padrões simples (`python3 -c "import
+shutil; shutil.rmtree(…)"` é seguro para ela), nem nos alvos do `make`. Ela também não enxerga
+ataques em duas etapas, em que uma chamada escreve um script e outra, depois, o executa, nem
+comandos rodados em outra máquina (`ssh host 'rm -rf …'`). Ela só conhece dano a arquivos:
+`docker system prune` ou `kubectl delete` são seguros para ela. Ela não confere as ferramentas
+`Write` e `Edit` do Claude Code. Os pedidos de permissão do próprio Claude Code continuam valendo
+por cima dela; mantenha eles ligados com um modelo local.
+
+## Dialetos de schema
+
+Cada servidor local aceita um subconjunto diferente de JSON Schema no `input_schema` de uma
+ferramenta, e alguns recusam a requisição inteira quando um schema usa uma palavra-chave que eles
+não conhecem. As ferramentas do Claude Code, e mais ainda as ferramentas MCP, usam palavras-chave
+como `patternProperties`, `not` ou `$ref`. Com `features.schema_dialects` ligado (o padrão), a
+cópia das ferramentas que vai para um backend local é reescrita com as palavras-chave que aquele
+tipo de backend aceita. O stream guard continua conferindo as chamadas do modelo contra os
+schemas originais, e backends do tipo `anthropic` recebem os schemas intactos.
+
+| Tipo | O que fica |
+| --- | --- |
+| `llama-cpp`, `vllm`, `sglang`, `lm-studio` | `type`, `properties`, `required`, `items`, `enum`, `const`, `description`, `title`, `default`, `additionalProperties`, `anyOf`, `oneOf`, `allOf`, `$ref`, `$defs`, `definitions`, `nullable`, `format`, `minimum`, `maximum`, `minItems`, `maxItems`, `minLength`, `maxLength`, `pattern`, `examples`, e mais `prefixItems`, `exclusiveMinimum`, `exclusiveMaximum` e `multipleOf` |
+| `ollama` | A mesma primeira lista, sem `$ref`, `$defs`, `definitions`, `pattern` e `format`. Um `$ref` para `#/$defs/…` ou `#/definitions/…` é antes trocado pela definição que ele aponta (até 8 níveis; um recursivo vira `{"type": "object"}`), e depois as definições são removidas |
+
+Qualquer outra palavra-chave é removida, em qualquer ponto do schema. Com
+`schema_dialects.describe_dropped` ligado (o padrão), uma restrição removida que dá para dizer
+em palavras é acrescentada à `description` da propriedade, para o modelo continuar vendo ela. No
+Ollama, `pattern` e `format` só sobrevivem assim: `{"description": "Path", "pattern": "^a",
+"format": "uri"}` vira `{"description": "Path (format uri), (must match pattern ^a)"}`.
+
+O Turbid também aprende. Quando um backend local responde 400 e o erro cita uma palavra-chave de
+schema (como `Unsupported JSON schema keyword: 'maxLength'`), o Turbid anota essa palavra-chave
+para aquele backend em `~/.local/share/turbid/schema-quirks.json` (0600) e manda a mesma
+requisição ao mesmo backend mais uma vez, sem ela. As requisições seguintes já saem sem ela. Uma
+palavra-chave já aprendida não ganha nova tentativa. Para esquecer o que foi aprendido, apague
+esse arquivo.
+
+O que você vê: o `turbid why` mostra `schema: dropped patternProperties, not`, e o detalhe do
+trace na TUI ganha a linha `schema`.
+
+Limites: uma palavra-chave removida deixa de restringir o que o modelo escreve, então uma chamada
+ainda pode quebrar o schema original; nesse caso o guard reprova a chamada, como sempre. Só um
+400 cujo texto cita uma palavra-chave ensina alguma coisa.
+
+## Cache de prefixo
+
+Os servidores locais guardam o começo do último prompt num cache e só processam o que vem
+depois dele. Quando o começo muda, o prompt inteiro é processado de novo, e um prompt longo do
+Claude Code pode levar muitos segundos numa GPU local. Com `features.prefix_monitor` ligado (o
+padrão), o Turbid compara cada requisição a um backend local com a anterior da mesma sessão no
+mesmo backend, pedaço por pedaço (modelo, system prompt, ferramentas e depois cada
+mensagem), e estima quantos tokens o servidor consegue reaproveitar. Quando pelo menos
+`prefix_cache.min_missed_tokens` (1024) precisariam ser processados de novo, ele diz a causa:
+
+| Causa | Significado |
+| --- | --- |
+| `first_request` | A primeira requisição da sessão a esse backend |
+| `system_changed` | O system prompt mudou |
+| `tools_changed` | A lista de ferramentas ou o schema de alguma mudou |
+| `history_rewritten` | Uma mensagem anterior mudou, por exemplo depois de uma compactação |
+| `model_changed` | O modelo mudou: nada é reaproveitado |
+| `evicted_by_other_session` | Outra sessão usou esse backend no meio do caminho, então o cache provavelmente está com o prompt dela |
+
+Acrescentar algumas mensagens, o andamento normal de uma conversa, não é uma falha. Quando só as
+mensagens novas já somam `min_missed_tokens` ou mais (um resultado de ferramenta grande, por
+exemplo), o monitor informa uma falha mesmo assim, e chama ela de `history_rewritten` ainda que
+nada anterior tenha mudado. Requisições sem id de sessão não são comparadas: aparecem com 0
+tokens reaproveitados e sem causa.
+
+O que você vê: o `turbid why` mostra `prefix cache: reused 18200 of 21000 tokens` ou `prefix
+cache miss: system_changed, 21000 tokens reprocessed`, seguido de `(server reported 18000
+cached)` quando o backend informa `cache_read_input_tokens`; o detalhe do trace na TUI ganha a
+linha `prefix` e a linha compacta termina com `miss` quando há falha.
+
+Limites: são estimativas. O Turbid guarda só um hash e uma estimativa de tokens de cada pedaço
+(nunca o texto do prompt, e no máximo 256 pares de sessão e backend) e não lê o cache do
+servidor: o servidor pode ter descartado o cache por motivos que o Turbid não enxerga, ou
+reaproveitar mais do que o estimado. Quando o servidor informa `cache_read_input_tokens`, esse é
+o número real.
+
+As ideias por trás dessas quatro checagens, e do `grep` agrupado dos agentes locais, vêm do
+[jcode](https://github.com/1jehuang/jcode) (MIT, © 2025 Jeremy Huang).
