@@ -1525,3 +1525,83 @@ async fn a_short_local_only_secret_never_reaches_anthropic() {
     assert!(messages_received(&anthropic).await.is_empty());
     p.stop().await;
 }
+
+// ---------------------------------------------------------------------------------------
+// Anthropic errors inside a 200 stream
+
+const SSE_ERROR: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+
+async fn anthropic_streaming(body: String) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_200_stream_that_starts_with_an_error_falls_back() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "local answer").await;
+    let anthropic = anthropic_streaming(format!(
+        "event: ping\ndata: {{\"type\":\"ping\"}}\n\n{SSE_ERROR}"
+    ))
+    .await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.extra = route(&["auxiliary"], &["claude:haiku", "local:qwen"]);
+    let p = start(&setup, |paths| {
+        scorecards(paths)
+            .save(&card("local:qwen", &all_classes()))
+            .unwrap();
+    })
+    .await;
+    let (status, body) = p
+        .ask("auxiliary", &request_body("claude-haiku-4-5", "x", true))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let f = frames(&body);
+    assert!(f.iter().all(|(e, _)| e != "error"), "{body}");
+    assert_eq!(f.last().unwrap().0, "message_stop", "{body}");
+    assert_eq!(messages_received(&ollama).await.len(), 1);
+    let t = &p.traces(1).await[0];
+    assert_eq!(t.verdict, Verdict::Escalated, "{t:?}");
+    assert_eq!(t.target, "claude:haiku");
+    assert_eq!(t.escalated_to.as_deref(), Some("local:qwen"));
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_event_from_the_last_candidate_passes_through_as_failed() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_streaming(SSE_ERROR.to_owned()).await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
+    let (status, body) = p
+        .ask("main", &request_body("claude-sonnet-4-5", "x", true))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(frames(&body)[0].0, "error", "{body}");
+    let t = &p.traces(1).await[0];
+    assert_eq!(t.verdict, Verdict::Failed, "{t:?}");
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_event_mid_stream_is_traced_failed() {
+    let ollama = ollama_mock().await;
+    let all = sse_of("claude-sonnet-4-5", "partial");
+    let cut = all.find("event: content_block_stop").unwrap();
+    let anthropic = anthropic_streaming(format!("{}{SSE_ERROR}", &all[..cut])).await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
+    let (status, body) = p
+        .ask("main", &request_body("claude-sonnet-4-5", "x", true))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let f = frames(&body);
+    assert_eq!(f[0].0, "message_start", "{body}");
+    assert_eq!(f.last().unwrap().0, "error", "{body}");
+    let t = &p.traces(1).await[0];
+    assert_eq!(t.verdict, Verdict::Failed, "{t:?}");
+    p.stop().await;
+}

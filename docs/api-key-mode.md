@@ -160,6 +160,11 @@ trace then has the verdict `escalated`, names the first target, and records the 
 served it. Once content was sent, a failure ends the stream with an Anthropic `error` event,
 since bytes already sent cannot be taken back.
 
+A 200 stream from Anthropic whose first event (pings aside) is an `error` also falls back while
+another candidate is left; the proxy holds the stream until that first event. With no candidate
+left it passes through as it came. Every `error` event that reaches Claude Code gives the trace
+the verdict `failed`.
+
 ### count_tokens
 
 `POST /v1/messages/count_tokens` is routed like a message. It asks the chosen local backend when

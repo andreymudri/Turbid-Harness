@@ -920,10 +920,66 @@ impl Job {
             let _ = self.sink.chunk(error_event(f.kind, &f.message)).await;
             return Attempt::Broken(f);
         }
+        let mut parser = SseParser::new();
+        // An `error` event a 2xx stream carried, passed on to Claude Code.
+        let mut streamed_error: Option<Failure> = None;
+        // A 2xx stream is held until its first event that is not a ping: when that is an
+        // `error`, the next candidate may still take the request.
+        let mut held: Vec<Bytes> = Vec::new();
+        if is_sse && (200..300).contains(&status) {
+            let mut first: Option<(String, Value)> = None;
+            while first.is_none() {
+                let Some(chunk) = raw.body.next().await else {
+                    break;
+                };
+                let Ok(chunk) = chunk else {
+                    held.clear();
+                    break;
+                };
+                for ev in parser.push(&chunk) {
+                    let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
+                    usage.see(&ev.event, &data, self.started);
+                    if first.is_none() && ev.event != "ping" {
+                        first = Some((ev.event, data));
+                    } else if first.is_some() && ev.event == "error" {
+                        streamed_error.get_or_insert_with(|| stream_failure(&data));
+                    }
+                }
+                held.push(chunk);
+            }
+            match first {
+                Some((event, data)) if event == "error" => {
+                    let f = stream_failure(&data);
+                    if !last {
+                        return Attempt::Retry(f);
+                    }
+                    streamed_error.get_or_insert(f);
+                }
+                Some(_) => {}
+                None => {
+                    let f = Failure::overloaded(
+                        "Anthropic ended its answer before sending anything".to_owned(),
+                    );
+                    if !last {
+                        return Attempt::Retry(f);
+                    }
+                    if !self.sink.head_sent {
+                        let _ = self.sink.fail(&f).await;
+                        return Attempt::Broken(f);
+                    }
+                    let _ = self.sink.chunk(error_event(f.kind, &f.message)).await;
+                    return Attempt::Broken(f);
+                }
+            }
+        }
         if self.sink.head(status, raw.headers.clone()).await.is_err() {
             return Attempt::Gone;
         }
-        let mut parser = SseParser::new();
+        for chunk in held {
+            if self.sink.chunk(chunk).await.is_err() {
+                return Attempt::Gone;
+            }
+        }
         let mut kept: Vec<u8> = Vec::new();
         while let Some(chunk) = raw.body.next().await {
             let chunk = match chunk {
@@ -938,6 +994,9 @@ impl Job {
                 for ev in parser.push(&chunk) {
                     let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
                     usage.see(&ev.event, &data, self.started);
+                    if ev.event == "error" {
+                        streamed_error.get_or_insert_with(|| stream_failure(&data));
+                    }
                 }
             } else if kept.len() + chunk.len() <= USAGE_SCAN_LIMIT {
                 kept.extend_from_slice(&chunk);
@@ -945,6 +1004,9 @@ impl Job {
             if self.sink.chunk(chunk).await.is_err() {
                 return Attempt::Gone;
             }
+        }
+        if let Some(f) = streamed_error {
+            return Attempt::Broken(f);
         }
         if !is_sse && let Ok(msg) = serde_json::from_slice::<Value>(&kept) {
             usage.see_message(&msg);
@@ -1034,6 +1096,19 @@ impl Job {
         );
         record(&self.shared, t);
     }
+}
+
+/// What an Anthropic `error` event inside a stream says, as a failure.
+fn stream_failure(data: &Value) -> Failure {
+    let kind = data
+        .pointer("/error/type")
+        .and_then(Value::as_str)
+        .unwrap_or("api_error");
+    let message = data
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("no message");
+    Failure::overloaded(format!("Anthropic sent an error event ({kind}: {message})"))
 }
 
 async fn call_claude(

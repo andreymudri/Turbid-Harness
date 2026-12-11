@@ -162,6 +162,11 @@ enquanto houver candidato. O trace fica com o veredito `escalated`, cita o prime
 registra o que atendeu. Depois que algum conteúdo foi enviado, uma falha encerra o stream com um
 evento `error` da Anthropic, já que bytes enviados não voltam.
 
+Um stream 200 da Anthropic cujo primeiro evento (fora os `ping`) é um `error` também cai para o
+próximo candidato enquanto houver um; o proxy segura o stream até esse primeiro evento. Sem
+candidato, ele passa como veio. Todo evento `error` que chega ao Claude Code deixa o trace com o
+veredito `failed`.
+
 ### count_tokens
 
 O `POST /v1/messages/count_tokens` é roteado como uma mensagem. Ele pergunta ao backend local
