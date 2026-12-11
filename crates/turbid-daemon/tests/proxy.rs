@@ -29,14 +29,25 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const WAIT: Duration = Duration::from_secs(15);
 
-/// An environment variable every `cargo test` run sets; it stands in for the API key so no
-/// test has to change the process environment.
-const KEY_ENV: &str = "CARGO_PKG_NAME";
+/// The variable holding the test API key: PATH, which is set in a test run whether it
+/// comes from cargo or the test binary is run directly, so no test has to change the
+/// process environment (a variable only cargo sets, such as CARGO_PKG_NAME, made the proxy
+/// answer a misleading 529 when the binary ran outside cargo).
+const KEY_ENV: &str = "PATH";
+
+/// Fails with the reason when [`KEY_ENV`] is unset or empty: the daemon would have no API
+/// key and answer Claude-bound requests with errors that look like proxy bugs.
+fn assert_key_env() {
+    assert!(
+        std::env::var_os(KEY_ENV).is_some_and(|v| !v.is_empty()),
+        "{KEY_ENV} must be set: these tests use its value as the Anthropic API key"
+    );
+}
 /// An environment variable nobody sets: no API key.
 const NO_KEY_ENV: &str = "TURBID_TEST_NO_SUCH_KEY_VARIABLE";
 
 fn api_key() -> String {
-    std::env::var(KEY_ENV).expect("cargo sets CARGO_PKG_NAME for test runs")
+    std::env::var(KEY_ENV).expect("PATH is set; see assert_key_env")
 }
 
 fn now_ms() -> i64 {
@@ -320,6 +331,7 @@ struct Proxy {
 }
 
 async fn start(setup: &Setup, prep: impl FnOnce(&Paths)) -> Proxy {
+    assert_key_env();
     let home = tempfile::tempdir().unwrap();
     let paths = Paths::under(home.path().to_path_buf());
     std::fs::create_dir_all(&paths.config_dir).unwrap();

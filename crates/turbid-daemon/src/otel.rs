@@ -119,7 +119,7 @@ impl OtelExporter {
             headers,
             opts,
         };
-        let task = tokio::spawn(run(shared.clone(), sender)).abort_handle();
+        let task = tokio::spawn(crate::in_panic_scope(run(shared.clone(), sender))).abort_handle();
         OtelExporter {
             inner: Arc::new(Inner { shared, task }),
         }

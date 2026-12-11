@@ -481,7 +481,7 @@ mod tests {
         assert!(matches!(
             b.messages_raw(json!({"stream": true}), &[]).await,
             Err(BackendError::ContextExceeded {
-                tokens: 0,
+                tokens: 32769,
                 limit: 32768
             })
         ));

@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use serde_json::Value;
+use turbid_backends::backend::BackendError;
 use turbid_backends::scheduler::SchedError;
 use turbid_core::config::BackendKind;
 use turbid_core::guard::{self, GuardVerdict};
@@ -20,9 +21,6 @@ use turbid_core::shadow::{Capture, ShadowRunStore};
 use turbid_core::types::{Priority, RequestClass, Target, TargetKind};
 
 use crate::state::{InflightGuard, Shared, now_ms, read};
-
-/// Most characters of a backend error kept in a sample's reason.
-const DETAIL_CHARS: usize = 200;
 
 /// `<data_dir>/shadow_runs.json`.
 pub(crate) fn store(shared: &Shared) -> ShadowRunStore {
@@ -169,10 +167,7 @@ pub(crate) async fn run(
         let (agreed, reason) = match answer {
             Err(e) => (
                 false,
-                format!(
-                    "the local backend failed: {}",
-                    e.to_string().chars().take(DETAIL_CHARS).collect::<String>()
-                ),
+                format!("the local backend failed: {}", failure_kind(&e)),
             ),
             Ok(mut answer) => match guard::check_message(&tools, &answer) {
                 GuardVerdict::Failed(f) => (false, format!("guard failure: {f}")),
@@ -216,6 +211,17 @@ pub(crate) async fn run(
     })?;
     shared.broadcast(Event::ShadowFinished(run.clone()));
     Ok(run)
+}
+
+/// What kind of failure `e` is, by status or kind only: error bodies and messages may quote
+/// the replayed prompt, so none of their text goes into a sample.
+fn failure_kind(e: &BackendError) -> String {
+    match e {
+        BackendError::Status { status, .. } => format!("backend returned {status}"),
+        BackendError::ContextExceeded { .. } => "the prompt is too long for it".to_owned(),
+        BackendError::Unreachable(_) => "backend unreachable".to_owned(),
+        BackendError::Invalid(_) => "invalid response".to_owned(),
+    }
 }
 
 /// The captured request as sent to the local target: non-streaming, with the target's

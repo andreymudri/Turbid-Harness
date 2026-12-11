@@ -38,6 +38,8 @@ const MAX_LINE: usize = 1024 * 1024;
 /// Lines (calls and events) queued for one plugin before events are dropped.
 const QUEUE: usize = 256;
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+/// Wait before trying a busy (ETXTBSY) executable again.
+const ETXTBSY_RETRY: Duration = Duration::from_millis(20);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Counters for one plugin executable, for `status`.
@@ -137,11 +139,11 @@ impl PluginHost {
                                 }),
                             });
                             let path = expand_home(name, home.as_deref());
-                            let handle = tokio::spawn(supervise(
+                            let handle = tokio::spawn(crate::in_panic_scope(supervise(
                                 plugin.clone(),
                                 path,
                                 Arc::new(tokio::sync::Mutex::new(rx)),
-                            ));
+                            )));
                             tasks.push(handle.abort_handle());
                             all.push(plugin.clone());
                             plugin
@@ -447,7 +449,7 @@ async fn supervise(
         }
         first = false;
         let started = Instant::now();
-        match spawn(&path) {
+        match spawn(&path).await {
             Ok(child) => serve(&plugin, child, &rx).await,
             Err(e) => {
                 tracing::warn!(plugin = %plugin.name, error = %e, "could not start the plugin");
@@ -467,13 +469,25 @@ async fn supervise(
     }
 }
 
-fn spawn(path: &Path) -> std::io::Result<Child> {
-    Command::new(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+/// Starts the plugin. An executable just written may still be open for writing in another
+/// process (a fork racing the write inherits the descriptor) and fail with ETXTBSY; that is
+/// tried once more after `ETXTBSY_RETRY`.
+async fn spawn(path: &Path) -> std::io::Result<Child> {
+    let start = || {
+        Command::new(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+    };
+    match start() {
+        Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+            tokio::time::sleep(ETXTBSY_RETRY).await;
+            start()
+        }
+        other => other,
+    }
 }
 
 /// Serves one process until it exits or its pipes break, then kills it.
@@ -489,7 +503,7 @@ async fn serve(
     };
     if let Some(stderr) = child.stderr.take() {
         let name = plugin.name.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::in_panic_scope(async move {
             let mut lines = FramedRead::new(stderr, LinesCodec::new_with_max_length(MAX_LINE));
             while let Some(line) = lines.next().await {
                 match line {
@@ -498,9 +512,9 @@ async fn serve(
                     Err(LinesCodecError::Io(_)) => break,
                 }
             }
-        });
+        }));
     }
-    let mut writer = tokio::spawn(write_lines(rx.clone(), stdin));
+    let mut writer = tokio::spawn(crate::in_panic_scope(write_lines(rx.clone(), stdin)));
     plugin.running.store(true, Ordering::SeqCst);
     let mut lines = FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_LINE));
     loop {
@@ -569,5 +583,29 @@ mod tests {
             next_backoff(Some(MAX_BACKOFF), Duration::from_secs(61)),
             FIRST_BACKOFF
         );
+    }
+
+    #[tokio::test]
+    async fn a_freshly_written_executable_still_busy_is_tried_again() {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugin");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
+        // Still open for writing: exec fails with ETXTBSY until it is closed, 5 ms from now.
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            drop(f);
+        });
+        let child = spawn(&path).await;
+        closer.join().unwrap();
+        let mut child = child.unwrap();
+        assert!(child.wait().await.unwrap().success());
     }
 }

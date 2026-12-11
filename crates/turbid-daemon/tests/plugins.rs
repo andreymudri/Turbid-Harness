@@ -1,6 +1,6 @@
 //! Plugin host tests: fake plugins are small python3 scripts written to temp dirs and spoken
 //! to over newline-delimited JSON-RPC 2.0. Each test skips (with a message) when `python3`
-//! is not on PATH.
+//! is not on PATH, and fails instead when the `CI` variable is set.
 
 // Test helpers outside `#[test]` fns fail loudly on setup errors, as the tests themselves do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -17,13 +17,20 @@ use turbid_daemon::plugins::PluginHost;
 
 const WAIT: Duration = Duration::from_secs(10);
 
+/// Whether python3 runs. Missing, the test skips with a printed reason, except under CI
+/// (the `CI` variable set), where a missing python3 fails the test instead of passing it
+/// without checking anything.
 fn have_python() -> bool {
     let ok = std::process::Command::new("python3")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("skipping: python3 is not available");
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "python3 is not on PATH, and CI is set: the plugin tests need python3 in CI (install it in the job)"
+        );
+        eprintln!("skipping: python3 is not available (set CI to make this a failure)");
     }
     ok
 }
@@ -180,7 +187,7 @@ async fn slow_broken_and_lying_plugins_fail_open() {
         dir.path(),
         "slow",
         "",
-        "time.sleep(2)\nreply(msg, {\"candidates\": []})",
+        "time.sleep(5)\nreply(msg, {\"candidates\": []})",
     );
     let garbage = plugin(
         dir.path(),
@@ -205,17 +212,25 @@ async fn slow_broken_and_lying_plugins_fail_open() {
         .join("does-not-exist")
         .to_string_lossy()
         .into_owned();
-    let mut c = cfg(300);
+    // Long enough for a loaded machine to answer, far shorter than the slow plugin.
+    let mut c = cfg(1500);
     c.route = vec![
         slow.clone(),
         garbage.clone(),
         stranger.clone(),
         error.clone(),
-        missing,
+        missing.clone(),
     ];
     let host = PluginHost::start(&c, true);
-    // The missing executable never becomes ready; give the others time to start.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The missing executable never becomes ready (so `ready` would time out); wait for the
+    // others to be up.
+    wait_for(|| {
+        host.stats()
+            .iter()
+            .filter(|s| s.name != missing)
+            .all(|s| s.running)
+    })
+    .await;
     let original = ["local:a", "claude:sonnet"];
     let out = host
         .route(route_params(RequestClass::Main, &original))
@@ -300,6 +315,36 @@ async fn stream_end_escalates_when_any_plugin_asks() {
 }
 
 #[tokio::test]
+async fn the_budget_applies_to_stream_end_too() {
+    if !have_python() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let slow = plugin(
+        dir.path(),
+        "slow",
+        "",
+        "time.sleep(5)\nreply(msg, {\"escalate\": True})",
+    );
+    let mut c = cfg(500);
+    c.stream_end = vec![slow];
+    let host = started(&c).await;
+    let started_at = Instant::now();
+    let escalate = host
+        .stream_end(StreamEndParams {
+            trace_id: "tr1".into(),
+            class: RequestClass::Main,
+            target: t("local:a"),
+            verdict: "failed".into(),
+            guard: None,
+        })
+        .await;
+    assert!(!escalate, "a late answer is ignored");
+    assert!(started_at.elapsed() < Duration::from_secs(3));
+    assert_eq!(host.stats()[0].timeouts, 1);
+}
+
+#[tokio::test]
 async fn one_process_per_executable_and_events_are_notifications() {
     if !have_python() {
         return;
@@ -351,9 +396,13 @@ async fn a_plugin_that_exits_is_restarted() {
     let mut c = cfg(5000);
     c.route = vec![once];
     let host = started(&c).await;
+    // Count from here: a start that had to be retried already counts as a restart.
+    let before = host.stats()[0].restarts;
     let params = || route_params(RequestClass::Main, &["local:a", "local:b"]);
     assert_eq!(host.route(params()).await, vec![t("local:b"), t("local:a")]);
-    wait_for(|| host.stats()[0].restarts == 1 && host.stats()[0].running).await;
+    // The process that answered exits; its successor is up once the count moved on and the
+    // plugin runs again.
+    wait_for(|| host.stats()[0].restarts == before + 1 && host.stats()[0].running).await;
     assert_eq!(
         host.route(params()).await,
         vec![t("local:b"), t("local:a")],

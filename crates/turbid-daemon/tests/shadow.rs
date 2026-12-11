@@ -28,8 +28,20 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const WAIT: Duration = Duration::from_secs(15);
 
-/// An environment variable every `cargo test` run sets; it stands in for the API key.
-const KEY_ENV: &str = "CARGO_PKG_NAME";
+/// The variable holding the test API key: PATH, which is set in a test run whether it
+/// comes from cargo or the test binary is run directly, so no test has to change the
+/// process environment (a variable only cargo sets, such as CARGO_PKG_NAME, made the proxy
+/// answer a misleading 529 when the binary ran outside cargo).
+const KEY_ENV: &str = "PATH";
+
+/// Fails with the reason when [`KEY_ENV`] is unset or empty: the daemon would have no API
+/// key and answer Claude-bound requests with errors that look like proxy bugs.
+fn assert_key_env() {
+    assert!(
+        std::env::var_os(KEY_ENV).is_some_and(|v| !v.is_empty()),
+        "{KEY_ENV} must be set: these tests use its value as the Anthropic API key"
+    );
+}
 
 /// Claude's captured answer, and what an agreeing local model says.
 const CLAUDE_TEXT: &str = "The config file sets the proxy port to 8080 for local use.";
@@ -240,6 +252,7 @@ struct Daemon {
 }
 
 async fn start(setup: Setup, prep: impl FnOnce(&Paths)) -> Daemon {
+    assert_key_env();
     let home = tempfile::tempdir().unwrap();
     let paths = Paths::under(home.path().to_path_buf());
     std::fs::create_dir_all(&paths.config_dir).unwrap();
@@ -362,6 +375,48 @@ async fn shadow(d: &Daemon, n: Option<u32>) -> Value {
     let e = events.event_of_kind("shadow_finished").await;
     assert_eq!(e["id"], id.as_str(), "{e}");
     e
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_error_body_never_reaches_the_sample_reason() {
+    let ollama = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version": "0.12.0"})))
+        .mount(&ollama)
+        .await;
+    // The error body quotes the prompt back, as some servers do.
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"message": "cannot parse 'where is the port? marker-error-0' near token 3"}
+        })))
+        .mount(&ollama)
+        .await;
+    let anthropic = anthropic_mock().await;
+    let d = start(Setup::new(&ollama, &anthropic), |paths| {
+        let store = CaptureStore::new(paths.data_dir.join("captures"), 200);
+        store
+            .save(
+                RequestClass::Auxiliary,
+                &captured_request("marker-error-0"),
+                &message("claude-haiku-4-5", CLAUDE_TEXT),
+            )
+            .unwrap();
+    })
+    .await;
+    let run = shadow(&d, None).await;
+    assert_eq!(run["samples"], 1, "{run}");
+    let reason = run["details"][0]["reason"].as_str().unwrap();
+    assert_eq!(
+        reason, "the local backend failed: backend returned 400",
+        "{run}"
+    );
+    let text = run.to_string();
+    for secret in ["where is the port", "marker-error", "cannot parse"] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+    d.stop().await;
 }
 
 async fn tune(d: &Daemon) -> Vec<Value> {

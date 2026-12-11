@@ -123,6 +123,8 @@ are any, the sessions escalated to Claude and the open incidents, for example
 
 `turbid run` loads a small Claude Code plugin named `turbid` with five slash commands. Each one
 runs a `turbid` command and has Claude report the result; they may only run `turbid` itself.
+`turbid run` writes them with the absolute path of the turbid it was started from, so they work
+even when turbid is not on Claude Code's `PATH`.
 
 | Command | Runs |
 | --- | --- |
@@ -264,7 +266,7 @@ With `vault.learn` on, turbid files a learning:
 | --- | --- | --- |
 | `turbid proposals approve <id>` | `Turbid: <proposal title>` | The rationale, the evidence count and the diff |
 | `turbid probe <target>` of a model with no earlier scorecard | `Turbid: probe of <model> on <target>` | How many cases passed, the classes it is routable for, and one line per case |
-| `turbid improve` when Claude exits 0 | `Turbid self-repair: <incident title>` | The incident id, kind and count, the branch and the pull request URL |
+| `turbid improve` when Claude exits 0 and prints a pull request URL | `Turbid self-repair: <incident id> (<kind>)` | The incident id, kind and count, the branch and the pull request URL |
 
 Each time, turbid first asks vault-mcp for a preview and prints it, then asks
 `file this learning in the vault? [y/N]`. Only `y` (or `yes`) files it; with `--yes` on that command it is

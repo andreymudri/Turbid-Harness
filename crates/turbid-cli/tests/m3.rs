@@ -556,16 +556,43 @@ fn turbid_checkout(env: &Env) -> PathBuf {
 /// A fake `claude` that records its argv (one per line) and working directory, prints a
 /// pull request URL like `gh pr create` would, and exits with `code`.
 fn fake_claude(env: &Env, code: i32) -> (PathBuf, PathBuf) {
+    fake_claude_saying(
+        env,
+        code,
+        "opened https://github.com/andreymudri/Turbid-Harness/pull/42",
+    )
+}
+
+/// A fake claude that records its argv and cwd, prints `line` and exits with `code`.
+fn fake_claude_saying(env: &Env, code: i32, line: &str) -> (PathBuf, PathBuf) {
     let record = env.dir.path().join("claude-argv");
     let script = env.script(
         "fake-claude",
         &format!(
             "pwd > '{rec}.cwd'\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{rec}'\n\
-             echo 'opened https://github.com/andreymudri/Turbid-Harness/pull/42'\nexit {code}",
+             echo '{line}'\nexit {code}",
             rec = record.display()
         ),
     );
     (script, record)
+}
+
+/// The worktree `improve` printed (`  worktree  <path>`), checked to be a fresh name in the
+/// private `<data_dir>/improve` for `id`.
+fn worktree_in(env: &Env, out: &str, id: &str) -> PathBuf {
+    let line = out
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("worktree"))
+        .unwrap_or_else(|| panic!("no worktree line in {out}"));
+    let path = PathBuf::from(line.trim());
+    assert_eq!(
+        path.parent(),
+        Some(env.paths().data_dir.join("improve").as_path()),
+        "{out}"
+    );
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with(&format!("improve-{id}-")), "{name}");
+    path
 }
 
 fn improve_config(repo: &Path, claude: &Path, extra: &str) -> String {
@@ -626,9 +653,8 @@ fn improve_dry_run_prints_the_plan_and_runs_nothing() {
 
     let out = env.run(&["improve", "--dry-run"]).ok();
     let branch = format!("improve/{}", incident.id);
-    let worktree = env.tmp().join(format!("improve-{}", incident.id));
+    let worktree = worktree_in(&env, &out, &incident.id);
     assert!(out.contains(&branch), "{out}");
-    assert!(out.contains(&worktree.display().to_string()), "{out}");
     assert!(
         out.contains(&format!(
             "crates/turbid-daemon/tests/fixtures/conformance/incident-{}.json",
@@ -659,7 +685,14 @@ fn improve_drafts_a_fix_in_a_new_worktree() {
 
     let out = env.run(&["improve", &incident.id]).ok();
     let branch = format!("improve/{}", incident.id);
-    let worktree = env.tmp().join(format!("improve-{}", incident.id));
+    let worktree = worktree_in(&env, &out, &incident.id);
+    // Its parent is private to this user.
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(worktree.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
 
     // The worktree is on the new branch, made from main, and left for review.
     assert!(worktree.is_dir(), "{out}");
@@ -735,7 +768,41 @@ fn improve_keeps_the_incident_open_when_claude_fails() {
         IncidentState::Open
     );
     // The worktree stays for a look at what happened.
-    assert!(env.tmp().join(format!("improve-{}", incident.id)).is_dir());
+    assert!(worktree_in(&env, &out.stdout(), &incident.id).is_dir());
+}
+
+#[test]
+fn improve_keeps_the_incident_open_when_claude_opens_no_pull_request() {
+    let env = Env::new();
+    let (claude, _) = fake_claude_saying(&env, 0, "I gave up; nothing was pushed");
+    let repo = turbid_checkout(&env);
+    let vault = fake_vault(&env, "vault_search,vault_learn", true);
+    let extra = vault
+        .as_ref()
+        .map(|(v, _)| format!("\n{v}"))
+        .unwrap_or_default();
+    env.write_user_config(&improve_config(&repo, &claude, &extra));
+    let incident = record_incident(&env, "frobnicate");
+    let out = env.run(&["improve", &incident.id, "--yes"]);
+    assert_ne!(out.code(), 0, "{}", out.stdout());
+    let all = format!("{}{}", out.stdout(), out.stderr());
+    assert!(all.contains("no pull request"), "{all}");
+    let worktree = all
+        .lines()
+        .find(|l| l.contains("worktree") && l.contains("improve-"))
+        .unwrap_or_default();
+    assert!(!worktree.is_empty(), "the worktree is not named: {all}");
+    assert_eq!(
+        env.incidents().get(&incident.id).unwrap().unwrap().state,
+        IncidentState::Open
+    );
+    if let Some((_, log)) = vault {
+        let calls = vault_calls(&log);
+        assert!(
+            calls.iter().all(|c| c["name"] != "vault_learn"),
+            "{calls:?}"
+        );
+    }
 }
 
 #[test]
@@ -812,7 +879,12 @@ for line in sys.stdin:
 /// `[vault]` config for the fake vault offering `tools`; the log path is returned.
 fn fake_vault(env: &Env, tools: &str, learn: bool) -> Option<(String, PathBuf)> {
     let Some(python) = python3() else {
-        eprintln!("skipping: python3 is not on PATH");
+        // Under CI a missing python3 must fail, not pass the test without checking anything.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "python3 is not on PATH, and CI is set: the fake vault-mcp needs python3 in CI (install it in the job)"
+        );
+        eprintln!("skipping: python3 is not on PATH (set CI to make this a failure)");
         return None;
     };
     let script = env.dir.path().join("fake_vault.py");
@@ -869,12 +941,10 @@ fn improve_files_a_learning_after_a_preview_only_with_yes() {
         calls[2]["arguments"]["title"],
         calls[1]["arguments"]["title"]
     );
-    assert!(
-        calls[2]["arguments"]["title"]
-            .as_str()
-            .unwrap()
-            .contains(&b.title)
-    );
+    // Named by the incident's id and kind, never its (possibly model-made) title.
+    let title = calls[2]["arguments"]["title"].as_str().unwrap();
+    assert!(title.contains(&b.id), "{title}");
+    assert!(!title.contains(&b.title), "{title}");
 }
 
 #[test]
@@ -949,6 +1019,76 @@ async fn an_approved_proposal_is_filed_as_a_learning() {
     assert!(body.contains("+cache_sticky = false"), "{body}");
 }
 
+#[tokio::test]
+async fn probing_a_first_seen_model_files_a_learning_after_a_preview() {
+    let env = Env::new();
+    let Some((vault, log)) = fake_vault(&env, "vault_search,vault_learn", true) else {
+        return;
+    };
+    let server = MockServer::start().await;
+    for (p, body) in [
+        ("/health", json!({})),
+        ("/version", json!({"version": "0.11.0"})),
+        (
+            "/v1/models",
+            json!({"object": "list", "data": [{"id": "qwen3-probe", "object": "model"}]}),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "qwen3-probe",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn", "stop_sequence": null,
+            "usage": {"input_tokens": 5, "output_tokens": 1}
+        })))
+        .mount(&server)
+        .await;
+    env.write_user_config(&format!(
+        "[features]\nvault = false\ngpu_scheduler = false\ntuner = false\n\n\
+         [backends.gpu]\nkind = \"vllm\"\nurl = \"{}\"\nmodel = \"qwen3-probe\"\ncontext = 8192\n\n{vault}",
+        server.uri()
+    ));
+    let _daemon = env.daemon().await;
+
+    let out = run_async(env.cmd(&["probe", "local:gpu", "--yes"]))
+        .await
+        .ok();
+    assert!(out.contains("PREVIEW: "), "{out}");
+    assert!(out.contains("filed: "), "{out}");
+    let calls = vault_calls(&log);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls.iter().all(|c| c["name"] == "vault_learn"),
+        "{calls:?}"
+    );
+    assert_eq!(calls[0]["arguments"]["preview"], true);
+    assert_eq!(calls[1]["arguments"]["preview"], false);
+    assert_eq!(
+        calls[1]["arguments"]["title"],
+        "Turbid: probe of qwen3-probe on local:gpu"
+    );
+    assert_eq!(
+        calls[0]["arguments"]["title"],
+        calls[1]["arguments"]["title"]
+    );
+    let body = calls[1]["arguments"]["body"].as_str().unwrap();
+    assert!(body.contains("for the first time"), "{body}");
+    assert!(body.contains("cases passed"), "{body}");
+
+    // The same model probed again is not news: nothing more is filed.
+    run_async(env.cmd(&["probe", "local:gpu", "--yes"]))
+        .await
+        .ok();
+    assert_eq!(vault_calls(&log).len(), 2);
+}
+
 // ---- turbid run and the bundled plugin ----
 
 const PLUGIN_FILES: [&str; 6] = [
@@ -1001,6 +1141,19 @@ async fn run_writes_the_bundled_plugin_and_passes_its_dir() {
     .unwrap();
     assert_eq!(manifest["name"], "turbid");
     assert_eq!(manifest["version"], "0.3.0");
+    // The commands run this turbid by its absolute path, so they work with turbid off PATH.
+    let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_turbid")).unwrap();
+    let exe = exe.display().to_string();
+    assert!(Path::new(&exe).is_absolute());
+    for f in PLUGIN_FILES.iter().filter(|f| f.starts_with("commands/")) {
+        let text = std::fs::read_to_string(plugin_dir.join(f)).unwrap();
+        assert!(
+            text.contains(&format!("allowed-tools: Bash({exe}:*)\n")),
+            "{f}: {text}"
+        );
+        assert!(text.contains(&format!("!`{exe} ")), "{f}: {text}");
+        assert!(!text.contains("!`turbid "), "{f}: {text}");
+    }
 
     // A changed file is put back on the next run.
     let status = plugin_dir.join("commands/status.md");

@@ -354,6 +354,8 @@ pub enum BackendKind {
     LlamaCpp,
     Vllm,
     Sglang,
+    /// `lm-studio`; `lmstudio` is accepted too.
+    #[serde(alias = "lmstudio")]
     LmStudio,
     Anthropic,
 }
@@ -372,6 +374,11 @@ pub struct BackendConfig {
     pub slots: u32,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// For `vllm`, `sglang` and `lm-studio`: an environment variable holding a key sent as
+    /// `Authorization: Bearer <key>` (nothing is sent when it is unset or empty). Not used by
+    /// the other kinds; `anthropic` reads `proxy.api_key_env`.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
 }
 
 fn one() -> u32 {
@@ -448,7 +455,8 @@ pub struct Plugins {
     pub request: Vec<String>,
     pub stream_end: Vec<String>,
     pub event: Vec<String>,
-    /// Milliseconds a hot-path hook (`route`, `request`) may take before it is skipped.
+    /// Milliseconds any hook call (`route`, `request`, `stream_end`) may take before its
+    /// answer is ignored; `event` notifications are not waited for.
     pub budget_ms: u32,
 }
 
@@ -1058,6 +1066,30 @@ to = ["local:qwen8b", "claude:haiku"]
 match = { class = "main" }
 to = ["claude:opus"]
 "#;
+
+    #[test]
+    fn backends_may_name_an_api_key_env() {
+        let b: BackendConfig = toml::from_str(
+            "kind = \"vllm\"\nurl = \"http://h:8000\"\napi_key_env = \"VLLM_KEY\"\n",
+        )
+        .unwrap();
+        assert_eq!(b.api_key_env.as_deref(), Some("VLLM_KEY"));
+        let b: BackendConfig =
+            toml::from_str("kind = \"vllm\"\nurl = \"http://h:8000\"\n").unwrap();
+        assert_eq!(b.api_key_env, None);
+    }
+
+    #[test]
+    fn lm_studio_parses_with_or_without_the_dash() {
+        for spelling in ["lm-studio", "lmstudio"] {
+            let text = format!("kind = \"{spelling}\"\nurl = \"http://127.0.0.1:1234\"\n");
+            let b: BackendConfig = toml::from_str(&text).unwrap();
+            assert_eq!(b.kind, BackendKind::LmStudio, "{spelling}");
+        }
+        // Written back in the canonical spelling.
+        let v = toml::Value::try_from(BackendKind::LmStudio).unwrap();
+        assert_eq!(v.as_str(), Some("lm-studio"));
+    }
 
     #[test]
     fn defaults_when_no_files_exist() {

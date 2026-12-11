@@ -88,12 +88,13 @@ No backends by default; `turbid init` writes one for the server it finds.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `kind` | required | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` or `anthropic` |
+| `kind` | required | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` (`lmstudio` is accepted too) or `anthropic` |
 | `url` | required | `http://` or `https://` base URL of the server |
 | `model` | none | Model name the server should use |
 | `context` | none | Context the server is configured to serve, in tokens |
 | `slots` | `1` | How many requests it runs at once (at least 1) |
 | `enabled` | `true` | Set `false` to keep a backend declared but unused |
+| `api_key_env` | none | `vllm`, `sglang`, `lm-studio`: environment variable whose value is sent as `Authorization: Bearer <key>` (nothing when unset or empty) |
 
 ### `[[routes]]`
 
@@ -182,7 +183,7 @@ Hook commands (M3). The four hook lists default to `[]`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `route`, `request`, `stream_end`, `event` | `[]` | Plugin executables for each hook |
-| `budget_ms` | `20` | Milliseconds a hot-path hook (`route`, `request`) may take before it is skipped (at least 1) |
+| `budget_ms` | `20` | Milliseconds any hook call (`route`, `request`, `stream_end`) may take before its answer is ignored (at least 1); `event` notifications are not waited for |
 
 ### `[vault]`
 
@@ -205,7 +206,9 @@ Claude's answers are kept on disk in files only you can read (0600).
 
 ### `[shadow]`
 
-When a shadow replay counts as evidence for routing a class to a local target (M3).
+When a shadow replay counts as evidence for routing a class to a local target (M3). The tuner
+never proposes sending a class to a local target first without a passing run, whatever
+`probes.required` says.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

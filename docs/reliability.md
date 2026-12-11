@@ -28,11 +28,15 @@ The guard works event by event, so streaming stays streaming:
   checked against the `input_schema` of that tool in the request, and the whole block goes out
   at once, or not at all.
 - A text block that starts like a tool call written as text (`<tool`, `{` or a ```` ``` ````
-  fence) is held until it is clear what it is. When it is exactly one call to a tool the
+  fence) is held until it is clear what it is. It is released as soon as it cannot be a single
+  call any more: the fence's language is not `json` (or empty), text follows the closed fence,
+  JSON object or `</tool_call>`, or the block grows past 4 KB. When it is exactly one call to a tool the
   request offers, for example `<tool_call>{"name": "read", "arguments": {...}}</tool_call>`,
   Claude Code gets it as a real `tool_use` block. The trace's verdict is then `repaired`.
 - `message_start` and `ping` frames wait until the first content event, so a failure before
-  any content can still fall back to the next target without Claude Code noticing.
+  any content can still fall back to the next target without Claude Code noticing. While
+  Claude Code gets nothing for 5 s (a silent backend or a held block), the proxy sends it a
+  `ping` so the connection stays alive.
 
 The guard fails an answer when:
 
@@ -41,15 +45,19 @@ The guard fails an answer when:
 | Malformed tool input | The input of a tool call is not valid JSON |
 | Schema violation | The input does not match the tool's `input_schema` (for example a missing required key) |
 | Unknown tool | A call to a tool the request does not offer |
-| Repeated tool call | The same tool with the same input three times, counting the earlier turns of the conversation |
-| Text loop | The same 40-character passage three times within the last 200 characters of text |
+| Repeated tool call | The same tool with the same input three times in a row, counting the calls at the end of the earlier turns (any different call in between starts the count again), or three times within one answer. An edit/test cycle or re-reading a file after an edit is not a repeat |
+| Text loop | The same 40-character passage three times within the last 200 characters of text. Passages with fewer than 8 different non-space characters (`====` banners, `----` rules, deep indentation) do not count |
 | Empty answer | The answer ended with no content block at all |
 
 The stream guard fails on the first bad tool call; `escalation.max_bad_tool_calls` applies to
 the local agents behind `local_explore` and `local_review`, not to the guard.
 
 Guard failures, and the details in traces and incidents, name tools and schema keys, never
-prompt or answer text.
+prompt or answer text. A tool name is shown only when the request declares that tool and the
+name is at most 64 characters of `A-Z a-z 0-9 _ . : -`; any other name (one the model made up,
+say) appears as a label with its length and a short hash, such as
+`<undeclared tool, 42 chars, h:1a2b3c4d>`. Event and field names a backend invents are
+labelled the same way in incidents.
 
 ## Escalation and cool-off
 
@@ -84,7 +92,7 @@ An incident is something Turbid failed to handle (ADR-013). The daemon records o
 | `unknown_field` | A request body has a field Turbid does not know (a new Claude Code release, usually); the request is still served |
 | `unparsed_event` | A local backend sent an SSE event Turbid does not know; the stream goes on |
 | `backend_error` | A local backend failed in a way Turbid has no rewording for (not a context overflow, not an unreachable server) |
-| `panic` | A request handler panicked; Claude Code gets an `api_error` and the daemon keeps serving |
+| `panic` | A proxy request handler or another daemon task panicked. A handler's panic is one incident naming the request's trace; Claude Code gets an `api_error` and the daemon keeps serving. Panics outside the daemon's tasks are not recorded |
 | `vault_error` | A vault call failed |
 
 The same problem recorded again does not make a new incident: each incident has a stable id
@@ -136,17 +144,22 @@ For each incident it:
 
 1. refuses when `features.self_repair = "off"`, when `self_repair.repo` is unset, or when that
    folder is not a git checkout of Turbid-Harness (it must have `crates/turbid-daemon`);
-2. runs `git -C <repo> worktree add -b improve/<id> <tmp>/improve-<id> <base>`;
+2. runs `git -C <repo> worktree add -b improve/<id> <data_dir>/improve/improve-<id>-<random> <base>`.
+   `<data_dir>/improve` is made private to you (0700; a symlink there is refused), the random
+   suffix makes the path unpredictable, and a path that already exists is refused;
 3. writes the incident as `crates/turbid-daemon/tests/fixtures/conformance/incident-<id>.json`
    in the worktree: its metadata and its redacted fixture;
 4. runs `claude -p <prompt> --max-turns <max_turns> --permission-mode acceptEdits` in the
-   worktree. The prompt tells Claude to read the repo's rules, complete the fixture into the
+   worktree. The prompt names the incident only by its id and kind (the title and signature
+   may hold names a model made up, so Claude reads them from the fixture file, as data). It
+   tells Claude to read the repo's rules, complete the fixture into the
    [conformance format](#conformance-fixtures) and watch it fail, fix the cause, run the tests,
    fmt and clippy, commit with the repo's git identity and no AI attribution trailers, push the
    branch and open a **draft** pull request linking the incident, and never merge, never push to
    the base branch and never mark the pull request ready;
 5. prints Claude's output, and the pull request URL when one was printed. When Claude exits 0
-   the incident becomes `drafted`; otherwise it stays `open`.
+   and printed a pull request URL, the incident becomes `drafted`. Otherwise it stays `open`,
+   `improve` warns naming the worktree, files no learning and exits non-zero.
 
 The worktree stays in place for you to review either way. `--dry-run` prints the worktree,
 branch, fixture path and the exact `git` and `claude` commands without creating or running
@@ -210,12 +223,14 @@ target only (never to Anthropic), at background priority through the backend's q
 request whose turn comes while local work is paused is skipped. Each local answer is guarded
 and compared with Claude's: when Claude called tools, the local answer must call the same
 tools in the same order with valid inputs; otherwise it must have text, not be cut off, and
-share enough words with Claude's answer. `turbid shadow` prints the agreement table; the run is
+share enough words with Claude's answer. A request the local backend fails is a disagreement
+whose reason names only the kind of failure, such as `backend returned 400`, never the error
+body (which may quote the prompt). `turbid shadow` prints the agreement table; the run is
 kept in `~/.local/share/turbid/shadow_runs.json`.
 
-The tuner uses runs as evidence: with `probes.required` on, it proposes sending a class to a
-local target first only after a run for that target and class, newer than 7 days, with at
-least `shadow.min_samples` (20) samples and an agreement of at least `shadow.min_agreement`
+The tuner uses runs as evidence: it proposes sending a class to a local target first only
+after a run for that target and class (whatever `probes.required` says), newer than 7 days,
+with at least `shadow.min_samples` (20) samples and an agreement of at least `shadow.min_agreement`
 (0.9). The proposal cites it, for example "shadow replay matched Claude on 19 of 20 captured
 requests".
 
@@ -270,7 +285,7 @@ M3 adds three server kinds that speak Anthropic's `/v1/messages` themselves, lik
 | --- | --- | --- | --- |
 | `vllm` | [vLLM](https://docs.vllm.ai) | `http://127.0.0.1:8000` | `GET /health` |
 | `sglang` | [SGLang](https://docs.sglang.ai) | `http://127.0.0.1:30000` | `GET /health` |
-| `lm-studio` | [LM Studio](https://lmstudio.ai) | `http://127.0.0.1:1234` | `GET /v1/models` |
+| `lm-studio` (or `lmstudio`) | [LM Studio](https://lmstudio.ai) | `http://127.0.0.1:1234` | `GET /v1/models` |
 
 ```toml
 [backends.big]
@@ -285,5 +300,6 @@ slots = 4
 them like any other backend. Turbid lists their models from `GET /v1/models` and does not load
 or unload models on them. Token counts use the server's `/v1/messages/count_tokens` when it
 serves one. `tool_choice` is passed on to vLLM and SGLang; LM Studio does not get it.
-A server that needs an API key is not supported yet: Turbid sends these servers no
-`Authorization` header.
+For a server that needs an API key, set `api_key_env` on the backend to the name of an
+environment variable holding it; Turbid then sends `Authorization: Bearer <key>` (nothing when
+the variable is unset or empty).

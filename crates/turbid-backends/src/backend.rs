@@ -228,8 +228,8 @@ pub fn from_config_with_key_env(
     })
 }
 
-/// A [`crate::compat::CompatBackend`] for `cfg`. `BackendConfig` has no per-backend key
-/// setting, so it is built without `api_key_env` and sends no `Authorization` header.
+/// A [`crate::compat::CompatBackend`] for `cfg`, sending `cfg.api_key_env`'s value as a
+/// bearer key when that variable is set.
 fn compat(
     name: &str,
     cfg: &turbid_core::config::BackendConfig,
@@ -243,7 +243,7 @@ fn compat(
         cfg.model.clone(),
         cfg.context,
         cfg.slots,
-        None,
+        cfg.api_key_env.clone(),
     )?))
 }
 
@@ -292,8 +292,11 @@ pub(crate) async fn read_json(
 }
 
 /// Map an error status and body to a [`BackendError`]: context overflows become
-/// [`BackendError::ContextExceeded`] (numbers parsed when present, else `tokens: 0` and
-/// `limit: context` or 0), anything else [`BackendError::Status`].
+/// [`BackendError::ContextExceeded`], anything else [`BackendError::Status`]. The numbers
+/// are read by their wording ([`overflow_numbers`]), since servers order them differently
+/// (vLLM names the limit first). The result always has more tokens than the limit: when the
+/// server gives no token count, it is one over the limit (`context` when the body names no
+/// limit, else 0).
 pub(crate) fn classify_error(status: u16, body: &str, context: Option<u32>) -> BackendError {
     let lower = body.to_lowercase();
     let is_context = [
@@ -311,27 +314,122 @@ pub(crate) fn classify_error(status: u16, body: &str, context: Option<u32>) -> B
     }
     let json: Option<Value> = serde_json::from_str(body).ok();
     let field = |k: &str| json.as_ref().and_then(|j| find_u32(j, k));
-    if let (Some(tokens), Some(limit)) = (field("n_prompt_tokens"), field("n_ctx")) {
-        return BackendError::ContextExceeded { tokens, limit };
-    }
     let message = json
         .as_ref()
-        .and_then(|j| find_str(j, "message"))
+        .and_then(|j| find_str(j, "message").or_else(|| find_str(j, "error")))
         .unwrap_or(body);
-    let numbers: Vec<u32> = message
-        .split(|c: char| !c.is_ascii_digit())
-        .filter_map(|s| s.parse().ok())
-        .collect();
-    match numbers.as_slice() {
-        [tokens, limit, ..] => BackendError::ContextExceeded {
-            tokens: *tokens,
-            limit: *limit,
-        },
-        _ => BackendError::ContextExceeded {
-            tokens: 0,
-            limit: context.unwrap_or(0),
-        },
+    let read = overflow_numbers(message);
+    let limit = field("n_ctx").or(read.limit).or(context).unwrap_or(0);
+    let tokens = field("n_prompt_tokens")
+        .or(read.tokens)
+        .or_else(|| read.excess.map(|n| limit.saturating_add(n)))
+        .unwrap_or(0);
+    let tokens = if limit > 0 && tokens <= limit {
+        limit.saturating_add(1)
+    } else {
+        tokens
+    };
+    BackendError::ContextExceeded { tokens, limit }
+}
+
+/// Numbers in a context-overflow message, by what the words around them say.
+#[derive(Debug, Default, PartialEq)]
+struct OverflowNumbers {
+    tokens: Option<u32>,
+    limit: Option<u32>,
+    /// How many tokens over the limit ("exceeded … by 100 tokens").
+    excess: Option<u32>,
+}
+
+/// Words before a number (since the previous number) that make it the limit.
+const LIMIT_WORDS: &[&str] = &[
+    "maximum",
+    "max ",
+    "limit",
+    "context length",
+    "context size",
+    "context window",
+    "n_ctx",
+];
+/// Words before a number that make it the request's size.
+const TOKEN_WORDS: &[&str] = &[
+    "requested",
+    "request has",
+    "prompt",
+    "input",
+    "messages",
+    "got",
+];
+
+/// Reads the token count, the limit and an excess out of `message`. Each number is judged by
+/// the closest of [`LIMIT_WORDS`] / [`TOKEN_WORDS`] before it (since the previous number),
+/// `maximum`/`limit` right after it ("… > 200000 maximum"), or a `by` right before it (an
+/// excess). Two numbers no wording explains are read as the larger being the tokens.
+fn overflow_numbers(message: &str) -> OverflowNumbers {
+    let lower = message.to_lowercase();
+    let mut out = OverflowNumbers::default();
+    let mut unexplained = Vec::new();
+    let mut since = 0;
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        // Part of a word or a decimal ("qwen3", "1.5"): not a count.
+        let glued = |b: u8| b.is_ascii_alphabetic() || b == b'.' || b == b'_';
+        if (start > 0 && glued(bytes[start - 1])) || (i < bytes.len() && glued(bytes[i])) {
+            since = i;
+            continue;
+        }
+        let Ok(n) = lower[start..i].parse::<u32>() else {
+            since = i;
+            continue;
+        };
+        let before = &lower[since..start];
+        let after: String = lower[i..].chars().take(24).collect();
+        since = i;
+        let rightmost = |words: &[&str]| words.iter().filter_map(|w| before.rfind(w)).max();
+        let after_limit = ["maximum", "max", "limit"].iter().any(|w| {
+            after
+                .trim_start()
+                .trim_start_matches("tokens")
+                .trim_start()
+                .starts_with(w)
+        });
+        let kind = if before.trim_end().ends_with(" by") {
+            Some("excess")
+        } else if after_limit {
+            Some("limit")
+        } else {
+            match (rightmost(LIMIT_WORDS), rightmost(TOKEN_WORDS)) {
+                (Some(l), Some(t)) => Some(if l > t { "limit" } else { "tokens" }),
+                (Some(_), None) => Some("limit"),
+                (None, Some(_)) => Some("tokens"),
+                (None, None) => None,
+            }
+        };
+        match kind {
+            Some("excess") if out.excess.is_none() => out.excess = Some(n),
+            Some("limit") if out.limit.is_none() => out.limit = Some(n),
+            Some("tokens") if out.tokens.is_none() => out.tokens = Some(n),
+            Some(_) => {}
+            None => unexplained.push(n),
+        }
     }
+    if out.tokens.is_none()
+        && out.limit.is_none()
+        && let [a, b, ..] = unexplained.as_slice()
+    {
+        out.tokens = Some(*a.max(b));
+        out.limit = Some(*a.min(b));
+    }
+    out
 }
 
 fn find_u32(v: &Value, key: &str) -> Option<u32> {
@@ -518,6 +616,7 @@ mod tests {
             context: Some(8192),
             slots: 2,
             enabled: true,
+            api_key_env: None,
         }
     }
 
@@ -573,6 +672,38 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn compat_backends_send_the_configured_api_key_env_as_a_bearer() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"type": "message"})))
+            .mount(&server)
+            .await;
+        let mut c = cfg(BackendKind::Vllm);
+        c.url = server.uri();
+        // PATH is always set; the key is its value.
+        c.api_key_env = Some("PATH".into());
+        let b = from_config("gpu", &c).unwrap();
+        b.messages(json!({"messages": []})).await.unwrap();
+        c.api_key_env = None;
+        let b = from_config("gpu", &c).unwrap();
+        b.messages(json!({"messages": []})).await.unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        let key = std::env::var("PATH").unwrap();
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("Bearer {key}")
+        );
+        assert!(reqs[1].headers.get("authorization").is_none());
     }
 
     #[test]
@@ -694,7 +825,7 @@ mod tests {
         assert!(matches!(
             classify_error(500, "input exceeds context length", Some(4096)),
             BackendError::ContextExceeded {
-                tokens: 0,
+                tokens: 4097,
                 limit: 4096
             }
         ));
@@ -709,5 +840,45 @@ mod tests {
             classify_error(404, "model not found", None),
             BackendError::Status { status: 404, .. }
         ));
+    }
+
+    fn overflow(body: &str, context: Option<u32>) -> (u32, u32) {
+        match classify_error(400, body, context) {
+            BackendError::ContextExceeded { tokens, limit } => (tokens, limit),
+            other => panic!("not a context overflow: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn context_errors_are_read_by_their_wording_not_number_order() {
+        // vLLM: the limit comes first.
+        let vllm = r#"{"object":"error","message":"This model's maximum context length is 8192 tokens. However, you requested 9000 tokens (8000 in the messages, 1000 in the completion). Please reduce the length of the messages or completion.","type":"BadRequestError","code":400}"#;
+        assert_eq!(overflow(vllm, None), (9000, 8192));
+        let vllm_new = "This model's maximum context length is 4096 tokens. However, your request has 5000 input tokens. Please reduce the length of the input messages.";
+        assert_eq!(overflow(vllm_new, None), (5000, 4096));
+        // SGLang.
+        let sglang =
+            "The input (9000 tokens) is longer than the model's context length (8192 tokens).";
+        assert_eq!(overflow(sglang, None), (9000, 8192));
+        // llama.cpp with only the limit in the text.
+        let llama =
+            "the request exceeds the available context size (8192 tokens), try increasing it";
+        assert_eq!(overflow(llama, None), (8193, 8192));
+        // Ollama: by how much it went over.
+        let ollama =
+            r#"{"error":{"message":"prompt too long; exceeded max context length by 100 tokens"}}"#;
+        assert_eq!(overflow(ollama, Some(4096)), (4196, 4096));
+        let ollama_plain = r#"{"error":"the input length exceeds the context length"}"#;
+        assert_eq!(overflow(ollama_plain, Some(4096)), (4097, 4096));
+        // Anthropic's own wording keeps its order.
+        assert_eq!(
+            overflow("prompt is too long: 210000 tokens > 200000 maximum", None),
+            (210000, 200000)
+        );
+        // Never fewer tokens than the limit.
+        for body in [vllm, vllm_new, sglang, llama, ollama, ollama_plain] {
+            let (tokens, limit) = overflow(body, Some(4096));
+            assert!(tokens > limit, "{body}: {tokens} <= {limit}");
+        }
     }
 }

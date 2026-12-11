@@ -91,12 +91,13 @@ Nenhum backend por padrão; `turbid init` escreve um para o servidor que encontr
 
 | Chave | Padrão | Significado |
 | --- | --- | --- |
-| `kind` | obrigatório | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` ou `anthropic` |
+| `kind` | obrigatório | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` (`lmstudio` também é aceito) ou `anthropic` |
 | `url` | obrigatório | URL base `http://` ou `https://` do servidor |
 | `model` | nenhum | Nome do modelo que o servidor deve usar |
 | `context` | nenhum | Contexto que o servidor está configurado para servir, em tokens |
 | `slots` | `1` | Quantas requisições ele roda ao mesmo tempo (no mínimo 1) |
 | `enabled` | `true` | Use `false` para manter um backend declarado mas sem uso |
+| `api_key_env` | nenhum | `vllm`, `sglang`, `lm-studio`: variável de ambiente cujo valor vai como `Authorization: Bearer <chave>` (nada quando não definida ou vazia) |
 
 ### `[[routes]]`
 
@@ -187,7 +188,7 @@ Comandos de hook (M3). As quatro listas de hook têm padrão `[]`.
 | Chave | Padrão | Significado |
 | --- | --- | --- |
 | `route`, `request`, `stream_end`, `event` | `[]` | Executáveis de plugin para cada hook |
-| `budget_ms` | `20` | Milissegundos que um hook do caminho crítico (`route`, `request`) pode levar antes de ser pulado (no mínimo 1) |
+| `budget_ms` | `20` | Milissegundos que qualquer chamada de hook (`route`, `request`, `stream_end`) pode levar antes de a resposta ser ignorada (no mínimo 1); as notificações `event` não são esperadas |
 
 ### `[vault]`
 
@@ -210,7 +211,9 @@ corpos de requisição e respostas do Claude ficam em disco em arquivos que só 
 
 ### `[shadow]`
 
-Quando um shadow replay conta como evidência para mandar uma classe a um alvo local (M3).
+Quando um shadow replay conta como evidência para mandar uma classe a um alvo local (M3). O
+tuner nunca propõe mandar uma classe primeiro para um alvo local sem um run aprovado, seja qual
+for o `probes.required`.
 
 | Chave | Padrão | Significado |
 | --- | --- | --- |

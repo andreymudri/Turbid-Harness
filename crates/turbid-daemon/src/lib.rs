@@ -23,8 +23,8 @@ mod tuning;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use turbid_backends::backend::{Backend, Health};
 use turbid_backends::gpu::GpuProbe;
@@ -80,6 +80,12 @@ const FOREIGN_THRESHOLD_MB: u64 = 512;
 
 /// Run until `shutdown` is requested, a signal arrives, or `idle_exit` elapses.
 pub async fn run(opts: DaemonOptions) -> anyhow::Result<()> {
+    install_panic_hook();
+    let scope = PanicScope::Daemon(Arc::new(opts.paths.incidents_dir()));
+    PANIC_SCOPE.scope(scope, run_daemon(opts)).await
+}
+
+async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     let DaemonOptions {
         paths,
         start_dir,
@@ -104,7 +110,6 @@ pub async fn run(opts: DaemonOptions) -> anyhow::Result<()> {
 
     let _pid_guard = PidFile::write(paths.pid_file());
     let shared = Shared::new(paths, &start_dir, backends, gpu)?;
-    let _panic_guard = PanicRegistration::new(&shared.paths.incidents_dir());
     tracing::info!(socket = %socket.display(), "turbid daemon listening");
 
     spawn_task(&shared, health_poller(shared.clone()));
@@ -226,7 +231,7 @@ pub(crate) fn spawn_task<F>(shared: &Shared, fut: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let handle = tokio::spawn(fut);
+    let handle = tokio::spawn(in_panic_scope(fut));
     lock(&shared.tasks).push(handle.abort_handle());
 }
 
@@ -318,47 +323,65 @@ async fn trace_pruner(shared: Arc<Shared>) {
     }
 }
 
-/// Incident folders of the daemons running in this process; the panic hook records into
-/// each of them.
-static PANIC_DIRS: Mutex<Vec<(u64, PathBuf)>> = Mutex::new(Vec::new());
-static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(0);
+tokio::task_local! {
+    /// Which daemon a task belongs to, for the panic hook.
+    static PANIC_SCOPE: PanicScope;
+}
+
+/// What the panic hook does with a panic in a task.
+#[derive(Debug, Clone)]
+pub(crate) enum PanicScope {
+    /// A task of the daemon whose incidents live in this folder: record it there.
+    Daemon(Arc<PathBuf>),
+    /// A task whose panic its owner records (a proxy request handler, through its join
+    /// error, with the trace id): the hook records nothing.
+    Handled,
+}
+
 static HOOK: std::sync::Once = std::sync::Once::new();
 
 /// Max characters of a panic message kept in the incident.
 const PANIC_MESSAGE_CHARS: usize = 300;
 
-struct PanicRegistration(u64);
+/// Installs, once per process, the hook that records a daemon task's panic as an incident.
+/// Panics outside any daemon task (other threads, tests) and in [`PanicScope::Handled`]
+/// tasks are not recorded.
+fn install_panic_hook() {
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            record_panic(info);
+            previous(info);
+        }));
+    });
+}
 
-impl PanicRegistration {
-    fn new(dir: &std::path::Path) -> Self {
-        HOOK.call_once(|| {
-            let previous = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                record_panic(info);
-                previous(info);
-            }));
-        });
-        let id = NEXT_REGISTRATION.fetch_add(1, Ordering::SeqCst);
-        lock(&PANIC_DIRS).push((id, dir.to_path_buf()));
-        Self(id)
+/// `fut` in the panic scope of the task spawning it, so a spawned task's panic is recorded
+/// for the same daemon.
+pub(crate) fn in_panic_scope<F: std::future::Future>(
+    fut: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let scope = PANIC_SCOPE.try_with(Clone::clone).ok();
+    async move {
+        match scope {
+            Some(scope) => PANIC_SCOPE.scope(scope, fut).await,
+            None => fut.await,
+        }
     }
 }
 
-impl Drop for PanicRegistration {
-    fn drop(&mut self) {
-        lock(&PANIC_DIRS).retain(|(id, _)| *id != self.0);
-    }
+/// `fut` in a scope whose panics the hook leaves to its owner.
+pub(crate) fn panic_handled<F: std::future::Future>(
+    fut: F,
+) -> impl std::future::Future<Output = F::Output> {
+    PANIC_SCOPE.scope(PanicScope::Handled, fut)
 }
 
 /// Records a `panic` incident with the message and location only.
 fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
-    let dirs: Vec<PathBuf> = match PANIC_DIRS.try_lock() {
-        Ok(d) => d.iter().map(|(_, p)| p.clone()).collect(),
-        Err(_) => return,
-    };
-    if dirs.is_empty() {
+    let Ok(PanicScope::Daemon(dir)) = PANIC_SCOPE.try_with(Clone::clone) else {
         return;
-    }
+    };
     let payload = info.payload();
     let message = payload
         .downcast_ref::<&str>()
@@ -374,13 +397,11 @@ fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
         None => ("unknown".to_owned(), "unknown".to_owned()),
     };
     let fixture = serde_json::json!({"message": message, "location": location});
-    for dir in dirs {
-        let _ = IncidentLog::new(&dir).record(
-            IncidentKind::Panic,
-            &signature,
-            &format!("the daemon panicked at {location}"),
-            state::versions(),
-            Some(fixture.clone()),
-        );
-    }
+    let _ = IncidentLog::new(&dir).record(
+        IncidentKind::Panic,
+        &signature,
+        &format!("the daemon panicked at {location}"),
+        state::versions(),
+        Some(fixture),
+    );
 }
