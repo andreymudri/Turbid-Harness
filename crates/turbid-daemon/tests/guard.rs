@@ -339,6 +339,64 @@ impl Backend for Boom {
     }
 }
 
+/// A local backend streaming `frames` with `gap` between them, through `messages_raw`.
+struct Slow {
+    frames: Vec<String>,
+    gap: Duration,
+}
+
+#[async_trait::async_trait]
+impl Backend for Slow {
+    fn name(&self) -> &str {
+        "slow"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            slots: 1,
+            ..Capabilities::default()
+        }
+    }
+    async fn health(&self) -> Result<Health, BackendError> {
+        Ok(Health {
+            ok: true,
+            version: None,
+            detail: None,
+        })
+    }
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, BackendError> {
+        Ok(Vec::new())
+    }
+    async fn messages(&self, _body: Value) -> Result<Value, BackendError> {
+        Err(BackendError::Invalid(
+            "the slow backend only streams".into(),
+        ))
+    }
+    async fn messages_raw(
+        &self,
+        _body: Value,
+        _headers: &[(String, String)],
+    ) -> Result<turbid_backends::backend::RawResponse, BackendError> {
+        use futures::StreamExt as _;
+        let gap = self.gap;
+        let frames = self.frames.clone();
+        let body = futures::stream::iter(frames).then(move |f| async move {
+            tokio::time::sleep(gap).await;
+            Ok(bytes::Bytes::from(f))
+        });
+        Ok(turbid_backends::backend::RawResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: Box::pin(body),
+        })
+    }
+    async fn load(&self, _keep_alive: Option<Duration>) -> Result<(), BackendError> {
+        Ok(())
+    }
+    async fn unload(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+}
+
 /// `[[routes]]` sending `classes` to `to`.
 fn route(classes: &[&str], to: &[&str]) -> String {
     let classes: Vec<String> = classes.iter().map(|c| format!("\"{c}\"")).collect();
@@ -1024,6 +1082,66 @@ async fn a_panic_in_a_request_handler_is_an_incident_and_the_daemon_keeps_servin
     let (status, body) = p.ask("auxiliary", None, &request("go", true)).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(streamed_text(&body), "from claude");
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_hold_still_sends_pings_to_claude_code() {
+    // A leaked call arriving one char every 200 ms: the guard holds the block for ~6 s while
+    // the backend is never silent for 5 s.
+    let text = "```json\n{\"name\": \"read\", \"arguments\": {\"path\": \"src/main.rs\"}}\n```";
+    let mut sse = vec![
+        start_event(),
+        frame(
+            "content_block_start",
+            &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ),
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    for chunk in chars.chunks(2) {
+        let t: String = chunk.iter().collect();
+        sse.push(frame(
+            "content_block_delta",
+            &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}),
+        ));
+    }
+    sse.push(frame(
+        "content_block_stop",
+        &json!({"type": "content_block_stop", "index": 0}),
+    ));
+    sse.push(end_events("end_turn"));
+    assert!(
+        sse.len() as u64 * 200 > 5600,
+        "the stream must outlast a ping interval"
+    );
+    let anthropic = anthropic_mock().await;
+    let mut backends: BTreeMap<String, Arc<dyn Backend>> = BTreeMap::new();
+    backends.insert(
+        "slow".into(),
+        Arc::new(Slow {
+            frames: sse,
+            gap: Duration::from_millis(200),
+        }),
+    );
+    let toml = format!(
+        "{}[backends.slow]\nkind = \"ollama\"\nurl = \"http://127.0.0.1:9\"\n\n{}",
+        config("http://127.0.0.1:9", &anthropic.uri(), "", ""),
+        route(&["main"], &["local:slow"])
+    );
+    let p = start_with(&toml, Some(backends)).await;
+
+    let (status, body) = p.ask("main", None, &request("go", true)).await;
+    assert_eq!(status, 200, "{body}");
+    let f = frames(&body);
+    let ping = f.iter().position(|(e, _)| e == "ping");
+    let first_block = f.iter().position(|(e, _)| e == "content_block_start");
+    assert!(ping.is_some(), "no ping during the hold: {body}");
+    assert!(ping < first_block, "{body}");
+    assert!(
+        f.iter()
+            .any(|(_, d)| d["content_block"]["type"] == "tool_use"),
+        "{body}"
+    );
     p.stop().await;
 }
 

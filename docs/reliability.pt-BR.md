@@ -31,13 +31,17 @@ O guard trabalha evento a evento, então o streaming continua sendo streaming:
   conferido contra o `input_schema` daquela ferramenta na requisição, e o bloco inteiro sai de
   uma vez, ou não sai.
 - Um bloco de texto que começa como uma chamada de ferramenta escrita em texto (`<tool`, `{` ou
-  uma cerca ```` ``` ````) fica retido até ficar claro o que ele é. Quando ele é exatamente uma
+  uma cerca ```` ``` ````) fica retido até ficar claro o que ele é. Ele é liberado assim que não
+  pode mais ser uma única chamada: a linguagem da cerca não é `json` (nem vazia), vem texto
+  depois da cerca, do objeto JSON ou do `</tool_call>` fechados, ou o bloco passa de 4 KB.
+  Quando ele é exatamente uma
   chamada a uma ferramenta que a requisição oferece, por exemplo
   `<tool_call>{"name": "read", "arguments": {...}}</tool_call>`, o Claude Code recebe um bloco
   `tool_use` de verdade. O veredito do trace fica `repaired`.
 - Os frames `message_start` e `ping` esperam até o primeiro evento de conteúdo, para que uma
   falha antes de qualquer conteúdo ainda possa cair para o próximo alvo sem o Claude Code
-  perceber.
+  perceber. Enquanto o Claude Code passa 5 s sem receber nada (backend em silêncio ou bloco
+  retido), o proxy manda um `ping` para manter a conexão viva.
 
 O guard reprova uma resposta quando:
 

@@ -5,8 +5,9 @@
 //! `content_block_stop`, then its joined input JSON is parsed and checked against the
 //! request's tool schema before the whole block is emitted at once. A text block is held only
 //! while its text could still be a tool call the model leaked as text (it starts with
-//! `<tool`, `{` or a ```` ``` ```` fence); such a block that turns out to be exactly one call
-//! to a declared tool is emitted as a `tool_use` block instead.
+//! `<tool`, `{` or a ```` ``` ```` / ```` ```json ```` fence, and nothing after the closed
+//! call, within 4 KB); such a block that turns out to be exactly one call to a declared tool
+//! is emitted as a `tool_use` block instead.
 //!
 //! [`CooloffMap`] remembers, per session and request class, how many more turns go to Claude
 //! after a guard failure.
@@ -458,14 +459,62 @@ fn tool_map(tools: &[Value]) -> HashMap<String, Option<Value>> {
         .collect()
 }
 
-/// Whether text that starts like this may still turn out to be a leaked tool call.
+/// Most bytes of a held text block: a block longer than this is released even if it could
+/// still turn out to be one leaked call, so a long code answer is not stalled until its end.
+const HOLD_MAX_BYTES: usize = 4096;
+
+/// Whether this text (the block so far) may still turn out to be exactly one leaked tool
+/// call. False as soon as it cannot: it does not start like a call, a fence's language tag
+/// is not `json` (or empty), a closed fence, JSON object or `</tool_call>` tag has more text
+/// after it, the JSON cannot be a call, or the block passed `HOLD_MAX_BYTES`.
 fn may_be_call(text: &str) -> bool {
+    if text.len() > HOLD_MAX_BYTES {
+        return false;
+    }
     let t = text.trim_start();
-    t.is_empty()
-        || t.starts_with('{')
-        || ["<tool", "```"]
-            .iter()
-            .any(|p| t.starts_with(p) || p.starts_with(t))
+    if t.is_empty() {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("```") {
+        return fence_may_be_call(rest);
+    }
+    if t.starts_with('{') {
+        return json_may_be_call(t);
+    }
+    if t.starts_with("<tool") {
+        return TAGS.iter().all(|tag| {
+            let close = format!("</{tag}>");
+            t.find(&close)
+                .is_none_or(|at| t[at + close.len()..].trim().is_empty())
+        });
+    }
+    ["<tool", "```"].iter().any(|p| p.starts_with(t))
+}
+
+/// `rest` follows an opening ```` ``` ````.
+fn fence_may_be_call(rest: &str) -> bool {
+    let Some((lang, body)) = rest.split_once('\n') else {
+        // The language tag is still arriving.
+        let lang = rest.trim();
+        return lang.is_empty() || "json".starts_with(&lang.to_ascii_lowercase());
+    };
+    let lang = lang.trim();
+    if !(lang.is_empty() || lang.eq_ignore_ascii_case("json")) {
+        return false;
+    }
+    body.find("```")
+        .is_none_or(|at| body[at + 3..].trim().is_empty())
+}
+
+/// `t` starts with `{`: false once the object closed with more text after it, or once it is
+/// not valid JSON.
+fn json_may_be_call(t: &str) -> bool {
+    let mut values = serde_json::Deserializer::from_str(t).into_iter::<Value>();
+    match values.next() {
+        Some(Ok(_)) => t[values.byte_offset()..].trim().is_empty(),
+        Some(Err(e)) => e.is_eof(),
+        None => true,
+    }
 }
 
 /// Shortest repeated substring that counts toward a loop, in chars.
@@ -1464,6 +1513,48 @@ mod tests {
         assert_eq!(emitted(&out), block[..3].to_vec());
     }
 
+    /// Pushes a text block delta by delta; true when every event pushed so far was emitted
+    /// by the time the last one (`parts`) was pushed, i.e. nothing is held any more.
+    fn released_before_stop(parts: &[String]) -> bool {
+        let mut g = Guard::new(&tools(), GuardLimits::default());
+        run(&mut g, &start());
+        let block = text_block(0, parts);
+        let pushed = &block[..block.len() - 1];
+        let out = run(&mut g, pushed);
+        assert_eq!(failure(&out), None);
+        emitted(&out) == pushed.to_vec()
+    }
+
+    #[test]
+    fn long_code_answers_are_released_before_their_block_ends() {
+        let rust = "```rust\nfn main() {\n".to_owned();
+        assert!(released_before_stop(&[
+            rust,
+            "    println!(\"hi\");\n".into()
+        ]));
+        assert!(released_before_stop(&[
+            "```json\n{\"a\": 1}\n```\n".into(),
+            "That is the config.".into()
+        ]));
+        assert!(released_before_stop(&[
+            "{\"a\": 1}".into(),
+            " is the config.".into()
+        ]));
+        assert!(released_before_stop(&[
+            "<tool_call>{\"name\": \"read\"}</tool_call>".into(),
+            " and more".into()
+        ]));
+        let big: Vec<String> = std::iter::once("```\n[".to_owned())
+            .chain((0..400).map(|i| format!("{i}, 1234567,\n")))
+            .collect();
+        assert!(released_before_stop(&big));
+        // Still possibly one leaked call: held.
+        assert!(!released_before_stop(&[
+            "```json\n{\"name\": \"read\", ".into()
+        ]));
+        assert!(!released_before_stop(&["{\"name\": \"read\"}".into()]));
+    }
+
     #[test]
     fn leaked_call_with_bad_input_fails_on_schema() {
         let mut g = Guard::new(&tools(), GuardLimits::default());
@@ -1483,7 +1574,7 @@ mod tests {
     fn finish_releases_held_text_and_fails_a_held_tool() {
         let mut g = Guard::new(&tools(), GuardLimits::default());
         run(&mut g, &start());
-        let block = text_block(0, &["{partial".into()]);
+        let block = text_block(0, &["{\"partial".into()]);
         assert!(run(&mut g, &block[..2]).is_empty());
         assert_eq!(emitted(&g.finish()), block[..2].to_vec());
 

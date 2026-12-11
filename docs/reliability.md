@@ -28,11 +28,15 @@ The guard works event by event, so streaming stays streaming:
   checked against the `input_schema` of that tool in the request, and the whole block goes out
   at once, or not at all.
 - A text block that starts like a tool call written as text (`<tool`, `{` or a ```` ``` ````
-  fence) is held until it is clear what it is. When it is exactly one call to a tool the
+  fence) is held until it is clear what it is. It is released as soon as it cannot be a single
+  call any more: the fence's language is not `json` (or empty), text follows the closed fence,
+  JSON object or `</tool_call>`, or the block grows past 4 KB. When it is exactly one call to a tool the
   request offers, for example `<tool_call>{"name": "read", "arguments": {...}}</tool_call>`,
   Claude Code gets it as a real `tool_use` block. The trace's verdict is then `repaired`.
 - `message_start` and `ping` frames wait until the first content event, so a failure before
-  any content can still fall back to the next target without Claude Code noticing.
+  any content can still fall back to the next target without Claude Code noticing. While
+  Claude Code gets nothing for 5 s (a silent backend or a held block), the proxy sends it a
+  `ping` so the connection stays alive.
 
 The guard fails an answer when:
 

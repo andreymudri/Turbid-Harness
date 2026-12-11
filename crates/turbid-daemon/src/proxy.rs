@@ -4,8 +4,9 @@
 //! Requests must carry a per-run token registered by `turbid run` (`authorization: Bearer
 //! <token>` or `x-api-key: <token>`); the incoming credential is never sent upstream. Each
 //! `POST /v1/messages` is routed by [`turbid_core::router::decide`]; local targets run
-//! through the backend's scheduler and stream back event by event, with `ping` frames every
-//! 5 s of silence and the requested model name put back into `message_start`; `claude:`
+//! through the backend's scheduler and stream back event by event, with `ping` frames after
+//! every 5 s in which Claude Code got nothing (a silent backend, or a block the guard holds)
+//! and the requested model name put back into `message_start`; `claude:`
 //! targets go to Anthropic with the API key. A failure before any content was sent falls
 //! back to the next candidate; after that the stream ends with an Anthropic `error` event.
 //! Errors keep Anthropic's shape. Traces hold metadata only, never prompt or answer text.
@@ -552,6 +553,7 @@ async fn messages(
         sink: Sink {
             tx,
             head_sent: false,
+            last_sent: Instant::now(),
         },
         trace_id,
         plugins,
@@ -688,6 +690,8 @@ struct Gone;
 struct Sink {
     tx: mpsc::Sender<Out>,
     head_sent: bool,
+    /// When the last body chunk went to the client (or the request started).
+    last_sent: Instant,
 }
 
 impl Sink {
@@ -712,6 +716,7 @@ impl Sink {
         .await
     }
     async fn chunk(&mut self, b: Bytes) -> Result<(), Gone> {
+        self.last_sent = Instant::now();
         self.tx.send(Out::Chunk(b)).await.map_err(|_| Gone)
     }
     async fn ping(&mut self) -> Result<(), Gone> {
@@ -1247,6 +1252,11 @@ impl Job {
                     Flow::Go => {}
                     Flow::Gone => return Attempt::Gone,
                     Flow::Fail(f) => return self.guard_failed(target, f, content_sent).await,
+                }
+                // The backend is busy but the guard is holding what it sent (and
+                // `message_start` waits for content): keep Claude Code's connection alive.
+                if self.sink.last_sent.elapsed() >= PING_EVERY && self.sink.ping().await.is_err() {
+                    return Attempt::Gone;
                 }
             }
         }
