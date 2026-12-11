@@ -1849,3 +1849,40 @@ async fn proxy_models_win_and_an_unreadable_list_falls_back_to_the_alias() {
     assert_eq!(sent_model(&anthropic, 1).await, "claude-sonnet-4-5");
     p.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn count_tokens_for_a_local_target_never_reaches_anthropic() {
+    // Ollama cannot count tokens; a request pinned to it is estimated, not sent to Claude.
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_mock().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages/count_tokens"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"input_tokens": 77})))
+        .mount(&anthropic)
+        .await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.extra = route(&["main"], &["local:qwen"]);
+    let p = start(&setup, |paths| {
+        scorecards(paths)
+            .save(&card("local:qwen", &all_classes()))
+            .unwrap();
+    })
+    .await;
+    let r = p
+        .post("/v1/messages/count_tokens", "main")
+        .json(&request_body("claude-sonnet-4-5", "count me", false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_ne!(v, json!({"input_tokens": 77}));
+    assert!(v["input_tokens"].as_u64().is_some(), "{v}");
+    let got = anthropic.received_requests().await.unwrap();
+    assert!(
+        got.iter()
+            .all(|r| r.url.path() != "/v1/messages/count_tokens"),
+        "count_tokens went to Anthropic"
+    );
+    p.stop().await;
+}

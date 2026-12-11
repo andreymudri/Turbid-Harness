@@ -180,8 +180,9 @@ the verdict `failed`.
 ### count_tokens
 
 `POST /v1/messages/count_tokens` is routed like a message. It asks the chosen local backend when
-that backend can count tokens, else Anthropic (with a key, and only when the request holds no
-local-only content), else answers an estimate of one token per four characters of text.
+that backend can count tokens, else Anthropic (with a key, only when the request holds no
+local-only content, and never when the request is routed to a local target), else answers an
+estimate of one token per four characters of text.
 
 ## Pins
 
@@ -196,6 +197,25 @@ Pins are live: they are kept in the running daemon and are gone when it restarts
 must name a configured backend. For a pin that lasts, set `mode = "pin"` and `pin = "<target>"`
 in the config; a live pin overrides it. `turbid why` and the TUI Traffic screen show a
 request's session.
+
+### Keeping a task off Claude
+
+For work you want only the local model to see (for example, tasks a cloud model refuses), pick
+the local model yourself before you start. Turbid never detects refusals and never re-sends
+anything on its own.
+
+- **Lasting (recommended):** a folder for that work with a `.turbid.toml` holding
+  `mode = "pin"` and `pin = "local:<backend>"`, trusted with `turbid trust` (the `pin` key needs
+  trust). Every request of every session started there goes local, from the first one, and it
+  survives a daemon restart. If the pin is missing (say, the file is not trusted), `mode = "pin"`
+  answers an error instead of routing by the rules.
+- **Live:** `/turbid:local <backend>` (or `turbid route pin local:<backend>`) before your first
+  prompt. A live pin is gone when the daemon restarts, and requests then route by the rules.
+
+A pinned request has no fallback, never starts an escalation cool-off, and its `count_tokens` is
+estimated rather than sent to Anthropic. After `/turbid:auto`, the next turn of that same session
+sends its whole history to wherever the rules point, Claude included: start a new session
+instead. Subscription mode cannot do this, because there Claude Code talks to Claude directly.
 
 ## Probes
 

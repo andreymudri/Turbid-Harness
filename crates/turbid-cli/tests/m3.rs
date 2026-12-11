@@ -1091,11 +1091,12 @@ async fn probing_a_first_seen_model_files_a_learning_after_a_preview() {
 
 // ---- turbid run and the bundled plugin ----
 
-const PLUGIN_FILES: [&str; 6] = [
+const PLUGIN_FILES: [&str; 7] = [
     ".claude-plugin/plugin.json",
     "commands/status.md",
     "commands/why.md",
     "commands/pin.md",
+    "commands/local.md",
     "commands/auto.md",
     "commands/proposals.md",
 ];
