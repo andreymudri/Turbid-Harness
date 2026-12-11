@@ -137,7 +137,17 @@ O proxy local compatível com a Anthropic com que o Claude Code conversa no modo
 | `listen` | `"127.0.0.1:4791"` | `host:porta` de loopback onde o proxy escuta (`127.0.0.1`, `[::1]` ou `localhost`) |
 | `upstream` | `"https://api.anthropic.com"` | URL base da API da Anthropic para alvos `claude:` |
 | `api_key_env` | `"ANTHROPIC_API_KEY"` | Variável de ambiente que guarda a API key da Anthropic |
-| `haiku_model` | nenhum | Modelo que o Claude Code deve usar no alias Haiku |
+| `models.haiku` | nenhum | Id do modelo Haiku: o que o alias Haiku do Claude Code recebe, e o que o proxy envia à Anthropic quando um alvo `claude:haiku` atende uma requisição de outra família |
+| `models.sonnet` | nenhum | Id do modelo que o proxy envia à Anthropic para um alvo `claude:sonnet` que atende outra família |
+| `models.opus` | nenhum | Id do modelo que o proxy envia à Anthropic para um alvo `claude:opus` que atende outra família |
+| `haiku_model` | nenhum | Nome antigo de `models.haiku`, ainda lido quando `models.haiku` não está definido |
+
+Uma família sem modelo definido recebe o modelo mais novo dessa família na lista
+`GET /v1/models` da Anthropic (que vem do mais novo para o mais antigo; o daemon a guarda por uma
+hora) e, quando a lista não pode ser lida, `claude-haiku-4-5`, `claude-sonnet-4-5` ou
+`claude-opus-4-5`. O `turbid config check` aponta um id de modelo vazio ou com espaços, e um
+`haiku_model` diferente de `models.haiku`. A tabela `[proxy]` inteira, `models` incluído, é
+ignorada num arquivo de repo não confiável.
 
 ### `[quota]`
 

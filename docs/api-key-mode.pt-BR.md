@@ -61,7 +61,8 @@ O `turbid run --api-key`:
    o diretório em que foi iniciado;
 4. abre o `claude` com `ANTHROPIC_BASE_URL=http://<endereço do proxy>`,
    `ANTHROPIC_AUTH_TOKEN=<token>`, `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` e
-   `ANTHROPIC_DEFAULT_HAIKU_MODEL` (`proxy.haiku_model`, senão `claude-haiku-4-5`), e sem
+   `ANTHROPIC_DEFAULT_HAIKU_MODEL` (`proxy.models.haiku`, senão o Haiku mais novo da lista de
+   modelos da Anthropic, senão `claude-haiku-4-5`), e sem
    `ANTHROPIC_API_KEY` nem a variável da chave, para que o Claude Code nunca veja a chave;
 5. registra as ferramentas MCP como no modo assinatura;
 6. retira o token quando o `claude` termina.
@@ -152,9 +153,10 @@ Erros locais são reescritos do jeito que a Anthropic diria: estouro de contexto
 
 Para um alvo `claude:` a requisição vai para `proxy.upstream` com a API key em `x-api-key`, e a
 resposta da Anthropic passa sem mudança. Quando o apelido do alvo (`haiku`, `sonnet`, `opus`) é
-diferente do apelido do modelo pedido, o modelo vira `claude-haiku-4-5` (ou
-`proxy.haiku_model`), `claude-sonnet-4-5` ou `claude-opus-4-1`; outro nome de alvo é enviado como
-está escrito.
+diferente do apelido do modelo pedido, o modelo vira `proxy.models.<apelido>` quando definido
+(`proxy.haiku_model` também vale para o Haiku), senão o modelo mais novo dessa família na lista
+`GET /v1/models` da Anthropic (guardada por uma hora), senão `claude-haiku-4-5`,
+`claude-sonnet-4-5` ou `claude-opus-4-5`; outro nome de alvo é enviado como está escrito.
 
 ### Fallback
 

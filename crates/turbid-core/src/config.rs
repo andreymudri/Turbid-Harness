@@ -51,8 +51,55 @@ pub struct ProxyConfig {
     pub upstream: String,
     /// Name of the environment variable holding the Anthropic API key.
     pub api_key_env: String,
-    /// Model Claude Code uses for its Haiku alias (`ANTHROPIC_DEFAULT_HAIKU_MODEL`).
+    /// Older name of `models.haiku`; used when `models.haiku` is not set.
     pub haiku_model: Option<String>,
+    /// The model id sent to Anthropic for each Claude family.
+    pub models: ProxyModels,
+}
+
+/// The model id the proxy sends to Anthropic when a `claude:<family>` target serves a request
+/// for another family, and (for Haiku) the model Claude Code's Haiku alias is set to
+/// (`ANTHROPIC_DEFAULT_HAIKU_MODEL`). Unset: the newest id of that family Anthropic's
+/// `GET /v1/models` lists, else [`FALLBACK_CLAUDE_MODELS`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyModels {
+    pub haiku: Option<String>,
+    pub sonnet: Option<String>,
+    pub opus: Option<String>,
+}
+
+/// The last-resort model id per Claude family, used when neither `proxy.models` nor
+/// Anthropic's model list names one.
+pub const FALLBACK_CLAUDE_MODELS: [(&str, &str); 3] = [
+    ("haiku", "claude-haiku-4-5"),
+    ("sonnet", "claude-sonnet-4-5"),
+    ("opus", "claude-opus-4-5"),
+];
+
+/// [`FALLBACK_CLAUDE_MODELS`] for `family`.
+pub fn fallback_claude_model(family: &str) -> Option<&'static str> {
+    FALLBACK_CLAUDE_MODELS
+        .iter()
+        .find(|(f, _)| *f == family)
+        .map(|(_, m)| *m)
+}
+
+impl ProxyConfig {
+    /// The configured model for `family` (`haiku`, `sonnet` or `opus`): `models.<family>`,
+    /// for Haiku else `haiku_model`.
+    pub fn model_for(&self, family: &str) -> Option<String> {
+        match family {
+            "haiku" => self
+                .models
+                .haiku
+                .clone()
+                .or_else(|| self.haiku_model.clone()),
+            "sonnet" => self.models.sonnet.clone(),
+            "opus" => self.models.opus.clone(),
+            _ => None,
+        }
+    }
 }
 
 impl Default for ProxyConfig {
@@ -62,6 +109,7 @@ impl Default for ProxyConfig {
             upstream: "https://api.anthropic.com".to_owned(),
             api_key_env: "ANTHROPIC_API_KEY".to_owned(),
             haiku_model: None,
+            models: ProxyModels::default(),
         }
     }
 }
@@ -538,7 +586,9 @@ fn record_leaves(
 /// Validate a resolved config: empty route targets, unknown backend names in routes, `pin`
 /// and agents, slots of 0, backend URLs that are not http(s), `max_steps` outside 1..=64,
 /// agent tools Turbid does not have, a `proxy.listen` that is not a loopback `host:port`, a
-/// `proxy.upstream` that is not http(s), an empty `proxy.api_key_env`, a `quota.threshold`
+/// `proxy.upstream` that is not http(s), a `proxy.models` entry (or `proxy.haiku_model`) that
+/// is empty or holds whitespace, a `proxy.haiku_model` that differs from `proxy.models.haiku`,
+/// an empty `proxy.api_key_env`, a `quota.threshold`
 /// outside 0.0..=1.0 and a `probes.max_age_days` of 0. Returns one human-readable string
 /// per problem.
 pub fn check(config: &Config) -> Vec<String> {
@@ -608,6 +658,34 @@ pub fn check(config: &Config) -> Vec<String> {
         problems.push(format!(
             "proxy.upstream: \"{}\" is not an http:// or https:// URL",
             config.proxy.upstream
+        ));
+    }
+    for (family, model) in [
+        ("haiku", &config.proxy.models.haiku),
+        ("sonnet", &config.proxy.models.sonnet),
+        ("opus", &config.proxy.models.opus),
+    ] {
+        if let Some(m) = model
+            && (m.trim().is_empty() || m.contains(char::is_whitespace))
+        {
+            problems.push(format!(
+                "proxy.models.{family}: \"{m}\" is not a model id such as {}",
+                fallback_claude_model(family).unwrap_or("claude-sonnet-4-5")
+            ));
+        }
+    }
+    if let Some(m) = &config.proxy.haiku_model
+        && (m.trim().is_empty() || m.contains(char::is_whitespace))
+    {
+        problems.push(format!(
+            "proxy.haiku_model: \"{m}\" is not a model id such as claude-haiku-4-5"
+        ));
+    }
+    if let (Some(old), Some(new)) = (&config.proxy.haiku_model, &config.proxy.models.haiku)
+        && old != new
+    {
+        problems.push(format!(
+            "proxy.haiku_model: \"{old}\" differs from proxy.models.haiku \"{new}\", which wins; remove proxy.haiku_model"
         ));
     }
     if config.proxy.api_key_env.trim().is_empty() {
@@ -1166,6 +1244,46 @@ allow_summaries = true
         assert_eq!(c.probes.max_age_days, 14);
         assert!(c.privacy.allow_summaries);
         assert_eq!(check(c), Vec::<String>::new());
+    }
+
+    #[test]
+    fn proxy_models_pick_a_model_per_family() {
+        let fx = Fixture::new();
+        fx.write_user(
+            "[proxy]\nhaiku_model = \"old-haiku\"\n\n[proxy.models]\nsonnet = \"my-sonnet\"\nopus = \"my-opus\"\n",
+        );
+        let r = load(&fx.sources()).unwrap();
+        let p = &r.config.proxy;
+        assert_eq!(p.models.sonnet.as_deref(), Some("my-sonnet"));
+        assert_eq!(p.model_for("sonnet").as_deref(), Some("my-sonnet"));
+        assert_eq!(p.model_for("opus").as_deref(), Some("my-opus"));
+        // proxy.haiku_model is an alias of proxy.models.haiku.
+        assert_eq!(p.model_for("haiku").as_deref(), Some("old-haiku"));
+        assert_eq!(p.model_for("claude-x"), None);
+        assert_eq!(check(&r.config), Vec::<String>::new());
+
+        let mut c = r.config.clone();
+        c.proxy.models.haiku = Some("new-haiku".into());
+        assert_eq!(c.proxy.model_for("haiku").as_deref(), Some("new-haiku"));
+        assert!(
+            check(&c).iter().any(|p| p.starts_with("proxy.haiku_model")),
+            "{:?}",
+            check(&c)
+        );
+        let mut c = Config::default();
+        c.proxy.models.opus = Some(" ".into());
+        assert!(
+            check(&c).iter().any(|p| p.starts_with("proxy.models.opus")),
+            "{:?}",
+            check(&c)
+        );
+
+        // Trust-gated with the rest of `proxy`.
+        fx.write_user("");
+        fx.write_repo("[proxy.models]\nopus = \"repo-opus\"\n");
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.proxy.models.opus, None);
+        assert_eq!(r.untrusted_ignored, ["proxy"]);
     }
 
     #[test]

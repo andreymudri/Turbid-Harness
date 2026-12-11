@@ -25,8 +25,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// The supervisor gives up after this many restarts within [`RESTART_WINDOW`].
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
-/// What Claude Code's Haiku alias is pinned to when `proxy.haiku_model` is not set.
-pub const DEFAULT_HAIKU_MODEL: &str = "claude-haiku-4-5";
+/// How long `turbid run` waits for Anthropic's model list.
+const MODELS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
@@ -114,6 +114,43 @@ impl ApiKeyEnv {
             names.push(&self.key_env);
         }
         names
+    }
+}
+
+/// The model for Claude Code's Haiku alias: `proxy.models.haiku` (or `proxy.haiku_model`),
+/// else the newest Haiku in Anthropic's model list, else the fallback alias.
+async fn haiku_model(config: &Config, key_env: &str) -> String {
+    if let Some(m) = config.proxy.model_for("haiku") {
+        return m;
+    }
+    let fallback = turbid_core::config::fallback_claude_model("haiku")
+        .unwrap_or("claude-haiku-4-5")
+        .to_owned();
+    let backend = match turbid_backends::anthropic::AnthropicBackend::from_env(
+        "anthropic",
+        &config.proxy.upstream,
+        key_env,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::info!(error = %e, "could not ask Anthropic for its models");
+            return fallback;
+        }
+    };
+    use turbid_backends::backend::Backend as _;
+    match tokio::time::timeout(MODELS_TIMEOUT, backend.list_models()).await {
+        Ok(Ok(models)) => {
+            let ids: Vec<String> = models.into_iter().map(|m| m.name).collect();
+            turbid_backends::anthropic::newest_of_family(&ids, "haiku").unwrap_or(fallback)
+        }
+        Ok(Err(e)) => {
+            tracing::info!(error = %e, "could not read Anthropic's model list");
+            fallback
+        }
+        Err(_) => {
+            tracing::info!("Anthropic's model list did not come in time");
+            fallback
+        }
     }
 }
 
@@ -272,18 +309,15 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
         config.features.local_agents,
         &args.claude_args,
     );
-    let haiku_model = config
-        .proxy
-        .haiku_model
-        .clone()
-        .unwrap_or_else(|| DEFAULT_HAIKU_MODEL.to_owned());
-
     if args.dry_run {
         if let Some(key_env) = key_env {
             let api = ApiKeyEnv {
                 listen: config.proxy.listen.clone(),
                 token: "<a new token for each run>".to_owned(),
-                haiku_model,
+                haiku_model: config
+                    .proxy
+                    .model_for("haiku")
+                    .unwrap_or_else(|| "<the newest Haiku model Anthropic lists>".to_owned()),
                 key_env,
             };
             println!("environment (unset: {}):", api.removed().join(", "));
@@ -309,6 +343,7 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     )
     .await?;
     if let Some(key_env) = key_env {
+        let haiku_model = haiku_model(config, &key_env).await;
         let token = new_token()?;
         let listen = open_proxy(&paths.control_socket(), &token, &cwd).await?;
         launch.api_key = Some(ApiKeyEnv {

@@ -59,7 +59,8 @@ to = ["local:qwen8b", "claude:sonnet"]
    the directory it was started in;
 4. launches `claude` with `ANTHROPIC_BASE_URL=http://<proxy address>`,
    `ANTHROPIC_AUTH_TOKEN=<token>`, `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` and
-   `ANTHROPIC_DEFAULT_HAIKU_MODEL` (`proxy.haiku_model`, else `claude-haiku-4-5`), and with
+   `ANTHROPIC_DEFAULT_HAIKU_MODEL` (`proxy.models.haiku`, else the newest Haiku in Anthropic's
+   model list, else `claude-haiku-4-5`), and with
    `ANTHROPIC_API_KEY` and the key's variable removed, so Claude Code never sees the key;
 5. registers the MCP tools as in subscription mode;
 6. withdraws the token when `claude` exits.
@@ -150,9 +151,10 @@ Local errors are reworded the way Anthropic would put them: a context overflow b
 
 For a `claude:` target the request goes to `proxy.upstream` with the API key in `x-api-key` and
 Anthropic's answer passes through unchanged. When the target's alias (`haiku`, `sonnet`,
-`opus`) differs from the requested model's, the model becomes `claude-haiku-4-5` (or
-`proxy.haiku_model`), `claude-sonnet-4-5` or `claude-opus-4-1`; another target name is sent as
-written.
+`opus`) differs from the requested model's, the model becomes `proxy.models.<alias>` when set
+(`proxy.haiku_model` also counts for Haiku), else the newest model of that family in
+Anthropic's `GET /v1/models` list (kept for an hour), else `claude-haiku-4-5`,
+`claude-sonnet-4-5` or `claude-opus-4-5`; another target name is sent as written.
 
 ### Fallback
 

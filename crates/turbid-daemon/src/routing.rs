@@ -29,6 +29,14 @@ pub(crate) const STICKY_TTL: Duration = Duration::from_secs(5 * 60);
 /// config.
 pub(crate) const TOKEN_KEY_PREFIX: &str = "proxy.tokens.";
 
+/// How long Anthropic's model list is reused, and how long a failure to read it is.
+const MODELS_TTL: Duration = Duration::from_secs(60 * 60);
+const MODELS_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// Anthropic's model ids for an upstream id, read at an instant; `None` ids when reading
+/// them failed.
+type ModelList = (String, Instant, Option<Vec<String>>);
+
 /// Most sticky entries kept; expired ones are dropped first, then everything.
 const STICKY_MAX: usize = 4096;
 
@@ -62,6 +70,9 @@ pub(crate) struct RoutingState {
     /// The Anthropic upstream, built for `(upstream, key env, key hash)`.
     anthropic: Mutex<Option<(String, Arc<dyn Backend>)>>,
     fingerprints: Mutex<Option<Arc<FingerprintStore>>>,
+    /// Anthropic's model ids (newest first) for an upstream id, when read; `None` when
+    /// reading them failed.
+    claude_models: tokio::sync::Mutex<Option<ModelList>>,
 }
 
 pub(crate) fn sha256_hex(text: &str) -> String {
@@ -245,6 +256,64 @@ impl RoutingState {
             }
         }
     }
+}
+
+impl RoutingState {
+    /// The model id sent to Anthropic for Claude `family` under `cfg`: `proxy.models`, else
+    /// the newest id of that family in Anthropic's `GET /v1/models` (read through `backend`,
+    /// cached for an hour), else the fallback alias.
+    pub async fn claude_model(
+        &self,
+        cfg: &Config,
+        backend: &Arc<dyn Backend>,
+        family: &str,
+    ) -> Option<String> {
+        if let Some(m) = cfg.proxy.model_for(family) {
+            return Some(m);
+        }
+        let fallback = turbid_core::config::fallback_claude_model(family)?;
+        let id = upstream_id(cfg);
+        let mut slot = self.claude_models.lock().await;
+        let fresh = slot.as_ref().is_some_and(|(have, at, ids)| {
+            *have == id
+                && at.elapsed()
+                    < if ids.is_some() {
+                        MODELS_TTL
+                    } else {
+                        MODELS_RETRY
+                    }
+        });
+        if !fresh {
+            let ids =
+                match tokio::time::timeout(Duration::from_secs(10), backend.list_models()).await {
+                    Ok(Ok(models)) => Some(models.into_iter().map(|m| m.name).collect()),
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "could not read Anthropic's model list");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!("Anthropic's model list did not come in time");
+                        None
+                    }
+                };
+            *slot = Some((id, Instant::now(), ids));
+        }
+        let listed = slot
+            .as_ref()
+            .and_then(|(_, _, ids)| ids.as_deref())
+            .and_then(|ids| turbid_backends::anthropic::newest_of_family(ids, family));
+        Some(listed.unwrap_or_else(|| fallback.to_owned()))
+    }
+}
+
+/// Identifies the Anthropic upstream `cfg` talks to (URL, key variable and key hash).
+fn upstream_id(cfg: &Config) -> String {
+    format!(
+        "{}|{}|{}",
+        cfg.proxy.upstream,
+        cfg.proxy.api_key_env,
+        api_key(cfg).as_deref().map(sha256_hex).unwrap_or_default()
+    )
 }
 
 /// The API key from the variable named in `proxy.api_key_env`, when set and not empty.

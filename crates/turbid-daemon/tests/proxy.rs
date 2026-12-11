@@ -1701,3 +1701,84 @@ async fn a_cleared_pin_leaves_no_stickiness_behind() {
     }
     p.stop().await;
 }
+
+// ---------------------------------------------------------------------------------------
+// Model ids for cross-family Claude targets
+
+async fn anthropic_with_models(models: Option<Value>) -> MockServer {
+    let server = anthropic_mock().await;
+    let reply = match models {
+        Some(m) => ResponseTemplate::new(200).set_body_json(json!({ "data": m })),
+        None => ResponseTemplate::new(500),
+    };
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(reply)
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn models_listed(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/v1/models")
+        .count()
+}
+
+async fn sent_model(server: &MockServer, n: usize) -> String {
+    let sent: Value = serde_json::from_slice(&messages_received(server).await[n].body).unwrap();
+    sent["model"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cross_family_target_gets_the_newest_listed_model_cached() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_with_models(Some(json!([
+        {"id": "claude-sonnet-4-6"},
+        {"id": "claude-opus-4-7-20261001"},
+        {"id": "claude-opus-4-5-20251101"},
+        {"id": "claude-haiku-4-5-20251001"}
+    ])))
+    .await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.extra = route(&["main"], &["claude:opus"]);
+    let p = start(&setup, |_| {}).await;
+    for _ in 0..2 {
+        let (status, body) = p
+            .ask("main", &request_body("claude-sonnet-4-5", "x", true))
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(sent_model(&anthropic, 0).await, "claude-opus-4-7-20261001");
+    assert_eq!(sent_model(&anthropic, 1).await, "claude-opus-4-7-20261001");
+    assert_eq!(models_listed(&anthropic).await, 1, "the list is cached");
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_models_win_and_an_unreadable_list_falls_back_to_the_alias() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_with_models(None).await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.extra = format!(
+        "[proxy.models]\nopus = \"my-opus-id\"\n\n{}{}",
+        route(&["main"], &["claude:opus"]),
+        route(&["auxiliary"], &["claude:sonnet"])
+    );
+    let p = start(&setup, |_| {}).await;
+    let (status, body) = p
+        .ask("main", &request_body("claude-sonnet-4-5", "x", true))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(sent_model(&anthropic, 0).await, "my-opus-id");
+    let (status, body) = p
+        .ask("auxiliary", &request_body("claude-haiku-4-5", "x", true))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(sent_model(&anthropic, 1).await, "claude-sonnet-4-5");
+    p.stop().await;
+}

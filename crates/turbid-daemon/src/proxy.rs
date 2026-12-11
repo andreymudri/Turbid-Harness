@@ -299,21 +299,18 @@ fn is_private(shared: &Shared, checked: bool, body: &Value) -> bool {
     }
 }
 
-/// The model id sent to Anthropic for `target`: the requested one when it is the same
-/// family, else the target's (a bare `haiku` uses `proxy.haiku_model` when set).
-fn claude_model(cfg: &Config, target: &Target, requested: &str) -> Option<String> {
+/// The Claude family (`haiku`, `sonnet`, `opus`) whose model must replace the requested one
+/// for `target`, or the target's own model id: `None` when the requested model is already of
+/// the target's family.
+fn cross_family(target: &Target, requested: &str) -> Option<Result<&'static str, String>> {
     if router::alias_from_model(requested) == router::alias_from_model(&target.name) {
         return None;
     }
     Some(match target.name.as_str() {
-        "haiku" => cfg
-            .proxy
-            .haiku_model
-            .clone()
-            .unwrap_or_else(|| "claude-haiku-4-5".to_owned()),
-        "sonnet" => "claude-sonnet-4-5".to_owned(),
-        "opus" => "claude-opus-4-1".to_owned(),
-        other => other.to_owned(),
+        "haiku" => Ok("haiku"),
+        "sonnet" => Ok("sonnet"),
+        "opus" => Ok("opus"),
+        other => Err(other.to_owned()),
     })
 }
 
@@ -876,7 +873,17 @@ impl Job {
             )));
         };
         let mut body = self.p.body.clone();
-        if let Some(m) = claude_model(&self.p.cfg, target, &self.p.model)
+        let model = match cross_family(target, &self.p.model) {
+            None => None,
+            Some(Err(id)) => Some(id),
+            Some(Ok(family)) => {
+                self.shared
+                    .routing
+                    .claude_model(&self.p.cfg, &backend, family)
+                    .await
+            }
+        };
+        if let Some(m) = model
             && let Some(obj) = body.as_object_mut()
         {
             obj.insert("model".into(), Value::String(m));
@@ -1237,24 +1244,15 @@ mod tests {
     }
 
     #[test]
-    fn claude_model_keeps_the_requested_family() {
-        let cfg = Config::default();
+    fn cross_family_targets_need_another_model() {
         let haiku: Target = "claude:haiku".parse().unwrap();
-        assert_eq!(claude_model(&cfg, &haiku, "claude-haiku-4-5"), None);
-        assert_eq!(
-            claude_model(&cfg, &haiku, "claude-sonnet-4-5").as_deref(),
-            Some("claude-haiku-4-5")
-        );
-        let mut cfg = Config::default();
-        cfg.proxy.haiku_model = Some("my-haiku".into());
-        assert_eq!(
-            claude_model(&cfg, &haiku, "claude-opus-4-1").as_deref(),
-            Some("my-haiku")
-        );
+        assert_eq!(cross_family(&haiku, "claude-haiku-4-5"), None);
+        assert_eq!(cross_family(&haiku, "claude-sonnet-4-5"), Some(Ok("haiku")));
         let full: Target = "claude:claude-sonnet-4-5-20250929".parse().unwrap();
+        assert_eq!(cross_family(&full, "claude-sonnet-4-5"), None);
         assert_eq!(
-            claude_model(&cfg, &full, "claude-haiku-4-5").as_deref(),
-            Some("claude-sonnet-4-5-20250929")
+            cross_family(&full, "claude-haiku-4-5"),
+            Some(Err("claude-sonnet-4-5-20250929".to_owned()))
         );
     }
 
