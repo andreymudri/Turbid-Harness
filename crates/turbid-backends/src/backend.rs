@@ -1,9 +1,70 @@
-//! The backend contract (ADR-002). Adapters in `ollama` and `llamacpp`; helpers here are
-//! implemented by plan task T4.
+//! The backend contract (ADR-002). Adapters in `ollama`, `llamacpp` and `anthropic`.
 
+use bytes::Bytes;
+use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
+
+/// A response body as it arrives, chunk by chunk.
+pub type ByteStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, BackendError>> + Send>>;
+
+/// A Messages response passed through without parsing: an SSE stream or a JSON body.
+pub struct RawResponse {
+    pub status: u16,
+    /// Response headers worth forwarding (content-type, request-id, anthropic-ratelimit-*, retry-after).
+    pub headers: Vec<(String, String)>,
+    pub body: ByteStream,
+}
+
+impl std::fmt::Debug for RawResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RawResponse {
+    /// A 200 `text/event-stream` response made of `frames`.
+    pub fn sse(frames: Vec<Bytes>) -> Self {
+        Self {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
+        }
+    }
+
+    /// A 200 `application/json` response holding `value`.
+    pub fn json(value: &Value) -> Self {
+        Self {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Box::pin(futures::stream::once(futures::future::ready(Ok(
+                Bytes::from(value.to_string()),
+            )))),
+        }
+    }
+
+    /// The first header named `name`, compared case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Read the whole body. For tests and small error bodies; the proxy streams instead.
+    pub async fn collect(mut self) -> Result<Bytes, BackendError> {
+        let mut out = Vec::new();
+        while let Some(chunk) = self.body.next().await {
+            out.extend_from_slice(&chunk?);
+        }
+        Ok(Bytes::from(out))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -54,12 +115,46 @@ pub trait Backend: Send + Sync {
     /// Load the model and keep it resident for `keep_alive` (None = server default).
     async fn load(&self, keep_alive: Option<Duration>) -> Result<(), BackendError>;
     async fn unload(&self) -> Result<(), BackendError>;
+    /// An Anthropic Messages call whose response is passed through as it arrives, streaming
+    /// when `body["stream"]` is true. `headers` are the incoming request's headers; an
+    /// adapter forwards only those it allows.
+    ///
+    /// The default calls [`Backend::messages`] and, when `body["stream"] == true`, turns the
+    /// whole message into an SSE stream with [`crate::sse::from_message`]; otherwise it
+    /// returns the message as a JSON body.
+    async fn messages_raw(
+        &self,
+        body: Value,
+        headers: &[(String, String)],
+    ) -> Result<RawResponse, BackendError> {
+        let _ = headers;
+        let stream = body.get("stream").and_then(Value::as_bool) == Some(true);
+        let msg = self.messages(body).await?;
+        Ok(if stream {
+            RawResponse::sse(crate::sse::from_message(&msg))
+        } else {
+            RawResponse::json(&msg)
+        })
+    }
+    /// `input_tokens` for a Messages body, or `None` when the backend cannot count.
+    async fn count_tokens(&self, body: Value) -> Result<Option<u32>, BackendError> {
+        let _ = body;
+        Ok(None)
+    }
 }
 
 /// Remove request fields the backend does not support (`tool_choice`, `cache_control`
-/// anywhere in the body, `thinking`), per `caps`, and force `"stream": false` (M1 is
-/// non-streaming).
+/// anywhere in the body, `thinking`), per `caps`, and force `"stream": false` (for
+/// [`Backend::messages`], which is non-streaming).
 pub fn strip_unsupported(body: &mut Value, caps: &Capabilities) {
+    strip_unsupported_fields(body, caps);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("stream".into(), Value::Bool(false));
+    }
+}
+
+/// [`strip_unsupported`] without touching `stream`, for [`Backend::messages_raw`].
+pub fn strip_unsupported_fields(body: &mut Value, caps: &Capabilities) {
     if !caps.cache_control {
         remove_key_everywhere(body, "cache_control");
     }
@@ -70,7 +165,6 @@ pub fn strip_unsupported(body: &mut Value, caps: &Capabilities) {
         if !caps.thinking {
             obj.remove("thinking");
         }
-        obj.insert("stream".into(), Value::Bool(false));
     }
 }
 
@@ -91,10 +185,21 @@ fn remove_key_everywhere(v: &mut Value, key: &str) {
     }
 }
 
-/// Build a backend from config. Trailing slashes on `url` are trimmed.
+/// Build a backend from config. Trailing slashes on `url` are trimmed. An `anthropic`
+/// backend reads its API key from `ANTHROPIC_API_KEY`; see [`from_config_with_key_env`].
 pub fn from_config(
     name: &str,
     cfg: &turbid_core::config::BackendConfig,
+) -> anyhow::Result<std::sync::Arc<dyn Backend>> {
+    from_config_with_key_env(name, cfg, crate::anthropic::DEFAULT_KEY_ENV)
+}
+
+/// [`from_config`], with an `anthropic` backend reading its API key from the environment
+/// variable `api_key_env` (the config's `proxy.api_key_env`); unset or empty is an error.
+pub fn from_config_with_key_env(
+    name: &str,
+    cfg: &turbid_core::config::BackendConfig,
+    api_key_env: &str,
 ) -> anyhow::Result<std::sync::Arc<dyn Backend>> {
     use turbid_core::config::BackendKind;
     let url = trim_url(&cfg.url);
@@ -113,6 +218,9 @@ pub fn from_config(
             cfg.context,
             cfg.slots,
         )?),
+        BackendKind::Anthropic => std::sync::Arc::new(
+            crate::anthropic::AnthropicBackend::from_env(name, url, api_key_env)?,
+        ),
         other => {
             let kind = match serde_json::to_value(other) {
                 Ok(Value::String(s)) => s,
@@ -234,12 +342,79 @@ fn find_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// Fills `model` (when configured) and, when given, `max_tokens` if the body lacks them,
-/// then strips what the backend does not support.
+/// then strips what the backend does not support and forces `stream: false`.
 pub(crate) fn prepare_messages(
-    mut body: Value,
+    body: Value,
     model: Option<&str>,
     default_max_tokens: Option<u32>,
     caps: &Capabilities,
+) -> Result<Value, BackendError> {
+    let mut body = fill_defaults(body, model, default_max_tokens)?;
+    strip_unsupported(&mut body, caps);
+    Ok(body)
+}
+
+/// [`prepare_messages`] keeping `stream` as the caller asked, for `messages_raw`.
+pub(crate) fn prepare_raw(
+    body: Value,
+    model: Option<&str>,
+    default_max_tokens: Option<u32>,
+    caps: &Capabilities,
+) -> Result<Value, BackendError> {
+    let mut body = fill_defaults(body, model, default_max_tokens)?;
+    strip_unsupported_fields(&mut body, caps);
+    Ok(body)
+}
+
+/// Turn a local server's response into a [`RawResponse`]: a 2xx streams through untouched
+/// with its status and content-type; anything else is read and mapped by
+/// [`classify_error`].
+pub(crate) async fn raw_local(
+    resp: reqwest::Response,
+    context: Option<u32>,
+) -> Result<RawResponse, BackendError> {
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| BackendError::Invalid(format!("could not read the response body: {e}")))?;
+        return Err(classify_error(status, &text, context));
+    }
+    let headers = pick_headers(resp.headers(), |k| k == "content-type");
+    Ok(RawResponse {
+        status,
+        headers,
+        body: byte_stream(resp),
+    })
+}
+
+/// The response headers whose lowercase name passes `keep`.
+pub(crate) fn pick_headers(
+    headers: &reqwest::header::HeaderMap,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, _)| keep(k.as_str()))
+        .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+        .collect()
+}
+
+/// The body of `resp` as a [`ByteStream`]; a broken connection mid-body is
+/// [`BackendError::Unreachable`].
+pub(crate) fn byte_stream(resp: reqwest::Response) -> ByteStream {
+    Box::pin(
+        resp.bytes_stream().map(|r| {
+            r.map_err(|e| BackendError::Unreachable(format!("the stream broke off ({e})")))
+        }),
+    )
+}
+
+fn fill_defaults(
+    mut body: Value,
+    model: Option<&str>,
+    default_max_tokens: Option<u32>,
 ) -> Result<Value, BackendError> {
     let obj = body
         .as_object_mut()
@@ -254,7 +429,6 @@ pub(crate) fn prepare_messages(
     {
         obj.insert("max_tokens".into(), Value::from(n));
     }
-    strip_unsupported(&mut body, caps);
     Ok(body)
 }
 
@@ -367,7 +541,6 @@ mod tests {
             (BackendKind::Vllm, "vllm"),
             (BackendKind::Sglang, "sglang"),
             (BackendKind::LmStudio, "lm-studio"),
-            (BackendKind::Anthropic, "anthropic"),
         ] {
             let err = from_config("x", &cfg(kind)).err().unwrap();
             assert_eq!(
@@ -375,6 +548,98 @@ mod tests {
                 format!("backend kind {name} arrives in a later milestone")
             );
         }
+    }
+
+    #[test]
+    fn from_config_builds_anthropic_only_with_a_key() {
+        let mut c = cfg(BackendKind::Anthropic);
+        c.url = "https://api.anthropic.com/".into();
+        let err = from_config_with_key_env("claude", &c, "TURBID_TEST_NO_SUCH_KEY_VAR")
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            "set TURBID_TEST_NO_SUCH_KEY_VAR (or proxy.api_key_env) to use API-key mode"
+        );
+        // Any variable that is set works as the key source; PATH always is.
+        let b = from_config_with_key_env("claude", &c, "PATH").unwrap();
+        assert_eq!(b.name(), "claude");
+        let caps = b.capabilities();
+        assert!(caps.count_tokens && caps.tool_choice && caps.cache_control && caps.thinking);
+    }
+
+    #[test]
+    fn strip_unsupported_fields_leaves_stream_alone() {
+        let mut b = body();
+        strip_unsupported_fields(&mut b, &caps(false, false, false));
+        assert_eq!(b["stream"], json!(true));
+        assert!(b.get("thinking").is_none());
+        assert!(b.get("tool_choice").is_none());
+        let mut b = json!({"messages": []});
+        strip_unsupported_fields(&mut b, &caps(false, false, false));
+        assert_eq!(b, json!({"messages": []}));
+    }
+
+    /// A backend with only `messages`, to exercise the trait's default methods.
+    struct Fixed(Value);
+
+    #[async_trait::async_trait]
+    impl Backend for Fixed {
+        fn name(&self) -> &str {
+            "fixed"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn health(&self) -> Result<Health, BackendError> {
+            unreachable!()
+        }
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, BackendError> {
+            unreachable!()
+        }
+        async fn messages(&self, _body: Value) -> Result<Value, BackendError> {
+            Ok(self.0.clone())
+        }
+        async fn load(&self, _keep_alive: Option<Duration>) -> Result<(), BackendError> {
+            Ok(())
+        }
+        async fn unload(&self) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+
+    fn reply() -> Value {
+        json!({"id": "m1", "type": "message", "role": "assistant", "model": "x",
+            "content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 1}})
+    }
+
+    #[tokio::test]
+    async fn default_messages_raw_synthesises_a_stream_when_asked() {
+        let b = Fixed(reply());
+        let raw = b
+            .messages_raw(json!({"stream": true, "messages": []}), &[])
+            .await
+            .unwrap();
+        assert_eq!(raw.status, 200);
+        assert_eq!(raw.header("content-type"), Some("text/event-stream"));
+        let bytes = raw.collect().await.unwrap();
+        let mut p = crate::sse::SseParser::new();
+        let events = p.push(&bytes);
+        assert_eq!(events.first().unwrap().event, "message_start");
+        assert_eq!(events.last().unwrap().event, "message_stop");
+        assert!(events.iter().any(|e| e.data.contains("\"text_delta\"")));
+    }
+
+    #[tokio::test]
+    async fn default_messages_raw_returns_json_without_stream() {
+        let b = Fixed(reply());
+        let raw = b.messages_raw(json!({"messages": []}), &[]).await.unwrap();
+        assert_eq!(raw.status, 200);
+        assert_eq!(raw.header("Content-Type"), Some("application/json"));
+        let bytes = raw.collect().await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), reply());
+        assert_eq!(b.count_tokens(json!({})).await.unwrap(), None);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Ollama adapter: `/v1/messages`, `/api/tags`, `/api/ps`, `/api/generate` keep_alive,
-//! `/api/version`. Implemented by plan task T4.
+//! `/api/version`. M2 adds `messages_raw`, passing streams through.
 
 use crate::backend::{
-    ANTHROPIC_VERSION, Backend, BackendError, Capabilities, Health, ModelInfo, prepare_messages,
-    read_json, send,
+    ANTHROPIC_VERSION, Backend, BackendError, Capabilities, Health, ModelInfo, RawResponse,
+    prepare_messages, prepare_raw, raw_local, read_json, send,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -133,6 +133,27 @@ impl Backend for OllamaBackend {
             .header("anthropic-version", ANTHROPIC_VERSION)
             .json(&body);
         read_json(send(req, &self.name, &url).await?, self.context).await
+    }
+    /// POST `/v1/messages` with `stream` as asked; a 2xx streams back untouched, an error
+    /// status is read and mapped to a [`BackendError`]. Incoming headers are not forwarded.
+    async fn messages_raw(
+        &self,
+        body: Value,
+        _headers: &[(String, String)],
+    ) -> Result<RawResponse, BackendError> {
+        let body = prepare_raw(
+            body,
+            self.model.as_deref(),
+            Some(4096),
+            &self.capabilities(),
+        )?;
+        let url = self.endpoint("/v1/messages");
+        let req = self
+            .http
+            .post(&url)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&body);
+        raw_local(send(req, &self.name, &url).await?, self.context).await
     }
     async fn load(&self, keep_alive: Option<Duration>) -> Result<(), BackendError> {
         self.generate(keep_alive.map(|d| Value::String(format!("{}s", d.as_secs()))))
@@ -414,6 +435,170 @@ mod tests {
         b.load(Some(Duration::from_secs(300))).await.unwrap();
         b.load(None).await.unwrap();
         b.unload().await.unwrap();
+    }
+
+    const SSE: &str = "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    #[tokio::test]
+    async fn messages_raw_keeps_stream_and_passes_bytes_through() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("anthropic-version", "2023-06-01"))
+            .and(body_json(json!({
+                "model": "qwen3:8b",
+                "max_tokens": 4096,
+                "stream": true,
+                "thinking": {"type": "enabled", "budget_tokens": 10},
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(SSE, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let raw = backend(&server.uri())
+            .messages_raw(
+                json!({
+                    "stream": true,
+                    "tool_choice": {"type": "any"},
+                    "thinking": {"type": "enabled", "budget_tokens": 10},
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
+                    ]}]
+                }),
+                &[("authorization".into(), "Bearer t".into())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw.status, 200);
+        assert_eq!(
+            raw.headers,
+            vec![("content-type".to_owned(), "text/event-stream".to_owned())]
+        );
+        assert_eq!(&raw.collect().await.unwrap()[..], SSE.as_bytes());
+        let reqs = server.received_requests().await.unwrap();
+        assert!(reqs[0].headers.get("authorization").is_none());
+    }
+
+    #[tokio::test]
+    async fn messages_raw_without_stream_leaves_it_unset() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .and(body_json(
+                json!({"model": "qwen3:8b", "max_tokens": 4096, "messages": []}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"type": "message"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let raw = backend(&server.uri())
+            .messages_raw(json!({"messages": []}), &[])
+            .await
+            .unwrap();
+        assert_eq!(raw.header("content-type"), Some("application/json"));
+    }
+
+    #[tokio::test]
+    async fn messages_raw_maps_error_statuses() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": "input length exceeds context length"}
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let b = backend(&server.uri());
+        assert!(matches!(
+            b.messages_raw(json!({"stream": true}), &[]).await,
+            Err(BackendError::ContextExceeded {
+                tokens: 0,
+                limit: 8192
+            })
+        ));
+        assert!(matches!(
+            b.messages_raw(json!({"stream": true}), &[]).await,
+            Err(BackendError::Status { status: 500, .. })
+        ));
+        assert!(matches!(
+            backend(&dead_url()).messages_raw(json!({}), &[]).await,
+            Err(BackendError::Unreachable(_))
+        ));
+        assert_eq!(b.count_tokens(json!({})).await.unwrap(), None);
+    }
+
+    /// A server that sends the response headers and a first chunk, then waits for `go`
+    /// before sending the rest.
+    async fn held_stream(
+        first: &'static str,
+        rest: &'static str,
+    ) -> (String, tokio::sync::oneshot::Sender<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read the request: headers, then Content-Length bytes of body.
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_lowercase();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len: usize = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .map_or(0, |v| v.trim().parse().unwrap());
+                    if req.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let chunk = |s: &str| format!("{:x}\r\n{s}\r\n", s.len());
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+            sock.write_all(format!("{head}{}", chunk(first)).as_bytes())
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+            let _ = wait.await;
+            sock.write_all(format!("{}0\r\n\r\n", chunk(rest)).as_bytes())
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+        });
+        (url, go)
+    }
+
+    #[tokio::test]
+    async fn messages_raw_streams_chunks_as_they_arrive() {
+        use futures::StreamExt as _;
+        let first = "event: message_start\ndata: {}\n\n";
+        let rest = "event: message_stop\ndata: {}\n\n";
+        let (url, go) = held_stream(first, rest).await;
+        let mut raw = backend(&url)
+            .messages_raw(json!({"stream": true, "messages": []}), &[])
+            .await
+            .unwrap();
+        // The first chunk arrives while the server still holds the rest back.
+        let got = tokio::time::timeout(Duration::from_secs(5), raw.body.next())
+            .await
+            .expect("first chunk was buffered")
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got[..], first.as_bytes());
+        go.send(()).unwrap();
+        let mut tail = Vec::new();
+        while let Some(c) = raw.body.next().await {
+            tail.extend_from_slice(&c.unwrap());
+        }
+        assert_eq!(tail, rest.as_bytes());
     }
 
     #[tokio::test]
