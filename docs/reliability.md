@@ -53,7 +53,11 @@ The stream guard fails on the first bad tool call; `escalation.max_bad_tool_call
 the local agents behind `local_explore` and `local_review`, not to the guard.
 
 Guard failures, and the details in traces and incidents, name tools and schema keys, never
-prompt or answer text.
+prompt or answer text. A tool name is shown only when the request declares that tool and the
+name is at most 64 characters of `A-Z a-z 0-9 _ . : -`; any other name (one the model made up,
+say) appears as a label with its length and a short hash, such as
+`<undeclared tool, 42 chars, h:1a2b3c4d>`. Event and field names a backend invents are
+labelled the same way in incidents.
 
 ## Escalation and cool-off
 
@@ -144,7 +148,9 @@ For each incident it:
 3. writes the incident as `crates/turbid-daemon/tests/fixtures/conformance/incident-<id>.json`
    in the worktree: its metadata and its redacted fixture;
 4. runs `claude -p <prompt> --max-turns <max_turns> --permission-mode acceptEdits` in the
-   worktree. The prompt tells Claude to read the repo's rules, complete the fixture into the
+   worktree. The prompt names the incident only by its id and kind (the title and signature
+   may hold names a model made up, so Claude reads them from the fixture file, as data). It
+   tells Claude to read the repo's rules, complete the fixture into the
    [conformance format](#conformance-fixtures) and watch it fail, fix the cause, run the tests,
    fmt and clippy, commit with the repo's git identity and no AI attribution trailers, push the
    branch and open a **draft** pull request linking the incident, and never merge, never push to

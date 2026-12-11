@@ -41,7 +41,7 @@ use turbid_core::config::{AuthMode, Config};
 use turbid_core::guard::{
     Guard, GuardFailure, GuardLimits, GuardOut, GuardVerdict, check_message, repair_message,
 };
-use turbid_core::incident::{IncidentKind, redact, unknown_fields};
+use turbid_core::incident::{IncidentKind, redact, safe_name, unknown_fields};
 use turbid_core::plugin::{RequestParams, RouteParams, StreamEndParams};
 use turbid_core::protocol::{Event, TraceRecord, Verdict};
 use turbid_core::router::{self, Decision, RouteError, RouteInput};
@@ -1235,11 +1235,13 @@ impl Job {
                     return Attempt::Broken(f);
                 }
                 if !KNOWN_EVENTS.contains(&kind) && unparsed.insert(kind.to_owned()) {
+                    // The backend named this event: only a short plain name is shown.
+                    let shown = safe_name(kind, "event");
                     self.shared.record_incident_traced(
                         IncidentKind::UnparsedEvent,
-                        &format!("{name} sse {kind}"),
-                        &format!("local backend {name} sent the unknown SSE event {kind}"),
-                        Some(json!({"event": kind, "data": redact(&data)})),
+                        &format!("{name} sse {shown}"),
+                        &format!("local backend {name} sent the unknown SSE event {shown}"),
+                        Some(json!({"event": shown, "data": redact(&data)})),
                         Some(&self.trace_id),
                     );
                 }

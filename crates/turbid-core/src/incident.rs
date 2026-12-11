@@ -248,6 +248,33 @@ pub fn unknown_fields(body: &serde_json::Value) -> Vec<String> {
     out
 }
 
+/// Longest name [`safe_name`] shows as it is.
+const MAX_SHOWN_NAME: usize = 64;
+
+/// `name` as it may appear in an incident signature or title, a trace, or a prompt built
+/// from them: itself when it is 1 to 64 chars of `[A-Za-z0-9_.:-]`, else [`opaque_name`].
+/// Use it for names that come from the request or config; names a model or backend made up
+/// go through [`opaque_name`] directly.
+pub fn safe_name(name: &str, what: &str) -> String {
+    let plain = !name.is_empty()
+        && name.len() <= MAX_SHOWN_NAME
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'));
+    if plain {
+        name.to_owned()
+    } else {
+        opaque_name(name, what)
+    }
+}
+
+/// `<{what}, N chars, h:XXXXXXXX>`: the length and a short hash of `name`, never its text, so
+/// the same name maps to the same label without free text reaching incidents or prompts.
+pub fn opaque_name(name: &str, what: &str) -> String {
+    let hex = crate::trust::sha256_hex(name.as_bytes());
+    format!("<{what}, {} chars, h:{}>", name.chars().count(), &hex[..8])
+}
+
 /// `i-` + the first 8 hex digits of sha256(`kind` + NUL + `signature`), with `kind` in its
 /// snake_case wire form.
 fn incident_id(kind: IncidentKind, signature: &str) -> anyhow::Result<String> {

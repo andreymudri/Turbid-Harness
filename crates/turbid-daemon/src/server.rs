@@ -14,7 +14,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
-use turbid_core::incident::{Incident, IncidentKind, IncidentState, redact};
+use turbid_core::incident::{Incident, IncidentKind, IncidentState, redact, safe_name};
 use turbid_core::protocol::{
     Event, EventEnvelope, Hello, Method, PROTOCOL_VERSION, RpcError, RpcErrorCode, RpcRequest,
     RpcResponse, ServerMessage, TraceRecord, Verdict, WhyReport,
@@ -270,10 +270,11 @@ fn parse(shared: &Shared, line: &str) -> Result<RpcRequest, Box<ServerMessage>> 
                 .and_then(Value::as_str);
             match method {
                 Some(name) if !KNOWN_METHODS.contains(&name) => {
+                    let shown = safe_name(name, "method");
                     shared.record_incident(
                         IncidentKind::UnparsedEvent,
-                        name,
-                        &format!("a client sent the unknown method {name}"),
+                        &shown,
+                        &format!("a client sent the unknown method {shown}"),
                         Some(redact(&value)),
                     );
                     Err(Box::new(err(

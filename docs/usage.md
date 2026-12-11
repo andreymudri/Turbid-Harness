@@ -264,7 +264,7 @@ With `vault.learn` on, turbid files a learning:
 | --- | --- | --- |
 | `turbid proposals approve <id>` | `Turbid: <proposal title>` | The rationale, the evidence count and the diff |
 | `turbid probe <target>` of a model with no earlier scorecard | `Turbid: probe of <model> on <target>` | How many cases passed, the classes it is routable for, and one line per case |
-| `turbid improve` when Claude exits 0 | `Turbid self-repair: <incident title>` | The incident id, kind and count, the branch and the pull request URL |
+| `turbid improve` when Claude exits 0 | `Turbid self-repair: <incident id> (<kind>)` | The incident id, kind and count, the branch and the pull request URL |
 
 Each time, turbid first asks vault-mcp for a preview and prints it, then asks
 `file this learning in the vault? [y/N]`. Only `y` (or `yes`) files it; with `--yes` on that command it is

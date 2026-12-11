@@ -59,7 +59,11 @@ O stream guard reprova na primeira chamada de ferramenta ruim; o
 `local_review`, não para o guard.
 
 As falhas do guard, e os detalhes em traces e incidentes, citam ferramentas e chaves de schema,
-nunca texto do prompt ou da resposta.
+nunca texto do prompt ou da resposta. O nome de uma ferramenta só aparece quando a requisição
+declara essa ferramenta e o nome tem no máximo 64 caracteres de `A-Z a-z 0-9 _ . : -`; qualquer
+outro nome (um que o modelo inventou, por exemplo) aparece como um rótulo com o tamanho e um
+hash curto, como `<undeclared tool, 42 chars, h:1a2b3c4d>`. Nomes de eventos e campos que um
+backend inventa recebem o mesmo tipo de rótulo nos incidentes.
 
 ## Escalonamento e cool-off
 
@@ -154,7 +158,9 @@ Para cada incidente ele:
    `crates/turbid-daemon/tests/fixtures/conformance/incident-<id>.json` na worktree: os
    metadados e a fixture redigida;
 4. roda `claude -p <prompt> --max-turns <max_turns> --permission-mode acceptEdits` na worktree.
-   O prompt pede ao Claude para ler as regras do repositório, completar a fixture no
+   O prompt cita o incidente só pelo id e pelo tipo (o título e a assinatura podem ter nomes
+   que um modelo inventou, então o Claude lê esses dados no arquivo da fixture, como dados).
+   Ele pede ao Claude para ler as regras do repositório, completar a fixture no
    [formato de conformidade](#fixtures-de-conformidade) e ver ela falhar, corrigir a causa,
    rodar os testes, o fmt e o clippy, fazer commit com a identidade git do repositório e sem
    trailers de atribuição de IA, dar push no branch e abrir um pull request **draft** que cita o

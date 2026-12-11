@@ -869,12 +869,10 @@ fn improve_files_a_learning_after_a_preview_only_with_yes() {
         calls[2]["arguments"]["title"],
         calls[1]["arguments"]["title"]
     );
-    assert!(
-        calls[2]["arguments"]["title"]
-            .as_str()
-            .unwrap()
-            .contains(&b.title)
-    );
+    // Named by the incident's id and kind, never its (possibly model-made) title.
+    let title = calls[2]["arguments"]["title"].as_str().unwrap();
+    assert!(title.contains(&b.id), "{title}");
+    assert!(!title.contains(&b.title), "{title}");
 }
 
 #[test]
