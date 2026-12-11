@@ -242,8 +242,9 @@ falha, como `backend returned 400`, nunca o corpo do erro (que pode citar o prom
 `turbid shadow` mostra a tabela de concordância; o run fica em
 `~/.local/share/turbid/shadow_runs.json`.
 
-O tuner usa os runs como evidência: com `probes.required` ligado, ele só propõe mandar uma
-classe primeiro para um alvo local depois de um run daquele alvo e classe, com menos de 7 dias,
+O tuner usa os runs como evidência: ele só propõe mandar uma classe primeiro para um alvo
+local depois de um run daquele alvo e classe (seja qual for o `probes.required`), com menos de
+7 dias,
 pelo menos `shadow.min_samples` (20) amostras e uma concordância de pelo menos
 `shadow.min_agreement` (0.9). A proposta cita o run, por exemplo "shadow replay matched Claude
 on 19 of 20 captured requests".

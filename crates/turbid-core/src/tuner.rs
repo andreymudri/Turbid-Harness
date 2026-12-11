@@ -6,9 +6,9 @@
 //! [`WINDOW_DAYS`] days:
 //!
 //! - a class that went to Claude while a local target has a passing, fresh scorecard for it
-//!   and fails under 2% of its other requests (and, when `probes.required`, its newest shadow
-//!   replay of that class is under [`WINDOW_DAYS`] old and meets `shadow.min_agreement` and
-//!   `shadow.min_samples`): route that class to the local target first;
+//!   and fails under 2% of its other requests, and whose newest shadow replay of that class
+//!   is under [`WINDOW_DAYS`] old and meets `shadow.min_agreement` and `shadow.min_samples`
+//!   (always, whatever `probes.required` says): route that class to the local target first;
 //! - a local target that failed or escalated at least 10% of a class: remove it from that
 //!   class's route;
 //! - a class whose every request was pinned to the same target: make the pin a rule.
@@ -247,11 +247,9 @@ fn local_first(
                 if !(card.passes(class) && card.is_fresh(cfg.probes.max_age_days, now_ms)) {
                     return None;
                 }
-                let shadow = if cfg.probes.required {
-                    Some(passing_shadow(shadows, &target, class, cfg, now_ms)?)
-                } else {
-                    None
-                };
+                // A promotion to local always needs a shadow replay (ADR: promotions to
+                // local are backed by replaying real requests), whatever probes.required says.
+                let shadow = passing_shadow(shadows, &target, class, cfg, now_ms)?;
                 let label = target.to_string();
                 let elsewhere: Vec<&&TraceRecord> = recent
                     .iter()
@@ -293,16 +291,11 @@ fn local_first(
         to_claude.len()
     );
     let mut ids = evidence(&to_claude);
-    match shadow {
-        Some(run) => {
-            rationale.push_str(&format!(
-                "; shadow replay matched Claude on {} of {} captured requests (run {}).",
-                run.agreed, run.samples, run.id
-            ));
-            ids.push(run.id.clone());
-        }
-        None => rationale.push('.'),
-    }
+    rationale.push_str(&format!(
+        "; shadow replay matched Claude on {} of {} captured requests (run {}).",
+        shadow.agreed, shadow.samples, shadow.id
+    ));
+    ids.push(shadow.id.clone());
     Some(Change {
         title: format!("Send {name} to {local} first"),
         rationale,
@@ -1066,7 +1059,7 @@ vault = false
     }
 
     #[test]
-    fn local_first_needs_a_recent_passing_shadow_run_when_probes_are_required() {
+    fn local_first_always_needs_a_recent_passing_shadow_run() {
         let cards = [card("local:qwen8b", vec![RequestClass::Auxiliary])];
         let traces = many(
             20,
@@ -1123,12 +1116,17 @@ vault = false
             ps[0].evidence
         );
 
-        // Without required probes, no shadow run is needed.
+        // Promotions to local always need a shadow replay, `probes.required` or not.
         let mut lax = cfg();
         lax.probes.required = false;
-        let ps = propose_at(&traces, &cards, &[], FILE, &lax, NOW);
+        assert!(propose_at(&traces, &cards, &[], FILE, &lax, NOW).is_empty());
+        let ps = propose_at(&traces, &cards, &passing, FILE, &lax, NOW);
         assert_eq!(ps.len(), 1, "{ps:#?}");
-        assert!(!ps[0].rationale.contains("shadow"), "{}", ps[0].rationale);
+        assert!(
+            ps[0].rationale.contains("shadow replay"),
+            "{}",
+            ps[0].rationale
+        );
     }
 
     #[test]

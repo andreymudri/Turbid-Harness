@@ -228,9 +228,9 @@ whose reason names only the kind of failure, such as `backend returned 400`, nev
 body (which may quote the prompt). `turbid shadow` prints the agreement table; the run is
 kept in `~/.local/share/turbid/shadow_runs.json`.
 
-The tuner uses runs as evidence: with `probes.required` on, it proposes sending a class to a
-local target first only after a run for that target and class, newer than 7 days, with at
-least `shadow.min_samples` (20) samples and an agreement of at least `shadow.min_agreement`
+The tuner uses runs as evidence: it proposes sending a class to a local target first only
+after a run for that target and class (whatever `probes.required` says), newer than 7 days,
+with at least `shadow.min_samples` (20) samples and an agreement of at least `shadow.min_agreement`
 (0.9). The proposal cites it, for example "shadow replay matched Claude on 19 of 20 captured
 requests".
 

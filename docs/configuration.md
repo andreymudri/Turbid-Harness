@@ -206,7 +206,9 @@ Claude's answers are kept on disk in files only you can read (0600).
 
 ### `[shadow]`
 
-When a shadow replay counts as evidence for routing a class to a local target (M3).
+When a shadow replay counts as evidence for routing a class to a local target (M3). The tuner
+never proposes sending a class to a local target first without a passing run, whatever
+`probes.required` says.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

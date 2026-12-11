@@ -211,7 +211,9 @@ corpos de requisição e respostas do Claude ficam em disco em arquivos que só 
 
 ### `[shadow]`
 
-Quando um shadow replay conta como evidência para mandar uma classe a um alvo local (M3).
+Quando um shadow replay conta como evidência para mandar uma classe a um alvo local (M3). O
+tuner nunca propõe mandar uma classe primeiro para um alvo local sem um run aprovado, seja qual
+for o `probes.required`.
 
 | Chave | Padrão | Significado |
 | --- | --- | --- |
