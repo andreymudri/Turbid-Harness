@@ -973,23 +973,23 @@ async fn a_pin_set_over_rpc_overrides_the_rules_until_cleared() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shadow_methods_are_refused_until_implemented_and_status_carries_m3_fields() {
+async fn shadow_methods_answer_and_status_carries_m3_fields() {
     let ollama = ollama_mock().await;
     let anthropic = anthropic_mock().await;
     let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
     let mut c = p.conn().await;
-    // Shadow replay is answered from T8 on.
-    for method in [
-        json!({"method": "shadow", "params": {"target": "local:qwen", "class": "auxiliary"}}),
-        json!({"method": "shadow_runs"}),
-    ] {
-        let r = c.call(method.clone()).await;
-        assert_eq!(r["error"]["code"], "bad_request", "{method}: {r}");
-        assert_eq!(
-            r["error"]["message"], "this daemon does not implement that method yet; update turbid",
-            "{method}: {r}"
-        );
-    }
+    // Shadow replay is answered since T8 (tests/shadow.rs covers runs).
+    let r = c
+        .call(json!({"method": "shadow", "params": {"target": "local:qwen", "class": "auxiliary"}}))
+        .await;
+    assert_eq!(r["error"]["code"], "bad_request", "{r}");
+    assert_eq!(
+        r["error"]["message"],
+        "there are no captured auxiliary requests to replay; turn on capture.enabled and let Claude serve some first",
+        "{r}"
+    );
+    let r = c.call(json!({"method": "shadow_runs"})).await;
+    assert_eq!(r["result"], json!([]), "{r}");
     // Incidents are answered since T7.
     let r = c
         .call(json!({"method": "incidents", "params": {"state": "open"}}))

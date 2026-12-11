@@ -404,12 +404,10 @@ async fn handle(shared: Arc<Shared>, stream: UnixStream) {
             Method::SetIncidentState { id: iid, state } => {
                 set_incident_state(&shared, id, &iid, state)
             }
-            // Answered once the daemon gains shadow replay (T8).
-            Method::Shadow { .. } | Method::ShadowRuns => err(
-                id,
-                RpcErrorCode::BadRequest,
-                "this daemon does not implement that method yet; update turbid",
-            ),
+            Method::Shadow { target, class, n } => {
+                reply(id, crate::shadow::start(&shared, target, class, n))
+            }
+            Method::ShadowRuns => reply(id, crate::shadow::runs(&shared)),
             Method::Shutdown => {
                 let sent = send(&mut w, &ok(id, Value::Null)).await;
                 shared.request_stop();
