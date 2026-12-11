@@ -1149,6 +1149,7 @@ fn trace_base(p: &Parsed, started: Instant) -> TraceRecord {
         detail: None,
         escalated_to: None,
         cost_avoided_usd: 0.0,
+        guard: None,
     }
 }
 

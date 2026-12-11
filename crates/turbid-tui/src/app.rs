@@ -316,6 +316,9 @@ impl App {
             Event::ConfigChanged => {}
             Event::ProbeFinished(card) => self.upsert_scorecard(card),
             Event::ProposalCreated(p) => self.upsert_proposal(p),
+            // Shown once the TUI has an Incidents screen and escalation lines (T6).
+            Event::IncidentRecorded { .. } | Event::Escalated { .. } | Event::ShadowFinished(_) => {
+            }
         }
     }
 
@@ -570,6 +573,7 @@ mod tests {
             detail: None,
             escalated_to: None,
             cost_avoided_usd: 0.5,
+            guard: None,
         }
     }
 
@@ -585,6 +589,8 @@ mod tests {
             repo_file: None,
             proxy: None,
             pins: vec![],
+            escalations: vec![],
+            open_incidents: 0,
         }
     }
 
@@ -927,5 +933,49 @@ mod tests {
             count: 2,
         }));
         assert_eq!(app.last_incident.as_ref().map(|i| i.count), Some(2));
+    }
+
+    #[test]
+    fn m3_events_are_ignored_for_now() {
+        use turbid_core::incident::{Incident, IncidentKind, IncidentState, Versions};
+        use turbid_core::protocol::ShadowRun;
+        let mut app = App::new(false);
+        app.set_status(Some(status()));
+        app.on_event(Event::IncidentRecorded {
+            incident: Incident {
+                id: "i-0123abcd".into(),
+                kind: IncidentKind::GuardFailure,
+                signature: "g".into(),
+                title: "t".into(),
+                first_seen_ms: 1,
+                last_seen_ms: 1,
+                count: 1,
+                versions: Versions::default(),
+                fixture: None,
+                state: IncidentState::Open,
+                trace_id: None,
+            },
+        });
+        app.on_event(Event::Escalated {
+            session: Some("s1".into()),
+            class: RequestClass::Subagent,
+            from: "local:a".parse().unwrap(),
+            to: "claude:sonnet".parse().unwrap(),
+            reason: "r".into(),
+        });
+        app.on_event(Event::ShadowFinished(ShadowRun {
+            id: "s-1".into(),
+            target: "local:a".parse().unwrap(),
+            class: RequestClass::Auxiliary,
+            ts_ms: 1,
+            samples: 0,
+            agreed: 0,
+            agreement: 0.0,
+            details: vec![],
+        }));
+        assert_eq!(app.status, Some(status()));
+        assert!(app.traces.is_empty());
+        assert_eq!(app.last_incident, None);
+        assert!(app.error.is_none());
     }
 }

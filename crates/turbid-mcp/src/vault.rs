@@ -895,6 +895,7 @@ mod tests {
             ],
             path: Some(dir.path().to_path_buf()),
             learn_domain: "turbid".into(),
+            learn: false,
         };
         // The script exits without speaking MCP, so connect falls back to Direct.
         let v = Vault::connect(&cfg).await.unwrap();
@@ -936,6 +937,7 @@ mod tests {
             command: vec!["/nonexistent/turbid-test-vault-mcp".into()],
             path: Some(dir.path().to_path_buf()),
             learn_domain: "turbid".into(),
+            learn: false,
         };
         let v = Vault::connect(&cfg).await.unwrap();
         assert!(matches!(v, Vault::Direct(_)));
@@ -955,6 +957,7 @@ mod tests {
             command: vec!["/nonexistent/turbid-test-vault-mcp".into()],
             path: None,
             learn_domain: "turbid".into(),
+            learn: false,
         };
         let e = match Vault::connect(&cfg).await {
             Ok(_) => panic!("connect should fail"),

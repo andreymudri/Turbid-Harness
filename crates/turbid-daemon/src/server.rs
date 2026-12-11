@@ -396,6 +396,15 @@ async fn handle(shared: Arc<Shared>, stream: UnixStream) {
                     )
                 }
             }
+            // Answered once the daemon gains incidents (T7) and shadow replay (T8).
+            Method::Incidents { .. }
+            | Method::SetIncidentState { .. }
+            | Method::Shadow { .. }
+            | Method::ShadowRuns => err(
+                id,
+                RpcErrorCode::BadRequest,
+                "this daemon does not implement that method yet; update turbid",
+            ),
             Method::Shutdown => {
                 let sent = send(&mut w, &ok(id, Value::Null)).await;
                 shared.request_stop();

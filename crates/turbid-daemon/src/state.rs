@@ -394,6 +394,9 @@ impl Shared {
             repo_file: resolved.repo_file.map(|p| p.display().to_string()),
             proxy: lock(&self.routing.proxy_addr).map(|a| a.to_string()),
             pins: self.routing.pins(),
+            // Filled once the daemon tracks cool-offs and incidents (T7).
+            escalations: Vec::new(),
+            open_incidents: 0,
         }
     }
 

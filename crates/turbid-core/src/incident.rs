@@ -19,6 +19,9 @@ pub struct Incident {
     /// Redacted fixture (no prompt text), JSON.
     pub fixture: Option<serde_json::Value>,
     pub state: IncidentState,
+    /// The trace of the request that first hit this incident, when there was one.
+    #[serde(default)]
+    pub trace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +32,10 @@ pub enum IncidentKind {
     BackendError,
     Panic,
     VaultError,
+    /// The stream guard rejected a local model's output (ADR-005).
+    GuardFailure,
+    /// An error Turbid had no handling for.
+    UnhandledError,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +73,19 @@ impl IncidentLog {
         versions: Versions,
         fixture: Option<serde_json::Value>,
     ) -> anyhow::Result<Incident> {
+        self.record_traced(kind, signature, title, versions, fixture, None)
+    }
+    /// [`IncidentLog::record`] naming the trace that hit it; an existing incident keeps its
+    /// first trace id.
+    pub fn record_traced(
+        &self,
+        kind: IncidentKind,
+        signature: &str,
+        title: &str,
+        versions: Versions,
+        fixture: Option<serde_json::Value>,
+        trace_id: Option<&str>,
+    ) -> anyhow::Result<Incident> {
         let id = incident_id(kind, signature)?;
         let path = self.path(&id);
         let now = now_ms();
@@ -76,6 +96,9 @@ impl IncidentLog {
                 existing.versions = versions;
                 if existing.fixture.is_none() {
                     existing.fixture = fixture;
+                }
+                if existing.trace_id.is_none() {
+                    existing.trace_id = trace_id.map(str::to_owned);
                 }
                 existing
             }
@@ -90,6 +113,7 @@ impl IncidentLog {
                 versions,
                 fixture,
                 state: IncidentState::Open,
+                trace_id: trace_id.map(str::to_owned),
             },
         };
         self.write(&incident)?;
@@ -128,6 +152,25 @@ impl IncidentLog {
         out.sort_by_key(|i| std::cmp::Reverse(i.last_seen_ms));
         Ok(out)
     }
+    /// The incident `id`, or `None` when there is none. An id that is not of the
+    /// `i-<hex>` form is an error.
+    pub fn get(&self, id: &str) -> anyhow::Result<Option<Incident>> {
+        check_id(id)?;
+        let path = self.path(id);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).map(Some).with_context(|| {
+                format!(
+                    "the incident file {} is damaged; delete it and let the incident recur",
+                    path.display()
+                )
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(anyhow::Error::new(e).context(format!(
+                "could not read {}; check its permissions",
+                path.display()
+            ))),
+        }
+    }
     pub fn set_state(&self, id: &str, state: IncidentState) -> anyhow::Result<()> {
         let path = self.path(id);
         let mut incident = read_incident(&path).map_err(|_| {
@@ -155,6 +198,54 @@ impl IncidentLog {
         text.push('\n');
         write_atomic(&self.path(&incident.id), text.as_bytes())
     }
+}
+
+/// Incident ids are `i-` and lowercase hex, so they never name a path outside the folder.
+fn check_id(id: &str) -> anyhow::Result<()> {
+    let ok = id
+        .strip_prefix("i-")
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !ok {
+        anyhow::bail!("\"{id}\" is not an incident id such as i-3f2a9c1e");
+    }
+    Ok(())
+}
+
+/// The top-level keys of a Messages request `body` outside the fields Anthropic's Messages
+/// API documents, sorted. Nested keys are not looked at; a non-object body has none.
+pub fn unknown_fields(body: &serde_json::Value) -> Vec<String> {
+    const KNOWN: [&str; 19] = [
+        "model",
+        "messages",
+        "system",
+        "max_tokens",
+        "metadata",
+        "stop_sequences",
+        "stream",
+        "temperature",
+        "top_p",
+        "top_k",
+        "tools",
+        "tool_choice",
+        "thinking",
+        "container",
+        "mcp_servers",
+        "service_tier",
+        "context_management",
+        "output_format",
+        "betas",
+    ];
+    let mut out: Vec<String> = body
+        .as_object()
+        .map(|map| {
+            map.keys()
+                .filter(|k| !KNOWN.contains(&k.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
 }
 
 /// `i-` + the first 8 hex digits of sha256(`kind` + NUL + `signature`), with `kind` in its
@@ -190,8 +281,12 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 const REDACTED_KEYS: [&str; 4] = ["text", "input", "system", "thinking"];
 
+/// Strings longer than this many chars are redacted wherever they sit.
+const MAX_KEPT_CHARS: usize = 32;
+
 /// Replaces every string leaf under the keys `text`, `content` (when it is a string),
-/// `input`, `system` and `thinking` with `"<redacted N chars>"`, keeping the structure.
+/// `input`, `system` and `thinking`, and every other string longer than 32 chars, with
+/// `"<redacted N chars>"`, keeping the structure and every key.
 pub fn redact(value: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match value {
@@ -210,6 +305,7 @@ pub fn redact(value: &serde_json::Value) -> serde_json::Value {
                 .collect(),
         ),
         Value::Array(items) => Value::Array(items.iter().map(redact).collect()),
+        Value::String(s) if s.chars().count() > MAX_KEPT_CHARS => redact_all(value),
         other => other.clone(),
     }
 }
@@ -431,5 +527,161 @@ mod tests {
                 ]
             })
         );
+    }
+    #[test]
+    fn new_kinds_have_snake_case_wire_names() {
+        assert_eq!(
+            serde_json::to_value(IncidentKind::GuardFailure).unwrap(),
+            json!("guard_failure")
+        );
+        assert_eq!(
+            serde_json::to_value(IncidentKind::UnhandledError).unwrap(),
+            json!("unhandled_error")
+        );
+    }
+
+    #[test]
+    fn unknown_fields_lists_keys_outside_the_messages_api() {
+        let body = json!({
+            "model": "m", "messages": [], "system": "s", "max_tokens": 1, "metadata": {},
+            "stop_sequences": [], "stream": true, "temperature": 0.1, "top_p": 1, "top_k": 1,
+            "tools": [], "tool_choice": {}, "thinking": {}, "container": "c",
+            "mcp_servers": [], "service_tier": "auto", "context_management": {},
+            "output_format": {}, "betas": []
+        });
+        assert_eq!(unknown_fields(&body), Vec::<String>::new());
+        let mut body = body;
+        body["zeta_field"] = json!(1);
+        body["alpha_field"] = json!({"text": "nested keys are not looked at"});
+        assert_eq!(unknown_fields(&body), ["alpha_field", "zeta_field"]);
+        assert_eq!(unknown_fields(&json!([1, 2])), Vec::<String>::new());
+    }
+
+    #[test]
+    fn get_returns_a_recorded_incident_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = IncidentLog::new(dir.path());
+        assert_eq!(log.get("i-00000000").unwrap(), None);
+        let a = log
+            .record(IncidentKind::GuardFailure, "g", "t", v("0.3"), None)
+            .unwrap();
+        assert_eq!(log.get(&a.id).unwrap(), Some(a));
+        assert!(log.get("../escape").is_err(), "ids are not paths");
+    }
+
+    #[test]
+    fn record_traced_keeps_the_first_trace_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = IncidentLog::new(dir.path());
+        let a = log
+            .record_traced(
+                IncidentKind::UnhandledError,
+                "e",
+                "t",
+                v("0.3"),
+                None,
+                Some("t1"),
+            )
+            .unwrap();
+        assert_eq!(a.trace_id.as_deref(), Some("t1"));
+        let b = log
+            .record_traced(
+                IncidentKind::UnhandledError,
+                "e",
+                "t",
+                v("0.3"),
+                None,
+                Some("t2"),
+            )
+            .unwrap();
+        assert_eq!(b.trace_id.as_deref(), Some("t1"));
+        let c = log
+            .record(IncidentKind::Panic, "p", "t", v("0.3"), None)
+            .unwrap();
+        assert_eq!(c.trace_id, None);
+    }
+
+    #[test]
+    fn m2_incident_files_still_read() {
+        let m2 = json!({
+            "id": "i-0123abcd", "kind": "panic", "signature": "p", "title": "t",
+            "first_seen_ms": 1, "last_seen_ms": 1, "count": 1,
+            "versions": {"turbid": "0.2.0", "claude_code": null, "backend": null},
+            "fixture": null, "state": "open"
+        });
+        let i: Incident = serde_json::from_value(m2).unwrap();
+        assert_eq!(i.trace_id, None);
+    }
+
+    #[test]
+    fn redact_replaces_long_strings_anywhere() {
+        let long = "x".repeat(33);
+        let exact = "y".repeat(32);
+        let body = json!({
+            "model": "qwen3:8b",
+            "metadata": {"user_id": long, "short": exact},
+            "tools": [{"name": "read", "description": long}],
+            "messages": [{"role": "user", "content": [{"type": "image", "source": {"data": long}}]}]
+        });
+        let out = redact(&body);
+        assert_eq!(
+            out,
+            json!({
+                "model": "qwen3:8b",
+                "metadata": {"user_id": "<redacted 33 chars>", "short": exact},
+                "tools": [{"name": "read", "description": "<redacted 33 chars>"}],
+                "messages": [{"role": "user", "content": [{"type": "image", "source": {"data": "<redacted 33 chars>"}}]}]
+            })
+        );
+    }
+
+    #[test]
+    fn a_recorded_fixture_never_contains_the_prompt() {
+        // Prompt text longer than 32 chars is redacted wherever it sits; shorter prompt
+        // text only under the keys that carry it (`text`, `thinking`, `content`, `input`,
+        // `system`).
+        const LONG: &str = "SENTINEL prompt text that must never be stored";
+        const SHORT: &str = "SENTINEL-short";
+        let body = json!({
+            "model": "qwen3:8b",
+            "max_tokens": 64,
+            "system": SHORT,
+            "metadata": {"user_id": LONG},
+            "unknown_extension": {"note": LONG, "nested": [LONG]},
+            "tools": [{"name": "read", "description": LONG, "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": SHORT},
+                {"role": "user", "content": [{"type": "text", "text": SHORT}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": SHORT, "signature": "sig"},
+                    {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": SHORT}},
+                    {"type": "text", "text": LONG}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": SHORT},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": SHORT}]}
+                ]}
+            ]
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let log = IncidentLog::new(dir.path());
+        let i = log
+            .record(
+                IncidentKind::UnknownField,
+                "unknown_extension",
+                "t",
+                v("0.3"),
+                Some(redact(&body)),
+            )
+            .unwrap();
+        let text = std::fs::read_to_string(dir.path().join(format!("{}.json", i.id))).unwrap();
+        assert!(!text.contains("SENTINEL"), "{text}");
+        let fixture = i.fixture.unwrap();
+        assert_eq!(
+            fixture["model"], "qwen3:8b",
+            "structure and short values kept"
+        );
+        assert_eq!(fixture["messages"][2]["content"][1]["name"], "read");
+        assert!(fixture["unknown_extension"].get("nested").is_some());
     }
 }
