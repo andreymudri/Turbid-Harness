@@ -372,3 +372,13 @@ impl PrefixMonitor {
 - [ ] **Step 2:** `reliability(.pt-BR).md`: sections "Served context and truncation", "Command risk", "Schema dialects", "Prefix cache", each saying what it does, what the user sees (`turbid why`, TUI) and its limits (risk check is not a sandbox; Ollama's served context comes from `OLLAMA_CONTEXT_LENGTH`; the prefix monitor estimates, it does not read the server's cache), with one line crediting jcode (MIT) for the ideas.
 - [ ] **Step 3:** `local-only(.pt-BR).md`: that `CLAUDE_CODE_MAX_CONTEXT_TOKENS` uses the served context when it is smaller, and that destructive `Bash` calls from the local model are blocked by default, why that matters with an abliterated model, and how to change it.
 - [ ] **Step 4:** `usage(.pt-BR).md`: `turbid doctor`'s new served-context check and fix, the structural grep output of local agents, and a pointer to `bench/README.md`.
+
+### Task 10: persist trace signals
+
+**Files:**
+- Modify: `crates/turbid-core/src/trace.rs`
+
+**Depends:** T8
+
+- [ ] **Step 1:** `TraceStore` keeps `TraceRecord.signals`: add a `signals TEXT` column holding its JSON (NULL or absent reads as `Signals::default()`), with a migration for existing databases that follows how the store already adds columns (or `ALTER TABLE … ADD COLUMN` guarded by a `PRAGMA table_info` check if it has no pattern). Write it on insert and read it back wherever rows are built, so `turbid why` and the TUI history show the signals of past traces. Signals hold no prompt text (see Global Constraints), so storing them is allowed.
+- [ ] **Step 2:** Tests: a record with every signal set round-trips through the store; a database created without the column (simulate the old schema) opens, migrates, and reads old rows with default signals.
