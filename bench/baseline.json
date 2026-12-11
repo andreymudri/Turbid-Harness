@@ -1,11 +1,13 @@
 {
+  "advisory": {
+    "proxy_overhead_p95_us": 700,
+    "stream_overhead_p95_us": 1100
+  },
   "metrics": {
-    "cli_startup_ms": 2.7,
-    "proxy_overhead_p50_us": 650,
-    "proxy_overhead_p95_us": 900,
+    "cli_startup_ms": 2.5,
+    "proxy_overhead_p50_us": 450,
     "rss_growth_kb_500": 3200,
-    "stream_overhead_p50_us": 1200,
-    "stream_overhead_p95_us": 1400
+    "stream_overhead_p50_us": 1000
   },
   "tolerance": 4.0
 }

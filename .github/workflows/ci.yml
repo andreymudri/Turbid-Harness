@@ -52,6 +52,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p turbid-cli
       - run: cargo test --release -p turbid-daemon --test bench -- --ignored --nocapture
+        env:
+          # A missing turbid binary fails the bench instead of skipping the startup metric.
+          TURBID_BENCH_REQUIRE_CLI: "1"
   deny:
     runs-on: ubuntu-latest
     steps:

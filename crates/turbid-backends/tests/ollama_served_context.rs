@@ -16,6 +16,7 @@ async fn num_ctx_at_load_versus_after_v1_messages() {
     let b = OllamaBackend::new("e2e", &url, Some(model), Some(8192), 1).unwrap();
     b.load(None).await.unwrap();
     let a = b.served_context().await.unwrap();
+    assert!(a.is_some(), "Ollama reported no served context after load");
     b.messages(json!({
         "max_tokens": 1,
         "messages": [{"role": "user", "content": "ok"}]
