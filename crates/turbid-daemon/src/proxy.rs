@@ -561,7 +561,9 @@ async fn messages(
         repaired: false,
         escalated: None,
     };
-    let handle = tokio::spawn(job.run());
+    // The handler's panic is recorded once, here through its join error with the trace id;
+    // the process-wide panic hook leaves it alone.
+    let handle = tokio::spawn(crate::panic_handled(job.run()));
     let s = shared.clone();
     tokio::spawn(async move {
         if let Err(e) = handle.await

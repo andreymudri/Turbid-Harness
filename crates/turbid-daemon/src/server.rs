@@ -180,7 +180,7 @@ pub(crate) async fn serve(
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     let s = shared.clone();
-                    conns.spawn(handle(s, stream));
+                    conns.spawn(crate::in_panic_scope(handle(s, stream)));
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "accept failed");

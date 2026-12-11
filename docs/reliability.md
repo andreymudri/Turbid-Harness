@@ -92,7 +92,7 @@ An incident is something Turbid failed to handle (ADR-013). The daemon records o
 | `unknown_field` | A request body has a field Turbid does not know (a new Claude Code release, usually); the request is still served |
 | `unparsed_event` | A local backend sent an SSE event Turbid does not know; the stream goes on |
 | `backend_error` | A local backend failed in a way Turbid has no rewording for (not a context overflow, not an unreachable server) |
-| `panic` | A request handler panicked; Claude Code gets an `api_error` and the daemon keeps serving |
+| `panic` | A proxy request handler or another daemon task panicked. A handler's panic is one incident naming the request's trace; Claude Code gets an `api_error` and the daemon keeps serving. Panics outside the daemon's tasks are not recorded |
 | `vault_error` | A vault call failed |
 
 The same problem recorded again does not make a new incident: each incident has a stable id

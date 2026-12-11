@@ -137,11 +137,11 @@ impl PluginHost {
                                 }),
                             });
                             let path = expand_home(name, home.as_deref());
-                            let handle = tokio::spawn(supervise(
+                            let handle = tokio::spawn(crate::in_panic_scope(supervise(
                                 plugin.clone(),
                                 path,
                                 Arc::new(tokio::sync::Mutex::new(rx)),
-                            ));
+                            )));
                             tasks.push(handle.abort_handle());
                             all.push(plugin.clone());
                             plugin
@@ -489,7 +489,7 @@ async fn serve(
     };
     if let Some(stderr) = child.stderr.take() {
         let name = plugin.name.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::in_panic_scope(async move {
             let mut lines = FramedRead::new(stderr, LinesCodec::new_with_max_length(MAX_LINE));
             while let Some(line) = lines.next().await {
                 match line {
@@ -498,9 +498,9 @@ async fn serve(
                     Err(LinesCodecError::Io(_)) => break,
                 }
             }
-        });
+        }));
     }
-    let mut writer = tokio::spawn(write_lines(rx.clone(), stdin));
+    let mut writer = tokio::spawn(crate::in_panic_scope(write_lines(rx.clone(), stdin)));
     plugin.running.store(true, Ordering::SeqCst);
     let mut lines = FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_LINE));
     loop {

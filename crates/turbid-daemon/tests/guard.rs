@@ -1139,6 +1139,34 @@ async fn a_panic_in_a_request_handler_is_an_incident_and_the_daemon_keeps_servin
     assert_eq!(v["error"]["type"], "api_error", "{v}");
     let i = p.incident("panic").await;
     assert_eq!(i["state"], "open", "{i}");
+    // One panic is one incident, seen once, naming the request's trace.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let panics: Vec<Value> = p
+        .incidents()
+        .await
+        .into_iter()
+        .filter(|i| i["kind"] == "panic")
+        .collect();
+    assert_eq!(panics.len(), 1, "{panics:?}");
+    assert_eq!(panics[0]["count"], 1, "{panics:?}");
+    let t = &p.traces(1).await[0];
+    assert_eq!(
+        panics[0]["trace_id"].as_str(),
+        Some(t.id.as_str()),
+        "{panics:?}"
+    );
+
+    // A panic on a thread that is not the daemon's is not the daemon's incident.
+    let _ = std::thread::spawn(|| panic!("an unrelated thread panicked")).join();
+    let _ = tokio::spawn(async { panic!("an unrelated task panicked") }).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let panics = p
+        .incidents()
+        .await
+        .into_iter()
+        .filter(|i| i["kind"] == "panic")
+        .count();
+    assert_eq!(panics, 1);
 
     // Still serving.
     let (status, body) = p.ask("auxiliary", None, &request("go", true)).await;

@@ -99,7 +99,7 @@ Um incidente é algo que o Turbid não soube tratar (ADR-013). O daemon registra
 | `unknown_field` | O corpo de uma requisição tem um campo que o Turbid não conhece (em geral, uma versão nova do Claude Code); a requisição é atendida mesmo assim |
 | `unparsed_event` | Um backend local mandou um evento SSE que o Turbid não conhece; o stream continua |
 | `backend_error` | Um backend local falhou de um jeito para o qual o Turbid não tem tradução (não é estouro de contexto nem servidor fora do ar) |
-| `panic` | Um handler de requisição entrou em pânico; o Claude Code recebe um `api_error` e o daemon continua atendendo |
+| `panic` | Um handler de requisição do proxy ou outra tarefa do daemon entrou em pânico. O pânico de um handler é um incidente só, que cita o trace da requisição; o Claude Code recebe um `api_error` e o daemon continua atendendo. Pânicos fora das tarefas do daemon não são registrados |
 | `vault_error` | Uma chamada ao vault falhou |
 
 O mesmo problema registrado de novo não cria um incidente novo: cada incidente tem um id
