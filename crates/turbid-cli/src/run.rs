@@ -1,5 +1,7 @@
 //! `turbid run`: make sure a daemon answers, register turbid with Claude Code for this
-//! launch only, run `claude`, and keep the daemon alive while it runs (ADR-021).
+//! launch only, run `claude`, and keep the daemon alive while it runs (ADR-021). In API-key
+//! mode (ADR-006) claude talks to the daemon's proxy with a per-run token instead of to
+//! Anthropic, and never sees the API key.
 
 use crate::commands;
 use anyhow::Context as _;
@@ -10,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use turbid_core::client::ControlClient;
+use turbid_core::config::{AuthMode, Config};
 use turbid_core::fsutil;
 use turbid_core::incident::{IncidentKind, IncidentLog, Versions};
 use turbid_core::paths::Paths;
@@ -22,6 +25,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// The supervisor gives up after this many restarts within [`RESTART_WINDOW`].
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
+/// What Claude Code's Haiku alias is pinned to when `proxy.haiku_model` is not set.
+pub const DEFAULT_HAIKU_MODEL: &str = "claude-haiku-4-5";
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
@@ -29,6 +34,10 @@ pub struct RunArgs {
     /// or writing anything
     #[arg(long)]
     pub dry_run: bool,
+    /// Route claude's requests through turbid's proxy, which talks to Anthropic with your API
+    /// key (the same as `auth = "api-key"` in the config)
+    #[arg(long)]
+    pub api_key: bool,
     /// Arguments passed to claude unchanged; put them after `--`
     #[arg(
         trailing_var_arg = true,
@@ -66,6 +75,79 @@ pub fn find_claude() -> anyhow::Result<PathBuf> {
     })
 }
 
+/// The environment variable that holds the Anthropic API key in API-key mode, after
+/// checking that it is set and not empty.
+pub fn require_api_key(config: &Config) -> anyhow::Result<&str> {
+    let name = config.proxy.api_key_env.as_str();
+    if std::env::var_os(name).is_none_or(|v| v.is_empty()) {
+        anyhow::bail!(
+            "API-key mode needs your Anthropic API key in ${name}, which is not set; export it (or name another variable in proxy.api_key_env) and run again"
+        );
+    }
+    Ok(name)
+}
+
+/// How claude reaches the daemon's proxy in API-key mode.
+struct ApiKeyEnv {
+    /// `host:port` the proxy listens on.
+    listen: String,
+    token: String,
+    haiku_model: String,
+    /// The API key's variable, removed from claude's environment along with
+    /// `ANTHROPIC_API_KEY`.
+    key_env: String,
+}
+
+impl ApiKeyEnv {
+    fn vars(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("ANTHROPIC_BASE_URL", format!("http://{}", self.listen)),
+            ("ANTHROPIC_AUTH_TOKEN", self.token.clone()),
+            ("CLAUDE_CODE_GATEWAY_HINT_HEADERS", "1".to_owned()),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", self.haiku_model.clone()),
+        ]
+    }
+
+    fn removed(&self) -> Vec<&str> {
+        let mut names = vec!["ANTHROPIC_API_KEY"];
+        if self.key_env != "ANTHROPIC_API_KEY" {
+            names.push(&self.key_env);
+        }
+        names
+    }
+}
+
+/// A fresh per-run proxy token: 32 random bytes from the kernel, as 64 hex digits.
+fn new_token() -> anyhow::Result<String> {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .context("could not read /dev/urandom for a proxy token; check that /dev is mounted")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Makes sure the daemon's proxy listens (turning on API-key auth in the daemon when it is
+/// off) and lets it accept `token`. Returns the proxy's address.
+async fn open_proxy(socket: &Path, token: &str) -> anyhow::Result<String> {
+    let client = ControlClient::connect(socket.to_path_buf(), "turbid-run").await?;
+    let mut proxy = client.status().await?.proxy;
+    if proxy.is_none() {
+        client
+            .set_live("auth", json!("api-key"))
+            .await
+            .context("the daemon could not start its API-key proxy")?;
+        proxy = client.status().await?.proxy;
+    }
+    let proxy = proxy.ok_or_else(|| {
+        anyhow::anyhow!(
+            "the daemon accepted API-key mode but its proxy is not listening; check proxy.listen and the daemon log"
+        )
+    })?;
+    client.register_token(token).await?;
+    Ok(proxy)
+}
+
 /// Everything one launch of claude needs.
 struct Launch {
     claude: PathBuf,
@@ -74,6 +156,7 @@ struct Launch {
     mcp: serde_json::Value,
     settings_path: PathBuf,
     settings: serde_json::Value,
+    api_key: Option<ApiKeyEnv>,
 }
 
 impl Launch {
@@ -105,7 +188,20 @@ impl Launch {
             mcp: json!({"mcpServers": {"turbid": {"command": exe, "args": ["mcp"]}}}),
             settings_path,
             settings: json!({"statusLine": {"type": "command", "command": format!("{exe} statusline")}}),
+            api_key: None,
         }
+    }
+
+    fn command(&self) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(&self.claude);
+        cmd.args(&self.argv);
+        if let Some(api) = &self.api_key {
+            for name in api.removed() {
+                cmd.env_remove(name);
+            }
+            cmd.envs(api.vars());
+        }
+        cmd
     }
 
     fn command_line(&self) -> String {
@@ -158,18 +254,43 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     let paths = Paths::resolve()?;
     let cwd = commands::cwd()?;
     let resolved = commands::load_config(&paths, &cwd)?;
+    let config = &resolved.config;
+    let api_key = args.api_key || config.auth == AuthMode::ApiKey;
+    let key_env = if api_key {
+        Some(require_api_key(config)?.to_owned())
+    } else {
+        None
+    };
     let claude = find_claude()?;
     let exe = std::env::current_exe()
         .context("could not find the turbid executable; run turbid by its full path")?;
-    let launch = Launch::new(
+    let mut launch = Launch::new(
         &paths,
         &exe,
         claude,
-        resolved.config.features.local_agents,
+        config.features.local_agents,
         &args.claude_args,
     );
+    let haiku_model = config
+        .proxy
+        .haiku_model
+        .clone()
+        .unwrap_or_else(|| DEFAULT_HAIKU_MODEL.to_owned());
 
     if args.dry_run {
+        if let Some(key_env) = key_env {
+            let api = ApiKeyEnv {
+                listen: config.proxy.listen.clone(),
+                token: "<a new token for each run>".to_owned(),
+                haiku_model,
+                key_env,
+            };
+            println!("environment (unset: {}):", api.removed().join(", "));
+            for (name, value) in api.vars() {
+                println!("{name}={}", shell_quote(&value));
+            }
+            println!();
+        }
         println!("{}", launch.command_line());
         for (path, text) in launch.files()? {
             println!("\n{}:\n{text}", path.display());
@@ -186,8 +307,19 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
         verbose,
     )
     .await?;
+    if let Some(key_env) = key_env {
+        let token = new_token()?;
+        let listen = open_proxy(&paths.control_socket(), &token).await?;
+        launch.api_key = Some(ApiKeyEnv {
+            listen,
+            token,
+            haiku_model,
+            key_env,
+        });
+    }
     launch.write_files(&paths.runtime_dir)?;
 
+    let token = launch.api_key.as_ref().map(|a| a.token.clone());
     let supervisor = daemon.map(|child| {
         tokio::spawn(supervise(
             child,
@@ -195,26 +327,38 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
             exe.clone(),
             cwd.clone(),
             verbose,
+            token.clone(),
         ))
     });
     // Ctrl-C and Ctrl-\ belong to claude while it runs; keep them from killing turbid.
     let _int = ignore_signal(tokio::signal::unix::SignalKind::interrupt());
     let _quit = ignore_signal(tokio::signal::unix::SignalKind::quit());
 
-    let status = tokio::process::Command::new(&launch.claude)
-        .args(&launch.argv)
-        .status()
-        .await
-        .with_context(|| {
-            format!(
-                "could not start {}; check that it is an executable Claude Code binary",
-                launch.claude.display()
-            )
-        });
+    let status = launch.command().status().await.with_context(|| {
+        format!(
+            "could not start {}; check that it is an executable Claude Code binary",
+            launch.claude.display()
+        )
+    });
     if let Some(task) = supervisor {
         task.abort();
     }
+    if let Some(token) = &token {
+        forget_token(&paths.control_socket(), token).await;
+    }
     Ok(exit_code(status?))
+}
+
+/// Tells the daemon to refuse this run's token from now on; a daemon that is gone has
+/// forgotten it already.
+async fn forget_token(socket: &Path, token: &str) {
+    let forgot = match ControlClient::connect(socket.to_path_buf(), "turbid-run").await {
+        Ok(c) => c.forget_token(token).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = forgot {
+        tracing::info!(error = %e, "could not withdraw the proxy token");
+    }
 }
 
 /// Registers a handler so the signal no longer terminates turbid; the stream is dropped
@@ -369,13 +513,15 @@ fn spawn_daemon(
 }
 
 /// Restarts the daemon this launch started whenever it dies with a failure, recording a
-/// `panic` incident each time. A clean exit (a requested stop) is left alone.
+/// `panic` incident each time. A clean exit (a requested stop) is left alone. In API-key
+/// mode (`token` set) the restarted daemon gets its proxy started and the token again.
 async fn supervise(
     mut child: tokio::process::Child,
     paths: Paths,
     exe: PathBuf,
     cwd: PathBuf,
     verbose: bool,
+    token: Option<String>,
 ) {
     let incidents = IncidentLog::new(&paths.incidents_dir());
     let mut restarts: Vec<Instant> = Vec::new();
@@ -426,6 +572,24 @@ async fn supervise(
                 return;
             }
         };
+        if let Some(token) = &token {
+            reopen_proxy(&paths.control_socket(), token).await;
+        }
+    }
+}
+
+/// After a restart: waits for the new daemon to answer, then reopens the proxy for `token`.
+async fn reopen_proxy(socket: &Path, token: &str) {
+    let deadline = Instant::now() + START_TIMEOUT;
+    while !answers(socket).await {
+        if Instant::now() >= deadline {
+            tracing::info!("the restarted daemon did not answer; the proxy stays closed");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if let Err(e) = open_proxy(socket, token).await {
+        tracing::info!(error = %e, "could not reopen the proxy after a restart");
     }
 }
 
