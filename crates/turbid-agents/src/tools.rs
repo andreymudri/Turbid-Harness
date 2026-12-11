@@ -6,11 +6,17 @@
 //! With a [`PrivacyGuard`], `read` and `grep` record fingerprints of every `local_only` file
 //! whose content they return (ADR-019), so the proxy and the MCP server can recognise that
 //! content later without storing it.
+//!
+//! `grep` groups matches by file and names each match's enclosing definition, found with
+//! per-language regexes, and within one sandbox (one agent run, clones included) it collapses
+//! matches on lines `read` or `grep` already returned into a count.
+//! Design adapted from jcode's `src/crates/jcode-app-core/src/tool/agentgrep.rs` (MIT, (c) 2025 Jeremy Huang).
 
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use turbid_core::privacy::{self, FingerprintStore};
 
 /// Records fingerprints of `local_only` content the tools read (ADR-019). Built only while
@@ -110,8 +116,12 @@ pub const BUILTIN_TOOLS: &[&str] = &["read", "grep", "glob", "list"];
 pub const READ_MAX_LINES: usize = 400;
 /// Most bytes `read` returns in one call.
 pub const READ_MAX_BYTES: usize = 64 * 1024;
-/// Most matches `grep` returns.
+/// Most matches `grep` prints; matches collapsed as already shown do not count.
 pub const GREP_MAX_MATCHES: usize = 200;
+/// How far up from a match `grep` looks for its enclosing definition.
+pub const GREP_DEFINITION_SCAN_LINES: usize = 400;
+/// Most characters of a definition line `grep` shows after `in`.
+const GREP_DEFINITION_MAX_CHARS: usize = 120;
 /// Most paths `glob` returns.
 pub const GLOB_MAX_PATHS: usize = 500;
 
@@ -150,7 +160,11 @@ pub fn definition(name: &str) -> Option<Value> {
         ),
         "grep" => (
             "Search file contents with a regular expression (Rust regex syntax; prefix (?i) for \
-             case-insensitive). Honours .gitignore. Returns `path:line: text`, at most 200 matches.",
+             case-insensitive). Honours .gitignore. Returns matches grouped by file under a `path:` \
+             header as `  line: text`, each followed by `    in <enclosing definition> (L<n>)` when \
+             the definition is known and changed, at most 200 printed matches. A match on a line \
+             an earlier read or grep already returned is not repeated but counted in a \
+             `(<k> more matches on lines already shown)` line.",
             json!({
                 "type": "object",
                 "properties": {
@@ -210,7 +224,9 @@ pub struct Sandbox {
     root: PathBuf,
     privacy: Option<Arc<PrivacyGuard>>,
     /// Local-only files `read` or `grep` returned content from (shared by clones).
-    local_only_read: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    local_only_read: Arc<Mutex<BTreeSet<String>>>,
+    /// Lines (1-based, by root-relative path) that `read` or `grep` returned (shared by clones).
+    shown: Arc<Mutex<BTreeMap<String, BTreeSet<usize>>>>,
 }
 
 impl Sandbox {
@@ -226,6 +242,7 @@ impl Sandbox {
             root,
             privacy: None,
             local_only_read: Arc::default(),
+            shown: Arc::default(),
         })
     }
 
@@ -254,10 +271,30 @@ impl Sandbox {
         if recorded {
             self.local_only_read
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .insert(rel.to_string_lossy().into_owned());
         }
         Ok(())
+    }
+
+    /// The lines of `rel` already returned by `read` or `grep`.
+    fn shown_lines(&self, rel: &str) -> BTreeSet<usize> {
+        self.shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(rel)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Remember that `lines` of `rel` were returned.
+    fn mark_shown(&self, rel: &str, lines: impl IntoIterator<Item = usize>) {
+        self.shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(rel.to_owned())
+            .or_default()
+            .extend(lines);
     }
 
     /// The local-only files (root-relative) whose content `read` or `grep` returned so far,
@@ -265,7 +302,7 @@ impl Sandbox {
     pub fn local_only_read(&self) -> Vec<String> {
         self.local_only_read
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .cloned()
             .collect()
@@ -407,6 +444,7 @@ impl Sandbox {
                 "line {offset} of {path} is longer than 64 KB and cannot be shown"
             ));
         }
+        self.mark_shown(&rel.to_string_lossy(), offset..=last);
         if last < total || offset > 1 {
             out.push_str(&format!(
                 "[truncated: showed lines {offset}-{last} of {total}{}]\n",
@@ -432,9 +470,10 @@ impl Sandbox {
             Some(g) => Some(compile_glob(&g)?),
             None => None,
         };
-        let mut out = Vec::new();
+        let mut out = String::new();
+        let mut printed = 0;
         let mut truncated = false;
-        'files: for (abs, rel) in self.walk(&start) {
+        for (abs, rel) in self.walk(&start) {
             if filter.as_ref().is_some_and(|m| !m.is_match(&rel)) {
                 continue;
             }
@@ -447,37 +486,66 @@ impl Sandbox {
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            let mut recorded = false;
-            for (i, line) in text.lines().enumerate() {
-                if re.is_match(line) {
-                    if out.len() == GREP_MAX_MATCHES {
-                        truncated = true;
-                        break 'files;
+            let rel_str = rel.to_string_lossy().into_owned();
+            let already = self.shown_lines(&rel_str);
+            let patterns = definition_patterns(&rel);
+            let lines: Vec<&str> = text.lines().collect();
+            let mut section = String::new();
+            let mut new_lines = Vec::new();
+            let mut collapsed = 0;
+            let mut last_definition = None;
+            for (i, line) in lines.iter().enumerate() {
+                if !re.is_match(line) {
+                    continue;
+                }
+                let n = i + 1;
+                if already.contains(&n) {
+                    collapsed += 1;
+                    continue;
+                }
+                if printed == GREP_MAX_MATCHES {
+                    truncated = true;
+                    break;
+                }
+                if new_lines.is_empty() {
+                    self.record(&rel, text)?;
+                }
+                printed += 1;
+                new_lines.push(n);
+                section.push_str(&format!("  {n}: {}\n", clip(line, 300)));
+                if let Some(d) = enclosing_definition(&lines, i, patterns) {
+                    if last_definition != Some(d) {
+                        section.push_str(&format!(
+                            "    in {} (L{})\n",
+                            clip_chars(lines[d].trim(), GREP_DEFINITION_MAX_CHARS),
+                            d + 1
+                        ));
                     }
-                    if !recorded {
-                        self.record(&rel, text)?;
-                        recorded = true;
-                    }
-                    out.push(format!(
-                        "{}:{}: {}",
-                        rel.to_string_lossy(),
-                        i + 1,
-                        clip(line, 300)
+                    last_definition = Some(d);
+                }
+            }
+            if !section.is_empty() || collapsed > 0 {
+                out.push_str(&format!("{rel_str}:\n{section}"));
+                if collapsed > 0 {
+                    out.push_str(&format!(
+                        "  ({collapsed} more matches on lines already shown)\n"
                     ));
                 }
+            }
+            self.mark_shown(&rel_str, new_lines);
+            if truncated {
+                break;
             }
         }
         if out.is_empty() {
             return Ok(format!("no matches for {pattern:?}"));
         }
-        let mut text = out.join("\n");
-        text.push('\n');
         if truncated {
-            text.push_str(&format!(
+            out.push_str(&format!(
                 "[truncated at {GREP_MAX_MATCHES} matches; narrow the pattern, path or glob]\n"
             ));
         }
-        Ok(text)
+        Ok(out)
     }
 
     fn glob(&self, input: &serde_json::Map<String, Value>) -> Result<String, ToolError> {
@@ -577,6 +645,126 @@ fn compile_glob(pattern: &str) -> Result<globset::GlobMatcher, ToolError> {
         .map_err(|e| ToolError(format!("invalid glob {pattern:?}: {e}")))
 }
 
+/// Languages whose definition lines `grep` recognises, by file extension.
+#[derive(Clone, Copy)]
+enum Lang {
+    Rust,
+    Python,
+    Script,
+    Go,
+    CLike,
+}
+
+impl Lang {
+    const ALL: [Lang; 5] = [
+        Lang::Rust,
+        Lang::Python,
+        Lang::Script,
+        Lang::Go,
+        Lang::CLike,
+    ];
+
+    fn of(rel: &Path) -> Option<Self> {
+        let ext = rel.extension()?.to_str()?.to_ascii_lowercase();
+        Some(match ext.as_str() {
+            "rs" => Lang::Rust,
+            "py" | "pyi" => Lang::Python,
+            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => Lang::Script,
+            "go" => Lang::Go,
+            "java" | "cs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Lang::CLike,
+            _ => return None,
+        })
+    }
+
+    /// Regexes a definition line of this language matches.
+    fn sources(self) -> &'static [&'static str] {
+        match self {
+            Lang::Rust => &[
+                r"^\s*(pub(\(.*?\))?\s+)?(async\s+)?(unsafe\s+)?(fn|struct|enum|trait|impl|mod)\b",
+            ],
+            Lang::Python => &[r"^\s*(async\s+)?(def|class)\s"],
+            Lang::Script => &[
+                r"^\s*(export\s+)?(default\s+)?(async\s+)?(function|class|interface|type|enum)\b",
+                r"^\s*(export\s+)?(const|let)\s+\w+\s*=\s*(async\s*)?(\(|function)",
+            ],
+            Lang::Go => &[r"^func\b|^type\s+\w+\s+(struct|interface)"],
+            Lang::CLike => &[
+                r"^\s*((public|private|protected|static|internal|virtual|override|final|abstract)\s+)*[\w<>\[\],\s\*&:]+\s+\w+\s*\([^;]*$",
+                r"^\s*((public|private|protected|static|internal|abstract|final|sealed|partial)\s+)*(class|struct|interface|enum|namespace)\s+\w+",
+            ],
+        }
+    }
+}
+
+/// Compiled definition regexes, indexed like [`Lang::ALL`].
+static DEFINITION_PATTERNS: LazyLock<Vec<Vec<regex::Regex>>> = LazyLock::new(|| {
+    Lang::ALL
+        .iter()
+        .map(|l| {
+            l.sources()
+                .iter()
+                .filter_map(|p| regex::Regex::new(p).ok())
+                .collect()
+        })
+        .collect()
+});
+
+/// The definition regexes for `rel`'s language; empty for an unknown extension.
+fn definition_patterns(rel: &Path) -> &'static [regex::Regex] {
+    Lang::of(rel)
+        .and_then(|l| DEFINITION_PATTERNS.get(l as usize))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Leading keywords of statements the C-like signature regex would otherwise take for a
+/// definition (`else if (x)`, `return f(`).
+const STATEMENT_KEYWORDS: &[&str] = &[
+    "if", "else", "while", "for", "foreach", "switch", "return", "catch", "do", "new", "case",
+    "throw", "using", "lock", "await", "yield", "delete", "sizeof",
+];
+
+/// Indentation width of `line`, a tab counting as four columns.
+fn indent(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| c.is_whitespace())
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+/// Index of the definition enclosing `lines[at]`: the nearest line above it, at most
+/// [`GREP_DEFINITION_SCAN_LINES`] up, that matches `patterns` and is less indented than
+/// every non-blank line between it and the match. A line opening with `)`, `]` or `{` (the
+/// tail of a multi-line signature or a brace on its own line) does not count as a line in
+/// between.
+fn enclosing_definition(lines: &[&str], at: usize, patterns: &[regex::Regex]) -> Option<usize> {
+    if patterns.is_empty() {
+        return None;
+    }
+    let mut limit = indent(lines.get(at)?);
+    for j in (at.saturating_sub(GREP_DEFINITION_SCAN_LINES)..at).rev() {
+        let line = lines[j];
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let width = indent(line);
+        if width >= limit {
+            continue;
+        }
+        let first_word = trimmed
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or_default();
+        if !STATEMENT_KEYWORDS.contains(&first_word) && patterns.iter().any(|p| p.is_match(line)) {
+            return Some(j);
+        }
+        if !trimmed.starts_with([')', ']', '{']) {
+            limit = width;
+        }
+    }
+    None
+}
+
 fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8192).any(|b| *b == 0)
 }
@@ -590,6 +778,14 @@ fn clip(line: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}…", &line[..end])
+}
+
+/// `line` cut to at most `max` characters, with `…` when cut.
+fn clip_chars(line: &str, max: usize) -> String {
+    match line.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -745,12 +941,12 @@ mod tests {
     fn grep_honours_gitignore_and_skips_secrets() {
         let (_d, sb) = repo();
         let out = sb.call("grep", &json!({"pattern": "hello"})).unwrap();
-        assert!(out.contains("src/main.rs:2:     hello();"), "{out}");
+        assert!(out.contains("src/main.rs:\n  2:     hello();\n"), "{out}");
         assert!(
-            out.contains("src/nested/lib.rs:1: pub fn hello() {}"),
+            out.contains("src/nested/lib.rs:\n  1: pub fn hello() {}\n"),
             "{out}"
         );
-        assert!(out.contains("README.md:2: say hello"), "{out}");
+        assert!(out.contains("README.md:\n  2: say hello\n"), "{out}");
         assert!(!out.contains("target/"), "{out}");
         assert!(!out.contains(".env"), "{out}");
         assert!(!out.contains("pem"), "{out}");
@@ -763,7 +959,8 @@ mod tests {
         let out = sb
             .call("grep", &json!({"pattern": "hello", "path": "src/nested"}))
             .unwrap();
-        assert!(out.contains("src/nested/lib.rs:2: // hello again"), "{out}");
+        assert!(out.contains("src/nested/lib.rs:\n"), "{out}");
+        assert!(out.contains("\n  2: // hello again\n"), "{out}");
         assert!(!out.contains("main.rs"), "{out}");
         let out = sb
             .call("grep", &json!({"pattern": "hello", "glob": "*.md"}))
@@ -778,11 +975,258 @@ mod tests {
         let body: String = (0..500).map(|i| format!("needle {i}\n")).collect();
         fs::write(d.path().join("many.txt"), body).unwrap();
         let out = sb.call("grep", &json!({"pattern": "needle"})).unwrap();
-        assert_eq!(
-            out.lines().filter(|l| l.starts_with("many.txt:")).count(),
-            200
+        assert_eq!(printed_lines(&out).len(), 200, "{out}");
+        assert!(out.contains("truncated"), "{out}");
+        // The cap counts printed matches only: the 200 already shown collapse into a count
+        // and the next 200 are printed.
+        let out = sb.call("grep", &json!({"pattern": "needle"})).unwrap();
+        let printed = printed_lines(&out);
+        assert_eq!(printed.len(), 200, "{out}");
+        assert_eq!(printed[0], "  201: needle 200", "{out}");
+        assert!(
+            out.contains("  (200 more matches on lines already shown)"),
+            "{out}"
         );
         assert!(out.contains("truncated"), "{out}");
+    }
+
+    /// The `  <n>: <text>` match lines of a grep answer.
+    fn printed_lines(out: &str) -> Vec<&str> {
+        out.lines()
+            .filter(|l| {
+                l.strip_prefix("  ")
+                    .and_then(|r| r.split_once(": "))
+                    .is_some_and(|(n, _)| n.parse::<usize>().is_ok())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn grep_groups_by_file_and_names_the_enclosing_definition() {
+        let (_d, sb) = repo();
+        let out = sb.call("grep", &json!({"pattern": "hello"})).unwrap();
+        assert_eq!(
+            out,
+            "README.md:\n  2: say hello\n\
+             src/main.rs:\n  2:     hello();\n    in fn main() { (L1)\n\
+             src/nested/lib.rs:\n  1: pub fn hello() {}\n  2: // hello again\n",
+        );
+    }
+
+    #[test]
+    fn grep_names_the_innermost_rust_definition() {
+        let (d, sb) = repo();
+        fs::write(
+            d.path().join("nest.rs"),
+            "mod outer {\n\
+             \x20   pub struct S;\n\
+             \n\
+             \x20   impl S {\n\
+             \x20       pub fn method(&self) {\n\
+             \x20           let needle = 1;\n\
+             \x20           needle + 1;\n\
+             \x20       }\n\
+             \n\
+             \x20       fn other() {\n\
+             \x20           needle();\n\
+             \x20       }\n\
+             \x20   }\n\
+             \x20   const NEEDLE_AT_MOD: u8 = 0; // needle\n\
+             }\n\
+             \n\
+             pub(crate) async fn top(\n\
+             \x20   a: u8,\n\
+             ) -> u8 {\n\
+             \x20   needle\n\
+             }\n\
+             static AFTER: u8 = needle;\n",
+        )
+        .unwrap();
+        let out = sb
+            .call("grep", &json!({"pattern": "needle", "glob": "nest.rs"}))
+            .unwrap();
+        assert_eq!(
+            out,
+            "nest.rs:\n\
+             \x20 6:             let needle = 1;\n\
+             \x20   in pub fn method(&self) { (L5)\n\
+             \x20 7:             needle + 1;\n\
+             \x20 11:             needle();\n\
+             \x20   in fn other() { (L10)\n\
+             \x20 14:     const NEEDLE_AT_MOD: u8 = 0; // needle\n\
+             \x20   in mod outer { (L1)\n\
+             \x20 20:     needle\n\
+             \x20   in pub(crate) async fn top( (L17)\n\
+             \x20 22: static AFTER: u8 = needle;\n",
+        );
+    }
+
+    #[test]
+    fn grep_names_the_innermost_python_definition() {
+        let (d, sb) = repo();
+        fs::write(
+            d.path().join("nest.py"),
+            "class Outer:\n\
+             \x20   def method(self):\n\
+             \x20       def inner():\n\
+             \x20           return needle\n\
+             \x20       return needle\n\
+             \n\
+             x = 1\n\
+             if x:\n\
+             \x20   needle = 2\n\
+             \n\
+             async def free():\n\
+             \x20   y = needle\n",
+        )
+        .unwrap();
+        let out = sb
+            .call("grep", &json!({"pattern": "needle", "glob": "*.py"}))
+            .unwrap();
+        assert_eq!(
+            out,
+            "nest.py:\n\
+             \x20 4:             return needle\n\
+             \x20   in def inner(): (L3)\n\
+             \x20 5:         return needle\n\
+             \x20   in def method(self): (L2)\n\
+             \x20 9:     needle = 2\n\
+             \x20 12:     y = needle\n\
+             \x20   in async def free(): (L11)\n",
+        );
+    }
+
+    #[test]
+    fn grep_names_definitions_in_other_languages() {
+        let (d, sb) = repo();
+        let files = [
+            (
+                "a.ts",
+                "export function run() {\n  needle;\n}\n",
+                "export function run() { (L1)",
+            ),
+            (
+                "b.js",
+                "const go = async (x) => {\n  needle(x);\n};\n",
+                "const go = async (x) => { (L1)",
+            ),
+            ("c.go", "func Run() {\n\tneedle()\n}\n", "func Run() { (L1)"),
+            (
+                "D.java",
+                "public class D {\n    public void run() {\n        if (x) {\n            needle();\n        }\n    }\n}\n",
+                "public void run() { (L2)",
+            ),
+            (
+                "e.cs",
+                "namespace N\n{\n    class E\n    {\n        needle;\n    }\n}\n",
+                "class E (L3)",
+            ),
+            (
+                "f.c",
+                "static int f(int a)\n{\n    return needle;\n}\n",
+                "static int f(int a) (L1)",
+            ),
+        ];
+        for (name, body, _) in files {
+            fs::write(d.path().join(name), body).unwrap();
+        }
+        fs::write(d.path().join("g.txt"), "fn f() {\n    needle\n}\n").unwrap();
+        for (name, _, def) in files {
+            let out = sb
+                .call("grep", &json!({"pattern": "needle", "glob": name}))
+                .unwrap();
+            assert!(out.contains(&format!("    in {def}\n")), "{name}: {out}");
+        }
+        let out = sb
+            .call("grep", &json!({"pattern": "needle", "glob": "g.txt"}))
+            .unwrap();
+        assert_eq!(
+            out, "g.txt:\n  2:     needle\n",
+            "unknown extensions get no `in` lines"
+        );
+    }
+
+    #[test]
+    fn grep_clips_long_definition_lines_and_scans_at_most_400_lines_up() {
+        let (d, sb) = repo();
+        let long = format!("fn long_{}() {{\n    needle\n}}\n", "x".repeat(200));
+        fs::write(d.path().join("long.rs"), long).unwrap();
+        let out = sb
+            .call("grep", &json!({"pattern": "needle", "glob": "long.rs"}))
+            .unwrap();
+        let in_line = out.lines().find(|l| l.starts_with("    in ")).unwrap();
+        let shown = in_line
+            .strip_prefix("    in ")
+            .and_then(|r| r.strip_suffix(" (L1)"))
+            .unwrap();
+        assert_eq!(
+            shown.chars().count(),
+            121,
+            "120 chars plus an ellipsis: {out}"
+        );
+        assert!(shown.ends_with('…'), "{out}");
+
+        let far: String = std::iter::once("fn far() {\n".to_owned())
+            .chain((0..400).map(|i| format!("    let x{i} = {i};\n")))
+            .chain(["    needle\n}\n".to_owned()])
+            .collect();
+        fs::write(d.path().join("far.rs"), far).unwrap();
+        let out = sb
+            .call("grep", &json!({"pattern": "needle", "glob": "far.rs"}))
+            .unwrap();
+        assert_eq!(out, "far.rs:\n  402:     needle\n", "{out}");
+    }
+
+    #[test]
+    fn grep_collapses_lines_an_earlier_read_or_grep_returned() {
+        let (_d, sb) = repo();
+        sb.call(
+            "read",
+            &json!({"path": "src/main.rs", "offset": 2, "limit": 1}),
+        )
+        .unwrap();
+        let out = sb.call("grep", &json!({"pattern": "hello|main"})).unwrap();
+        assert!(
+            out.contains(
+                "src/main.rs:\n  1: fn main() {\n  (1 more matches on lines already shown)\n"
+            ),
+            "{out}"
+        );
+        // A clone shares what was shown, and a second grep collapses every line of the first.
+        let again = sb
+            .clone()
+            .call("grep", &json!({"pattern": "hello|main"}))
+            .unwrap();
+        assert_eq!(
+            again,
+            "README.md:\n  (1 more matches on lines already shown)\n\
+             src/main.rs:\n  (2 more matches on lines already shown)\n\
+             src/nested/lib.rs:\n  (2 more matches on lines already shown)\n",
+        );
+        // A fresh sandbox (a new agent run) starts with nothing shown.
+        let fresh = Sandbox::new(sb.root()).unwrap();
+        let out = fresh.call("grep", &json!({"pattern": "hello"})).unwrap();
+        assert_eq!(printed_lines(&out).len(), 4, "{out}");
+    }
+
+    #[test]
+    fn definition_patterns_all_compile() {
+        for (ext, n) in [("rs", 1), ("py", 1), ("ts", 2), ("go", 1), ("cpp", 2)] {
+            assert_eq!(
+                definition_patterns(Path::new(&format!("x.{ext}"))).len(),
+                n,
+                "{ext}"
+            );
+        }
+        assert!(definition_patterns(Path::new("x.md")).is_empty());
+    }
+
+    #[test]
+    fn grep_description_mentions_the_collapse() {
+        let d = definition("grep").unwrap();
+        let text = d["description"].as_str().unwrap();
+        assert!(text.contains("already returned"), "{text}");
+        assert!(text.contains("enclosing definition"), "{text}");
     }
 
     #[test]
@@ -908,7 +1352,7 @@ mod tests {
     fn grep_hits_in_a_local_only_file_record_its_fingerprints() {
         let (_d, _data, sb, guard) = guarded();
         let out = sb.call("grep", &json!({"pattern": "Thursday"})).unwrap();
-        assert!(out.contains("secrets/db.md:1:"), "{out}");
+        assert!(out.contains("secrets/db.md:\n  1: "), "{out}");
         assert_eq!(
             guard.store().contains(SECRET).unwrap().as_deref(),
             Some("secrets/db.md")
@@ -919,7 +1363,7 @@ mod tests {
     fn grep_without_hits_in_a_local_only_file_records_nothing() {
         let (_d, _data, sb, guard) = guarded();
         let out = sb.call("grep", &json!({"pattern": "changelog"})).unwrap();
-        assert!(out.contains("notes.md:1:"), "{out}");
+        assert!(out.contains("notes.md:\n  1: "), "{out}");
         assert_eq!(guard.store().contains(SECRET).unwrap(), None);
     }
 
