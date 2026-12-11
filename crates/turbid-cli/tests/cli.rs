@@ -2059,3 +2059,136 @@ async fn run_api_key_reopens_the_proxy_when_its_daemon_restarts() {
     let (out, ()) = tokio::join!(run, check);
     out.ok();
 }
+
+// ---- turbid run --local ----
+
+fn local_config(extra_backend: bool, upstream: &str) -> String {
+    format!(
+        "[features]\nvault = false\ngpu_scheduler = false\ntuner = false\n\n\
+         [proxy]\nlisten = \"127.0.0.1:0\"\nupstream = \"{upstream}\"\n\n\
+         [backends.qwen]\nkind = \"ollama\"\nurl = \"http://127.0.0.1:9\"\nmodel = \"qwen3:8b\"\ncontext = 16384\n{}",
+        if extra_backend {
+            "\n[backends.big]\nkind = \"vllm\"\nurl = \"http://127.0.0.1:9\"\n"
+        } else {
+            ""
+        }
+    )
+}
+
+#[test]
+fn run_local_dry_run_needs_no_key_and_is_lean() {
+    let env = Env::new();
+    env.write_user_config(&local_config(false, "http://127.0.0.1:9"));
+    env.script("claude", "exit 0");
+    let out = env
+        .cmd(&["run", "--local", "--dry-run"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap();
+    let text = Out(out).ok();
+    for want in [
+        "TURBID_LOCAL_ONLY=local:qwen",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS=16384",
+        "--strict-mcp-config",
+        "--disallowedTools WebFetch,WebSearch",
+        "\"mcpServers\": {}",
+    ] {
+        assert!(text.contains(want), "missing {want}: {text}");
+    }
+    assert!(!text.contains("--append-system-prompt"), "{text}");
+
+    // Two backends: the name is needed; a wrong one is named back.
+    env.write_user_config(&local_config(true, "http://127.0.0.1:9"));
+    let out = env.cmd(&["run", "--local", "--dry-run"]).output().unwrap();
+    let out = Out(out);
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("big, qwen"), "{}", out.stderr());
+    let out = env
+        .cmd(&["run", "--local", "nope", "--dry-run"])
+        .output()
+        .unwrap();
+    let out = Out(out);
+    assert_eq!(out.code(), 1);
+    assert!(
+        out.stderr().contains("no backend named nope"),
+        "{}",
+        out.stderr()
+    );
+    let text = Out(env
+        .cmd(&["run", "--local", "big", "--dry-run"])
+        .output()
+        .unwrap())
+    .ok();
+    assert!(text.contains("TURBID_LOCAL_ONLY=local:big"), "{text}");
+}
+
+#[test]
+fn a_local_mode_pin_in_the_config_makes_a_local_only_run() {
+    let env = Env::new();
+    env.write_user_config(&format!(
+        "mode = \"pin\"\npin = \"local:qwen\"\n{}",
+        local_config(true, "http://127.0.0.1:9")
+    ));
+    env.script("claude", "exit 0");
+    let text = Out(env.cmd(&["run", "--dry-run"]).output().unwrap()).ok();
+    assert!(text.contains("TURBID_LOCAL_ONLY=local:qwen"), "{text}");
+}
+
+#[tokio::test]
+async fn run_local_binds_the_token_to_the_local_model() {
+    let anthropic = wiremock::MockServer::start().await;
+    let env = Env::new();
+    env.write_user_config(&local_config(false, &anthropic.uri()));
+    let out_file = env.dir.path().join("launched");
+    let go = env.dir.path().join("go");
+    env_printing_claude(&env, &out_file, &go);
+    let _stop = StopDaemon(&env);
+    let mut cmd = env.cmd(&["run", "--local", "--no-plugin", "--", "-p", "hi"]);
+    cmd.env("ANTHROPIC_API_KEY", "sk-ant-test-key");
+    let run = run_async(cmd);
+    let check = async {
+        wait_for_file(&out_file).await;
+        let vars = launched_env(&out_file);
+        let base = env_value(&vars, "BASE");
+        let token = env_value(&vars, "TOKEN");
+        assert_eq!(
+            env_value(&vars, "KEY"),
+            "UNSET",
+            "the API key reached claude"
+        );
+        // A global pin to Claude from another window changes nothing for this run.
+        env.client()
+            .await
+            .pin(None, Some("claude:opus".parse().unwrap()))
+            .await
+            .unwrap();
+        // The local backend is down: the request fails, and Anthropic sees nothing.
+        let status = proxy_message_status(&base, &token).await;
+        assert!(status >= 500, "{status}");
+        assert_eq!(proxy_status(&base, Some(&token)).await, 200);
+        std::fs::write(&go, "").unwrap();
+    };
+    let (out, ()) = tokio::join!(run, check);
+    out.ok();
+    assert!(
+        anthropic.received_requests().await.unwrap().is_empty(),
+        "a local-only run reached Anthropic"
+    );
+}
+
+async fn proxy_message_status(base: &str, token: &str) -> u16 {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = r#"{"model":"claude-sonnet-4-5","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+    let req = format!(
+        "POST /v1/messages HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {token}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).await.unwrap();
+    resp.split_whitespace().nth(1).unwrap().parse().unwrap()
+}

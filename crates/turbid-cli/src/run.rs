@@ -12,10 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use turbid_core::client::ControlClient;
-use turbid_core::config::{AuthMode, Config};
+use turbid_core::config::{AuthMode, Config, Mode};
 use turbid_core::fsutil;
 use turbid_core::incident::{IncidentKind, IncidentLog, Versions};
 use turbid_core::paths::Paths;
+use turbid_core::types::{Target, TargetKind};
 
 /// The delegation skill, frontmatter included (installed by `turbid init --install-skill`).
 pub const SKILL: &str = include_str!("../../../assets/skills/turbid-delegate/SKILL.md");
@@ -140,6 +141,17 @@ pub struct RunArgs {
     /// key (the same as `auth = "api-key"` in the config)
     #[arg(long)]
     pub api_key: bool,
+    /// Send every request to a local backend and nothing to Anthropic: no API key, no
+    /// fallback, no escalation, whatever pins or rules say. With no name, the only enabled
+    /// backend. A trusted `.turbid.toml` with `mode = "pin"` and a local `pin` does the same.
+    #[arg(
+        long,
+        value_name = "BACKEND",
+        num_args = 0..=1,
+        default_missing_value = "",
+        require_equals = false
+    )]
+    pub local: Option<String>,
     /// Do not load turbid's `/turbid:*` slash commands (the bundled plugin) into claude
     #[arg(long)]
     pub no_plugin: bool,
@@ -180,6 +192,65 @@ pub fn find_claude() -> anyhow::Result<PathBuf> {
     })
 }
 
+/// Set in claude's environment by a local-only run; `turbid statusline` reads it.
+pub const LOCAL_ONLY_ENV: &str = "TURBID_LOCAL_ONLY";
+
+/// The local target a run is bound to: `--local [BACKEND]`, else a local `pin` with
+/// `mode = "pin"` in the effective config (a repo's pin counts only when it is trusted).
+pub fn local_target(config: &Config, local: Option<&str>) -> anyhow::Result<Option<Target>> {
+    let name = match local {
+        Some(n) => n.trim().trim_start_matches("local:").to_owned(),
+        None => {
+            return Ok(match (&config.mode, &config.pin) {
+                (Mode::Pin, Some(t)) if t.kind == TargetKind::Local => Some(t.clone()),
+                _ => None,
+            });
+        }
+    };
+    let enabled: Vec<&String> = config
+        .backends
+        .iter()
+        .filter(|(_, b)| b.enabled)
+        .map(|(n, _)| n)
+        .collect();
+    let name = if name.is_empty() {
+        match enabled.as_slice() {
+            [one] => (*one).clone(),
+            [] => anyhow::bail!(
+                "--local needs a local backend, and the config has no enabled one; run `turbid init` first"
+            ),
+            many => anyhow::bail!(
+                "--local needs a backend name: the config has {} ({}); run `turbid run --local <name>`",
+                many.len(),
+                many.iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    } else {
+        name
+    };
+    match config.backends.get(&name) {
+        Some(b) if b.enabled => Ok(Some(Target {
+            kind: TargetKind::Local,
+            name,
+        })),
+        Some(_) => anyhow::bail!(
+            "backend {name} is disabled in the config; enable it or pick another with --local <name>"
+        ),
+        None => anyhow::bail!(
+            "no backend named {name}; the config has: {}",
+            config
+                .backends
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// The environment variable that holds the Anthropic API key in API-key mode, after
 /// checking that it is set and not empty.
 pub fn require_api_key(config: &Config) -> anyhow::Result<&str> {
@@ -201,16 +272,29 @@ struct ApiKeyEnv {
     /// The API key's variable, removed from claude's environment along with
     /// `ANTHROPIC_API_KEY`.
     key_env: String,
+    /// A local-only run (`turbid run --local`): its target and that backend's context.
+    local: Option<(Target, Option<u32>)>,
 }
 
 impl ApiKeyEnv {
     fn vars(&self) -> Vec<(&'static str, String)> {
-        vec![
+        let mut vars = vec![
             ("ANTHROPIC_BASE_URL", format!("http://{}", self.listen)),
             ("ANTHROPIC_AUTH_TOKEN", self.token.clone()),
             ("CLAUDE_CODE_GATEWAY_HINT_HEADERS", "1".to_owned()),
             ("ANTHROPIC_DEFAULT_HAIKU_MODEL", self.haiku_model.clone()),
-        ]
+        ];
+        if let Some((target, context)) = &self.local {
+            // Nothing but the proxy: no telemetry, error reports, updates or feature flags.
+            vars.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_owned()));
+            // Compact at the local model's real window, not the one Claude Code assumes.
+            if let Some(c) = context {
+                vars.push(("CLAUDE_CODE_MAX_CONTEXT_TOKENS", c.to_string()));
+            }
+            // Read by `turbid statusline`.
+            vars.push((LOCAL_ONLY_ENV, target.to_string()));
+        }
+        vars
     }
 
     fn removed(&self) -> Vec<&str> {
@@ -272,7 +356,12 @@ fn new_token() -> anyhow::Result<String> {
 /// Makes sure the daemon's proxy listens (turning on API-key auth in the daemon when it is
 /// off) and lets it accept `token`, whose requests get the config of `repo_dir` (the
 /// directory the run started in). Returns the proxy's address.
-async fn open_proxy(socket: &Path, token: &str, repo_dir: &Path) -> anyhow::Result<String> {
+async fn open_proxy(
+    socket: &Path,
+    token: &str,
+    repo_dir: &Path,
+    local_only: Option<&Target>,
+) -> anyhow::Result<String> {
     let client = ControlClient::connect(socket.to_path_buf(), "turbid-run").await?;
     let mut proxy = client.status().await?.proxy;
     if proxy.is_none() {
@@ -287,7 +376,9 @@ async fn open_proxy(socket: &Path, token: &str, repo_dir: &Path) -> anyhow::Resu
             "the daemon accepted API-key mode but its proxy is not listening; check proxy.listen and the daemon log"
         )
     })?;
-    client.register_token(token, Some(repo_dir)).await?;
+    client
+        .register_run_token(token, Some(repo_dir), local_only)
+        .await?;
     Ok(proxy)
 }
 
@@ -310,6 +401,7 @@ impl Launch {
         delegate: bool,
         plugin: Option<&Path>,
         user_args: &[String],
+        local_only: bool,
     ) -> Self {
         let exe = exe.display().to_string();
         let mcp_path = paths.runtime_dir.join("mcp.json");
@@ -320,7 +412,14 @@ impl Launch {
             "--settings".to_owned(),
             settings_path.display().to_string(),
         ];
-        if delegate {
+        // A local-only run is lean: the local model gets no delegation skill and no MCP
+        // server (the turbid tools would only call the same model, and the user's own MCP
+        // servers could reach the network), and no web tools.
+        if local_only {
+            argv.push("--strict-mcp-config".to_owned());
+            argv.push("--disallowedTools".to_owned());
+            argv.push("WebFetch,WebSearch".to_owned());
+        } else if delegate {
             argv.push("--append-system-prompt".to_owned());
             argv.push(skill_body().to_owned());
         }
@@ -333,7 +432,11 @@ impl Launch {
             claude,
             argv,
             mcp_path,
-            mcp: json!({"mcpServers": {"turbid": {"command": exe, "args": ["mcp"]}}}),
+            mcp: if local_only {
+                json!({"mcpServers": {}})
+            } else {
+                json!({"mcpServers": {"turbid": {"command": exe, "args": ["mcp"]}}})
+            },
             settings_path,
             settings: json!({"statusLine": {"type": "command", "command": format!("{exe} statusline")}}),
             api_key: None,
@@ -403,12 +506,20 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     let cwd = commands::cwd()?;
     let resolved = commands::load_config(&paths, &cwd)?;
     let config = &resolved.config;
-    let api_key = args.api_key || config.auth == AuthMode::ApiKey;
-    let key_env = if api_key {
-        Some(require_api_key(config)?.to_owned())
-    } else {
+    let local = local_target(config, args.local.as_deref())?;
+    let api_key = local.is_some() || args.api_key || config.auth == AuthMode::ApiKey;
+    // A local-only run talks to the proxy alone and needs no Anthropic key.
+    let key_env = if !api_key {
         None
+    } else if local.is_some() {
+        Some(config.proxy.api_key_env.clone())
+    } else {
+        Some(require_api_key(config)?.to_owned())
     };
+    let local_env = local.as_ref().map(|t| {
+        let context = config.backends.get(&t.name).and_then(|b| b.context);
+        (t.clone(), context)
+    });
     let claude = find_claude()?;
     let exe = std::env::current_exe()
         .context("could not find the turbid executable; run turbid by its full path")?;
@@ -420,6 +531,7 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
         config.features.local_agents,
         plugin.as_deref(),
         &args.claude_args,
+        local.is_some(),
     );
     if args.dry_run {
         if let Some(key_env) = key_env {
@@ -431,6 +543,7 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
                     .model_for("haiku")
                     .unwrap_or_else(|| "<the newest Haiku model Anthropic lists>".to_owned()),
                 key_env,
+                local: local_env.clone(),
             };
             println!("environment (unset: {}):", api.removed().join(", "));
             for (name, value) in api.vars() {
@@ -455,15 +568,35 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     )
     .await?;
     if let Some(key_env) = key_env {
-        let haiku_model = haiku_model(config, &key_env).await;
+        let haiku_model = if local.is_some() {
+            // Never ask Anthropic anything in a local-only run; the name is only a label.
+            config.proxy.model_for("haiku").unwrap_or_else(|| {
+                turbid_core::config::fallback_claude_model("haiku")
+                    .unwrap_or("claude-haiku-4-5")
+                    .to_owned()
+            })
+        } else {
+            haiku_model(config, &key_env).await
+        };
         let token = new_token()?;
-        let listen = open_proxy(&paths.control_socket(), &token, &cwd).await?;
+        let listen = open_proxy(&paths.control_socket(), &token, &cwd, local.as_ref()).await?;
         launch.api_key = Some(ApiKeyEnv {
             listen,
             token,
             haiku_model,
             key_env,
+            local: local_env.clone(),
         });
+    }
+    if let Some(t) = &local {
+        let model = config
+            .backends
+            .get(&t.name)
+            .and_then(|b| b.model.clone())
+            .unwrap_or_else(|| "its default model".to_owned());
+        eprintln!(
+            "turbid: local-only run: every request goes to {t} ({model}); nothing is sent to Anthropic"
+        );
     }
     launch.write_files(&paths.runtime_dir)?;
     if let Some(dir) = &plugin {
@@ -481,7 +614,7 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
             exe.clone(),
             cwd.clone(),
             verbose,
-            token.clone(),
+            token.clone().map(|t| (t, local.clone())),
         ))
     });
     // Ctrl-C and Ctrl-\ belong to claude while it runs; keep them from killing turbid.
@@ -675,7 +808,7 @@ async fn supervise(
     exe: PathBuf,
     cwd: PathBuf,
     verbose: bool,
-    token: Option<String>,
+    token: Option<(String, Option<Target>)>,
 ) {
     let incidents = IncidentLog::new(&paths.incidents_dir());
     let mut restarts: Vec<Instant> = Vec::new();
@@ -726,14 +859,14 @@ async fn supervise(
                 return;
             }
         };
-        if let Some(token) = &token {
-            reopen_proxy(&paths.control_socket(), token, &cwd).await;
+        if let Some((token, local)) = &token {
+            reopen_proxy(&paths.control_socket(), token, &cwd, local.as_ref()).await;
         }
     }
 }
 
 /// After a restart: waits for the new daemon to answer, then reopens the proxy for `token`.
-async fn reopen_proxy(socket: &Path, token: &str, repo_dir: &Path) {
+async fn reopen_proxy(socket: &Path, token: &str, repo_dir: &Path, local_only: Option<&Target>) {
     let deadline = Instant::now() + START_TIMEOUT;
     while !answers(socket).await {
         if Instant::now() >= deadline {
@@ -742,7 +875,7 @@ async fn reopen_proxy(socket: &Path, token: &str, repo_dir: &Path) {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    if let Err(e) = open_proxy(socket, token, repo_dir).await {
+    if let Err(e) = open_proxy(socket, token, repo_dir, local_only).await {
         tracing::info!(error = %e, "could not reopen the proxy after a restart");
     }
 }
@@ -772,6 +905,7 @@ mod tests {
             false,
             None,
             &[],
+            false,
         );
         launch.write_files(&paths.runtime_dir).unwrap();
         assert_eq!(mode(&paths.runtime_dir), 0o700);
