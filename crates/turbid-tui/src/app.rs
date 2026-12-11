@@ -3,20 +3,58 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::VecDeque;
+use turbid_core::probe::Scorecard;
 use turbid_core::protocol::{Event, IncidentSummary, StatusReport, TraceRecord, Verdict};
+use turbid_core::tuner::{Proposal, ProposalState};
+use turbid_core::types::{RequestClass, Target, TargetKind};
 
 /// How many traces the TUI keeps in memory.
 pub const TRACE_CAP: usize = 500;
+
+/// The classes the admission suite probes, in the order the Probes screen shows them.
+pub const PROBE_CLASSES: [RequestClass; 3] = [
+    RequestClass::Auxiliary,
+    RequestClass::Compaction,
+    RequestClass::Subagent,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Screen {
     #[default]
     Overview,
     Traffic,
+    Probes,
+    Proposals,
+}
+
+impl Screen {
+    const ORDER: [Screen; 4] = [
+        Screen::Overview,
+        Screen::Traffic,
+        Screen::Probes,
+        Screen::Proposals,
+    ];
+
+    fn step(self, forward: bool) -> Screen {
+        let i = Self::ORDER.iter().position(|s| *s == self).unwrap_or(0);
+        let n = Self::ORDER.len();
+        Self::ORDER[if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        }]
+    }
+}
+
+/// A decision on a proposal waiting for `y`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirm {
+    pub id: String,
+    pub approve: bool,
 }
 
 /// What [`crate::run`] should do after a key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
     Quit,
@@ -26,6 +64,13 @@ pub enum Action {
     Resume,
     /// Fetch status and traces again now.
     Refresh,
+    /// Run the admission suite against this target (`Probe` RPC).
+    Probe(Target),
+    /// Approve or reject a proposal (`DecideProposal` RPC), after the user confirmed.
+    DecideProposal {
+        id: String,
+        approve: bool,
+    },
 }
 
 /// Figures for the "Today" panel, from the traces this TUI has seen since local midnight.
@@ -83,6 +128,20 @@ pub struct App {
     /// Unix ms of local midnight; traces before it do not count in [`App::totals`].
     pub day_start_ms: i64,
     pub last_incident: Option<IncidentSummary>,
+    /// Latest scorecard of each target.
+    pub scorecards: Vec<Scorecard>,
+    /// Index into [`App::probe_targets`] on the Probes screen.
+    pub probe_selected: usize,
+    /// Targets with a probe run in flight.
+    pub probing: Vec<Target>,
+    /// Newest first.
+    pub proposals: Vec<Proposal>,
+    /// Index into [`App::proposals`] on the Proposals screen.
+    pub proposal_selected: usize,
+    /// A decision waiting for `y`.
+    pub confirm: Option<Confirm>,
+    /// Unix ms of the last tick, for ages on the Probes and Proposals screens.
+    pub now_ms: i64,
 }
 
 impl App {
@@ -121,6 +180,108 @@ impl App {
         self.totals = totals;
     }
 
+    /// Replace the scorecards (the `Scorecards` RPC answer).
+    pub fn set_scorecards(&mut self, cards: Vec<Scorecard>) {
+        self.scorecards = Vec::new();
+        for card in cards {
+            self.upsert_scorecard(card);
+        }
+    }
+
+    /// Keep `card` as its target's latest scorecard, unless a newer one is already held.
+    pub fn upsert_scorecard(&mut self, card: Scorecard) {
+        self.probing.retain(|t| *t != card.target);
+        match self.scorecards.iter_mut().find(|c| c.target == card.target) {
+            Some(slot) if slot.ts_ms <= card.ts_ms => *slot = card,
+            Some(_) => {}
+            None => self.scorecards.push(card),
+        }
+        self.clamp_probe_selection();
+    }
+
+    /// Every target the Probes screen lists: local backends from the status first, then
+    /// any other target with a scorecard, each with its latest scorecard.
+    pub fn probe_targets(&self) -> Vec<(Target, Option<&Scorecard>)> {
+        let mut targets: Vec<Target> = self
+            .status
+            .iter()
+            .flat_map(|s| &s.backends)
+            .map(|b| Target {
+                kind: TargetKind::Local,
+                name: b.name.clone(),
+            })
+            .collect();
+        for card in &self.scorecards {
+            if !targets.contains(&card.target) {
+                targets.push(card.target.clone());
+            }
+        }
+        targets
+            .into_iter()
+            .map(|t| {
+                let card = self.scorecards.iter().find(|c| c.target == t);
+                (t, card)
+            })
+            .collect()
+    }
+
+    /// The target the Probes screen has selected.
+    pub fn selected_probe_target(&self) -> Option<(Target, Option<&Scorecard>)> {
+        self.probe_targets().into_iter().nth(self.probe_selected)
+    }
+
+    pub fn probe_started(&mut self, target: Target) {
+        if !self.probing.contains(&target) {
+            self.probing.push(target);
+        }
+    }
+
+    pub fn probe_failed(&mut self, target: &Target, message: String) {
+        self.probing.retain(|t| t != target);
+        self.error = Some(format!(
+            "could not probe {target}: {message}; press r to retry"
+        ));
+    }
+
+    pub fn is_probing(&self, target: &Target) -> bool {
+        self.probing.contains(target)
+    }
+
+    fn clamp_probe_selection(&mut self) {
+        let n = self.probe_targets().len();
+        self.probe_selected = self.probe_selected.min(n.saturating_sub(1));
+    }
+
+    /// Replace the proposals (the `Proposals` RPC answer, newest first).
+    pub fn set_proposals(&mut self, proposals: Vec<Proposal>) {
+        self.proposals = proposals;
+        self.clamp_proposal_selection();
+    }
+
+    /// Replace the proposal with the same id, or add it as the newest.
+    pub fn upsert_proposal(&mut self, proposal: Proposal) {
+        match self.proposals.iter_mut().find(|p| p.id == proposal.id) {
+            Some(slot) => *slot = proposal,
+            None => {
+                self.proposals.insert(0, proposal);
+                if self.screen == Screen::Proposals && self.proposals.len() > 1 {
+                    self.proposal_selected += 1;
+                }
+            }
+        }
+        self.clamp_proposal_selection();
+    }
+
+    /// The proposal the Proposals screen has selected.
+    pub fn selected_proposal(&self) -> Option<&Proposal> {
+        self.proposals.get(self.proposal_selected)
+    }
+
+    fn clamp_proposal_selection(&mut self) {
+        let n = self.proposals.len();
+        self.proposal_selected = self.proposal_selected.min(n.saturating_sub(1));
+    }
+
     /// Whether the user paused local work (`p`).
     pub fn local_paused(&self) -> bool {
         self.status
@@ -153,7 +314,8 @@ impl App {
             Event::Incident(i) => self.last_incident = Some(i),
             // The caller refetches the status; nothing to change locally.
             Event::ConfigChanged => {}
-            Event::ProbeFinished(_) | Event::ProposalCreated(_) => {}
+            Event::ProbeFinished(card) => self.upsert_scorecard(card),
+            Event::ProposalCreated(p) => self.upsert_proposal(p),
         }
     }
 
@@ -227,6 +389,17 @@ impl App {
             self.edit_filter(key.code);
             return Action::None;
         }
+        if let Some(confirm) = self.confirm.take() {
+            // `y` confirms; any other key (even `q`) only cancels.
+            return if key.code == KeyCode::Char('y') {
+                Action::DecideProposal {
+                    id: confirm.id,
+                    approve: confirm.approve,
+                }
+            } else {
+                Action::None
+            };
+        }
         if self.show_help {
             // Any key closes help; `q` still quits.
             self.show_help = false;
@@ -240,13 +413,12 @@ impl App {
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('1') => self.screen = Screen::Overview,
             KeyCode::Char('2') => self.screen = Screen::Traffic,
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.screen = match self.screen {
-                    Screen::Overview => Screen::Traffic,
-                    Screen::Traffic => Screen::Overview,
-                }
-            }
+            KeyCode::Char('3') => self.screen = Screen::Probes,
+            KeyCode::Char('4') => self.screen = Screen::Proposals,
+            KeyCode::Tab => self.screen = self.screen.step(true),
+            KeyCode::BackTab => self.screen = self.screen.step(false),
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('r') if self.screen == Screen::Probes => return self.probe_key(),
             KeyCode::Char('r') => {
                 self.error = None;
                 return Action::Refresh;
@@ -260,23 +432,56 @@ impl App {
             }
             KeyCode::Esc => self.error = None,
             _ if self.screen == Screen::Traffic => self.traffic_key(key.code),
+            _ if self.screen == Screen::Probes => {
+                let last = self.probe_targets().len().saturating_sub(1);
+                self.probe_selected = move_selection(self.probe_selected, last, key.code);
+            }
+            KeyCode::Char(c @ ('a' | 'x')) if self.screen == Screen::Proposals => {
+                self.decide_key(c == 'a');
+            }
+            _ if self.screen == Screen::Proposals => {
+                let last = self.proposals.len().saturating_sub(1);
+                self.proposal_selected = move_selection(self.proposal_selected, last, key.code);
+            }
             _ => {}
         }
         Action::None
     }
 
-    fn traffic_key(&mut self, code: KeyCode) {
-        let last = self.visible_traces().len().saturating_sub(1);
-        match code {
-            KeyCode::Char('/') => self.filter_editing = true,
-            KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(last),
-            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
-            KeyCode::PageDown => self.selected = (self.selected + 10).min(last),
-            KeyCode::PageUp => self.selected = self.selected.saturating_sub(10),
-            KeyCode::Home | KeyCode::Char('g') => self.selected = 0,
-            KeyCode::End | KeyCode::Char('G') => self.selected = last,
-            _ => {}
+    /// `r` on the Probes screen: re-probe the selected target unless a run is in flight.
+    fn probe_key(&mut self) -> Action {
+        match self.selected_probe_target() {
+            Some((target, _)) if !self.is_probing(&target) => {
+                self.error = None;
+                Action::Probe(target)
+            }
+            _ => Action::None,
         }
+    }
+
+    /// `a` / `x` on the Proposals screen: ask for confirmation of an open proposal.
+    fn decide_key(&mut self, approve: bool) {
+        let Some((id, state)) = self.selected_proposal().map(|p| (p.id.clone(), p.state)) else {
+            return;
+        };
+        if state == ProposalState::Open {
+            self.error = None;
+            self.confirm = Some(Confirm { id, approve });
+        } else {
+            self.error = Some(format!(
+                "proposal {id} is {}; only open proposals can be approved or rejected",
+                proposal_state_label(state)
+            ));
+        }
+    }
+
+    fn traffic_key(&mut self, code: KeyCode) {
+        if code == KeyCode::Char('/') {
+            self.filter_editing = true;
+            return;
+        }
+        let last = self.visible_traces().len().saturating_sub(1);
+        self.selected = move_selection(self.selected, last, code);
     }
 
     fn edit_filter(&mut self, code: KeyCode) {
@@ -297,6 +502,29 @@ impl App {
     }
 }
 
+/// The list selection after a navigation key; other keys leave it as is.
+fn move_selection(selected: usize, last: usize, code: KeyCode) -> usize {
+    match code {
+        KeyCode::Down | KeyCode::Char('j') => (selected + 1).min(last),
+        KeyCode::Up | KeyCode::Char('k') => selected.saturating_sub(1),
+        KeyCode::PageDown => (selected + 10).min(last),
+        KeyCode::PageUp => selected.saturating_sub(10),
+        KeyCode::Home | KeyCode::Char('g') => 0,
+        KeyCode::End | KeyCode::Char('G') => last,
+        _ => selected,
+    }
+}
+
+/// Short lowercase name of a proposal state.
+pub fn proposal_state_label(s: ProposalState) -> &'static str {
+    match s {
+        ProposalState::Open => "open",
+        ProposalState::Approved => "approved",
+        ProposalState::Rejected => "rejected",
+        ProposalState::Stale => "stale",
+    }
+}
+
 /// Short lowercase name of a verdict, as shown and filtered on.
 pub fn verdict_label(v: Verdict) -> &'static str {
     match v {
@@ -312,7 +540,9 @@ pub fn verdict_label(v: Verdict) -> &'static str {
 mod tests {
     use super::*;
     use turbid_core::config::{AuthMode, Features, Mode};
-    use turbid_core::types::RequestClass;
+    use turbid_core::probe::{ProbeResult, Scorecard};
+    use turbid_core::tuner::{Proposal, ProposalState, ProposalTarget};
+    use turbid_core::types::{RequestClass, Target};
 
     fn trace(n: i64, target: &str, verdict: Verdict) -> TraceRecord {
         TraceRecord {
@@ -483,6 +713,199 @@ mod tests {
         assert_eq!(app.totals.requests, 4);
         app.on_key(key(KeyCode::Home));
         assert_eq!(app.selected, 0);
+    }
+
+    fn card(target: &str, passed: &[RequestClass], ts_ms: i64) -> Scorecard {
+        let target: Target = target.parse().unwrap();
+        let results = PROBE_CLASSES
+            .iter()
+            .map(|c| ProbeResult {
+                name: format!("{c:?}").to_lowercase(),
+                class: *c,
+                passed: passed.contains(c),
+                detail: String::new(),
+                ms: 10,
+            })
+            .collect();
+        Scorecard {
+            target,
+            model: Some("qwen3:8b".into()),
+            ts_ms,
+            results,
+            passed_classes: passed.to_vec(),
+        }
+    }
+
+    fn proposal(id: &str, state: ProposalState) -> Proposal {
+        Proposal {
+            id: id.into(),
+            created_ms: 1_000,
+            title: format!("proposal {id}"),
+            rationale: "because".into(),
+            evidence: vec!["t1".into()],
+            target_file: ProposalTarget::User,
+            diff: "+x = 1\n".into(),
+            new_toml: "x = 1\n".into(),
+            base_hash: String::new(),
+            state,
+        }
+    }
+
+    fn backend(name: &str) -> turbid_core::protocol::BackendStatus {
+        turbid_core::protocol::BackendStatus {
+            name: name.into(),
+            kind: turbid_core::config::BackendKind::Ollama,
+            healthy: true,
+            enabled: true,
+            model: None,
+            context: None,
+            slots: 1,
+            busy: 0,
+            queued: 0,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn probe_classes_are_the_suites_classes() {
+        let mut classes: Vec<RequestClass> = Vec::new();
+        for case in turbid_core::probe::suite() {
+            if !classes.contains(&case.class) {
+                classes.push(case.class);
+            }
+        }
+        assert_eq!(classes, PROBE_CLASSES.to_vec());
+    }
+
+    #[test]
+    fn screens_three_and_four_and_tab_cycle() {
+        let mut app = App::new(false);
+        app.on_key(key(KeyCode::Char('3')));
+        assert_eq!(app.screen, Screen::Probes);
+        app.on_key(key(KeyCode::Char('4')));
+        assert_eq!(app.screen, Screen::Proposals);
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.screen, Screen::Overview);
+        app.on_key(key(KeyCode::BackTab));
+        assert_eq!(app.screen, Screen::Proposals);
+        app.on_key(key(KeyCode::BackTab));
+        assert_eq!(app.screen, Screen::Probes);
+    }
+
+    #[test]
+    fn probe_targets_join_backends_and_scorecards() {
+        let mut app = App::new(false);
+        let mut s = status();
+        s.backends = vec![backend("qwen8b"), backend("spark")];
+        app.set_status(Some(s));
+        app.set_scorecards(vec![
+            card("claude:haiku", &[RequestClass::Auxiliary], 5),
+            card("local:spark", &[], 7),
+        ]);
+        let targets: Vec<String> = app
+            .probe_targets()
+            .iter()
+            .map(|(t, c)| format!("{t}={}", c.is_some()))
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                "local:qwen8b=false",
+                "local:spark=true",
+                "claude:haiku=true"
+            ]
+        );
+    }
+
+    #[test]
+    fn r_on_probes_re_probes_the_selected_target() {
+        let mut app = App::new(false);
+        let mut s = status();
+        s.backends = vec![backend("qwen8b"), backend("spark")];
+        app.set_status(Some(s));
+        assert_eq!(app.on_key(key(KeyCode::Char('r'))), Action::Refresh);
+        app.on_key(key(KeyCode::Char('3')));
+        app.on_key(key(KeyCode::Down));
+        let spark: Target = "local:spark".parse().unwrap();
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('r'))),
+            Action::Probe(spark.clone())
+        );
+        app.probe_started(spark.clone());
+        assert!(app.is_probing(&spark));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('r'))),
+            Action::None,
+            "one run per target at a time"
+        );
+        app.on_event(Event::ProbeFinished(card("local:spark", &[], 9)));
+        assert!(!app.is_probing(&spark));
+        assert_eq!(app.scorecards.len(), 1);
+        app.on_event(Event::ProbeFinished(card(
+            "local:spark",
+            &[RequestClass::Auxiliary],
+            10,
+        )));
+        assert_eq!(app.scorecards.len(), 1, "a newer card replaces the old one");
+        assert_eq!(app.scorecards[0].ts_ms, 10);
+        app.probe_started(spark.clone());
+        app.probe_failed(&spark, "backend down".into());
+        assert!(!app.is_probing(&spark));
+        assert!(app.error.as_deref().unwrap().contains("backend down"));
+    }
+
+    #[test]
+    fn approving_and_rejecting_need_a_confirmation() {
+        let mut app = App::new(false);
+        app.set_proposals(vec![
+            proposal("p-1", ProposalState::Open),
+            proposal("p-2", ProposalState::Stale),
+        ]);
+        app.on_key(key(KeyCode::Char('4')));
+        assert_eq!(app.on_key(key(KeyCode::Char('a'))), Action::None);
+        assert_eq!(
+            app.confirm,
+            Some(Confirm {
+                id: "p-1".into(),
+                approve: true
+            })
+        );
+        assert_eq!(app.on_key(key(KeyCode::Char('q'))), Action::None, "cancels");
+        assert_eq!(app.confirm, None);
+        app.on_key(key(KeyCode::Char('x')));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('y'))),
+            Action::DecideProposal {
+                id: "p-1".into(),
+                approve: false
+            }
+        );
+        assert_eq!(app.confirm, None);
+        app.on_key(key(KeyCode::Char('a')));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('y'))),
+            Action::DecideProposal {
+                id: "p-1".into(),
+                approve: true
+            }
+        );
+
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.selected_proposal().map(|p| p.id.as_str()), Some("p-2"));
+        assert_eq!(app.on_key(key(KeyCode::Char('a'))), Action::None);
+        assert_eq!(app.confirm, None, "only open proposals can be decided");
+        assert!(app.error.as_deref().unwrap().contains("stale"));
+    }
+
+    #[test]
+    fn proposal_events_insert_and_replace() {
+        let mut app = App::new(false);
+        app.set_proposals(vec![proposal("p-1", ProposalState::Open)]);
+        app.on_event(Event::ProposalCreated(proposal("p-2", ProposalState::Open)));
+        assert_eq!(app.proposals[0].id, "p-2", "newest first");
+        app.upsert_proposal(proposal("p-1", ProposalState::Approved));
+        assert_eq!(app.proposals.len(), 2);
+        assert_eq!(app.proposals[1].state, ProposalState::Approved);
     }
 
     #[test]
