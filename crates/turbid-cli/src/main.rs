@@ -3,6 +3,7 @@
 
 mod commands;
 mod doctor;
+mod improve;
 mod init;
 mod run;
 
@@ -75,6 +76,9 @@ enum Command {
     Probe {
         /// `local:<backend>`
         target: turbid_core::types::Target,
+        /// With vault.learn on, file the verdict for a new model without asking
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Show the latest scorecard of every probed target
     Probes,
@@ -85,6 +89,15 @@ enum Command {
         #[command(subcommand)]
         action: Option<commands::ProposalsCmd>,
     },
+    /// List, show or dismiss incidents: things turbid failed to handle
+    Incidents {
+        #[command(subcommand)]
+        action: Option<commands::IncidentsCmd>,
+    },
+    /// Draft a fix pull request for an incident with headless Claude Code (never merges)
+    Improve(improve::ImproveArgs),
+    /// Replay captured Claude requests against a local target and score the agreement
+    Shadow(commands::ShadowArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -210,10 +223,13 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         }) => commands::daemon_status(json).await,
         Some(Command::Route { action }) => commands::route(action).await,
         Some(Command::Why { trace_id }) => commands::why(trace_id).await,
-        Some(Command::Probe { target }) => commands::probe(target).await,
+        Some(Command::Probe { target, yes }) => commands::probe(target, yes).await,
         Some(Command::Probes) => commands::probes().await,
         Some(Command::Tune) => commands::tune().await,
         Some(Command::Proposals { action }) => commands::proposals(action).await,
+        Some(Command::Incidents { action }) => commands::incidents(action).await,
+        Some(Command::Improve(args)) => improve::run(args).await,
+        Some(Command::Shadow(args)) => commands::shadow(args).await,
         Some(Command::Mcp) => {
             let paths = Paths::resolve()?;
             turbid_mcp::serve_stdio(turbid_mcp::McpOptions {
@@ -257,5 +273,60 @@ mod tests {
         };
         assert!(args.api_key);
         assert_eq!(args.claude_args, ["-p", "hi"]);
+        assert!(!args.no_plugin);
+        let cli = Cli::try_parse_from(["turbid", "run", "--no-plugin"]).unwrap();
+        let Some(Command::Run(args)) = cli.command else {
+            panic!("expected run");
+        };
+        assert!(args.no_plugin);
+    }
+
+    #[test]
+    fn shadow_takes_a_target_or_the_runs_subcommand() {
+        let cli = Cli::try_parse_from(["turbid", "shadow", "runs"]).unwrap();
+        let Some(Command::Shadow(args)) = cli.command else {
+            panic!("expected shadow");
+        };
+        assert!(matches!(args.action, Some(commands::ShadowCmd::Runs)));
+        let cli = Cli::try_parse_from([
+            "turbid",
+            "shadow",
+            "local:qwen8b",
+            "--class",
+            "compaction",
+            "-n",
+            "5",
+        ])
+        .unwrap();
+        let Some(Command::Shadow(args)) = cli.command else {
+            panic!("expected shadow");
+        };
+        assert!(args.action.is_none());
+        assert_eq!(args.target, Some("local:qwen8b".parse().unwrap()));
+        assert_eq!(
+            args.class,
+            Some(turbid_core::types::RequestClass::Compaction)
+        );
+        assert_eq!(args.n, Some(5));
+        assert!(Cli::try_parse_from(["turbid", "shadow", "local:qwen8b"]).is_err());
+        assert!(Cli::try_parse_from(["turbid", "shadow"]).is_err());
+    }
+
+    #[test]
+    fn improve_and_incidents_parse() {
+        let cli =
+            Cli::try_parse_from(["turbid", "improve", "i-1", "i-2", "--all", "--dry-run"]).unwrap();
+        let Some(Command::Improve(args)) = cli.command else {
+            panic!("expected improve");
+        };
+        assert_eq!(args.ids, ["i-1", "i-2"]);
+        assert!(args.all && args.dry_run && !args.yes);
+        let cli = Cli::try_parse_from(["turbid", "incidents", "dismiss", "i-1"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Incidents {
+                action: Some(commands::IncidentsCmd::Dismiss { .. })
+            })
+        ));
     }
 }
