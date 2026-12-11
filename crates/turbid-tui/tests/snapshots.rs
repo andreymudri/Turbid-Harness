@@ -122,6 +122,7 @@ fn trace(
         escalated_to: None,
         cost_avoided_usd: f64::from(tokens.0) * 3.0 / 1e6 + f64::from(tokens.1) * 15.0 / 1e6,
         guard: None,
+        signals: Default::default(),
     }
 }
 
@@ -961,6 +962,7 @@ fn proxied_trace() -> TraceRecord {
         escalated_to: None,
         cost_avoided_usd: 0.0,
         guard: None,
+        signals: Default::default(),
     }
 }
 

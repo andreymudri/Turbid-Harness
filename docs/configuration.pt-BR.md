@@ -32,7 +32,8 @@ Como as camadas se combinam:
 ## Chaves que exigem confiança
 
 Um arquivo de repositório sempre pode definir `mode`, `auth`, `features`, `routes`, `privacy`,
-`escalation`, `pricing`, `quota`, `probes` e `shadow`. As chaves abaixo podem executar código ou abrir conexões; por isso, num
+`escalation`, `pricing`, `quota`, `probes`, `shadow`, `command_risk`, `prefix_cache` e
+`schema_dialects`. As chaves abaixo podem executar código ou abrir conexões; por isso, num
 arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nesse repositório
 (ADR-017):
 
@@ -84,6 +85,12 @@ Toda capacidade é um toggle (ADR-015). Uma feature desligada não custa nada em
 | `socket_activation` | `true` | Permite ativação do daemon por socket do systemd |
 | `self_update` | `"notify"` | `off`, `notify` ou `auto` |
 | `otel` | `false` | Exportação OpenTelemetry (M3) |
+| `served_context` | `true` | Descobre o contexto que o servidor local serve de verdade, limita o tamanho do prompt a ele e sinaliza respostas que parecem truncadas |
+| `command_risk` | `true` | Classifica toda chamada de `Bash` de um modelo local pelo estrago que ela pode fazer e age conforme `command_risk.action` |
+| `schema_dialects` | `true` | Reescreve os schemas das ferramentas com as palavras-chave de JSON Schema que cada tipo de backend local aceita, e aprende as que um backend rejeita |
+| `prefix_monitor` | `true` | Estima quanto de cada prompt local o cache de prefixo do servidor consegue reaproveitar e diz a causa quando não consegue |
+
+As quatro últimas estão descritas em [reliability.pt-BR.md](reliability.pt-BR.md#contexto-servido-e-truncamento).
 
 ### `[backends.<nome>]`
 
@@ -244,6 +251,34 @@ Como o `turbid improve` prepara uma correção (M3, ADR-013).
 | `max_turns` | `40` | `--max-turns` da sessão sem interface (no mínimo 1) |
 | `base` | `"main"` | Branch de onde a branch de correção parte |
 
+### `[command_risk]`
+
+A checagem de risco dos comandos de shell que um modelo local escreve, usada quando
+`features.command_risk` está ligado. Veja [reliability.pt-BR.md](reliability.pt-BR.md#risco-de-comandos).
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `action` | `"block"` | `block` troca uma chamada destrutiva por um aviso para o Claude Code; `warn` deixa passar e marca o trace; `off` desliga a checagem. Uma chamada `caution` só é marcada, mesmo com `block` |
+| `extra_tools` | `[]` | Outros nomes de ferramenta checados como o `Bash` do Claude Code; a entrada deles precisa trazer o comando numa string `command` |
+
+### `[prefix_cache]`
+
+O monitor de falhas do cache de prefixo, usado quando `features.prefix_monitor` está ligado.
+Veja [reliability.pt-BR.md](reliability.pt-BR.md#cache-de-prefixo).
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `min_missed_tokens` | `1024` | Uma falha só é informada, com a causa, quando a requisição tem pelo menos essa quantidade estimada de tokens para reprocessar |
+
+### `[schema_dialects]`
+
+A reescrita dos schemas das ferramentas por tipo de backend, usada quando
+`features.schema_dialects` está ligado. Veja [reliability.pt-BR.md](reliability.pt-BR.md#dialetos-de-schema).
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `describe_dropped` | `true` | Quando uma restrição como `pattern`, `format` ou `minItems` é removida, acrescenta ela como dica na `description` da propriedade, por exemplo `(must match pattern ^a)` |
+
 ### `[pricing]`
 
 Quanto uma chamada local teria custado num modelo Claude da classe Sonnet, usado nos números de
@@ -300,6 +335,10 @@ tuner = true                  # proposals only, never live changes
 self_repair = "manual"        # off | manual | scheduled
 vault = true
 otel = false
+served_context = true
+command_risk = true
+schema_dialects = true
+prefix_monitor = true
 
 [backends.qwen8b]
 kind = "ollama"
@@ -338,6 +377,16 @@ local_only = ["secrets/**", "vault:01-raw/**", "tag:private"]
 [escalation]
 max_bad_tool_calls = 2
 cooloff_turns = 3
+
+[command_risk]                # a destructive Bash call from a local model is blocked
+action = "block"              # block | warn | off
+extra_tools = ["shell"]       # an MCP tool that also runs a `command`
+
+[prefix_cache]
+min_missed_tokens = 2048      # report only misses that cost 2048 tokens or more
+
+[schema_dialects]
+describe_dropped = true       # keep a dropped constraint as a hint in the description
 
 [plugins]                     # ignored until `turbid trust` (ADR-017)
 route = ["~/.config/turbid/plugins/office-hours"]

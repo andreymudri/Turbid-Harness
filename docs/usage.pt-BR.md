@@ -65,6 +65,12 @@ O `doctor` mostra uma linha por verificação, marcada com `✓`, `!` ou `✗` (
 - cada backend ativo: se está saudável, se o modelo existe, se o contexto servido tem pelo menos
   16384 tokens (o Ollama serve 4k por padrão abaixo de 24 GiB de VRAM; ajuste
   `OLLAMA_CONTEXT_LENGTH` ou o `context` do backend) e se `OLLAMA_NUM_PARALLEL` bate com `slots`;
+- com `features.served_context` ligado, para cada backend Ollama e llama.cpp, o contexto que ele
+  serve de verdade: o `doctor` manda uma requisição real de 1 token (que carrega o modelo se
+  precisar, então pode levar até 60 s) e depois lê o contexto servido, porque um modelo
+  carregado por uma requisição anterior pode servir menos do que a config diz. Abaixo do
+  `context` do backend ele avisa, e a linha `fix:` logo abaixo é a mudança a fazer no servidor
+  (veja o exemplo abaixo);
 - a GPU e qualquer outro processo que a esteja ocupando;
 - o `claude` no `PATH` e a versão dele;
 - um `ANTHROPIC_BASE_URL` em `~/.claude/settings.json`, que conflita com o modo assinatura;
@@ -77,6 +83,21 @@ O `doctor` mostra uma linha por verificação, marcada com `✓`, `!` ou `✗` (
 - o daemon, e se as units do systemd estão instaladas;
 - no modo API key (`auth = "api-key"`): se a variável da API key está definida, se o proxy está
   escutando e se todo alvo local usado nas rotas tem um scorecard recente.
+
+Para um backend Ollama configurado com `context = 16384` cujo servidor serve 4096 tokens, as
+duas verificações de contexto mostram (aqui sem terminal):
+
+```
+warn backend qwen: serves 4096 tokens; Ollama defaults to 4k context below 24 GiB VRAM; set OLLAMA_CONTEXT_LENGTH or `context`
+     fix: set backends.qwen.context = 4096 in ~/.config/turbid/config.toml (`turbid doctor --fix`)
+warn backend qwen: served context: 4096 tokens, less than backends.qwen.context = 16384; longer prompts are cut
+     fix: restart Ollama with `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`; a num_ctx set when the model is loaded is not guaranteed to survive requests through the Anthropic-compatible endpoint
+```
+
+O `--fix` só consegue baixar o `context` para o que o servidor serve. Para ter a janela maior,
+faça a mudança no servidor, como diz a segunda linha `fix:` (no llama.cpp é
+`llama-server -c <context × slots>`), e rode o `doctor` de novo. Por que uma janela curta
+atrapalha está em [reliability.pt-BR.md](reliability.pt-BR.md#contexto-servido-e-truncamento).
 
 Ele sai com código 1 quando alguma linha é uma falha. Todo aviso ou falha que tem uma correção
 segura mostra essa correção numa linha `fix:` logo abaixo. O `turbid doctor --fix` oferece as
@@ -197,6 +218,29 @@ quantas chamadas de ferramenta foram recuperadas do texto. Uma chamada embutida 
 válido conta como chamada de ferramenta ruim (`escalation.max_bad_tool_calls`). O conserto
 acontece dentro do agente, então não muda os traces: cada chamada ao modelo mantém o próprio
 trace e veredito.
+
+A ferramenta `grep` dos agentes responde num formato estruturado que economiza o contexto do
+modelo local: os resultados ficam agrupados sob um cabeçalho `caminho:`, e depois de um
+resultado o agente vê a definição onde ele está (a linha de `fn`, `class`, `def`, `function`,
+`func`, método ou tipo menos indentada mais próxima acima dele, em arquivos Rust, Python,
+JavaScript/TypeScript, Go, Java, C# e C/C++), repetida só quando muda:
+
+```
+src/cache.rs:
+  2:     entries: Vec<u32>,
+    in pub struct Cache { (L1)
+  11:         self.entries.clear();
+    in pub fn evict(&mut self) { (L10)
+  (1 more matches on lines already shown)
+src/load.py:
+  1: def load(entries):
+  2:     return [e for e in entries]
+    in def load(entries): (L1)
+```
+
+Dentro de uma mesma execução do agente, um resultado numa linha que um `read` ou `grep` anterior
+já devolveu não é mostrado de novo, só contado: a linha 7 de `src/cache.rs` já tinha sido lida
+antes dessa busca. No máximo 200 resultados são mostrados.
 
 Quando o daemon não está rodando, toda ferramenta responde
 ``turbid daemon is not running; start it with `turbid run` ``. Quando o trabalho local está
@@ -377,4 +421,14 @@ Comece pelo `turbid doctor`: ele cobre a maioria dos problemas e mostra a corre�
 - **O Claude Code recebeu um `overloaded_error` e depois o Claude respondeu.** O stream guard
   barrou uma resposta local ruim e escalou; `turbid why` e `turbid incidents` mostram o que
   aconteceu. Veja [reliability.pt-BR.md](reliability.pt-BR.md#escalonamento-e-cool-off).
+- **Um turno local está lento.** O `turbid why` mostra se o backend teve que processar o prompt
+  inteiro de novo, e por quê (`prefix cache miss: system_changed, …`); veja
+  [reliability.pt-BR.md](reliability.pt-BR.md#cache-de-prefixo).
 - **Mais detalhes.** Acrescente `--verbose` a qualquer comando para ver logs de debug no stderr.
+
+## Desempenho
+
+O custo do próprio Turbid (a latência que o proxy acrescenta, o crescimento de memória ao longo
+de um dia, o tempo de partida da CLI) é medido por um benchmark que o CI roda para barrar
+regressões. Como rodar e como atualizar a referência está em
+[bench/README.pt-BR.md](../bench/README.pt-BR.md).

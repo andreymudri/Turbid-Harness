@@ -20,6 +20,8 @@ use turbid_core::types::{Target, TargetKind};
 /// Below this much served context, Claude-sized prompts get truncated.
 pub const MIN_CONTEXT: u32 = 16_384;
 const BACKEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// The 1-token probe may have to load the model first.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const VAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const FOREIGN_VRAM_MB: u64 = 512;
 
@@ -281,7 +283,15 @@ async fn check_backends(report: &mut Report, resolved: &Resolved) {
         }
         let in_user_file =
             resolved.provenance.get(&format!("backends.{name}.kind")) == Some(&Layer::User);
-        check_backend(report, http.as_ref(), name, cfg, in_user_file).await;
+        check_backend(
+            report,
+            http.as_ref(),
+            name,
+            cfg,
+            in_user_file,
+            config.features.served_context,
+        )
+        .await;
     }
 }
 
@@ -291,6 +301,7 @@ async fn check_backend(
     name: &str,
     cfg: &BackendConfig,
     in_user_file: bool,
+    served_probe: bool,
 ) {
     let label = match cfg.kind {
         BackendKind::Ollama => "Ollama",
@@ -402,6 +413,78 @@ async fn check_backend(
     if cfg.kind == BackendKind::Ollama {
         check_ollama_context(report, http, name, cfg, url, in_user_file).await;
         check_ollama_parallel(report, name, cfg);
+    }
+    if served_probe && matches!(cfg.kind, BackendKind::Ollama | BackendKind::LlamaCpp) {
+        check_served_context(report, backend.as_ref(), name, cfg).await;
+    }
+}
+
+/// Sends a real 1-token `messages` request, then reads the context the server serves: a
+/// model loaded by an earlier request can serve less than what `load` asked for. Warns with
+/// the server-side fix when it is below `backends.<name>.context`.
+async fn check_served_context(
+    report: &mut Report,
+    backend: &dyn turbid_backends::backend::Backend,
+    name: &str,
+    cfg: &BackendConfig,
+) {
+    let probe = serde_json::json!({
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "ok"}]
+    });
+    match tokio::time::timeout(PROBE_TIMEOUT, backend.messages(probe)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => report.add(Finding::warn(format!(
+            "backend {name}: the 1-token request failed ({e}), so the served context below may be stale"
+        ))),
+        Err(_) => report.add(Finding::warn(format!(
+            "backend {name}: the 1-token request took longer than 60 s, so the served context below may be stale"
+        ))),
+    }
+    let served = match tokio::time::timeout(BACKEND_TIMEOUT, backend.served_context()).await {
+        Ok(Ok(served)) => served,
+        Ok(Err(e)) => {
+            report.add(Finding::warn(format!(
+                "backend {name}: could not read the served context ({e})"
+            )));
+            return;
+        }
+        Err(_) => {
+            report.add(Finding::warn(format!(
+                "backend {name}: reading the served context took longer than 5 s"
+            )));
+            return;
+        }
+    };
+    let Some(served) = served else {
+        report.add(Finding::warn(format!(
+            "backend {name}: served context: unknown (the server did not report it)"
+        )));
+        return;
+    };
+    match cfg.context {
+        Some(context) if served < context => {
+            let fix = if cfg.kind == BackendKind::Ollama {
+                format!(
+                    "restart Ollama with `OLLAMA_CONTEXT_LENGTH={context} ollama serve`; a num_ctx set when the model is loaded is not guaranteed to survive requests through the Anthropic-compatible endpoint"
+                )
+            } else {
+                format!(
+                    "restart llama-server with `llama-server -c {}` ({context} tokens for each of {} slots)",
+                    u64::from(context) * u64::from(cfg.slots.max(1)),
+                    cfg.slots.max(1)
+                )
+            };
+            report.add(
+                Finding::warn(format!(
+                    "backend {name}: served context: {served} tokens, less than backends.{name}.context = {context}; longer prompts are cut"
+                ))
+                .hint(fix),
+            );
+        }
+        _ => report.add(Finding::ok(format!(
+            "backend {name}: served context: {served} tokens"
+        ))),
     }
 }
 
@@ -1117,5 +1200,168 @@ mod tests {
             "# top\n[backends.qwen] # here\nkind = \"ollama\"\ncontext = 8192\n"
         );
         assert!(set_backend_context(&mut doc, "other", 1, Path::new("c")).is_err());
+    }
+
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn report() -> Report {
+        Report {
+            style: Style { fancy: false },
+            user_config: PathBuf::from("/nonexistent/turbid.toml"),
+            findings: Vec::new(),
+        }
+    }
+
+    fn backend_cfg(
+        kind: BackendKind,
+        url: &str,
+        model: &str,
+        context: u32,
+        slots: u32,
+    ) -> BackendConfig {
+        BackendConfig {
+            kind,
+            url: url.to_owned(),
+            model: Some(model.to_owned()),
+            context: Some(context),
+            slots,
+            enabled: true,
+            api_key_env: None,
+        }
+    }
+
+    /// A `/v1/messages` mock that expects the 1-token probe `n` times.
+    async fn probe_mock(server: &MockServer, n: u64) {
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(body_partial_json(json!({
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "ok"}]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "type": "message", "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .expect(n)
+            .mount(server)
+            .await;
+    }
+
+    fn texts(report: &Report) -> Vec<(Mark, String, Option<String>)> {
+        report
+            .findings
+            .iter()
+            .map(|f| (f.mark, f.text.clone(), f.hint.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn ollama_serving_less_than_configured_gets_the_env_fix_after_a_real_request() {
+        let server = MockServer::start().await;
+        probe_mock(&server, 1).await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+                {"name": "qwen3:8b", "context_length": 4096}
+            ]})))
+            .mount(&server)
+            .await;
+        let cfg = backend_cfg(BackendKind::Ollama, &server.uri(), "qwen3:8b", 16384, 1);
+        let backend = turbid_backends::backend::from_config("qwen", &cfg).unwrap();
+        let mut r = report();
+        check_served_context(&mut r, backend.as_ref(), "qwen", &cfg).await;
+        let got = texts(&r);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let (mark, text, hint) = &got[0];
+        assert_eq!(*mark, Mark::Warn);
+        assert!(text.contains("served context: 4096"), "{text}");
+        assert!(text.contains("16384"), "{text}");
+        let hint = hint.as_deref().unwrap();
+        assert!(
+            hint.contains("OLLAMA_CONTEXT_LENGTH=16384 ollama serve"),
+            "{hint}"
+        );
+        assert!(hint.contains("num_ctx"), "{hint}");
+        // The probe went first, then the served context was read.
+        let reqs = server.received_requests().await.unwrap();
+        let paths: Vec<&str> = reqs.iter().map(|r| r.url.path()).collect();
+        assert_eq!(paths, ["/v1/messages", "/api/ps"]);
+    }
+
+    #[tokio::test]
+    async fn llamacpp_serving_less_than_configured_gets_the_dash_c_fix() {
+        let server = MockServer::start().await;
+        probe_mock(&server, 1).await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "n_ctx": 32768, "total_slots": 4
+            })))
+            .mount(&server)
+            .await;
+        let cfg = backend_cfg(BackendKind::LlamaCpp, &server.uri(), "q", 16384, 4);
+        let backend = turbid_backends::backend::from_config("spark", &cfg).unwrap();
+        let mut r = report();
+        check_served_context(&mut r, backend.as_ref(), "spark", &cfg).await;
+        let got = texts(&r);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, Mark::Warn);
+        assert!(got[0].1.contains("served context: 8192"), "{got:?}");
+        let hint = got[0].2.as_deref().unwrap();
+        assert!(hint.contains("llama-server -c 65536"), "{hint}");
+    }
+
+    #[tokio::test]
+    async fn enough_served_context_is_ok_and_a_failed_probe_is_a_warning() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"n_ctx": 32768})))
+            .mount(&server)
+            .await;
+        // No /v1/messages mock: the probe gets a 404.
+        let cfg = backend_cfg(BackendKind::LlamaCpp, &server.uri(), "q", 32768, 1);
+        let backend = turbid_backends::backend::from_config("spark", &cfg).unwrap();
+        let mut r = report();
+        check_served_context(&mut r, backend.as_ref(), "spark", &cfg).await;
+        let got = texts(&r);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].0, Mark::Warn);
+        assert!(got[0].1.contains("1-token request"), "{got:?}");
+        assert_eq!(got[1].0, Mark::Ok);
+        assert!(got[1].1.contains("served context: 32768"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn the_probe_is_skipped_when_served_context_is_off() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "ok"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "q"}]})))
+            .mount(&server)
+            .await;
+        probe_mock(&server, 0).await;
+        Mock::given(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"n_ctx": 1})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let cfg = backend_cfg(BackendKind::LlamaCpp, &server.uri(), "q", 32768, 1);
+        let mut r = report();
+        check_backend(&mut r, None, "spark", &cfg, false, false).await;
+        assert!(
+            !texts(&r)
+                .iter()
+                .any(|(_, t, _)| t.contains("served context")),
+            "{:?}",
+            texts(&r)
+        );
     }
 }

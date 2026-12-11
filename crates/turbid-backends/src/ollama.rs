@@ -80,6 +80,17 @@ fn thinking_off_unless_asked(mut body: Value) -> Value {
     body
 }
 
+/// `name` with Ollama's implied `:latest` tag added when it has no tag (a `:` after the
+/// last `/`, so a registry port is not mistaken for a tag).
+fn with_tag(name: &str) -> String {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if base.contains(':') {
+        name.to_owned()
+    } else {
+        format!("{name}:latest")
+    }
+}
+
 fn models(v: &Value) -> Result<&Vec<Value>, BackendError> {
     v.get("models")
         .and_then(Value::as_array)
@@ -173,6 +184,32 @@ impl Backend for OllamaBackend {
     }
     async fn unload(&self) -> Result<(), BackendError> {
         self.generate(Some(json!(0))).await
+    }
+    /// `context_length` of the configured model's entry in `/api/ps`, matched by `name` or
+    /// `model` with an implied `:latest` tag. `None` when the model is not loaded, the field
+    /// is absent, no model is configured, or the model ends in `:cloud` (served by Ollama's
+    /// cloud, not the local runner; `/api/ps` is not asked).
+    async fn served_context(&self) -> Result<Option<u32>, BackendError> {
+        let Some(model) = self.model.as_deref() else {
+            return Ok(None);
+        };
+        if model.ends_with(":cloud") {
+            return Ok(None);
+        }
+        let want = with_tag(model);
+        let ps = self.get("/api/ps").await?;
+        Ok(models(&ps)?
+            .iter()
+            .find(|m| {
+                ["name", "model"].iter().any(|k| {
+                    m.get(*k)
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| with_tag(n) == want)
+                })
+            })
+            .and_then(|m| m.get("context_length"))
+            .and_then(Value::as_u64)
+            .and_then(|c| u32::try_from(c).ok()))
     }
 }
 
@@ -661,5 +698,79 @@ mod tests {
             backend(&server.uri()).load(None).await,
             Err(BackendError::Status { status: 404, .. })
         ));
+    }
+
+    async fn ps_mock(models: Value) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": models})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn with_model(url: &str, model: &str) -> OllamaBackend {
+        OllamaBackend::new("o", url, Some(model.into()), Some(8192), 1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn served_context_reads_the_loaded_models_context_length() {
+        let server = ps_mock(json!([
+            {"name": "other:1b", "model": "other:1b", "context_length": 2048},
+            {"name": "qwen3:8b", "model": "qwen3:8b", "context_length": 4096}
+        ]))
+        .await;
+        assert_eq!(
+            backend(&server.uri()).served_context().await.unwrap(),
+            Some(4096)
+        );
+    }
+
+    #[tokio::test]
+    async fn served_context_is_none_when_the_model_is_not_loaded_or_has_no_length() {
+        let server = ps_mock(json!([{"name": "other:1b", "context_length": 2048}])).await;
+        assert_eq!(backend(&server.uri()).served_context().await.unwrap(), None);
+        let server = ps_mock(json!([{"name": "qwen3:8b"}])).await;
+        assert_eq!(backend(&server.uri()).served_context().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn served_context_matches_an_implied_latest_tag() {
+        let server = ps_mock(json!([{"name": "llama3.2:latest", "context_length": 4096}])).await;
+        assert_eq!(
+            with_model(&server.uri(), "llama3.2")
+                .served_context()
+                .await
+                .unwrap(),
+            Some(4096)
+        );
+        let server = ps_mock(json!([{"model": "mistral", "context_length": 2048}])).await;
+        assert_eq!(
+            with_model(&server.uri(), "mistral:latest")
+                .served_context()
+                .await
+                .unwrap(),
+            Some(2048)
+        );
+    }
+
+    #[tokio::test]
+    async fn served_context_is_none_for_cloud_models_without_asking() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+                {"name": "gpt-oss:cloud", "context_length": 4096}
+            ]})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            with_model(&server.uri(), "gpt-oss:cloud")
+                .served_context()
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

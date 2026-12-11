@@ -13,9 +13,11 @@
 mod infer;
 pub mod otel;
 pub mod plugins;
+pub mod prefix_cache;
 mod probes;
 mod proxy;
 mod routing;
+pub mod served_ctx;
 mod server;
 mod shadow;
 mod state;

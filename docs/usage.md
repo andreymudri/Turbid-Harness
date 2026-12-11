@@ -64,6 +64,11 @@ turbid doctor
 - each enabled backend: healthy, model present, served context of at least 16384 tokens (Ollama
   serves 4k by default below 24 GiB of VRAM; set `OLLAMA_CONTEXT_LENGTH` or the backend's
   `context`), and `OLLAMA_NUM_PARALLEL` against `slots`;
+- with `features.served_context` on, for each Ollama and llama.cpp backend, the context it
+  really serves: `doctor` sends it a real 1-token request (which loads the model if needed, so
+  it can take up to 60 s), then reads the served context, because a model loaded by an earlier
+  request can serve less than the config says. Below the backend's `context` it warns, and the
+  `fix:` line under the warning is the change to make on the server (see the example below);
 - the GPU, and any other process holding it;
 - `claude` on `PATH` and its version;
 - an `ANTHROPIC_BASE_URL` in `~/.claude/settings.json`, which conflicts with subscription mode;
@@ -75,6 +80,21 @@ turbid doctor
 - the daemon, and whether the systemd units are installed;
 - in API-key mode (`auth = "api-key"`): the API key's variable is set, the proxy listens, and
   every local target the routes use has a fresh scorecard.
+
+For an Ollama backend configured with `context = 16384` whose server serves 4096 tokens, the
+two context checks print (here without a terminal):
+
+```
+warn backend qwen: serves 4096 tokens; Ollama defaults to 4k context below 24 GiB VRAM; set OLLAMA_CONTEXT_LENGTH or `context`
+     fix: set backends.qwen.context = 4096 in ~/.config/turbid/config.toml (`turbid doctor --fix`)
+warn backend qwen: served context: 4096 tokens, less than backends.qwen.context = 16384; longer prompts are cut
+     fix: restart Ollama with `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`; a num_ctx set when the model is loaded is not guaranteed to survive requests through the Anthropic-compatible endpoint
+```
+
+`--fix` can only lower `context` to what the server serves. To get the larger window, make the
+change on the server, as the second `fix:` line says (for llama.cpp it is
+`llama-server -c <context × slots>`), then run `doctor` again. Why a short window matters is in
+[reliability.md](reliability.md#served-context-and-truncation).
 
 It exits with code 1 when any line is a failure. Every warning or failure with a safe fix prints
 it on a `fix:` line under it. `turbid doctor --fix` offers those fixes one by one with a y/N
@@ -189,6 +209,29 @@ the tools it offered), runs them and carries on; the footer then reads
 were recovered from text. An embedded call that is not valid JSON counts as a bad tool call
 (`escalation.max_bad_tool_calls`). Repairs happen inside the agent, so they do not change the
 traces: each model call keeps its own trace and verdict.
+
+The agents' `grep` tool answers in a structured form that saves the local model's context:
+matches are grouped under a `path:` header, and after a match the agent sees the definition it
+sits in (the nearest less-indented `fn`, `class`, `def`, `function`, `func`, method or type
+line above it, for Rust, Python, JavaScript/TypeScript, Go, Java, C# and C/C++ files), printed
+again only when it changes:
+
+```
+src/cache.rs:
+  2:     entries: Vec<u32>,
+    in pub struct Cache { (L1)
+  11:         self.entries.clear();
+    in pub fn evict(&mut self) { (L10)
+  (1 more matches on lines already shown)
+src/load.py:
+  1: def load(entries):
+  2:     return [e for e in entries]
+    in def load(entries): (L1)
+```
+
+Within one agent run, a match on a line an earlier `read` or `grep` already returned is not
+printed again but counted: line 7 of `src/cache.rs` had been read before this search. At most
+200 matches are printed.
 
 When the daemon is not running, every tool answers
 ``turbid daemon is not running; start it with `turbid run` ``. When local work is paused, the
@@ -365,4 +408,13 @@ Start with `turbid doctor`: it covers most problems and prints the fix for each 
 - **Claude Code got an `overloaded_error` and then Claude answered.** The stream guard stopped a
   bad local answer and escalated; `turbid why` and `turbid incidents` show what happened.
   See [reliability.md](reliability.md#escalation-and-cool-off).
+- **A local turn is slow.** `turbid why` shows whether the backend had to process the whole
+  prompt again, and why (`prefix cache miss: system_changed, …`); see
+  [reliability.md](reliability.md#prefix-cache).
 - **More detail.** Add `--verbose` to any command for debug logs on stderr.
+
+## Performance
+
+Turbid's own cost (the latency the proxy adds, memory growth over a long day, CLI startup) is
+measured by a benchmark that CI runs as a regression gate. How to run it and refresh its
+baseline is in [bench/README.md](../bench/README.md).

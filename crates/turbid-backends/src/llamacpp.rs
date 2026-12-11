@@ -1,4 +1,4 @@
-//! llama.cpp `llama-server` adapter: `/v1/messages`, `/v1/models`, `/health`.
+//! llama.cpp `llama-server` adapter: `/v1/messages`, `/v1/models`, `/health`, `/props`.
 //! M2 adds `messages_raw`, passing streams through, and `/v1/messages/count_tokens`.
 
 use crate::backend::{
@@ -154,6 +154,32 @@ impl Backend for LlamaCppBackend {
             .and_then(|n| u32::try_from(n).ok())
             .map(Some)
             .ok_or_else(|| BackendError::Invalid("expected `input_tokens`".to_owned()))
+    }
+    /// Context per slot from `GET /props`. A top-level `n_ctx` is the whole context and is
+    /// divided by `total_slots` when the server reports more than one slot;
+    /// `default_generation_settings.n_ctx` is used as is, because llama-server reports it
+    /// per slot. That per-slot reading comes from llama.cpp server behaviour and is
+    /// unverified against a live server here (only wiremock tests). `None` when the field
+    /// is absent or the server has no `/props` (404).
+    async fn served_context(&self) -> Result<Option<u32>, BackendError> {
+        let url = self.endpoint("/props");
+        let resp = send(self.http.get(&url), &self.name, &url).await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        let v = read_json(resp, self.context).await?;
+        let slots = v
+            .get("total_slots")
+            .and_then(Value::as_u64)
+            .filter(|s| *s > 1)
+            .unwrap_or(1);
+        let per_slot = match v.get("n_ctx").and_then(Value::as_u64) {
+            Some(n) => Some(n / slots),
+            None => v
+                .pointer("/default_generation_settings/n_ctx")
+                .and_then(Value::as_u64),
+        };
+        Ok(per_slot.and_then(|n| u32::try_from(n).ok()))
     }
     /// No-op: llama-server loads its model at start.
     async fn load(&self, _keep_alive: Option<Duration>) -> Result<(), BackendError> {
@@ -477,5 +503,63 @@ mod tests {
         let b = backend(&dead_url());
         b.load(Some(Duration::from_secs(5))).await.unwrap();
         b.unload().await.unwrap();
+    }
+
+    async fn props_mock(props: Value) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(props))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn served_context_reads_n_ctx_at_the_top_level() {
+        let server = props_mock(json!({"n_ctx": 16384, "total_slots": 1})).await;
+        assert_eq!(
+            backend(&server.uri()).served_context().await.unwrap(),
+            Some(16384)
+        );
+    }
+
+    #[tokio::test]
+    async fn served_context_reads_n_ctx_under_default_generation_settings() {
+        let server = props_mock(json!({"default_generation_settings": {"n_ctx": 8192}})).await;
+        assert_eq!(
+            backend(&server.uri()).served_context().await.unwrap(),
+            Some(8192)
+        );
+    }
+
+    #[tokio::test]
+    async fn served_context_divides_a_top_level_n_ctx_among_the_servers_slots() {
+        let server = props_mock(json!({"n_ctx": 32768, "total_slots": 4})).await;
+        assert_eq!(
+            backend(&server.uri()).served_context().await.unwrap(),
+            Some(8192)
+        );
+    }
+
+    #[tokio::test]
+    async fn served_context_uses_default_generation_settings_n_ctx_as_is() {
+        let server = props_mock(json!({
+            "default_generation_settings": {"n_ctx": 8192},
+            "total_slots": 4
+        }))
+        .await;
+        assert_eq!(
+            backend(&server.uri()).served_context().await.unwrap(),
+            Some(8192)
+        );
+    }
+
+    #[tokio::test]
+    async fn served_context_is_none_without_n_ctx_or_props() {
+        let server = props_mock(json!({"total_slots": 2})).await;
+        assert_eq!(backend(&server.uri()).served_context().await.unwrap(), None);
+        let server = MockServer::start().await; // no /props: 404
+        assert_eq!(backend(&server.uri()).served_context().await.unwrap(), None);
     }
 }

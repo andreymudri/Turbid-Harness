@@ -564,6 +564,42 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
+/// How long a local-only run waits for the backend to say what context it serves.
+const SERVED_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The context a local-only run tells Claude Code to compact at: `min(context, served)`,
+/// with `served` from [`turbid_backends::backend::Backend::served_context`] when
+/// `check_served` (`features.served_context`) is on. An error or a server slower than 2 s
+/// falls back to the configured `context`. The second value is the line to print when the
+/// server serves less than configured.
+async fn local_context(
+    name: &str,
+    cfg: &turbid_core::config::BackendConfig,
+    check_served: bool,
+) -> (Option<u32>, Option<String>) {
+    let context = cfg.context;
+    if !check_served {
+        return (context, None);
+    }
+    let served = match turbid_backends::backend::from_config(name, cfg) {
+        Ok(b) => match tokio::time::timeout(SERVED_TIMEOUT, b.served_context()).await {
+            Ok(Ok(served)) => served,
+            Ok(Err(_)) | Err(_) => None,
+        },
+        Err(_) => None,
+    };
+    let note = match (context, served) {
+        (Some(c), Some(s)) if s < c => Some(format!(
+            "turbid: {name} serves {s} tokens of context, less than the configured {c}; see turbid doctor"
+        )),
+        _ => None,
+    };
+    (
+        turbid_daemon::served_ctx::effective_limit(context, served),
+        note,
+    )
+}
+
 pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     let paths = Paths::resolve()?;
     let cwd = commands::cwd()?;
@@ -579,10 +615,23 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     } else {
         Some(require_api_key(config)?.to_owned())
     };
-    let local_env = local.as_ref().map(|t| {
-        let context = config.backends.get(&t.name).and_then(|b| b.context);
-        (t.clone(), context)
-    });
+    let local_env = match &local {
+        Some(t) => {
+            let context = match config.backends.get(&t.name) {
+                Some(b) => {
+                    let (limit, note) =
+                        local_context(&t.name, b, config.features.served_context).await;
+                    if let Some(note) = note {
+                        eprintln!("{note}");
+                    }
+                    limit
+                }
+                None => None,
+            };
+            Some((t.clone(), context))
+        }
+        None => None,
+    };
     let claude = find_claude()?;
     let exe = std::env::current_exe()
         .context("could not find the turbid executable; run turbid by its full path")?;
@@ -1088,5 +1137,81 @@ mod tests {
         let body = skill_body();
         assert!(body.starts_with("# Delegating to local models with turbid"));
         assert!(!body.contains("name: turbid-delegate"));
+    }
+
+    fn local_cfg(url: &str, context: Option<u32>) -> turbid_core::config::BackendConfig {
+        turbid_core::config::BackendConfig {
+            kind: turbid_core::config::BackendKind::Ollama,
+            url: url.to_owned(),
+            model: Some("qwen3:8b".to_owned()),
+            context,
+            slots: 1,
+            enabled: true,
+            api_key_env: None,
+        }
+    }
+
+    async fn ps_mock(context: u32, delay: Duration) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({"models": [
+                        {"name": "qwen3:8b", "context_length": context}
+                    ]}))
+                    .set_delay(delay),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn local_context_is_the_smaller_of_configured_and_served() {
+        let server = ps_mock(4096, Duration::ZERO).await;
+        let (limit, note) =
+            local_context("qwen", &local_cfg(&server.uri(), Some(16384)), true).await;
+        assert_eq!(limit, Some(4096));
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "turbid: qwen serves 4096 tokens of context, less than the configured 16384; see turbid doctor"
+            )
+        );
+        // Serving more than configured keeps the configured context, silently.
+        let server = ps_mock(32768, Duration::ZERO).await;
+        let (limit, note) =
+            local_context("qwen", &local_cfg(&server.uri(), Some(16384)), true).await;
+        assert_eq!((limit, note), (Some(16384), None));
+        // With nothing configured, the served context is the limit.
+        let (limit, note) = local_context("qwen", &local_cfg(&server.uri(), None), true).await;
+        assert_eq!((limit, note), (Some(32768), None));
+    }
+
+    #[tokio::test]
+    async fn local_context_falls_back_to_configured_when_served_is_unknown_or_off() {
+        // Nothing listens on port 9 here: an error falls back to the configured context.
+        let (limit, note) =
+            local_context("qwen", &local_cfg("http://127.0.0.1:9", Some(16384)), true).await;
+        assert_eq!((limit, note), (Some(16384), None));
+        // A server slower than 2 s is not waited for.
+        let server = ps_mock(4096, Duration::from_secs(5)).await;
+        let started = Instant::now();
+        let (limit, note) =
+            local_context("qwen", &local_cfg(&server.uri(), Some(16384)), true).await;
+        assert_eq!((limit, note), (Some(16384), None));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        // With features.served_context off, the server is not asked.
+        let server = ps_mock(4096, Duration::ZERO).await;
+        let (limit, note) =
+            local_context("qwen", &local_cfg(&server.uri(), Some(16384)), false).await;
+        assert_eq!((limit, note), (Some(16384), None));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

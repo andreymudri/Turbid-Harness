@@ -85,7 +85,7 @@ pub enum Method {
     ShadowRuns,
 }
 
-// `Event::Trace` (a 280-byte `TraceRecord`) outweighs a response; a message lives for one
+// `Event::Trace` (a 360-byte `TraceRecord`) outweighs a response; a message lives for one
 // line, and boxing it would change every `ServerMessage::Event` constructor.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -305,6 +305,52 @@ pub struct TraceRecord {
     /// The stream guard's verdict detail, such as the failure reason; never prompt text.
     #[serde(default)]
     pub guard: Option<String>,
+    /// Signals from the served-context, command-risk, schema-dialect and prefix-cache checks.
+    #[serde(default)]
+    pub signals: Signals,
+}
+
+/// Signals about one request from the jcode-derived checks. Never prompt or answer text.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Signals {
+    /// Context the local server really serves, when known.
+    pub served_context: Option<u32>,
+    /// The configured `context` was larger than `served_context`.
+    pub served_below_config: bool,
+    /// The answer's input tokens suggest the server cut the prompt.
+    pub truncation_suspected: bool,
+    /// Command-risk result, e.g. `blocked destructive: deletes outside the workspace (h:1a2b3c4d)`.
+    pub command_risk: Option<String>,
+    /// Schema keywords dropped for the backend, e.g. `["patternProperties", "not"]`.
+    pub schema_dropped: Vec<String>,
+    /// How much of the prompt a local server could reuse from its prefix cache.
+    pub prefix: Option<PrefixReuse>,
+}
+
+/// The prefix-cache estimate for one request to a local backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixReuse {
+    /// Estimated prompt tokens the server could reuse from its cache.
+    pub reused_tokens: u32,
+    /// Estimated prompt tokens of the whole request.
+    pub total_tokens: u32,
+    /// Set when the miss is at least `prefix_cache.min_missed_tokens`.
+    pub cause: Option<PrefixMissCause>,
+    /// `usage.cache_read_input_tokens` when the backend reported it.
+    pub reported_cache_read: Option<u32>,
+}
+
+/// Why a local backend had to reprocess more of the prompt than the previous request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefixMissCause {
+    FirstRequest,
+    SystemChanged,
+    ToolsChanged,
+    HistoryRewritten,
+    ModelChanged,
+    EvictedByOtherSession,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -672,6 +718,44 @@ mod tests {
         let s = serde_json::to_string(&t).unwrap();
         assert!(s.contains(r#""guard":"repaired: leaked"#), "{s}");
         assert_eq!(serde_json::from_str::<TraceRecord>(&s).unwrap(), t);
+    }
+
+    #[test]
+    fn trace_record_signals_are_optional_on_the_wire() {
+        let m3 = serde_json::json!({
+            "id": "t1", "ts_ms": 1, "session": null, "class": "auxiliary", "agent_type": null,
+            "origin": null, "target": "local:qwen8b", "rule": null, "reason": "r",
+            "tokens_in": 1, "tokens_out": 1, "ttft_ms": null, "duration_ms": 4, "verdict": "ok",
+            "detail": null, "escalated_to": null, "cost_avoided_usd": 0.0, "guard": null
+        });
+        let mut t: TraceRecord = serde_json::from_value(m3).unwrap();
+        assert_eq!(t.signals, Signals::default());
+
+        t.signals = Signals {
+            served_context: Some(8192),
+            served_below_config: true,
+            truncation_suspected: true,
+            command_risk: Some(
+                "blocked destructive: deletes outside the workspace (h:1a2b3c4d)".into(),
+            ),
+            schema_dropped: vec!["patternProperties".into(), "not".into()],
+            prefix: Some(PrefixReuse {
+                reused_tokens: 100,
+                total_tokens: 4000,
+                cause: Some(PrefixMissCause::EvictedByOtherSession),
+                reported_cache_read: None,
+            }),
+        };
+        let s = serde_json::to_string(&t).unwrap();
+        assert!(s.contains(r#""cause":"evicted_by_other_session""#), "{s}");
+        assert!(s.contains(r#""served_context":8192"#), "{s}");
+        assert_eq!(serde_json::from_str::<TraceRecord>(&s).unwrap(), t);
+
+        // A partial `signals` object keeps the other defaults.
+        let partial: Signals = serde_json::from_str(r#"{"truncation_suspected":true}"#).unwrap();
+        assert!(partial.truncation_suspected);
+        assert_eq!(partial.served_context, None);
+        assert!(partial.schema_dropped.is_empty());
     }
 
     #[test]

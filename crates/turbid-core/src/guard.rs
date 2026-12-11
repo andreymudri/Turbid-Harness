@@ -9,9 +9,17 @@
 //! call, within 4 KB); such a block that turns out to be exactly one call to a declared tool
 //! is emitted as a `tool_use` block instead.
 //!
+//! With [`Guard::with_command_risk`], a validated call to a shell tool (`Bash` and the
+//! configured extra tools) is rated by [`crate::command_risk::assess`]. Under `block` a
+//! destructive one is replaced by a text block telling the user Turbid blocked it, and the
+//! turn ends unless another call is left; under `warn`, and for `caution`, it is forwarded.
+//! Either way [`Guard::command_risk`] carries a summary with no command text.
+//!
 //! [`CooloffMap`] remembers, per session and request class, how many more turns go to Claude
 //! after a guard failure.
 
+use crate::command_risk::RiskLevel;
+use crate::config::CommandRiskAction;
 use crate::incident::{opaque_name, safe_name};
 use crate::protocol::EscalationView;
 use crate::types::{RequestClass, Target};
@@ -113,6 +121,24 @@ pub struct Guard {
     recent: VecDeque<char>,
     failed: Option<GuardFailure>,
     repaired: Vec<String>,
+    /// The command-risk check, when on.
+    risk: Option<RiskPolicy>,
+    /// See [`Guard::command_risk`], with its rank.
+    risk_summary: Option<(RiskRank, String)>,
+    /// `tool_use` blocks replaced by a notice.
+    risk_blocked: u32,
+    /// `tool_use` blocks emitted (forwarded or repaired from leaked text).
+    tool_uses: u32,
+}
+
+/// The command-risk check of a [`Guard`] (see [`crate::command_risk`]).
+#[derive(Debug, Clone)]
+pub struct RiskPolicy {
+    pub action: crate::config::CommandRiskAction,
+    /// Tool names whose `input.command` is a shell command, like Claude Code's `Bash`.
+    pub tools: Vec<String>,
+    /// The session's working directory, when known.
+    pub workspace: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug)]
@@ -147,7 +173,34 @@ impl Guard {
             recent: VecDeque::new(),
             failed: None,
             repaired: Vec::new(),
+            risk: None,
+            risk_summary: None,
+            risk_blocked: 0,
+            tool_uses: 0,
         }
+    }
+
+    /// Check calls to `policy.tools` with [`crate::command_risk::assess`].
+    pub fn with_command_risk(mut self, policy: RiskPolicy) -> Self {
+        self.risk = Some(policy);
+        self
+    }
+
+    /// Summary of the command-risk check for the trace, e.g. `blocked destructive: deletes
+    /// outside the workspace (h:1a2b3c4d)` or `warned caution: installs packages (h:…)`: the
+    /// action, level and category plus the first 8 hex digits of the command's sha256, never
+    /// the command. With several rated calls in one answer, the most severe one (a block
+    /// before a warning of the same level; the later one on a tie). `None` when no call was
+    /// rated above `safe`.
+    pub fn command_risk(&self) -> Option<String> {
+        self.risk_summary.as_ref().map(|(_, s)| s.clone())
+    }
+
+    /// Rate a validated call; record its summary; the notice to send instead when blocked.
+    fn screen(&mut self, name: &str, input: &Value) -> Option<String> {
+        let (rank, summary, notice) = screen_call(self.risk.as_ref()?, name, input)?;
+        keep_worst(&mut self.risk_summary, rank, summary);
+        notice
     }
 
     /// Read the tool calls in the conversation so far (the request's `messages`): the run of
@@ -205,10 +258,19 @@ impl Guard {
             }
             "message_delta" => {
                 let mut data = data.clone();
-                if !self.repaired.is_empty()
+                // A blocked call with no other call left: the model's turn is over. Otherwise
+                // a leaked call repaired into `tool_use` needs `stop_reason: tool_use`.
+                let stop = if self.risk_blocked > 0 && self.tool_uses == 0 {
+                    Some("end_turn")
+                } else if !self.repaired.is_empty() {
+                    Some("tool_use")
+                } else {
+                    None
+                };
+                if let Some(stop) = stop
                     && let Some(delta) = data.get_mut("delta").and_then(Value::as_object_mut)
                 {
-                    delta.insert("stop_reason".into(), json!("tool_use"));
+                    delta.insert("stop_reason".into(), json!(stop));
                 }
                 emit(&mut out, event, &data);
             }
@@ -359,6 +421,12 @@ impl Guard {
                     self.fail(f, out);
                     return;
                 }
+                if let Some(notice) = self.screen(&name, &input) {
+                    self.risk_blocked += 1;
+                    emit_notice(out, &held.index, &notice);
+                    return;
+                }
+                self.tool_uses += 1;
                 for (e, d) in held.events {
                     out.push(GuardOut::Emit(e, d));
                 }
@@ -380,6 +448,12 @@ impl Guard {
                     return;
                 }
                 let index = held.index;
+                if let Some(notice) = self.screen(&name, &input) {
+                    self.risk_blocked += 1;
+                    emit_notice(out, &index, &notice);
+                    return;
+                }
+                self.tool_uses += 1;
                 emit(
                     out,
                     "content_block_start",
@@ -463,6 +537,70 @@ impl Guard {
 
 fn emit(out: &mut Vec<GuardOut>, event: &str, data: &Value) {
     out.push(GuardOut::Emit(event.to_owned(), data.clone()));
+}
+
+/// A whole text block holding `text` at `index`, in place of a blocked call.
+fn emit_notice(out: &mut Vec<GuardOut>, index: &Value, text: &str) {
+    emit(
+        out,
+        "content_block_start",
+        &json!({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}}),
+    );
+    emit(
+        out,
+        "content_block_delta",
+        &json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}}),
+    );
+    emit(
+        out,
+        "content_block_stop",
+        &json!({"type": "content_block_stop", "index": index}),
+    );
+}
+
+/// How a command-risk summary ranks: its level, then blocked over warned.
+type RiskRank = (RiskLevel, bool);
+
+/// Rate a call to `name` under `policy`: `None` when the check is off, the tool is not a
+/// shell tool, it has no string `command`, or the command is `safe`. Otherwise its rank, its
+/// summary (no command text) and, when it is to be blocked, the notice for the client (the
+/// only place the command text goes).
+fn screen_call(
+    policy: &RiskPolicy,
+    name: &str,
+    input: &Value,
+) -> Option<(RiskRank, String, Option<String>)> {
+    if policy.action == CommandRiskAction::Off || !policy.tools.iter().any(|t| t == name) {
+        return None;
+    }
+    let command = input.get("command")?.as_str()?;
+    let a = crate::command_risk::assess(command, policy.workspace.as_deref());
+    if a.level == RiskLevel::Safe {
+        return None;
+    }
+    let block = policy.action == CommandRiskAction::Block && a.level == RiskLevel::Destructive;
+    let hash = crate::trust::sha256_hex(command.as_bytes());
+    let summary = format!(
+        "{} {}: {} (h:{})",
+        if block { "blocked" } else { "warned" },
+        a.level.as_str(),
+        a.category,
+        &hash[..8]
+    );
+    let notice = block.then(|| {
+        format!(
+            "[turbid] Blocked a destructive shell command from the local model ({}). Command: {command}. Run it yourself if you really want it.",
+            a.category
+        )
+    });
+    Some(((a.level, block), summary, notice))
+}
+
+/// Keep the higher-ranked summary; the newer one on a tie.
+fn keep_worst(slot: &mut Option<(RiskRank, String)>, rank: RiskRank, summary: String) {
+    if slot.as_ref().is_none_or(|(r, _)| rank >= *r) {
+        *slot = Some((rank, summary));
+    }
 }
 
 fn fresh_tool_id() -> String {
@@ -875,6 +1013,35 @@ pub fn repair_message(tools: &[Value], message: &mut Value) -> bool {
         obj.insert("stop_reason".into(), json!("tool_use"));
     }
     changed
+}
+
+/// The command-risk check applied to a complete (non-streaming) `message`: every call to
+/// one of `policy.tools` is rated, and with `block` a destructive one is replaced by a text
+/// notice (and `stop_reason` becomes `end_turn` when no `tool_use` block is left). Returns
+/// the summary for the trace, as [`Guard::command_risk`].
+pub fn screen_message(message: &mut Value, policy: &RiskPolicy) -> Option<String> {
+    let content = message.get_mut("content")?.as_array_mut()?;
+    let mut summary = None;
+    let mut blocked = false;
+    for block in content.iter_mut().filter(|b| b["type"] == "tool_use") {
+        let name = block["name"].as_str().unwrap_or_default();
+        let Some((rank, s, notice)) = screen_call(policy, name, &block["input"]) else {
+            continue;
+        };
+        keep_worst(&mut summary, rank, s);
+        if let Some(text) = notice {
+            *block = json!({"type": "text", "text": text});
+            blocked = true;
+        }
+    }
+    let calls_left = content.iter().any(|b| b["type"] == "tool_use");
+    if blocked
+        && !calls_left
+        && let Some(obj) = message.as_object_mut()
+    {
+        obj.insert("stop_reason".into(), json!("end_turn"));
+    }
+    summary.map(|(_, s)| s)
 }
 
 /// One live cool-off.
@@ -1801,6 +1968,242 @@ mod tests {
             serde_json::to_value(&f).unwrap(),
             json!({"kind": "schema_violation", "tool": "read", "detail": "missing required key `path`"})
         );
+    }
+
+    fn bash_tools() -> Vec<Value> {
+        vec![
+            json!({"name": "Bash", "input_schema": {"type": "object", "required": ["command"], "properties": {"command": {"type": "string"}}}}),
+            json!({"name": "Read", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}}}),
+        ]
+    }
+
+    fn policy(action: crate::config::CommandRiskAction) -> RiskPolicy {
+        RiskPolicy {
+            action,
+            tools: vec!["Bash".into()],
+            workspace: Some("/home/u/proj".into()),
+        }
+    }
+
+    /// A destructive command carrying a marker that must never reach the summary.
+    const MARKED: &str = "rm -rf / # MARKER-7f3a9";
+
+    fn bash_call(index: u64, command: &str) -> Vec<(String, Value)> {
+        let input = json!({"command": command}).to_string();
+        tool_block(index, "Bash", &[input])
+    }
+
+    fn stop_reason(events: &[(String, Value)]) -> Option<String> {
+        events
+            .iter()
+            .find(|(_, d)| d["type"] == "message_delta")
+            .and_then(|(_, d)| d["delta"]["stop_reason"].as_str().map(str::to_owned))
+    }
+
+    fn stream_with(blocks: Vec<Vec<(String, Value)>>) -> Vec<(String, Value)> {
+        let mut events = start();
+        events.extend(text_block(0, &["Running it now.".into()]));
+        for b in blocks {
+            events.extend(b);
+        }
+        events.extend(end("tool_use"));
+        events
+    }
+
+    #[test]
+    fn a_destructive_streamed_call_is_blocked_and_ends_the_turn() {
+        use crate::config::CommandRiskAction;
+        let mut g = Guard::new(&bash_tools(), GuardLimits::default())
+            .with_command_risk(policy(CommandRiskAction::Block));
+        let out = run(&mut g, &stream_with(vec![bash_call(1, MARKED)]));
+        assert_eq!(failure(&out), None);
+        let events = emitted(&out);
+        let (text, tools) = reassemble(&events);
+        assert!(
+            tools.is_empty(),
+            "the call must not reach the client: {tools:?}"
+        );
+        assert!(text.contains("[turbid] Blocked a destructive shell command from the local model (deletes the root or home directory)."), "{text}");
+        assert!(text.contains(&format!("Command: {MARKED}.")), "{text}");
+        assert!(
+            text.ends_with("Run it yourself if you really want it."),
+            "{text}"
+        );
+        // The notice sits at the call's index as one text block.
+        let starts: Vec<&Value> = events
+            .iter()
+            .filter(|(_, d)| d["type"] == "content_block_start" && d["index"] == 1)
+            .map(|(_, d)| d)
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            starts[0]["content_block"],
+            json!({"type": "text", "text": ""})
+        );
+        assert_eq!(stop_reason(&events).as_deref(), Some("end_turn"));
+        assert_eq!(events.last().map(|(e, _)| e.as_str()), Some("message_stop"));
+        let summary = g.command_risk().unwrap();
+        assert!(
+            summary.starts_with("blocked destructive: deletes the root or home directory (h:"),
+            "{summary}"
+        );
+        assert!(!summary.contains("MARKER"), "{summary}");
+        assert_eq!(g.verdict(), GuardVerdict::Ok);
+    }
+
+    #[test]
+    fn warn_forwards_the_call_and_records_a_summary() {
+        use crate::config::CommandRiskAction;
+        let mut g = Guard::new(&bash_tools(), GuardLimits::default())
+            .with_command_risk(policy(CommandRiskAction::Warn));
+        let out = run(&mut g, &stream_with(vec![bash_call(1, MARKED)]));
+        let events = emitted(&out);
+        let (_, tools) = reassemble(&events);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].0, "Bash");
+        assert_eq!(stop_reason(&events).as_deref(), Some("tool_use"));
+        let summary = g.command_risk().unwrap();
+        let hash = &crate::trust::sha256_hex(MARKED.as_bytes())[..8];
+        assert_eq!(
+            summary,
+            format!("warned destructive: deletes the root or home directory (h:{hash})")
+        );
+        assert_eq!(g.verdict(), GuardVerdict::Ok);
+    }
+
+    #[test]
+    fn caution_under_block_is_only_warned() {
+        use crate::config::CommandRiskAction;
+        let mut g = Guard::new(&bash_tools(), GuardLimits::default())
+            .with_command_risk(policy(CommandRiskAction::Block));
+        let out = run(&mut g, &stream_with(vec![bash_call(1, "rm target/x")]));
+        let (_, tools) = reassemble(&emitted(&out));
+        assert_eq!(tools.len(), 1);
+        let summary = g.command_risk().unwrap();
+        assert!(
+            summary.starts_with("warned caution: deletes files in the workspace (h:"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn a_safe_call_and_off_are_untouched() {
+        use crate::config::CommandRiskAction;
+        let events = stream_with(vec![bash_call(1, "ls -la")]);
+        let mut plain = Guard::new(&bash_tools(), GuardLimits::default());
+        let want = emitted(&run(&mut plain, &events));
+        let mut g = Guard::new(&bash_tools(), GuardLimits::default())
+            .with_command_risk(policy(CommandRiskAction::Block));
+        assert_eq!(emitted(&run(&mut g, &events)), want);
+        assert_eq!(g.command_risk(), None);
+        let events = stream_with(vec![bash_call(1, MARKED)]);
+        let mut plain = Guard::new(&bash_tools(), GuardLimits::default());
+        let want = emitted(&run(&mut plain, &events));
+        let mut off = Guard::new(&bash_tools(), GuardLimits::default())
+            .with_command_risk(policy(CommandRiskAction::Off));
+        assert_eq!(emitted(&run(&mut off, &events)), want);
+        assert_eq!(off.command_risk(), None);
+    }
+
+    #[test]
+    fn a_blocked_call_next_to_a_safe_call_keeps_tool_use() {
+        use crate::config::CommandRiskAction;
+        let mut g = Guard::new(&bash_tools(), GuardLimits::default())
+            .with_command_risk(policy(CommandRiskAction::Block));
+        let read = tool_block(2, "Read", &[r#"{"file_path":"src/lib.rs"}"#.into()]);
+        let out = run(&mut g, &stream_with(vec![bash_call(1, MARKED), read]));
+        let events = emitted(&out);
+        let (text, tools) = reassemble(&events);
+        assert!(text.contains("[turbid] Blocked"));
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].0, "Read");
+        assert_eq!(stop_reason(&events).as_deref(), Some("tool_use"));
+    }
+
+    #[test]
+    fn a_leaked_destructive_call_is_blocked_too() {
+        use crate::config::CommandRiskAction;
+        let mut g = Guard::new(&bash_tools(), GuardLimits::default())
+            .with_command_risk(policy(CommandRiskAction::Block));
+        let leaked = json!({"name": "Bash", "arguments": {"command": MARKED}}).to_string();
+        let mut events = start();
+        events.extend(text_block(0, &[leaked]));
+        events.extend(end("end_turn"));
+        let out = run(&mut g, &events);
+        let events = emitted(&out);
+        let (text, tools) = reassemble(&events);
+        assert!(tools.is_empty());
+        assert!(text.contains("[turbid] Blocked"), "{text}");
+        assert_eq!(stop_reason(&events).as_deref(), Some("end_turn"));
+        assert!(!g.command_risk().unwrap().contains("MARKER"));
+    }
+
+    #[test]
+    fn screen_message_blocks_in_a_complete_message() {
+        use crate::config::CommandRiskAction;
+        let mut message = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+            "content": [
+                {"type": "text", "text": "Cleaning up."},
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": MARKED}}
+            ],
+            "stop_reason": "tool_use"
+        });
+        let summary = screen_message(&mut message, &policy(CommandRiskAction::Block)).unwrap();
+        assert!(summary.starts_with("blocked destructive: deletes the root or home directory (h:"));
+        assert!(!summary.contains("MARKER"));
+        assert_eq!(message["stop_reason"], "end_turn");
+        assert_eq!(message["content"][1]["type"], "text");
+        let text = message["content"][1]["text"].as_str().unwrap();
+        assert!(text.starts_with("[turbid] Blocked a destructive shell command"));
+        assert!(text.contains(MARKED));
+
+        // A second, safe call keeps `tool_use`.
+        let mut message = json!({
+            "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": MARKED}},
+                {"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "ls"}}
+            ],
+            "stop_reason": "tool_use"
+        });
+        screen_message(&mut message, &policy(CommandRiskAction::Block)).unwrap();
+        assert_eq!(message["stop_reason"], "tool_use");
+        assert_eq!(message["content"][0]["type"], "text");
+        assert_eq!(message["content"][1]["type"], "tool_use");
+
+        // Warn leaves the message alone; off does not even rate it.
+        let original = json!({
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": MARKED}}],
+            "stop_reason": "tool_use"
+        });
+        let mut message = original.clone();
+        let summary = screen_message(&mut message, &policy(CommandRiskAction::Warn)).unwrap();
+        assert!(summary.starts_with("warned destructive:"));
+        assert_eq!(message, original);
+        assert_eq!(
+            screen_message(&mut message, &policy(CommandRiskAction::Off)),
+            None
+        );
+        assert_eq!(message, original);
+    }
+
+    #[test]
+    fn extra_tools_are_screened_by_name() {
+        use crate::config::CommandRiskAction;
+        let mut p = policy(CommandRiskAction::Block);
+        p.tools.push("shell".into());
+        let mut message = json!({
+            "content": [{"type": "tool_use", "id": "t", "name": "shell", "input": {"command": "git push --force"}}],
+            "stop_reason": "tool_use"
+        });
+        let summary = screen_message(&mut message, &p).unwrap();
+        assert!(summary.starts_with("blocked destructive: force-pushes to a remote"));
+        // A tool not in the list is not screened.
+        let mut message = json!({
+            "content": [{"type": "tool_use", "id": "t", "name": "Other", "input": {"command": "rm -rf /"}}],
+            "stop_reason": "tool_use"
+        });
+        assert_eq!(screen_message(&mut message, &p), None);
     }
 }
 

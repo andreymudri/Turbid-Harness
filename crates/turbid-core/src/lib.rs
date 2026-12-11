@@ -5,6 +5,7 @@
 //! modules each plan task owns.
 
 pub mod client;
+pub mod command_risk;
 pub mod config;
 pub mod fsutil;
 pub mod guard;
@@ -16,6 +17,7 @@ pub mod privacy;
 pub mod probe;
 pub mod protocol;
 pub mod router;
+pub mod schema_dialect;
 pub mod shadow;
 pub mod trace;
 pub mod trust;
