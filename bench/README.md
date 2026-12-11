@@ -39,15 +39,17 @@ With `TURBID_BENCH_WRITE_BASELINE=1` the test writes the measured values to
 when a change makes Turbid faster on purpose, or when the change that made it slower is
 accepted, and commit the new file with that change.
 
-The committed baseline was seeded from release runs on a development machine, where repeated
-runs varied by less than 25%. CI runners are different machines, which is why `tolerance` is
-2.0: a metric fails only when it is more than twice its baseline.
+The committed baseline was taken from release runs on a development machine and rounded up.
+Overhead in microseconds moves a lot between machines (repeated local runs varied by about 35%),
+and CI runners are slower and shared, which is why `tolerance` is 4.0: a metric fails only when
+it is more than four times its baseline. That still catches the kind of regression this bench
+exists for.
 
-When the baseline was seeded, both overhead metrics were about 43 ms per request. `strace` of
-the bench showed why: the proxy's accepted connections do not set `TCP_NODELAY`, so the last
-small write of each answer (the `0\r\n\r\n` that ends a chunked body) waits about 40 ms for the
-client's delayed ACK. Once the proxy sets `TCP_NODELAY`, these numbers should drop sharply;
-refresh the baseline then, or the gate will stay loose by that much.
+The bench found one on its first run. Both overhead metrics were about 43 ms per request:
+`strace` showed that the proxy's accepted connections did not set `TCP_NODELAY`, so the last
+small write of each answer (the `0\r\n\r\n` that ends a chunked body) waited about 40 ms for
+the client's delayed ACK. The proxy now sets `TCP_NODELAY`, and the overhead dropped to about
+0.5 ms (non-streamed) and 1 ms (streamed) per request.
 
 ## Why these numbers and not "time to first frame"
 

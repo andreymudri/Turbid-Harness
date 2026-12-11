@@ -39,16 +39,17 @@ em vez de compará-los, e mantém a `tolerance` do arquivo. Atualize quando uma 
 Turbid mais rápido de propósito, ou quando a mudança que o deixou mais lento for aceita, e
 commite o arquivo novo junto com essa mudança.
 
-O baseline commitado foi semeado com execuções em release numa máquina de desenvolvimento, onde
-execuções repetidas variaram menos de 25%. Os runners da CI são outras máquinas, por isso a
-`tolerance` é 2.0: uma métrica só falha quando passa do dobro do baseline.
+O baseline commitado veio de execuções em release numa máquina de desenvolvimento, arredondadas
+para cima. Overhead em microssegundos varia muito entre máquinas (execuções locais repetidas
+variaram uns 35%), e os runners da CI são mais lentos e compartilhados, por isso a `tolerance` é
+4.0: uma métrica só falha quando passa de quatro vezes o baseline. Isso ainda pega o tipo de
+regressão para o qual este benchmark existe.
 
-Quando o baseline foi semeado, as duas métricas de overhead davam cerca de 43 ms por
-requisição. Um `strace` do benchmark mostrou o motivo: as conexões aceitas pelo proxy não ligam
+O benchmark achou uma logo na primeira execução. As duas métricas de overhead davam cerca de
+43 ms por requisição: um `strace` mostrou que as conexões aceitas pelo proxy não ligavam
 `TCP_NODELAY`, então a última escrita pequena de cada resposta (o `0\r\n\r\n` que fecha um corpo
-chunked) espera uns 40 ms pelo ACK atrasado do cliente. Quando o proxy ligar `TCP_NODELAY`, esses
-números devem cair bastante; atualize o baseline nessa hora, senão o gate fica frouxo nessa
-mesma medida.
+chunked) esperava uns 40 ms pelo ACK atrasado do cliente. O proxy agora liga `TCP_NODELAY`, e o
+overhead caiu para cerca de 0,5 ms (sem streaming) e 1 ms (com streaming) por requisição.
 
 ## Por que esses números e não "tempo até o primeiro frame"
 

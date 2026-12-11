@@ -1,11 +1,11 @@
 {
   "metrics": {
-    "cli_startup_ms": 2.22,
-    "proxy_overhead_p50_us": 43282,
-    "proxy_overhead_p95_us": 43683,
-    "rss_growth_kb_500": 2972,
-    "stream_overhead_p50_us": 43261,
-    "stream_overhead_p95_us": 43619
+    "cli_startup_ms": 2.7,
+    "proxy_overhead_p50_us": 650,
+    "proxy_overhead_p95_us": 900,
+    "rss_growth_kb_500": 3200,
+    "stream_overhead_p50_us": 1200,
+    "stream_overhead_p95_us": 1400
   },
-  "tolerance": 2.0
+  "tolerance": 4.0
 }

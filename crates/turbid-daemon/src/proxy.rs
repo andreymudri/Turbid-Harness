@@ -31,6 +31,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Response, StatusCode};
 use axum::routing::post;
+use axum::serve::ListenerExt;
 use bytes::Bytes;
 use futures::channel::mpsc;
 use futures::{SinkExt as _, StreamExt as _};
@@ -142,6 +143,14 @@ pub(crate) fn start(shared: &Arc<Shared>) -> anyhow::Result<SocketAddr> {
     let mut stop = shared.stop.subscribe();
     let s = shared.clone();
     crate::spawn_task(shared, async move {
+        // Without TCP_NODELAY the last small write of every answer (the chunked
+        // terminator) waits for the client's delayed ACK: about 40 ms per request,
+        // found by the bench in `tests/bench.rs`.
+        let listener = listener.tap_io(|tcp| {
+            if let Err(e) = tcp.set_nodelay(true) {
+                tracing::debug!(error = %e, "could not set TCP_NODELAY on a proxy connection");
+            }
+        });
         let served = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = stop.wait_for(|v| *v).await;
