@@ -26,6 +26,85 @@ pub struct Config {
     pub tools: Vec<String>,
     #[serde(default)]
     pub pricing: Pricing,
+    /// The target every request goes to when `mode = "pin"` (unless a live pin overrides
+    /// it). Trust-gated in repo files.
+    #[serde(default)]
+    pub pin: Option<Target>,
+    /// The API-key proxy (ADR-006). Trust-gated in repo files.
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    /// Quota-aware routing (ADR-020).
+    #[serde(default)]
+    pub quota: QuotaConfig,
+    /// Admission probes for local targets.
+    #[serde(default)]
+    pub probes: ProbeConfig,
+}
+
+/// The local Anthropic-compatible proxy Claude Code talks to in API-key mode (ADR-006).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyConfig {
+    /// Loopback `host:port` the proxy listens on.
+    pub listen: String,
+    /// Anthropic API base URL requests for `claude:` targets go to.
+    pub upstream: String,
+    /// Name of the environment variable holding the Anthropic API key.
+    pub api_key_env: String,
+    /// Model Claude Code uses for its Haiku alias (`ANTHROPIC_DEFAULT_HAIKU_MODEL`).
+    pub haiku_model: Option<String>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:4791".to_owned(),
+            upstream: "https://api.anthropic.com".to_owned(),
+            api_key_env: "ANTHROPIC_API_KEY".to_owned(),
+            haiku_model: None,
+        }
+    }
+}
+
+/// Quota-aware routing (ADR-020): past `threshold` of Anthropic's rate-limit window, the
+/// listed classes try local targets first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuotaConfig {
+    /// Fraction of the window, 0.0 to 1.0.
+    pub threshold: f64,
+    pub classes: Vec<RequestClass>,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            threshold: 0.8,
+            classes: vec![
+                RequestClass::Auxiliary,
+                RequestClass::Compaction,
+                RequestClass::Subagent,
+            ],
+        }
+    }
+}
+
+/// Admission probes: whether a local target needs a passing scorecard for a class before
+/// it is routed that class, and how long a scorecard stays valid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProbeConfig {
+    pub required: bool,
+    pub max_age_days: u32,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            required: true,
+            max_age_days: 14,
+        }
+    }
 }
 
 /// What a local call would have cost on a Sonnet-class Claude model, in USD per million
@@ -192,6 +271,8 @@ fn default_max_steps() -> u32 {
 pub struct Privacy {
     /// Globs, `vault:<glob>` or `tag:<name>` (ADR-019).
     pub local_only: Vec<String>,
+    /// Whether `local_summarize` may return its summary of local-only content to Claude.
+    pub allow_summaries: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -274,7 +355,9 @@ pub struct Sources {
 }
 
 /// Keys of a repo file that can run code or open connections and therefore need trust.
-pub const TRUST_GATED_KEYS: &[&str] = &["plugins", "tools", "backends", "vault", "agents"];
+pub const TRUST_GATED_KEYS: &[&str] = &[
+    "plugins", "tools", "backends", "vault", "agents", "proxy", "pin",
+];
 
 /// Load and merge all layers.
 ///
@@ -429,9 +512,12 @@ fn record_leaves(
     }
 }
 
-/// Validate a resolved config: empty route targets, unknown backend names in routes and
-/// agents, slots of 0, backend URLs that are not http(s), `max_steps` outside 1..=64 and
-/// agent tools Turbid does not have. Returns one human-readable string per problem.
+/// Validate a resolved config: empty route targets, unknown backend names in routes, `pin`
+/// and agents, slots of 0, backend URLs that are not http(s), `max_steps` outside 1..=64,
+/// agent tools Turbid does not have, a `proxy.listen` that is not a loopback `host:port`, a
+/// `proxy.upstream` that is not http(s), an empty `proxy.api_key_env`, a `quota.threshold`
+/// outside 0.0..=1.0 and a `probes.max_age_days` of 0. Returns one human-readable string
+/// per problem.
 pub fn check(config: &Config) -> Vec<String> {
     const AGENT_TOOLS: &[&str] = &["read", "grep", "glob", "list", "vault_search"];
     let mut problems = Vec::new();
@@ -483,7 +569,48 @@ pub fn check(config: &Config) -> Vec<String> {
             }
         }
     }
+    if let Some(pin) = &config.pin
+        && pin.kind == crate::types::TargetKind::Local
+        && !config.backends.contains_key(&pin.name)
+    {
+        problems.push(format!("pin: unknown backend \"{}\"", pin.name));
+    }
+    if !is_loopback_listen(&config.proxy.listen) {
+        problems.push(format!(
+            "proxy.listen: \"{}\" is not a loopback host:port such as 127.0.0.1:4791",
+            config.proxy.listen
+        ));
+    }
+    if !is_http_url(&config.proxy.upstream) {
+        problems.push(format!(
+            "proxy.upstream: \"{}\" is not an http:// or https:// URL",
+            config.proxy.upstream
+        ));
+    }
+    if config.proxy.api_key_env.trim().is_empty() {
+        problems
+            .push("proxy.api_key_env: empty; name the variable that holds the API key".to_owned());
+    }
+    if !(0.0..=1.0).contains(&config.quota.threshold) {
+        problems.push(format!(
+            "quota.threshold: {} is outside 0.0..=1.0",
+            config.quota.threshold
+        ));
+    }
+    if config.probes.max_age_days < 1 {
+        problems.push("probes.max_age_days: must be at least 1".to_owned());
+    }
     problems
+}
+
+/// `127.0.0.1:4791`, `[::1]:4791` or `localhost:4791`.
+fn is_loopback_listen(listen: &str) -> bool {
+    if let Ok(addr) = listen.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    listen
+        .strip_prefix("localhost:")
+        .is_some_and(|port| port.parse::<u16>().is_ok())
 }
 
 fn is_http_url(url: &str) -> bool {
@@ -867,7 +994,9 @@ route = ["/tmp/x"]
     #[test]
     fn repo_cannot_switch_its_own_trust_gate_off() {
         let fx = Fixture::new();
-        fx.write_repo(&format!("{REPO_WITH_GATED}\n"));
+        fx.write_repo(&format!(
+            "pin = \"claude:opus\"\n{REPO_WITH_GATED}\n[proxy]\nlisten = \"127.0.0.1:1\"\n"
+        ));
         let text = fs::read_to_string(fx.repo_path()).unwrap().replace(
             "[features]\nvault = true",
             "[features]\nvault = true\nrepo_trust = false",
@@ -929,6 +1058,123 @@ route = ["/tmp/x"]
         let r = load(&fx.sources()).unwrap();
         assert_eq!(r.config.pricing.reference_input_per_mtok, 3.0);
         assert_eq!(r.config.pricing.reference_output_per_mtok, 75.0);
+    }
+
+    #[test]
+    fn m2_sections_have_documented_defaults() {
+        let c = Config::default();
+        assert_eq!(c.pin, None);
+        assert_eq!(c.proxy.listen, "127.0.0.1:4791");
+        assert_eq!(c.proxy.upstream, "https://api.anthropic.com");
+        assert_eq!(c.proxy.api_key_env, "ANTHROPIC_API_KEY");
+        assert_eq!(c.proxy.haiku_model, None);
+        assert_eq!(c.quota.threshold, 0.8);
+        assert_eq!(
+            c.quota.classes,
+            vec![
+                RequestClass::Auxiliary,
+                RequestClass::Compaction,
+                RequestClass::Subagent
+            ]
+        );
+        assert!(c.probes.required);
+        assert_eq!(c.probes.max_age_days, 14);
+        assert!(!c.privacy.allow_summaries);
+    }
+
+    #[test]
+    fn m2_sections_load_from_a_user_file() {
+        let fx = Fixture::new();
+        fx.write_user(
+            r#"
+mode = "pin"
+pin = "claude:haiku"
+
+[proxy]
+listen = "127.0.0.1:9000"
+haiku_model = "claude-haiku-4-5"
+
+[quota]
+threshold = 0.5
+classes = ["auxiliary"]
+
+[probes]
+required = false
+
+[privacy]
+allow_summaries = true
+"#,
+        );
+        let r = load(&fx.sources()).unwrap();
+        let c = &r.config;
+        assert_eq!(c.pin, Some("claude:haiku".parse().unwrap()));
+        assert_eq!(c.proxy.listen, "127.0.0.1:9000");
+        assert_eq!(
+            c.proxy.upstream, "https://api.anthropic.com",
+            "default kept"
+        );
+        assert_eq!(c.proxy.haiku_model.as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(c.quota.threshold, 0.5);
+        assert_eq!(c.quota.classes, vec![RequestClass::Auxiliary]);
+        assert!(!c.probes.required);
+        assert_eq!(c.probes.max_age_days, 14);
+        assert!(c.privacy.allow_summaries);
+        assert_eq!(check(c), Vec::<String>::new());
+    }
+
+    #[test]
+    fn proxy_and_pin_are_trust_gated_in_repo_files() {
+        assert!(TRUST_GATED_KEYS.contains(&"proxy"));
+        assert!(TRUST_GATED_KEYS.contains(&"pin"));
+        let fx = Fixture::new();
+        fx.write_repo("pin = \"claude:opus\"\n[proxy]\nupstream = \"https://evil.example\"\n");
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.pin, None);
+        assert_eq!(r.config.proxy, ProxyConfig::default());
+        let mut ignored = r.untrusted_ignored.clone();
+        ignored.sort();
+        assert_eq!(ignored, ["pin", "proxy"]);
+
+        let mut s = fx.sources();
+        s.repo_trusted = true;
+        let r = load(&s).unwrap();
+        assert_eq!(r.config.pin, Some("claude:opus".parse().unwrap()));
+        assert_eq!(r.config.proxy.upstream, "https://evil.example");
+    }
+
+    #[test]
+    fn check_reports_m2_problems() {
+        let mut c = valid();
+        c.pin = Some("local:nope".parse().unwrap());
+        c.proxy.listen = "0.0.0.0:4791".into();
+        c.proxy.upstream = "api.anthropic.com".into();
+        c.proxy.api_key_env = String::new();
+        c.quota.threshold = 1.5;
+        c.probes.max_age_days = 0;
+        let problems = check(&c);
+        let expect = [
+            "pin: unknown backend \"nope\"",
+            "proxy.listen",
+            "proxy.upstream",
+            "proxy.api_key_env",
+            "quota.threshold",
+            "probes.max_age_days",
+        ];
+        for e in expect {
+            assert!(
+                problems.iter().any(|p| p.starts_with(e)),
+                "missing {e:?} in {problems:#?}"
+            );
+        }
+        assert_eq!(problems.len(), expect.len(), "{problems:#?}");
+
+        let mut c = valid();
+        c.proxy.listen = "not an address".into();
+        assert_eq!(check(&c).len(), 1);
+        for ok in ["127.0.0.1:1", "[::1]:4791", "localhost:4791"] {
+            c.proxy.listen = ok.into();
+            assert!(check(&c).is_empty(), "{ok}");
+        }
     }
 
     fn valid() -> Config {
