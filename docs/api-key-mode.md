@@ -150,7 +150,9 @@ buffered, and while the local model sends nothing (or the request waits for a sl
 sends an `event: ping` every 5 seconds.
 
 Local errors are reworded the way Anthropic would put them: a context overflow becomes a 400
-`invalid_request_error` with the token counts, another 4xx becomes a 400
+`invalid_request_error` with the token counts (`prompt is too long: N tokens > M maximum`, read
+from the server's wording whichever order it gives them in; when the server gives no count,
+N is one over the limit), another 4xx becomes a 400
 `invalid_request_error`, and anything else a 529 `overloaded_error`.
 
 ### Claude targets

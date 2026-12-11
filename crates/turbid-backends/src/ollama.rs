@@ -275,7 +275,7 @@ mod tests {
         assert!(matches!(
             b.messages(body.clone()).await,
             Err(BackendError::ContextExceeded {
-                tokens: 0,
+                tokens: 8193,
                 limit: 8192
             })
         ));
@@ -566,7 +566,7 @@ mod tests {
         assert!(matches!(
             b.messages_raw(json!({"stream": true}), &[]).await,
             Err(BackendError::ContextExceeded {
-                tokens: 0,
+                tokens: 8193,
                 limit: 8192
             })
         ));

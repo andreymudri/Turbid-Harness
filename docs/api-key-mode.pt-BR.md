@@ -152,7 +152,9 @@ o modelo local não envia nada (ou a requisição espera vaga) o proxy envia um 
 5 segundos.
 
 Erros locais são reescritos do jeito que a Anthropic diria: estouro de contexto vira um 400
-`invalid_request_error` com as contagens de tokens, outro 4xx vira um 400
+`invalid_request_error` com as contagens de tokens (`prompt is too long: N tokens > M maximum`,
+lidas pelo texto do servidor, seja qual for a ordem em que ele as dá; quando o servidor não dá a
+contagem, N fica um acima do limite), outro 4xx vira um 400
 `invalid_request_error`, e o resto um 529 `overloaded_error`.
 
 ### Alvos Claude
