@@ -23,8 +23,10 @@ pub struct GuardLimits {
     /// `escalation.max_bad_tool_calls`, carried for callers. The stream guard itself fails on
     /// the first bad tool call: a held block that fails validation is never forwarded.
     pub max_bad_tool_calls: u32,
-    /// The same tool with the same input seen this many times (conversation history included,
-    /// see [`Guard::seed`]) is a [`GuardFailure::RepeatedToolCall`]. 0 disables the check.
+    /// The same tool with the same input this many times in a row (the calls at the end of
+    /// the conversation history included, see [`Guard::seed`]; any different call in between
+    /// starts the count again), or this many times within the current answer, is a
+    /// [`GuardFailure::RepeatedToolCall`]. 0 disables the check.
     pub max_repeats: u32,
     /// Characters of recent text searched for a loop.
     pub loop_window: usize,
@@ -95,7 +97,10 @@ pub struct Guard {
     limits: GuardLimits,
     held: Option<Held>,
     blocks: u32,
+    /// Calls of the current answer, by [`call_key`].
     calls: HashMap<String, u32>,
+    /// The last call (history included) and how many times in a row it was made.
+    streak: Option<(String, u32)>,
     recent: VecDeque<char>,
     failed: Option<GuardFailure>,
     repaired: Vec<String>,
@@ -129,14 +134,17 @@ impl Guard {
             held: None,
             blocks: 0,
             calls: HashMap::new(),
+            streak: None,
             recent: VecDeque::new(),
             failed: None,
             repaired: Vec::new(),
         }
     }
 
-    /// Count the tool calls in the conversation so far (the request's `messages`), so a
-    /// call repeated across turns reaches `max_repeats`.
+    /// Read the tool calls in the conversation so far (the request's `messages`): the run of
+    /// identical calls at its end counts toward `max_repeats`, so a model calling the same
+    /// tool with the same input turn after turn is caught. Calls before a different call do
+    /// not count: an edit/test cycle or a re-read after an edit is not a loop.
     pub fn seed(&mut self, messages: &[Value]) {
         for m in messages.iter().filter(|m| m["role"] == "assistant") {
             let Some(content) = m["content"].as_array() else {
@@ -144,7 +152,21 @@ impl Guard {
             };
             for b in content.iter().filter(|b| b["type"] == "tool_use") {
                 let name = b["name"].as_str().unwrap_or_default();
-                *self.calls.entry(call_key(name, &b["input"])).or_default() += 1;
+                self.bump_streak(call_key(name, &b["input"]));
+            }
+        }
+    }
+
+    /// Count `key` as the latest call; returns how many times in a row it was made.
+    fn bump_streak(&mut self, key: String) -> u32 {
+        match &mut self.streak {
+            Some((last, n)) if *last == key => {
+                *n += 1;
+                *n
+            }
+            _ => {
+                self.streak = Some((key, 1));
+                1
             }
         }
     }
@@ -391,12 +413,15 @@ impl Guard {
                 detail,
             });
         }
-        let count = self.calls.entry(call_key(name, input)).or_default();
-        *count += 1;
-        if self.limits.max_repeats > 0 && *count >= self.limits.max_repeats {
+        let key = call_key(name, input);
+        let in_a_row = self.bump_streak(key.clone());
+        let in_answer = self.calls.entry(key).or_default();
+        *in_answer += 1;
+        let count = in_a_row.max(*in_answer);
+        if self.limits.max_repeats > 0 && count >= self.limits.max_repeats {
             return Err(GuardFailure::RepeatedToolCall {
                 tool: name.to_owned(),
-                count: *count,
+                count,
             });
         }
         Ok(())
@@ -1160,6 +1185,100 @@ mod tests {
         );
         assert_eq!(
             failure(&out),
+            Some(GuardFailure::RepeatedToolCall {
+                tool: "read".into(),
+                count: 3
+            })
+        );
+    }
+
+    fn call(id: &str, name: &str, input: Value) -> Value {
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]})
+    }
+
+    fn result(id: &str) -> Value {
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]})
+    }
+
+    fn edit_tools() -> Vec<Value> {
+        let mut t = tools();
+        t.push(json!({"name": "edit", "input_schema": {"type": "object"}}));
+        t.push(json!({"name": "bash", "input_schema": {"type": "object"}}));
+        t
+    }
+
+    #[test]
+    fn an_edit_test_cycle_is_not_a_repeat() {
+        let mut g = Guard::new(&edit_tools(), GuardLimits::default());
+        let test = json!({"command": "cargo test"});
+        let mut history = vec![json!({"role": "user", "content": "fix it"})];
+        for i in 0..4 {
+            history.push(call(&format!("e{i}"), "edit", json!({"n": i})));
+            history.push(result(&format!("e{i}")));
+            history.push(call(&format!("t{i}"), "bash", test.clone()));
+            history.push(result(&format!("t{i}")));
+        }
+        history.push(call("e9", "edit", json!({"n": 9})));
+        history.push(result("e9"));
+        g.seed(&history);
+        run(&mut g, &start());
+        let out = run(&mut g, &tool_block(0, "bash", &[test.to_string()]));
+        assert_eq!(failure(&out), None);
+    }
+
+    #[test]
+    fn re_reading_a_file_after_an_edit_is_not_a_repeat() {
+        let mut g = Guard::new(&edit_tools(), GuardLimits::default());
+        let read = json!({"path": "x"});
+        g.seed(&[
+            call("a", "read", read.clone()),
+            result("a"),
+            call("b", "edit", json!({"n": 1})),
+            result("b"),
+            call("c", "read", read.clone()),
+            result("c"),
+            call("d", "edit", json!({"n": 2})),
+            result("d"),
+        ]);
+        run(&mut g, &start());
+        let out = run(&mut g, &tool_block(0, "read", &[read.to_string()]));
+        assert_eq!(failure(&out), None);
+    }
+
+    #[test]
+    fn back_to_back_identical_calls_still_fail() {
+        let mut g = Guard::new(&edit_tools(), GuardLimits::default());
+        let read = json!({"path": "x"});
+        g.seed(&[
+            call("z", "edit", json!({"n": 1})),
+            result("z"),
+            call("a", "read", read.clone()),
+            result("a"),
+            call("b", "read", read.clone()),
+            result("b"),
+        ]);
+        run(&mut g, &start());
+        let out = run(&mut g, &tool_block(0, "read", &[read.to_string()]));
+        assert_eq!(
+            failure(&out),
+            Some(GuardFailure::RepeatedToolCall {
+                tool: "read".into(),
+                count: 3
+            })
+        );
+    }
+
+    #[test]
+    fn repeats_within_one_answer_fail() {
+        let mut g = Guard::new(&edit_tools(), GuardLimits::default());
+        run(&mut g, &start());
+        let mut last = None;
+        for (i, p) in ["a", "b", "a", "b", "a"].iter().enumerate() {
+            let input = format!(r#"{{"path":"{p}"}}"#);
+            last = failure(&run(&mut g, &tool_block(i as u64, "read", &[input])));
+        }
+        assert_eq!(
+            last,
             Some(GuardFailure::RepeatedToolCall {
                 tool: "read".into(),
                 count: 3

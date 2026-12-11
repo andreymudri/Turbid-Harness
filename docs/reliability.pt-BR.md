@@ -46,7 +46,7 @@ O guard reprova uma resposta quando:
 | Entrada de ferramenta malformada | A entrada de uma chamada de ferramenta não é JSON válido |
 | Violação de schema | A entrada não bate com o `input_schema` da ferramenta (por exemplo, falta uma chave obrigatória) |
 | Ferramenta desconhecida | Uma chamada a uma ferramenta que a requisição não oferece |
-| Chamada repetida | A mesma ferramenta com a mesma entrada três vezes, contando os turnos anteriores da conversa |
+| Chamada repetida | A mesma ferramenta com a mesma entrada três vezes seguidas, contando as chamadas do fim dos turnos anteriores (qualquer chamada diferente no meio zera a contagem), ou três vezes dentro de uma resposta. Um ciclo de editar e testar, ou reler um arquivo depois de editá-lo, não é repetição |
 | Loop de texto | O mesmo trecho de 40 caracteres três vezes dentro dos últimos 200 caracteres de texto |
 | Resposta vazia | A resposta terminou sem nenhum bloco de conteúdo |
 
