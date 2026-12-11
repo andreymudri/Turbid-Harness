@@ -1,0 +1,65 @@
+{
+  "name": "count-tokens-fallback",
+  "request": {
+    "path": "/v1/messages/count_tokens",
+    "headers": {
+      "anthropic-version": "2023-06-01",
+      "x-claude-code-request-class": "main"
+    },
+    "body": {
+      "model": "claude-sonnet-4-5",
+      "system": [
+        {
+          "type": "text",
+          "text": "You are a Claude Code subagent."
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Count me."
+            }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "name": "read",
+          "description": "read a file",
+          "input_schema": {
+            "type": "object",
+            "required": [
+              "path"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "backend": {
+    "kind": "claude",
+    "status": 529,
+    "json": {
+      "type": "error",
+      "error": {
+        "type": "overloaded_error",
+        "message": "Overloaded"
+      }
+    }
+  },
+  "expect": {
+    "status": 200,
+    "json_keys": [
+      "input_tokens"
+    ],
+    "backend_requests": 1
+  }
+}
