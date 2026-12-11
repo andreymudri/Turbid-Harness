@@ -286,6 +286,7 @@ impl QuirkStore { pub fn open(path: std::path::PathBuf) -> Self; pub fn learned(
 
 **Files:**
 - Modify: `crates/turbid-agents/src/tools.rs`
+- Modify: `crates/turbid-cli/tests/e2e.rs`
 
 **Depends:** T1
 
