@@ -1,6 +1,6 @@
 //! Plugin host tests: fake plugins are small python3 scripts written to temp dirs and spoken
 //! to over newline-delimited JSON-RPC 2.0. Each test skips (with a message) when `python3`
-//! is not on PATH.
+//! is not on PATH, and fails instead when the `CI` variable is set.
 
 // Test helpers outside `#[test]` fns fail loudly on setup errors, as the tests themselves do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -17,13 +17,20 @@ use turbid_daemon::plugins::PluginHost;
 
 const WAIT: Duration = Duration::from_secs(10);
 
+/// Whether python3 runs. Missing, the test skips with a printed reason, except under CI
+/// (the `CI` variable set), where a missing python3 fails the test instead of passing it
+/// without checking anything.
 fn have_python() -> bool {
     let ok = std::process::Command::new("python3")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("skipping: python3 is not available");
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "python3 is not on PATH, and CI is set: the plugin tests need python3 in CI (install it in the job)"
+        );
+        eprintln!("skipping: python3 is not available (set CI to make this a failure)");
     }
     ok
 }

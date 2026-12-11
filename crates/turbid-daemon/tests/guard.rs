@@ -248,13 +248,20 @@ async fn messages_received(server: &MockServer) -> Vec<Request> {
 // ---------------------------------------------------------------------------------------
 // Plugins
 
+/// Whether python3 runs. Missing, the test skips with a printed reason, except under CI
+/// (the `CI` variable set), where a missing python3 fails the test instead of passing it
+/// without checking anything.
 fn have_python() -> bool {
     let ok = std::process::Command::new("python3")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("skipping: python3 is not available");
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "python3 is not on PATH, and CI is set: the plugin tests need python3 in CI (install it in the job)"
+        );
+        eprintln!("skipping: python3 is not available (set CI to make this a failure)");
     }
     ok
 }

@@ -879,7 +879,12 @@ for line in sys.stdin:
 /// `[vault]` config for the fake vault offering `tools`; the log path is returned.
 fn fake_vault(env: &Env, tools: &str, learn: bool) -> Option<(String, PathBuf)> {
     let Some(python) = python3() else {
-        eprintln!("skipping: python3 is not on PATH");
+        // Under CI a missing python3 must fail, not pass the test without checking anything.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "python3 is not on PATH, and CI is set: the fake vault-mcp needs python3 in CI (install it in the job)"
+        );
+        eprintln!("skipping: python3 is not on PATH (set CI to make this a failure)");
         return None;
     };
     let script = env.dir.path().join("fake_vault.py");
