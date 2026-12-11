@@ -2,6 +2,7 @@
 
 pub mod anthropic;
 pub mod backend;
+pub mod compat;
 pub mod gpu;
 pub mod llamacpp;
 pub mod ollama;

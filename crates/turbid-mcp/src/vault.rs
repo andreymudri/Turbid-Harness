@@ -1,7 +1,9 @@
 //! Read-only vault-mcp client with a direct-file fallback (ADR-014). Plan task T8.
 //!
-//! Turbid never writes to the vault: only the tools in [`READ_TOOLS`] are listed or called,
-//! and the direct fallback only reads `*.md` files.
+//! Turbid reads the vault through the tools in [`READ_TOOLS`]; those are the only ones
+//! listed or callable through [`Vault::call`], and the direct fallback only reads `*.md`
+//! files. The one write is [`Vault::learn`] (`vault_learn`), which only vault-mcp serves and
+//! which callers use only when `vault.learn` is on; the direct fallback refuses it.
 
 use rmcp::model::Tool;
 use serde_json::Value;
@@ -17,6 +19,10 @@ pub const READ_TOOLS: &[&str] = &[
     "vault_graph",
     "vault_status",
 ];
+
+/// The vault-mcp tool that files a learning: the only write Turbid makes (see
+/// [`Vault::learn`]).
+pub const LEARN_TOOL: &str = "vault_learn";
 
 /// How long vault-mcp gets to start and answer the MCP handshake.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -79,6 +85,25 @@ impl Vault {
                 let name = name.to_owned();
                 tokio::task::spawn_blocking(move || v.call(&name, &args)).await?
             }
+        }
+    }
+
+    /// Files a learning with vault-mcp's `vault_learn` under `domain`, or with `preview`
+    /// only shows what it would change; returns the tool's text. Callers use it only when
+    /// `vault.learn` is on. The direct-folder fallback stays read-only and returns an error.
+    pub async fn learn(
+        &self,
+        domain: &str,
+        title: &str,
+        body: &str,
+        preview: bool,
+    ) -> anyhow::Result<String> {
+        match self {
+            Vault::Mcp(v) => v.learn(domain, title, body, preview).await,
+            Vault::Direct(d) => anyhow::bail!(
+                "learnings need vault-mcp, which did not start; turbid only reads {} directly and never writes to it",
+                d.root.display()
+            ),
         }
     }
 
@@ -159,12 +184,45 @@ impl McpVault {
             .collect())
     }
 
+    /// Whether the server lists a tool called `name`, read-only or not.
+    pub async fn offers(&self, name: &str) -> anyhow::Result<bool> {
+        let tools = self.service.peer().list_all_tools().await?;
+        Ok(tools.iter().any(|t| t.name == name))
+    }
+
+    /// `vault_learn` with `{domain, title, body, preview}`; see [`Vault::learn`].
+    pub async fn learn(
+        &self,
+        domain: &str,
+        title: &str,
+        body: &str,
+        preview: bool,
+    ) -> anyhow::Result<String> {
+        let args = serde_json::json!({
+            "domain": domain,
+            "title": title,
+            "body": body,
+            "preview": preview,
+        });
+        Ok(result_text(&self.call_tool(LEARN_TOOL, args).await?))
+    }
+
     async fn call_raw(
         &self,
         name: &str,
         args: Value,
     ) -> anyhow::Result<rmcp::model::CallToolResult> {
         refuse_writes(name)?;
+        self.call_tool(name, args).await
+    }
+
+    /// Calls any tool; only [`McpVault::call_raw`] (read tools) and [`McpVault::learn`] get
+    /// here.
+    async fn call_tool(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> anyhow::Result<rmcp::model::CallToolResult> {
         let mut params = rmcp::model::CallToolRequestParams::new(name.to_owned());
         match args {
             Value::Null => {}
@@ -744,6 +802,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeVaultMcp {
         calls: Arc<Mutex<Vec<String>>>,
+        args: Arc<Mutex<Vec<Value>>>,
     }
 
     impl ServerHandler for FakeVaultMcp {
@@ -776,6 +835,10 @@ mod tests {
             _context: RequestContext<RoleServer>,
         ) -> Result<CallToolResponse, McpError> {
             self.calls.lock().unwrap().push(request.name.to_string());
+            self.args
+                .lock()
+                .unwrap()
+                .push(request.arguments.clone().map_or(Value::Null, Value::Object));
             let result = match request.name.as_ref() {
                 "vault_search"
                     if request
@@ -798,6 +861,17 @@ mod tests {
                     .to_string(),
                 )]),
                 "vault_status" => CallToolResult::error(vec![ContentBlock::text("index broken")]),
+                "vault_learn" => {
+                    let args = request.arguments.clone().unwrap_or_default();
+                    let preview = args.get("preview").and_then(Value::as_bool) == Some(true);
+                    let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+                    let text = if preview {
+                        format!("would file {title}")
+                    } else {
+                        format!("filed {title}")
+                    };
+                    CallToolResult::success(vec![ContentBlock::text(text)])
+                }
                 other => CallToolResult::success(vec![ContentBlock::text(format!("ok {other}"))]),
             };
             Ok(result.into())
@@ -815,6 +889,52 @@ mod tests {
         });
         let vault = McpVault::from_transport(client_io).await.unwrap();
         (Vault::Mcp(vault), fake)
+    }
+
+    #[tokio::test]
+    async fn learn_calls_vault_learn_with_preview_first() {
+        let (v, fake) = fake_vault().await;
+        let out = v
+            .learn("turbid", "Turbid: a title", "the body", true)
+            .await
+            .unwrap();
+        assert_eq!(out, "would file Turbid: a title");
+        let out = v
+            .learn("turbid", "Turbid: a title", "the body", false)
+            .await
+            .unwrap();
+        assert_eq!(out, "filed Turbid: a title");
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            vec!["vault_learn", "vault_learn"]
+        );
+        assert_eq!(
+            fake.args.lock().unwrap()[0],
+            json!({"domain": "turbid", "title": "Turbid: a title", "body": "the body", "preview": true})
+        );
+        assert_eq!(fake.args.lock().unwrap()[1]["preview"], false);
+    }
+
+    #[tokio::test]
+    async fn learn_is_refused_by_the_direct_fallback() {
+        let dir = notes();
+        let before = snapshot(dir.path());
+        let v = Vault::Direct(DirectVault::new(dir.path()));
+        for preview in [true, false] {
+            let e = v.learn("turbid", "t", "b", preview).await.unwrap_err();
+            assert!(e.to_string().contains("vault-mcp"), "{e}");
+        }
+        assert_eq!(before, snapshot(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn offers_reports_every_tool_the_server_lists() {
+        let (v, _fake) = fake_vault().await;
+        let Vault::Mcp(m) = &v else {
+            panic!("expected an MCP vault");
+        };
+        assert!(m.offers("vault_learn").await.unwrap());
+        assert!(!m.offers("vault_move").await.unwrap());
     }
 
     #[tokio::test]
@@ -895,6 +1015,7 @@ mod tests {
             ],
             path: Some(dir.path().to_path_buf()),
             learn_domain: "turbid".into(),
+            learn: false,
         };
         // The script exits without speaking MCP, so connect falls back to Direct.
         let v = Vault::connect(&cfg).await.unwrap();
@@ -936,6 +1057,7 @@ mod tests {
             command: vec!["/nonexistent/turbid-test-vault-mcp".into()],
             path: Some(dir.path().to_path_buf()),
             learn_domain: "turbid".into(),
+            learn: false,
         };
         let v = Vault::connect(&cfg).await.unwrap();
         assert!(matches!(v, Vault::Direct(_)));
@@ -955,6 +1077,7 @@ mod tests {
             command: vec!["/nonexistent/turbid-test-vault-mcp".into()],
             path: None,
             learn_domain: "turbid".into(),
+            learn: false,
         };
         let e = match Vault::connect(&cfg).await {
             Ok(_) => panic!("connect should fail"),

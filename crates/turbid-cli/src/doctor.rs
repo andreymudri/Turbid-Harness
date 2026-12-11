@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
+use turbid_backends::compat::CompatKind;
 use turbid_backends::gpu::GpuProbe as _;
 use turbid_core::config::{AuthMode, BackendConfig, BackendKind, Config, Layer, Resolved};
 use turbid_core::paths::Paths;
@@ -145,6 +146,9 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
     check_claude_settings(&mut report);
     if let Some(resolved) = &resolved {
         check_vault(&mut report, &resolved.config).await;
+        check_self_repair(&mut report, &resolved.config);
+        check_otel(&mut report, &resolved.config).await;
+        check_plugins(&mut report, &resolved.config);
     }
     let status = check_daemon(&mut report, &paths).await;
     if let Some(resolved) = &resolved
@@ -279,12 +283,21 @@ async fn check_backend(
     let label = match cfg.kind {
         BackendKind::Ollama => "Ollama",
         BackendKind::LlamaCpp => "llama.cpp",
-        _ => {
-            report.add(Finding::warn(format!(
-                "backend {name}: this kind arrives in a later milestone and is skipped"
+        BackendKind::Anthropic => {
+            report.add(Finding::ok(format!(
+                "backend {name}: Anthropic API, not a local server; the API-key checks cover it"
             )));
             return;
         }
+        kind => match CompatKind::from_backend_kind(kind) {
+            Some(compat) => compat.label(),
+            None => {
+                report.add(Finding::warn(format!(
+                    "backend {name}: doctor has no check for this kind yet"
+                )));
+                return;
+            }
+        },
     };
     let backend = match turbid_backends::backend::from_config(name, cfg) {
         Ok(b) => b,
@@ -360,7 +373,8 @@ async fn check_backend(
             None if !models.is_empty() => {
                 let how = match cfg.kind {
                     BackendKind::Ollama => format!("pull it with `ollama pull {model}`"),
-                    _ => "start llama-server with it".to_owned(),
+                    BackendKind::LlamaCpp => "start llama-server with it".to_owned(),
+                    _ => format!("start {label} with it"),
                 };
                 report.add(
                     Finding::fail(format!(
@@ -574,7 +588,8 @@ fn check_claude_settings(report: &mut Report) {
 }
 
 async fn check_vault(report: &mut Report, config: &Config) {
-    if !config.features.vault {
+    let learn = config.vault.learn;
+    if !config.features.vault && !learn {
         report.add(Finding::ok("vault: off (features.vault)"));
         return;
     }
@@ -590,14 +605,43 @@ async fn check_vault(report: &mut Report, config: &Config) {
             report.add(Finding::ok(format!(
                 "vault: vault-mcp started ({tools} read-only tools)"
             )));
+            if learn {
+                let tool = turbid_mcp::vault::LEARN_TOOL;
+                match v.offers(tool).await {
+                    Ok(true) => report.add(Finding::ok(format!(
+                        "vault: vault-mcp offers {tool}, so learnings are filed under {} (vault.learn)",
+                        config.vault.learn_domain
+                    ))),
+                    Ok(false) => report.add(
+                        Finding::warn(format!(
+                            "vault: vault.learn is on but vault-mcp does not offer {tool}, so no learning can be filed"
+                        ))
+                        .hint("update vault-mcp, or set vault.learn = false"),
+                    ),
+                    Err(e) => report.add(Finding::warn(format!(
+                        "vault: could not list vault-mcp's tools to look for {tool} ({e:#})"
+                    ))),
+                }
+            }
         }
-        Ok(Ok(turbid_mcp::vault::Vault::Direct(d))) => report.add(
-            Finding::warn(format!(
-                "vault: `{command}` did not start; searching {} directly instead",
-                d.root.display()
-            ))
-            .hint("install vault-mcp or fix vault.command"),
-        ),
+        Ok(Ok(turbid_mcp::vault::Vault::Direct(d))) => {
+            report.add(
+                Finding::warn(format!(
+                    "vault: `{command}` did not start; searching {} directly instead",
+                    d.root.display()
+                ))
+                .hint("install vault-mcp or fix vault.command"),
+            );
+            if learn {
+                report.add(
+                    Finding::warn(format!(
+                        "vault: vault.learn is on but {} needs vault-mcp; turbid never writes to the folder itself",
+                        turbid_mcp::vault::LEARN_TOOL
+                    ))
+                    .hint("install vault-mcp or set vault.learn = false"),
+                );
+            }
+        }
         Ok(Err(e)) => report.add(
             Finding::warn(format!("vault: {e:#}"))
                 .hint("if you do not use a vault, turn it off with `turbid feature vault off`"),
@@ -606,6 +650,91 @@ async fn check_vault(report: &mut Report, config: &Config) {
             Finding::warn(format!("vault: `{command}` did not start within 20 s"))
                 .hint("install vault-mcp or turn it off with `turbid feature vault off`"),
         ),
+    }
+}
+
+/// `self_repair.repo`, when set, must be a git checkout of Turbid-Harness for
+/// `turbid improve`.
+fn check_self_repair(report: &mut Report, config: &Config) {
+    let Some(repo) = &config.self_repair.repo else {
+        return;
+    };
+    match crate::improve::check_repo(repo) {
+        Ok(repo) => report.add(Finding::ok(format!(
+            "self_repair: {} is a Turbid-Harness checkout for `turbid improve`",
+            repo.display()
+        ))),
+        Err(e) => report.add(
+            Finding::fail(format!("self_repair: {e:#}"))
+                .hint("fix self_repair.repo, or remove it if you do not use `turbid improve`"),
+        ),
+    }
+}
+
+/// With `features.otel`, whether anything answers HTTP at `otel.endpoint` (a warning only:
+/// the exporter drops spans until a collector listens).
+async fn check_otel(report: &mut Report, config: &Config) {
+    if !config.features.otel {
+        return;
+    }
+    let endpoint = &config.otel.endpoint;
+    let Ok(http) = Http::new() else {
+        return;
+    };
+    match http.get_json(endpoint).await {
+        Ok((status, _)) => report.add(Finding::ok(format!(
+            "otel: a collector answers at {endpoint} (HTTP {status})"
+        ))),
+        Err(e) => report.add(
+            Finding::warn(format!(
+                "otel: nothing answers at {endpoint} ({e}), so spans are dropped until a collector listens"
+            ))
+            .hint("start your OpenTelemetry collector or fix otel.endpoint"),
+        ),
+    }
+}
+
+/// Every executable in `[plugins]` exists and may be run.
+fn check_plugins(report: &mut Report, config: &Config) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = &config.plugins;
+    let hooks: [(&str, &Vec<String>); 4] = [
+        ("route", &p.route),
+        ("request", &p.request),
+        ("stream_end", &p.stream_end),
+        ("event", &p.event),
+    ];
+    let mut seen: Vec<(String, Vec<&str>)> = Vec::new();
+    for (hook, list) in hooks {
+        for exe in list {
+            match seen.iter_mut().find(|(e, _)| e == exe) {
+                Some((_, h)) => h.push(hook),
+                None => seen.push((exe.clone(), vec![hook])),
+            }
+        }
+    }
+    for (exe, hooks) in seen {
+        let path = crate::improve::expand_home(Path::new(&exe));
+        let hooks = hooks.join(", ");
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {
+                report.add(Finding::ok(format!("plugin {exe}: executable ({hooks})")))
+            }
+            Ok(m) if m.is_file() => report.add(
+                Finding::fail(format!("plugin {exe}: is not executable ({hooks})")).hint(format!(
+                    "make it executable with `chmod +x {}`",
+                    path.display()
+                )),
+            ),
+            Ok(_) => report.add(
+                Finding::fail(format!("plugin {exe}: is not a file ({hooks})"))
+                    .hint("point the [plugins] entry at the plugin's executable"),
+            ),
+            Err(_) => report.add(
+                Finding::fail(format!("plugin {exe}: does not exist ({hooks})"))
+                    .hint("fix the path in [plugins] or remove the entry"),
+            ),
+        }
     }
 }
 

@@ -3,10 +3,16 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::VecDeque;
+use turbid_core::incident::{Incident, IncidentKind, IncidentState};
 use turbid_core::probe::Scorecard;
-use turbid_core::protocol::{Event, IncidentSummary, StatusReport, TraceRecord, Verdict};
+use turbid_core::protocol::{
+    Event, IncidentSummary, ShadowRun, StatusReport, TraceRecord, Verdict,
+};
 use turbid_core::tuner::{Proposal, ProposalState};
 use turbid_core::types::{RequestClass, Target, TargetKind};
+
+/// How many lines PageUp and PageDown scroll the incident detail.
+pub const DETAIL_PAGE: u16 = 10;
 
 /// How many traces the TUI keeps in memory.
 pub const TRACE_CAP: usize = 500;
@@ -25,14 +31,16 @@ pub enum Screen {
     Traffic,
     Probes,
     Proposals,
+    Incidents,
 }
 
 impl Screen {
-    const ORDER: [Screen; 4] = [
+    const ORDER: [Screen; 5] = [
         Screen::Overview,
         Screen::Traffic,
         Screen::Probes,
         Screen::Proposals,
+        Screen::Incidents,
     ];
 
     fn step(self, forward: bool) -> Screen {
@@ -71,6 +79,19 @@ pub enum Action {
         id: String,
         approve: bool,
     },
+    /// Set this incident's state to `dismissed` (`SetIncidentState` RPC), after the user
+    /// confirmed.
+    DismissIncident(String),
+}
+
+/// The latest `Escalated` event: a session's class moved from a local model to Claude.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Escalation {
+    pub session: Option<String>,
+    pub class: RequestClass,
+    pub from: Target,
+    pub to: Target,
+    pub reason: String,
 }
 
 /// Figures for the "Today" panel, from the traces this TUI has seen since local midnight.
@@ -142,6 +163,19 @@ pub struct App {
     pub confirm: Option<Confirm>,
     /// Unix ms of the last tick, for ages on the Probes and Proposals screens.
     pub now_ms: i64,
+    /// Newest (by last seen) first.
+    pub incidents: Vec<Incident>,
+    /// Index into [`App::incidents`] on the Incidents screen.
+    pub incident_selected: usize,
+    /// First line of the incident detail shown (PageUp / PageDown).
+    pub incident_scroll: u16,
+    /// An incident id whose dismissal waits for `y`.
+    pub confirm_dismiss: Option<String>,
+    /// The `turbid improve` command `i` shows until the next key. The TUI never runs it.
+    pub improve_hint: Option<String>,
+    /// Newest first.
+    pub shadow_runs: Vec<ShadowRun>,
+    pub last_escalation: Option<Escalation>,
 }
 
 impl App {
@@ -282,6 +316,62 @@ impl App {
         self.proposal_selected = self.proposal_selected.min(n.saturating_sub(1));
     }
 
+    /// Replace the incidents (the `Incidents` RPC answer).
+    pub fn set_incidents(&mut self, incidents: Vec<Incident>) {
+        let keep = self.selected_incident().map(|i| i.id.clone());
+        self.incidents = incidents;
+        self.sort_incidents(keep);
+    }
+
+    /// Replace the incident with the same id, or add it.
+    pub fn upsert_incident(&mut self, incident: Incident) {
+        let keep = self.selected_incident().map(|i| i.id.clone());
+        match self.incidents.iter_mut().find(|i| i.id == incident.id) {
+            Some(slot) => *slot = incident,
+            None => self.incidents.insert(0, incident),
+        }
+        self.sort_incidents(keep);
+    }
+
+    /// Newest last-seen first, keeping `keep` selected when it is still there.
+    fn sort_incidents(&mut self, keep: Option<String>) {
+        self.incidents
+            .sort_by_key(|b| std::cmp::Reverse(b.last_seen_ms));
+        if let Some(id) = keep
+            && let Some(i) = self.incidents.iter().position(|x| x.id == id)
+        {
+            self.incident_selected = i;
+        }
+        let n = self.incidents.len();
+        self.incident_selected = self.incident_selected.min(n.saturating_sub(1));
+    }
+
+    /// The incident the Incidents screen has selected.
+    pub fn selected_incident(&self) -> Option<&Incident> {
+        self.incidents.get(self.incident_selected)
+    }
+
+    /// Replace the shadow runs (the `ShadowRuns` RPC answer, newest first).
+    pub fn set_shadow_runs(&mut self, runs: Vec<ShadowRun>) {
+        self.shadow_runs = runs;
+    }
+
+    /// Replace the run with the same id, or add it as the newest.
+    pub fn upsert_shadow_run(&mut self, run: ShadowRun) {
+        match self.shadow_runs.iter_mut().find(|r| r.id == run.id) {
+            Some(slot) => *slot = run,
+            None => self.shadow_runs.insert(0, run),
+        }
+    }
+
+    /// The shadow run whose id `p` lists as evidence, when this TUI has it.
+    pub fn shadow_run_cited_by(&self, p: &Proposal) -> Option<&ShadowRun> {
+        if !cites_shadow_run(p) {
+            return None;
+        }
+        self.shadow_runs.iter().find(|r| p.evidence.contains(&r.id))
+    }
+
     /// Whether the user paused local work (`p`).
     pub fn local_paused(&self) -> bool {
         self.status
@@ -316,6 +406,23 @@ impl App {
             Event::ConfigChanged => {}
             Event::ProbeFinished(card) => self.upsert_scorecard(card),
             Event::ProposalCreated(p) => self.upsert_proposal(p),
+            Event::IncidentRecorded { incident } => self.upsert_incident(incident),
+            Event::Escalated {
+                session,
+                class,
+                from,
+                to,
+                reason,
+            } => {
+                self.last_escalation = Some(Escalation {
+                    session,
+                    class,
+                    from,
+                    to,
+                    reason,
+                });
+            }
+            Event::ShadowFinished(run) => self.upsert_shadow_run(run),
         }
     }
 
@@ -385,9 +492,19 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Action::Quit;
         }
+        // The improve command stays on screen until the next key.
+        self.improve_hint = None;
         if self.filter_editing {
             self.edit_filter(key.code);
             return Action::None;
+        }
+        if let Some(id) = self.confirm_dismiss.take() {
+            // `y` confirms; any other key (even `q`) only cancels.
+            return if key.code == KeyCode::Char('y') {
+                Action::DismissIncident(id)
+            } else {
+                Action::None
+            };
         }
         if let Some(confirm) = self.confirm.take() {
             // `y` confirms; any other key (even `q`) only cancels.
@@ -415,6 +532,7 @@ impl App {
             KeyCode::Char('2') => self.screen = Screen::Traffic,
             KeyCode::Char('3') => self.screen = Screen::Probes,
             KeyCode::Char('4') => self.screen = Screen::Proposals,
+            KeyCode::Char('5') => self.screen = Screen::Incidents,
             KeyCode::Tab => self.screen = self.screen.step(true),
             KeyCode::BackTab => self.screen = self.screen.step(false),
             KeyCode::Char('?') => self.show_help = true,
@@ -443,6 +561,7 @@ impl App {
                 let last = self.proposals.len().saturating_sub(1);
                 self.proposal_selected = move_selection(self.proposal_selected, last, key.code);
             }
+            _ if self.screen == Screen::Incidents => self.incidents_key(key.code),
             _ => {}
         }
         Action::None
@@ -471,6 +590,49 @@ impl App {
             self.error = Some(format!(
                 "proposal {id} is {}; only open proposals can be approved or rejected",
                 proposal_state_label(state)
+            ));
+        }
+    }
+
+    /// Keys of the Incidents screen: `d` dismiss (after `y`), `i` show the improve command,
+    /// PageUp / PageDown scroll the detail, the rest move the selection.
+    fn incidents_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('d') => self.dismiss_key(),
+            KeyCode::Char('i') => {
+                self.improve_hint = self
+                    .selected_incident()
+                    .map(|i| format!("turbid improve {}", i.id));
+            }
+            KeyCode::PageDown => {
+                self.incident_scroll = self.incident_scroll.saturating_add(DETAIL_PAGE);
+            }
+            KeyCode::PageUp => {
+                self.incident_scroll = self.incident_scroll.saturating_sub(DETAIL_PAGE);
+            }
+            _ => {
+                let last = self.incidents.len().saturating_sub(1);
+                let next = move_selection(self.incident_selected, last, code);
+                if next != self.incident_selected {
+                    self.incident_scroll = 0;
+                }
+                self.incident_selected = next;
+            }
+        }
+    }
+
+    /// `d` on the Incidents screen: ask for confirmation unless it is already closed.
+    fn dismiss_key(&mut self) {
+        let Some((id, state)) = self.selected_incident().map(|i| (i.id.clone(), i.state)) else {
+            return;
+        };
+        if matches!(state, IncidentState::Open | IncidentState::Drafted) {
+            self.error = None;
+            self.confirm_dismiss = Some(id);
+        } else {
+            self.error = Some(format!(
+                "incident {id} is {}; only open or drafted incidents can be dismissed",
+                incident_state_label(state)
             ));
         }
     }
@@ -525,6 +687,34 @@ pub fn proposal_state_label(s: ProposalState) -> &'static str {
     }
 }
 
+/// Short lowercase name of an incident state.
+pub fn incident_state_label(s: IncidentState) -> &'static str {
+    match s {
+        IncidentState::Open => "open",
+        IncidentState::Drafted => "drafted",
+        IncidentState::Fixed => "fixed",
+        IncidentState::Dismissed => "dismissed",
+    }
+}
+
+/// Short snake_case name of an incident kind, as the CLI and the files spell it.
+pub fn incident_kind_label(k: IncidentKind) -> &'static str {
+    match k {
+        IncidentKind::UnknownField => "unknown_field",
+        IncidentKind::UnparsedEvent => "unparsed_event",
+        IncidentKind::BackendError => "backend_error",
+        IncidentKind::Panic => "panic",
+        IncidentKind::VaultError => "vault_error",
+        IncidentKind::GuardFailure => "guard_failure",
+        IncidentKind::UnhandledError => "unhandled_error",
+    }
+}
+
+/// Whether a proposal's rationale cites a shadow replay as its evidence.
+pub fn cites_shadow_run(p: &Proposal) -> bool {
+    p.rationale.to_lowercase().contains("shadow replay")
+}
+
 /// Short lowercase name of a verdict, as shown and filtered on.
 pub fn verdict_label(v: Verdict) -> &'static str {
     match v {
@@ -540,7 +730,9 @@ pub fn verdict_label(v: Verdict) -> &'static str {
 mod tests {
     use super::*;
     use turbid_core::config::{AuthMode, Features, Mode};
+    use turbid_core::incident::{Incident, IncidentKind, IncidentState, Versions};
     use turbid_core::probe::{ProbeResult, Scorecard};
+    use turbid_core::protocol::ShadowRun;
     use turbid_core::tuner::{Proposal, ProposalState, ProposalTarget};
     use turbid_core::types::{RequestClass, Target};
 
@@ -570,6 +762,7 @@ mod tests {
             detail: None,
             escalated_to: None,
             cost_avoided_usd: 0.5,
+            guard: None,
         }
     }
 
@@ -585,6 +778,8 @@ mod tests {
             repo_file: None,
             proxy: None,
             pins: vec![],
+            escalations: vec![],
+            open_incidents: 0,
         }
     }
 
@@ -785,7 +980,7 @@ mod tests {
         app.on_key(key(KeyCode::Char('4')));
         assert_eq!(app.screen, Screen::Proposals);
         app.on_key(key(KeyCode::Tab));
-        assert_eq!(app.screen, Screen::Overview);
+        assert_eq!(app.screen, Screen::Incidents, "screen 5 follows 4");
         app.on_key(key(KeyCode::BackTab));
         assert_eq!(app.screen, Screen::Proposals);
         app.on_key(key(KeyCode::BackTab));
@@ -927,5 +1122,174 @@ mod tests {
             count: 2,
         }));
         assert_eq!(app.last_incident.as_ref().map(|i| i.count), Some(2));
+    }
+
+    fn incident(id: &str, state: IncidentState, last_seen_ms: i64) -> Incident {
+        Incident {
+            id: id.into(),
+            kind: IncidentKind::GuardFailure,
+            signature: format!("sig-{id}"),
+            title: format!("incident {id}"),
+            first_seen_ms: 1,
+            last_seen_ms,
+            count: 1,
+            versions: Versions::default(),
+            fixture: None,
+            state,
+            trace_id: None,
+        }
+    }
+
+    fn shadow_run(id: &str, ts_ms: i64) -> ShadowRun {
+        ShadowRun {
+            id: id.into(),
+            target: "local:a".parse().unwrap(),
+            class: RequestClass::Auxiliary,
+            ts_ms,
+            samples: 20,
+            agreed: 19,
+            agreement: 0.95,
+            details: vec![],
+        }
+    }
+
+    #[test]
+    fn screen_five_is_incidents_and_tab_cycles_through_it() {
+        let mut app = App::new(false);
+        app.on_key(key(KeyCode::Char('5')));
+        assert_eq!(app.screen, Screen::Incidents);
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.screen, Screen::Overview);
+        app.on_key(key(KeyCode::BackTab));
+        assert_eq!(app.screen, Screen::Incidents);
+        app.on_key(key(KeyCode::BackTab));
+        assert_eq!(app.screen, Screen::Proposals);
+    }
+
+    #[test]
+    fn incident_events_upsert_newest_first_and_keep_the_selection() {
+        let mut app = App::new(false);
+        app.set_incidents(vec![
+            incident("i-2", IncidentState::Open, 20),
+            incident("i-1", IncidentState::Open, 10),
+        ]);
+        app.on_key(key(KeyCode::Char('5')));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.selected_incident().map(|i| i.id.as_str()), Some("i-1"));
+        app.on_event(Event::IncidentRecorded {
+            incident: incident("i-3", IncidentState::Open, 30),
+        });
+        assert_eq!(app.incidents[0].id, "i-3");
+        assert_eq!(
+            app.selected_incident().map(|i| i.id.as_str()),
+            Some("i-1"),
+            "the selection follows its incident"
+        );
+        let mut again = incident("i-1", IncidentState::Open, 40);
+        again.count = 2;
+        app.on_event(Event::IncidentRecorded { incident: again });
+        assert_eq!(app.incidents.len(), 3, "a recurrence replaces, not adds");
+        assert_eq!(app.incidents[0].id, "i-1", "a recurrence is the newest");
+        assert_eq!(app.incidents[0].count, 2);
+        assert_eq!(app.selected_incident().map(|i| i.id.as_str()), Some("i-1"));
+    }
+
+    #[test]
+    fn d_asks_before_dismissing_and_only_y_confirms() {
+        let mut app = App::new(false);
+        app.set_incidents(vec![
+            incident("i-1", IncidentState::Open, 20),
+            incident("i-2", IncidentState::Dismissed, 10),
+        ]);
+        app.on_key(key(KeyCode::Char('5')));
+        assert_eq!(app.on_key(key(KeyCode::Char('d'))), Action::None);
+        assert_eq!(app.confirm_dismiss.as_deref(), Some("i-1"));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('q'))),
+            Action::None,
+            "q cancels"
+        );
+        assert_eq!(app.confirm_dismiss, None);
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('y'))),
+            Action::DismissIncident("i-1".into())
+        );
+        assert_eq!(app.confirm_dismiss, None);
+
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.on_key(key(KeyCode::Char('d'))), Action::None);
+        assert_eq!(app.confirm_dismiss, None);
+        assert!(app.error.as_deref().unwrap().contains("dismissed"));
+    }
+
+    #[test]
+    fn i_shows_the_improve_command_and_starts_nothing() {
+        let mut app = App::new(false);
+        app.set_incidents(vec![incident("i-1", IncidentState::Open, 20)]);
+        app.on_key(key(KeyCode::Char('5')));
+        assert_eq!(app.on_key(key(KeyCode::Char('i'))), Action::None);
+        assert_eq!(app.improve_hint.as_deref(), Some("turbid improve i-1"));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.improve_hint, None, "the next key clears it");
+        app.set_incidents(vec![]);
+        app.on_key(key(KeyCode::Char('i')));
+        assert_eq!(app.improve_hint, None, "nothing selected, nothing to show");
+    }
+
+    #[test]
+    fn page_keys_scroll_the_incident_detail() {
+        let mut app = App::new(false);
+        app.set_incidents(vec![
+            incident("i-2", IncidentState::Open, 20),
+            incident("i-1", IncidentState::Open, 10),
+        ]);
+        app.on_key(key(KeyCode::Char('5')));
+        app.on_key(key(KeyCode::PageDown));
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.incident_scroll, 2 * DETAIL_PAGE);
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(app.incident_scroll, DETAIL_PAGE);
+        assert_eq!(app.incident_selected, 0, "paging does not move the list");
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.incident_scroll, 0, "a new selection starts at the top");
+    }
+
+    #[test]
+    fn escalation_and_shadow_events_are_kept() {
+        let mut app = App::new(false);
+        app.set_status(Some(status()));
+        app.on_event(Event::Escalated {
+            session: Some("s1".into()),
+            class: RequestClass::Subagent,
+            from: "local:a".parse().unwrap(),
+            to: "claude:sonnet".parse().unwrap(),
+            reason: "guard: tool input failed its schema".into(),
+        });
+        let e = app.last_escalation.as_ref().unwrap();
+        assert_eq!(e.session.as_deref(), Some("s1"));
+        assert_eq!(e.to.to_string(), "claude:sonnet");
+        app.set_shadow_runs(vec![shadow_run("s-1", 1)]);
+        app.on_event(Event::ShadowFinished(shadow_run("s-2", 2)));
+        app.on_event(Event::ShadowFinished(shadow_run("s-2", 2)));
+        let ids: Vec<&str> = app.shadow_runs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["s-2", "s-1"]);
+        assert_eq!(app.status, Some(status()));
+    }
+
+    #[test]
+    fn a_proposal_citing_a_shadow_run_finds_it() {
+        let mut app = App::new(false);
+        app.set_shadow_runs(vec![shadow_run("s-1", 1), shadow_run("s-2", 2)]);
+        let mut p = proposal("p-1", ProposalState::Open);
+        assert!(!cites_shadow_run(&p));
+        assert_eq!(app.shadow_run_cited_by(&p), None);
+        p.rationale = "shadow replay matched Claude on 19 of 20 captured requests".into();
+        p.evidence = vec!["t1".into(), "s-2".into()];
+        assert!(cites_shadow_run(&p));
+        assert_eq!(
+            app.shadow_run_cited_by(&p).map(|r| r.id.as_str()),
+            Some("s-2")
+        );
     }
 }

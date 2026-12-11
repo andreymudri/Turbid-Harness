@@ -13,7 +13,7 @@ use turbid_backends::scheduler::Scheduler;
 use turbid_core::config::Config;
 use turbid_core::privacy::FingerprintStore;
 use turbid_core::probe::Scorecard;
-use turbid_core::router::RouteView;
+use turbid_core::router::{self, Decision, RouteError, RouteInput, RouteView};
 use turbid_core::types::{RequestClass, Target, TargetKind};
 
 use crate::state::{Shared, lock, now_ms, read, server_key};
@@ -383,6 +383,56 @@ pub(crate) fn session_id(headers: &[(String, String)], body: &Value) -> Option<S
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned)
         })
+}
+
+/// The rule name of a turn sent to Claude by an escalation cool-off.
+pub(crate) const ESCALATION_RULE: &str = "escalation";
+
+/// [`router::decide`] for one proxied request, with escalation cool-offs (ADR-005): a live
+/// cool-off for the request's (session, class) sends it to the cool-off's Claude target
+/// with rule `escalation`, ahead of the rules and stickiness. Pins still win, and a request
+/// carrying local-only content is never sent to Claude this way. `turn` uses up one turn of
+/// the cool-off; requests that are not turns (`count_tokens`) pass false and see no
+/// cool-off. The other candidates of the route stay as fallbacks.
+pub(crate) fn decide(
+    shared: &Shared,
+    cfg: &Config,
+    input: &RouteInput,
+    turn: bool,
+) -> Result<Decision, RouteError> {
+    let view = View::new(shared, cfg);
+    let base = router::decide(cfg, input, &view);
+    if !turn || input.private || base.as_ref().is_ok_and(|d| d.rule == "pin") {
+        return base;
+    }
+    let Some(to) = lock(&shared.cooloffs).take(input.session, input.class) else {
+        return base;
+    };
+    if !view.available(&to) {
+        tracing::warn!(target = %to, "a cool-off target is not available; routing as usual");
+        return base;
+    }
+    let fallbacks = match &base {
+        Ok(d) => std::iter::once(&d.target)
+            .chain(&d.fallbacks)
+            .filter(|t| **t != to)
+            .cloned()
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let left = lock(&shared.cooloffs)
+        .views()
+        .into_iter()
+        .find(|v| Some(v.session.as_str()) == input.session && v.class == input.class)
+        .map_or(0, |v| v.turns_left);
+    Ok(Decision {
+        reason: format!(
+            "this session is cooling off on {to} after a local model failed; {left} more turn(s) after this one"
+        ),
+        target: to,
+        fallbacks,
+        rule: ESCALATION_RULE.to_owned(),
+    })
 }
 
 /// [`RouteView`] over the daemon's state, for one request under `cfg`.

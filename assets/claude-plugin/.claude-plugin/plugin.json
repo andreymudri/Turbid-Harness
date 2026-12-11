@@ -1,0 +1,5 @@
+{
+  "name": "turbid",
+  "description": "Slash commands for Turbid, the harness that routes Claude Code work to local models: status, why, pin, auto and proposals.",
+  "version": "0.3.0"
+}

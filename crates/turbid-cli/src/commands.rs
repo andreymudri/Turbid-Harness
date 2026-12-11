@@ -1,6 +1,7 @@
 //! The small commands: `config`, `feature`, `trust`, `untrust`, `traces`, `statusline`,
-//! `daemon status|stop`, and the routing ones (`route`, `why`, `probe`, `probes`, `tune`,
-//! `proposals`), plus the output and config helpers the other modules share.
+//! `daemon status|stop`, the routing ones (`route`, `why`, `probe`, `probes`, `tune`,
+//! `proposals`), `incidents` and `shadow`, plus the output, config and learning helpers the
+//! other modules share.
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
@@ -12,9 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use turbid_core::client::ControlClient;
 use turbid_core::config::{self, Layer, Resolved, Sources, TRUST_GATED_KEYS};
 use turbid_core::fsutil;
+use turbid_core::incident::{Incident, IncidentLog, IncidentState};
 use turbid_core::paths::{Paths, REPO_CONFIG};
 use turbid_core::probe::Scorecard;
-use turbid_core::protocol::{StatusReport, TraceRecord, Verdict};
+use turbid_core::protocol::{ShadowRun, StatusReport, TraceRecord, Verdict};
 use turbid_core::trust::TrustStore;
 use turbid_core::tuner::{Proposal, ProposalTarget};
 use turbid_core::types::{RequestClass, Target};
@@ -983,12 +985,36 @@ pub fn statusline_text(
         .iter()
         .filter(|t| t.ts_ms >= day_start_ms && t.target.starts_with("local:"))
         .collect();
-    let saved: f64 = today.iter().map(|t| t.cost_avoided_usd).sum();
-    format!(
+    // An empty f64 sum is -0.0, which would print as "$-0.00"; adding 0.0 makes it 0.0.
+    let saved: f64 = today.iter().map(|t| t.cost_avoided_usd).sum::<f64>() + 0.0;
+    let mut line = format!(
         "turbid {} {what} · {} local today · ${saved:.2} saved",
         paint(color, dot, "●"),
         today.len()
-    )
+    );
+    if !status.escalations.is_empty() {
+        let classes: Vec<String> = status
+            .escalations
+            .iter()
+            .map(|e| format!("{} {}", wire_name(&e.class), e.turns_left))
+            .collect();
+        let text = format!(
+            "{} escalated to Claude ({} turns left)",
+            status.escalations.len(),
+            classes.join(", ")
+        );
+        line.push_str(&format!(" · {}", paint(color, AMBER, &text)));
+    }
+    if status.open_incidents > 0 {
+        let noun = if status.open_incidents == 1 {
+            "incident"
+        } else {
+            "incidents"
+        };
+        let text = format!("{} open {noun}", status.open_incidents);
+        line.push_str(&format!(" · {}", paint(color, AMBER, &text)));
+    }
+    line
 }
 
 /// The local UTC offset from `date +%z`; 0 (UTC) when that fails or is slow.
@@ -1161,7 +1187,8 @@ pub async fn route(cmd: RouteCmd) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn wire_name<T: serde::Serialize + std::fmt::Debug>(v: &T) -> String {
+/// The snake_case wire name of an enum value, such as `auxiliary` or `guard_failure`.
+pub(crate) fn wire_name<T: serde::Serialize + std::fmt::Debug>(v: &T) -> String {
     match serde_json::to_value(v) {
         Ok(Value::String(s)) => s,
         _ => format!("{v:?}").to_lowercase(),
@@ -1250,10 +1277,21 @@ fn passed_count(card: &Scorecard) -> String {
     format!("{passed}/{}", card.results.len())
 }
 
-/// `probe <target>`: runs the admission suite now and prints each case.
-pub async fn probe(target: Target) -> anyhow::Result<ExitCode> {
+/// Whether `card` is the first scorecard of its model: no `earlier` card has the same model
+/// (or, when the model is unknown, the same target).
+pub fn first_of_its_model(earlier: &[Scorecard], card: &Scorecard) -> bool {
+    match &card.model {
+        Some(m) => !earlier.iter().any(|c| c.model.as_ref() == Some(m)),
+        None => !earlier.iter().any(|c| c.target == card.target),
+    }
+}
+
+/// `probe <target>`: runs the admission suite now and prints each case. With `vault.learn`
+/// on, the verdict for a model probed for the first time is filed as a learning.
+pub async fn probe(target: Target, yes: bool) -> anyhow::Result<ExitCode> {
     let paths = Paths::resolve()?;
     let client = connect(&paths, "turbid-cli").await?;
+    let earlier = client.scorecards().await.unwrap_or_default();
     println!("probing {target}; this sends a few short requests to it");
     let card = client.probe(target).await?;
     println!(
@@ -1280,6 +1318,35 @@ pub async fn probe(target: Target) -> anyhow::Result<ExitCode> {
         })
         .collect();
     print_table(["CASE", "CLASS", "RESULT", "MS", "DETAIL"], &rows);
+    if first_of_its_model(&earlier, &card)
+        && let Ok(resolved) = load_config(&paths, &cwd()?)
+        && resolved.config.vault.learn
+    {
+        let model = card.model.as_deref().unwrap_or("an unnamed model");
+        let mut body = format!(
+            "Turbid probed {model} on {} for the first time: {} cases passed; routable for: {}.\n\n",
+            card.target,
+            passed_count(&card),
+            class_names(&card.passed_classes)
+        );
+        for r in &card.results {
+            body.push_str(&format!(
+                "- {} ({}): {} in {} ms, {}\n",
+                r.name,
+                wire_name(&r.class),
+                if r.passed { "pass" } else { "FAIL" },
+                r.ms,
+                r.detail
+            ));
+        }
+        file_learning(
+            &resolved.config,
+            &format!("Turbid: probe of {model} on {}", card.target),
+            &body,
+            yes,
+        )
+        .await;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1361,7 +1428,12 @@ pub enum ProposalsCmd {
     /// Show a proposal's rationale, evidence and diff
     Show { id: String },
     /// Write a proposal's change to its config file
-    Approve { id: String },
+    Approve {
+        id: String,
+        /// With vault.learn on, file the learning about it without asking
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// Turn a proposal down without changing anything
     Reject { id: String },
 }
@@ -1407,13 +1479,33 @@ pub async fn proposals(cmd: Option<ProposalsCmd>) -> anyhow::Result<ExitCode> {
                 println!();
             }
         }
-        ProposalsCmd::Approve { id } => {
+        ProposalsCmd::Approve { id, yes } => {
             let p = client.decide_proposal(&id, true).await?;
             let file = proposal_file(&paths, &client, p.target_file).await;
             style.line(
                 Mark::Ok,
                 &format!("approved {}; wrote {file} and reloaded the config", p.id),
             );
+            if let Ok(resolved) = load_config(&paths, &cwd()?) {
+                let noun = if p.evidence.len() == 1 {
+                    "trace"
+                } else {
+                    "traces"
+                };
+                let body = format!(
+                    "{}\n\nEvidence: {} {noun}.\n\n```diff\n{}\n```\n",
+                    p.rationale,
+                    p.evidence.len(),
+                    p.diff.trim_end()
+                );
+                file_learning(
+                    &resolved.config,
+                    &format!("Turbid: {}", p.title),
+                    &body,
+                    yes,
+                )
+                .await;
+            }
         }
         ProposalsCmd::Reject { id } => {
             let p = client.decide_proposal(&id, false).await?;
@@ -1433,6 +1525,339 @@ async fn proposal_file(paths: &Paths, client: &ControlClient, target: ProposalTa
             .ok()
             .and_then(|s| s.repo_file)
             .unwrap_or_else(|| format!("the repo's {REPO_CONFIG}")),
+    }
+}
+
+// ---- learnings ----
+
+/// How long vault-mcp gets to start for a learning.
+const LEARN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Files a learning in the vault with `vault_learn` under `vault.learn_domain`, only when
+/// `vault.learn` is on: shows the preview first, then files it when `yes` or the user
+/// answers "y". Problems are printed as warnings; the command that learned something has
+/// already done its work.
+pub async fn file_learning(config: &config::Config, title: &str, body: &str, yes: bool) {
+    if !config.vault.learn {
+        return;
+    }
+    let style = Style::detect();
+    let domain = &config.vault.learn_domain;
+    let vault = match tokio::time::timeout(
+        LEARN_TIMEOUT,
+        turbid_mcp::vault::Vault::connect(&config.vault),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            style.line(Mark::Warn, &format!("learning not filed: {e:#}"));
+            return;
+        }
+        Err(_) => {
+            style.line(
+                Mark::Warn,
+                "learning not filed: vault-mcp did not start within 20 s",
+            );
+            return;
+        }
+    };
+    let preview = match vault.learn(domain, title, body, true).await {
+        Ok(p) => p,
+        Err(e) => {
+            style.line(Mark::Warn, &format!("learning not filed: {e:#}"));
+            return;
+        }
+    };
+    println!("\nlearning for the vault ({domain}): {title}");
+    for line in preview.lines() {
+        println!("{}", style.dim(&format!("  {line}")));
+    }
+    if !yes && !confirm("file this learning in the vault?") {
+        println!("learning not filed; pass --yes to file it without asking");
+        return;
+    }
+    match vault.learn(domain, title, body, false).await {
+        Ok(done) => {
+            let done = done.lines().next().unwrap_or("done").to_owned();
+            style.line(Mark::Ok, &format!("learning filed under {domain}: {done}"));
+        }
+        Err(e) => style.line(Mark::Warn, &format!("learning not filed: {e:#}")),
+    }
+}
+
+// ---- incidents ----
+
+/// Incidents from the running daemon when one answers, else (or when it cannot answer)
+/// straight from the incident folder the daemon writes.
+pub struct IncidentSource {
+    client: Option<ControlClient>,
+    log: IncidentLog,
+}
+
+impl IncidentSource {
+    pub async fn open(paths: &Paths) -> Self {
+        Self {
+            client: try_connect(paths, "turbid-cli", Duration::from_secs(2)).await,
+            log: IncidentLog::new(&paths.incidents_dir()),
+        }
+    }
+
+    /// Every incident, most recently seen first.
+    pub async fn list(&self) -> anyhow::Result<Vec<Incident>> {
+        if let Some(c) = &self.client {
+            match c.incidents(None).await {
+                Ok(list) => return Ok(list),
+                Err(e) => tracing::debug!(error = %e, "reading incidents from the folder"),
+            }
+        }
+        self.log.list()
+    }
+
+    /// The incident `id`, or `None`; an id that is not `i-<hex>` is an error.
+    pub async fn get(&self, id: &str) -> anyhow::Result<Option<Incident>> {
+        let local = self.log.get(id)?;
+        if self.client.is_some() {
+            let found = self.list().await?.into_iter().find(|i| i.id == id);
+            return Ok(found.or(local));
+        }
+        Ok(local)
+    }
+
+    /// Moves `id` to `state`; returns the incident in its new state.
+    pub async fn set_state(&self, id: &str, state: IncidentState) -> anyhow::Result<Incident> {
+        self.log.get(id)?;
+        if let Some(c) = &self.client {
+            match c.set_incident_state(id, state).await {
+                Ok(i) => return Ok(i),
+                Err(e) => tracing::debug!(error = %e, "changing the incident in the folder"),
+            }
+        }
+        self.log.set_state(id, state)?;
+        self.log.get(id)?.ok_or_else(|| {
+            anyhow::anyhow!("incident {id} disappeared while it was changed; list them again")
+        })
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IncidentsCmd {
+    /// List every incident, most recently seen first (the default)
+    List,
+    /// Show an incident's versions, trace and redacted fixture
+    Show { id: String },
+    /// Mark an incident dismissed: it stays on disk but `turbid improve` skips it
+    Dismiss { id: String },
+}
+
+/// `incidents [list|show|dismiss]`.
+pub async fn incidents(cmd: Option<IncidentsCmd>) -> anyhow::Result<ExitCode> {
+    let style = Style::detect();
+    let paths = Paths::resolve()?;
+    let source = IncidentSource::open(&paths).await;
+    match cmd.unwrap_or(IncidentsCmd::List) {
+        IncidentsCmd::List => {
+            let list = source.list().await?;
+            if list.is_empty() {
+                println!(
+                    "no incidents; turbid records one whenever it meets something it cannot handle"
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            let rows: Vec<[String; 6]> = list
+                .iter()
+                .map(|i| {
+                    [
+                        i.id.clone(),
+                        wire_name(&i.state),
+                        wire_name(&i.kind),
+                        i.count.to_string(),
+                        format_utc(i.last_seen_ms),
+                        i.title.clone(),
+                    ]
+                })
+                .collect();
+            print_table(
+                ["ID", "STATE", "KIND", "COUNT", "LAST SEEN (UTC)", "TITLE"],
+                &rows,
+            );
+        }
+        IncidentsCmd::Show { id } => {
+            let i = source.get(&id).await?.ok_or_else(|| {
+                anyhow::anyhow!("no incident {id}; list them with `turbid incidents`")
+            })?;
+            println!("{} · {}", i.id, i.title);
+            println!(
+                "  {} · {} · seen {} time{} · first {} UTC · last {} UTC",
+                wire_name(&i.kind),
+                wire_name(&i.state),
+                i.count,
+                if i.count == 1 { "" } else { "s" },
+                format_utc(i.first_seen_ms),
+                format_utc(i.last_seen_ms)
+            );
+            println!("  signature: {}", i.signature);
+            println!(
+                "  versions: turbid {} · claude code {} · backend {}",
+                i.versions.turbid,
+                i.versions.claude_code.as_deref().unwrap_or("unknown"),
+                i.versions.backend.as_deref().unwrap_or("unknown")
+            );
+            if let Some(t) = &i.trace_id {
+                println!("  trace: {t} (`turbid why {t}` explains it)");
+            }
+            match &i.fixture {
+                Some(f) => {
+                    let text = serde_json::to_string_pretty(f).context(
+                        "could not encode the fixture; this is a turbid bug, please report it",
+                    )?;
+                    println!("  fixture (redacted, no prompt text):");
+                    for line in text.lines() {
+                        println!("    {line}");
+                    }
+                }
+                None => println!("  no fixture was recorded"),
+            }
+            println!("\ndraft a fix with `turbid improve {}`", i.id);
+        }
+        IncidentsCmd::Dismiss { id } => {
+            let i = source.set_state(&id, IncidentState::Dismissed).await?;
+            style.line(
+                Mark::Ok,
+                &format!(
+                    "dismissed {}; `turbid improve` skips it unless you name it",
+                    i.id
+                ),
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---- shadow ----
+
+/// A request class by its wire name (`main`, `subagent`, `workflow`, `compaction`,
+/// `auxiliary`, `mcp`).
+pub fn parse_class(s: &str) -> Result<RequestClass, String> {
+    serde_json::from_value(Value::String(s.to_lowercase())).map_err(|_| {
+        format!(
+            "\"{s}\" is not a request class; use main, subagent, workflow, compaction, auxiliary or mcp"
+        )
+    })
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+pub struct ShadowArgs {
+    #[command(subcommand)]
+    pub action: Option<ShadowCmd>,
+    /// The local target to replay against, `local:<backend>`
+    #[arg(required = true)]
+    pub target: Option<Target>,
+    /// Replay captured requests of this class
+    #[arg(long, value_name = "CLASS", value_parser = parse_class, required = true)]
+    pub class: Option<RequestClass>,
+    /// How many of the newest captures to replay (default: shadow.min_samples)
+    #[arg(short = 'n', long = "samples", value_name = "N")]
+    pub n: Option<u32>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ShadowCmd {
+    /// List every shadow run, newest first
+    Runs,
+}
+
+/// How often `shadow` asks whether its run has finished, and for how long.
+const SHADOW_POLL: Duration = Duration::from_millis(250);
+const SHADOW_WAIT: Duration = Duration::from_secs(3600);
+
+fn percent(agreement: f64) -> String {
+    format!("{:.0}%", agreement * 100.0)
+}
+
+/// `shadow <target> --class <c> [-n N]` and `shadow runs`.
+pub async fn shadow(args: ShadowArgs) -> anyhow::Result<ExitCode> {
+    let paths = Paths::resolve()?;
+    let client = connect(&paths, "turbid-cli").await?;
+    if let Some(ShadowCmd::Runs) = args.action {
+        let runs = client.shadow_runs().await?;
+        if runs.is_empty() {
+            println!(
+                "no shadow runs yet; `turbid shadow local:<backend> --class <class>` starts one (it needs capture.enabled)"
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
+        let rows: Vec<[String; 6]> = runs
+            .iter()
+            .map(|r| {
+                [
+                    r.id.clone(),
+                    format_utc(r.ts_ms),
+                    r.target.to_string(),
+                    wire_name(&r.class),
+                    format!("{}/{}", r.agreed, r.samples),
+                    percent(r.agreement),
+                ]
+            })
+            .collect();
+        print_table(
+            ["ID", "TIME (UTC)", "TARGET", "CLASS", "AGREED", "AGREEMENT"],
+            &rows,
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (Some(target), Some(class)) = (args.target, args.class) else {
+        anyhow::bail!(
+            "name a target and a class, such as `turbid shadow local:qwen8b --class auxiliary`"
+        );
+    };
+    let id = client.shadow(target.clone(), class, args.n).await?;
+    println!(
+        "started shadow run {id}: replaying captured {} requests against {target} in the background; waiting for it (Ctrl-C stops waiting, not the run)",
+        wire_name(&class)
+    );
+    let deadline = Instant::now() + SHADOW_WAIT;
+    let run = loop {
+        if let Some(run) = client.shadow_runs().await?.into_iter().find(|r| r.id == id) {
+            break run;
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "shadow run {id} has not finished after an hour; check `turbid shadow runs` later"
+            );
+        }
+        tokio::time::sleep(SHADOW_POLL).await;
+    };
+    print_shadow_run(&run);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_shadow_run(run: &ShadowRun) {
+    println!(
+        "{} · {} · {} · agreed with Claude on {}/{} ({}) · {} UTC",
+        run.id,
+        run.target,
+        wire_name(&run.class),
+        run.agreed,
+        run.samples,
+        percent(run.agreement),
+        format_utc(run.ts_ms)
+    );
+    let rows: Vec<[String; 3]> = run
+        .details
+        .iter()
+        .map(|d| {
+            [
+                d.capture_id.clone(),
+                if d.agreed { "yes" } else { "no" }.to_owned(),
+                d.reason.clone(),
+            ]
+        })
+        .collect();
+    if !rows.is_empty() {
+        println!();
+        print_table(["CAPTURE", "AGREED", "WHY"], &rows);
     }
 }
 
@@ -1547,6 +1972,79 @@ mod tests {
         write_atomic(&target, "b").unwrap();
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
+    }
+
+    fn status(escalations: Vec<turbid_core::protocol::EscalationView>, open: u32) -> StatusReport {
+        let defaults = config::Config::default();
+        let mut v = serde_json::json!({
+            "daemon_version": "0.3.0",
+            "uptime_s": 1,
+            "mode": defaults.mode,
+            "auth": defaults.auth,
+            "features": defaults.features,
+            "backends": [],
+            "gpu_paused": null,
+            "repo_file": null,
+        });
+        v["escalations"] = serde_json::to_value(escalations).unwrap();
+        v["open_incidents"] = open.into();
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn statusline_shows_escalations_and_open_incidents() {
+        let quiet = statusline_text(&status(vec![], 0), &[], 0, false);
+        assert_eq!(
+            quiet,
+            "turbid ● no local backend · 0 local today · $0.00 saved"
+        );
+        let busy = status(
+            vec![turbid_core::protocol::EscalationView {
+                session: "s1".into(),
+                class: RequestClass::Subagent,
+                turns_left: 2,
+                to: "claude:sonnet".parse().unwrap(),
+            }],
+            3,
+        );
+        assert_eq!(
+            statusline_text(&busy, &[], 0, false),
+            "turbid ● no local backend · 0 local today · $0.00 saved · 1 escalated to Claude (subagent 2 turns left) · 3 open incidents"
+        );
+        let one = statusline_text(&status(vec![], 1), &[], 0, false);
+        assert!(one.ends_with(" · 1 open incident"), "{one}");
+        assert!(statusline_text(&busy, &[], 0, true).contains(AMBER));
+    }
+
+    #[test]
+    fn first_scorecard_of_a_model_is_learned_once() {
+        let card = |target: &str, model: Option<&str>| Scorecard {
+            target: target.parse().unwrap(),
+            model: model.map(str::to_owned),
+            ts_ms: 1,
+            results: vec![],
+            passed_classes: vec![],
+        };
+        let new = card("local:a", Some("qwen3:8b"));
+        assert!(first_of_its_model(&[], &new));
+        assert!(first_of_its_model(&[card("local:a", Some("gemma3"))], &new));
+        assert!(!first_of_its_model(
+            &[card("local:b", Some("qwen3:8b"))],
+            &new
+        ));
+        let unnamed = card("local:a", None);
+        assert!(!first_of_its_model(&[card("local:a", Some("x"))], &unnamed));
+        assert!(first_of_its_model(&[card("local:b", None)], &unnamed));
+    }
+
+    #[test]
+    fn classes_parse_by_wire_name() {
+        assert_eq!(parse_class("Compaction"), Ok(RequestClass::Compaction));
+        assert!(
+            parse_class("bogus")
+                .unwrap_err()
+                .contains("not a request class")
+        );
     }
 
     #[test]

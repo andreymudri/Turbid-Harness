@@ -33,18 +33,41 @@ O que o M2 acrescenta:
   aprova ou rejeita (`turbid proposals`), nunca aplicadas ao vivo.
 - Duas telas novas no painel, Probes e Proposals.
 
-Planejado, ainda não disponível:
+O que o M3 traz:
 
-- **Stream guard e escalonamento** (M3).
-- Backends **vLLM, SGLang e LM Studio** (M3). Por enquanto um backend desses tipos não é
-  iniciado; o `turbid daemon status` mostra ele como unhealthy, "arrives in a later milestone".
+- **Stream guard e escalonamento**: no modo API key toda resposta local passa por um guard que
+  segura cada chamada de ferramenta até o JSON dela fechar e confere contra o schema da
+  ferramenta, transforma chamadas de ferramenta escritas como texto em chamadas de verdade e
+  barra loops. Uma resposta ruim cai para o Claude antes do Claude Code ver; quando o conteúdo
+  já saiu, o turno termina com um `overloaded_error` que o Claude Code tenta de novo, e os
+  próximos turnos da sessão vão para o Claude.
+- **Incidentes e auto-reparo**: toda falha deixa um incidente redigido (sem texto do prompt)
+  (`turbid incidents`, e uma tela nova Incidents no painel). O `turbid improve` rascunha a
+  correção de um deles como pull request draft com uma fixture de regressão, usando o Claude
+  Code headless numa worktree separada; ele nunca faz merge.
+- **Fixtures de conformidade** reenviadas pelo proxy na CI, e um teste do guard com modelo
+  real.
+- **Shadow replay**: com a captura ligada (desligada por padrão), reenvie requisições recentes
+  do Claude para um modelo local e veja o quanto ele concorda (`turbid shadow`); o tuner quer
+  um run desses antes de propor mandar uma classe para o modelo local.
+- **Plugins**: programas seus podem reordenar ou vetar o roteamento, reescrever requisições
+  locais, pedir escalonamento e receber todo trace, por JSON-RPC no stdio, falhando abertos.
+- **Slash commands `/turbid:*`** no Claude Code (`status`, `why`, `pin`, `auto`, `proposals`).
+- **Aprendizados** registrados no seu vault depois de aprovações, primeiras probes e correções
+  rascunhadas, só com `vault.learn` ligado e depois de uma prévia.
+- **Exportação OpenTelemetry** dos traces como spans OTLP/HTTP, sem texto do prompt.
+- Backends **vLLM, SGLang e LM Studio** (tipos `vllm`, `sglang` e `lm-studio`), encontrados pelo
+  `turbid init` nas portas padrão.
+
+Os guias são [docs/reliability.pt-BR.md](docs/reliability.pt-BR.md) e
+[docs/plugins.pt-BR.md](docs/plugins.pt-BR.md).
 
 Status: pré-lançamento, em desenvolvimento ativo. Nada foi publicado ainda.
 
 ## Início rápido
 
-Você precisa de Linux, um toolchain Rust, um servidor de modelos local (Ollama ou llama.cpp) com
-um modelo baixado e o Claude Code logado com a sua assinatura.
+Você precisa de Linux, um toolchain Rust, um servidor de modelos local (Ollama, llama.cpp,
+vLLM, SGLang ou LM Studio) com um modelo disponível e o Claude Code logado com a sua assinatura.
 
 ```sh
 cargo install --path crates/turbid-cli   # compila o binário `turbid`

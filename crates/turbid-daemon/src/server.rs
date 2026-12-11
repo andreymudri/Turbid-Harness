@@ -14,7 +14,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
-use turbid_core::incident::{IncidentKind, redact};
+use turbid_core::incident::{Incident, IncidentKind, IncidentState, redact, safe_name};
 use turbid_core::protocol::{
     Event, EventEnvelope, Hello, Method, PROTOCOL_VERSION, RpcError, RpcErrorCode, RpcRequest,
     RpcResponse, ServerMessage, TraceRecord, Verdict, WhyReport,
@@ -39,6 +39,10 @@ const KNOWN_METHODS: &[&str] = &[
     "proposals",
     "decide_proposal",
     "tune",
+    "incidents",
+    "set_incident_state",
+    "shadow",
+    "shadow_runs",
 ];
 
 /// Wraps a listener handed over by systemd.
@@ -176,7 +180,7 @@ pub(crate) async fn serve(
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     let s = shared.clone();
-                    conns.spawn(handle(s, stream));
+                    conns.spawn(crate::in_panic_scope(handle(s, stream)));
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "accept failed");
@@ -266,10 +270,11 @@ fn parse(shared: &Shared, line: &str) -> Result<RpcRequest, Box<ServerMessage>> 
                 .and_then(Value::as_str);
             match method {
                 Some(name) if !KNOWN_METHODS.contains(&name) => {
+                    let shown = safe_name(name, "method");
                     shared.record_incident(
                         IncidentKind::UnparsedEvent,
-                        name,
-                        &format!("a client sent the unknown method {name}"),
+                        &shown,
+                        &format!("a client sent the unknown method {shown}"),
                         Some(redact(&value)),
                     );
                     Err(Box::new(err(
@@ -396,6 +401,14 @@ async fn handle(shared: Arc<Shared>, stream: UnixStream) {
                     )
                 }
             }
+            Method::Incidents { state } => incidents(&shared, id, state),
+            Method::SetIncidentState { id: iid, state } => {
+                set_incident_state(&shared, id, &iid, state)
+            }
+            Method::Shadow { target, class, n } => {
+                reply(id, crate::shadow::start(&shared, target, class, n))
+            }
+            Method::ShadowRuns => reply(id, crate::shadow::runs(&shared)),
             Method::Shutdown => {
                 let sent = send(&mut w, &ok(id, Value::Null)).await;
                 shared.request_stop();
@@ -450,6 +463,62 @@ fn set_live(shared: &Arc<Shared>, id: u64, key: &str, value: &Value) -> ServerMe
         );
     }
     ok(id, Value::Null)
+}
+
+/// `Incidents`: newest first, only those in `state` when it is set.
+fn incidents(shared: &Shared, id: u64, state: Option<IncidentState>) -> ServerMessage {
+    match shared.incidents.list() {
+        Ok(all) => {
+            let list: Vec<Incident> = all
+                .into_iter()
+                .filter(|i| state.is_none_or(|s| i.state == s))
+                .collect();
+            to_value(id, &list)
+        }
+        Err(e) => err(
+            id,
+            RpcErrorCode::Internal,
+            format!("could not read the incidents ({e:#}); check the data directory"),
+        ),
+    }
+}
+
+/// `SetIncidentState`: the incident in its new state, also broadcast as
+/// `IncidentRecorded` so subscribers update it.
+fn set_incident_state(shared: &Shared, id: u64, iid: &str, state: IncidentState) -> ServerMessage {
+    match shared.incidents.get(iid) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return err(
+                id,
+                RpcErrorCode::BadRequest,
+                format!("no incident {iid}; list them with `turbid incidents`"),
+            );
+        }
+        Err(e) => return err(id, RpcErrorCode::BadRequest, format!("{e:#}")),
+    }
+    let updated = shared
+        .incidents
+        .set_state(iid, state)
+        .and_then(|()| shared.incidents.get(iid));
+    match updated {
+        Ok(Some(incident)) => {
+            shared.broadcast(Event::IncidentRecorded {
+                incident: incident.clone(),
+            });
+            to_value(id, &incident)
+        }
+        Ok(None) => err(
+            id,
+            RpcErrorCode::Internal,
+            format!("incident {iid} vanished while it was updated; retry"),
+        ),
+        Err(e) => err(
+            id,
+            RpcErrorCode::Internal,
+            format!("could not update incident {iid} ({e:#}); check the data directory"),
+        ),
+    }
 }
 
 /// `Pin`: a local target must name a configured backend.

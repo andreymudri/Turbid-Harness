@@ -9,6 +9,7 @@ use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
+use turbid_backends::compat::CompatKind;
 use turbid_core::config::BackendKind;
 use turbid_core::paths::{Paths, REPO_CONFIG};
 
@@ -28,7 +29,8 @@ pub struct InitArgs {
     /// Replace an existing config.toml (and .turbid.toml with --repo)
     #[arg(long)]
     pub force: bool,
-    /// Probe this server instead of Ollama on :11434 and llama.cpp on :8080
+    /// Probe this server instead of the default ports (Ollama :11434, llama.cpp :8080, vLLM
+    /// :8000, SGLang :30000, LM Studio :1234)
     #[arg(long, value_name = "URL")]
     pub detect_url: Option<String>,
     /// Also write a starter .turbid.toml with routes in the current directory
@@ -101,7 +103,7 @@ impl Server {
         match self.kind {
             BackendKind::Ollama => "Ollama",
             BackendKind::LlamaCpp => "llama.cpp",
-            _ => "server",
+            kind => CompatKind::from_backend_kind(kind).map_or("server", CompatKind::label),
         }
     }
 }
@@ -181,7 +183,74 @@ async fn probe_llamacpp(http: &Http, url: &str) -> Option<Server> {
     })
 }
 
-/// Probes `url` (as Ollama, then llama.cpp), or the default local ports.
+/// The config kind of a vLLM, SGLang or LM Studio server.
+fn compat_kind(kind: CompatKind) -> BackendKind {
+    match kind {
+        CompatKind::Vllm => BackendKind::Vllm,
+        CompatKind::Sglang => BackendKind::Sglang,
+        CompatKind::LmStudio => BackendKind::LmStudio,
+    }
+}
+
+/// `GET /v1/models` as a list of models; `None` unless it answers 2xx with a `data` list.
+async fn openai_models(http: &Http, url: &str, loaded: bool) -> Option<(Vec<Model>, Value)> {
+    let body = http.get_ok(&format!("{url}/v1/models")).await?;
+    let models = body
+        .get("data")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|m| {
+            Some(Model {
+                name: m.get("id").and_then(Value::as_str)?.to_owned(),
+                size: 0,
+                loaded,
+                // vLLM reports the context it serves as `max_model_len`.
+                context: m
+                    .get("max_model_len")
+                    .and_then(Value::as_u64)
+                    .and_then(|c| u32::try_from(c).ok()),
+            })
+        })
+        .collect();
+    Some((models, body))
+}
+
+/// vLLM and SGLang answer `GET /health` with 200; LM Studio is checked through its model
+/// list alone. vLLM and SGLang serve the models they were started with; LM Studio lists
+/// what it can load.
+async fn probe_compat(http: &Http, kind: CompatKind, url: &str) -> Option<Server> {
+    if kind != CompatKind::LmStudio {
+        match http.get_json(&format!("{url}/health")).await {
+            Ok((200, _)) => {}
+            _ => return None,
+        }
+    }
+    let (models, _) = openai_models(http, url, kind != CompatKind::LmStudio).await?;
+    Some(Server {
+        kind: compat_kind(kind),
+        url: url.to_owned(),
+        models,
+    })
+}
+
+/// The server at `url` when its first listed model is `owned_by` `vllm` or `sglang`.
+async fn probe_owned_by(http: &Http, url: &str) -> Option<Server> {
+    let owner = {
+        let (_, body) = openai_models(http, url, true).await?;
+        body.pointer("/data/0/owned_by")
+            .and_then(Value::as_str)
+            .map(str::to_lowercase)?
+    };
+    let kind = match owner.as_str() {
+        "vllm" => CompatKind::Vllm,
+        "sglang" => CompatKind::Sglang,
+        _ => return None,
+    };
+    probe_compat(http, kind, url).await
+}
+
+/// Probes `url` (as Ollama, then vLLM or SGLang by the `owned_by` of its models, then
+/// llama.cpp, then LM Studio), or the default local ports of all five.
 pub async fn detect(detect_url: Option<&str>) -> anyhow::Result<Vec<Server>> {
     let http = Http::new()?;
     let mut found = Vec::new();
@@ -190,17 +259,28 @@ pub async fn detect(detect_url: Option<&str>) -> anyhow::Result<Vec<Server>> {
             let url = url.trim_end_matches('/');
             if let Some(s) = probe_ollama(&http, url).await {
                 found.push(s);
+            } else if let Some(s) = probe_owned_by(&http, url).await {
+                found.push(s);
             } else if let Some(s) = probe_llamacpp(&http, url).await {
+                found.push(s);
+            } else if let Some(s) = probe_compat(&http, CompatKind::LmStudio, url).await {
                 found.push(s);
             }
         }
         None => {
-            let (o, l) = tokio::join!(
-                probe_ollama(&http, OLLAMA_URL),
-                probe_llamacpp(&http, LLAMACPP_URL)
+            let (vllm, sglang, lmstudio) = (
+                CompatKind::Vllm.default_url(),
+                CompatKind::Sglang.default_url(),
+                CompatKind::LmStudio.default_url(),
             );
-            found.extend(o);
-            found.extend(l);
+            let (o, l, v, s, m) = tokio::join!(
+                probe_ollama(&http, OLLAMA_URL),
+                probe_llamacpp(&http, LLAMACPP_URL),
+                probe_compat(&http, CompatKind::Vllm, &vllm),
+                probe_compat(&http, CompatKind::Sglang, &sglang),
+                probe_compat(&http, CompatKind::LmStudio, &lmstudio),
+            );
+            found.extend([o, l, v, s, m].into_iter().flatten());
         }
     }
     Ok(found)
@@ -245,7 +325,11 @@ pub fn render_config(server: &Server, model: &Model) -> String {
     let name = backend_name(&model.name);
     let kind = match server.kind {
         BackendKind::Ollama => "ollama",
-        _ => "llama-cpp",
+        BackendKind::LlamaCpp => "llama-cpp",
+        BackendKind::Vllm => "vllm",
+        BackendKind::Sglang => "sglang",
+        BackendKind::LmStudio => "lm-studio",
+        BackendKind::Anthropic => "anthropic",
     };
     let context = match model.context {
         Some(c) => format!(
@@ -255,7 +339,8 @@ pub fn render_config(server: &Server, model: &Model) -> String {
     };
     let slots_hint = match server.kind {
         BackendKind::Ollama => " (match OLLAMA_NUM_PARALLEL)",
-        _ => " (match llama-server --parallel)",
+        BackendKind::LlamaCpp => " (match llama-server --parallel)",
+        _ => "",
     };
     format!(
         "# Turbid user config, written by `turbid init`.\n\
@@ -436,10 +521,13 @@ pub async fn run(args: InitArgs) -> anyhow::Result<ExitCode> {
         if servers.is_empty() {
             match &args.detect_url {
                 Some(url) => anyhow::bail!(
-                    "no Ollama or llama.cpp server answered at {url}; check the address and that the server is running"
+                    "no Ollama, llama.cpp, vLLM, SGLang or LM Studio server answered at {url}; check the address and that the server is running"
                 ),
                 None => anyhow::bail!(
-                    "no local model server answered at {OLLAMA_URL} (Ollama) or {LLAMACPP_URL} (llama.cpp); start one, or pass --detect-url with its address"
+                    "no local model server answered at {OLLAMA_URL} (Ollama), {LLAMACPP_URL} (llama.cpp), {} (vLLM), {} (SGLang) or {} (LM Studio); start one, or pass --detect-url with its address",
+                    CompatKind::Vllm.default_url(),
+                    CompatKind::Sglang.default_url(),
+                    CompatKind::LmStudio.default_url()
                 ),
             }
         }
@@ -605,6 +693,35 @@ mod tests {
         assert_eq!(cfg.backends["qwen3-8b"].context, Some(32768));
         let repo: turbid_core::config::Config = toml::from_str(&render_repo("qwen3-8b")).unwrap();
         assert_eq!(repo.routes.len(), 1);
+    }
+
+    #[test]
+    fn compat_servers_render_their_config_kind() {
+        for (kind, name) in [
+            (BackendKind::Vllm, "vllm"),
+            (BackendKind::Sglang, "sglang"),
+            (BackendKind::LmStudio, "lm-studio"),
+        ] {
+            let s = Server {
+                kind,
+                url: "http://127.0.0.1:8000".into(),
+                models: vec![],
+            };
+            let text = render_config(&s, &model("Qwen/Qwen3-32B", 0, true));
+            assert!(text.contains(&format!("kind = \"{name}\"")), "{text}");
+            let cfg: turbid_core::config::Config = toml::from_str(&text).unwrap();
+            assert_eq!(cfg.backends["qwen3-32b"].kind, kind);
+            assert!(turbid_core::config::check(&cfg).is_empty());
+        }
+        assert_eq!(
+            Server {
+                kind: BackendKind::LmStudio,
+                url: String::new(),
+                models: vec![]
+            }
+            .label(),
+            "LM Studio"
+        );
     }
 
     #[test]

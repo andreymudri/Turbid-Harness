@@ -150,7 +150,9 @@ buffered, and while the local model sends nothing (or the request waits for a sl
 sends an `event: ping` every 5 seconds.
 
 Local errors are reworded the way Anthropic would put them: a context overflow becomes a 400
-`invalid_request_error` with the token counts, another 4xx becomes a 400
+`invalid_request_error` with the token counts (`prompt is too long: N tokens > M maximum`, read
+from the server's wording whichever order it gives them in; when the server gives no count,
+N is one over the limit), another 4xx becomes a 400
 `invalid_request_error`, and anything else a 529 `overloaded_error`.
 
 ### Claude targets
@@ -276,7 +278,8 @@ now. It reads the last 7 days of traces and the scorecards and, with at least 20
 evidence, may propose:
 
 - routing a class that went to Claude to a local target first, when that target has a fresh,
-  passing scorecard for the class and fails under 2% of its other requests;
+  passing scorecard for the class, fails under 2% of its other requests, and has a recent
+  passing shadow replay of the class (see [reliability.md](reliability.md));
 - removing a local target from a class's route when it failed or escalated at least 10% of that
   class;
 - turning a pin that every request of a class used into a rule.

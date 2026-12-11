@@ -32,7 +32,7 @@ Como as camadas se combinam:
 ## Chaves que exigem confiança
 
 Um arquivo de repositório sempre pode definir `mode`, `auth`, `features`, `routes`, `privacy`,
-`escalation`, `pricing`, `quota` e `probes`. As chaves abaixo podem executar código ou abrir conexões; por isso, num
+`escalation`, `pricing`, `quota`, `probes` e `shadow`. As chaves abaixo podem executar código ou abrir conexões; por isso, num
 arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nesse repositório
 (ADR-017):
 
@@ -43,6 +43,9 @@ arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nes
 - `plugins`
 - `proxy`
 - `pin`
+- `capture`
+- `otel`
+- `self_repair`
 
 A confiança é registrada sobre o conteúdo do arquivo e de cada manifesto de ferramenta que as
 entradas de `tools` trazem do repositório (um arquivo listado, ou os `*.toml` de uma pasta
@@ -88,12 +91,13 @@ Nenhum backend por padrão; `turbid init` escreve um para o servidor que encontr
 
 | Chave | Padrão | Significado |
 | --- | --- | --- |
-| `kind` | obrigatório | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` ou `anthropic` |
+| `kind` | obrigatório | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` (`lmstudio` também é aceito) ou `anthropic` |
 | `url` | obrigatório | URL base `http://` ou `https://` do servidor |
 | `model` | nenhum | Nome do modelo que o servidor deve usar |
 | `context` | nenhum | Contexto que o servidor está configurado para servir, em tokens |
 | `slots` | `1` | Quantas requisições ele roda ao mesmo tempo (no mínimo 1) |
 | `enabled` | `true` | Use `false` para manter um backend declarado mas sem uso |
+| `api_key_env` | nenhum | `vllm`, `sglang`, `lm-studio`: variável de ambiente cujo valor vai como `Authorization: Bearer <chave>` (nada quando não definida ou vazia) |
 
 ### `[[routes]]`
 
@@ -179,7 +183,12 @@ Probes de admissão: uma bateria curta de requisições por classe (`auxiliary`,
 
 ### `[plugins]`
 
-Comandos de hook (M3). Todos têm padrão `[]`: `route`, `request`, `stream_end`, `event`.
+Comandos de hook (M3). As quatro listas de hook têm padrão `[]`.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `route`, `request`, `stream_end`, `event` | `[]` | Executáveis de plugin para cada hook |
+| `budget_ms` | `20` | Milissegundos que qualquer chamada de hook (`route`, `request`, `stream_end`) pode levar antes de a resposta ser ignorada (no mínimo 1); as notificações `event` não são esperadas |
 
 ### `[vault]`
 
@@ -188,6 +197,49 @@ Comandos de hook (M3). Todos têm padrão `[]`: `route`, `request`, `stream_end`
 | `command` | `["npx", "-y", "@andreymudri/vault-mcp"]` | Inicia o vault-mcp por stdio |
 | `path` | nenhum | Pasta do vault, para a busca de reserva só de leitura |
 | `learn_domain` | `"turbid"` | Domínio usado para as notas do vault sobre o Turbid |
+| `learn` | `false` | Registra aprendizados com `vault_learn` em `learn_domain` (M3). Desligado: nada é escrito no vault |
+
+### `[capture]`
+
+O armazenamento de capturas que o shadow replay lê (M3). Desligado por padrão; quando ligado,
+corpos de requisição e respostas do Claude ficam em disco em arquivos que só você lê (0600).
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `enabled` | `false` | Guarda corpos de requisição e respostas servidos pelo Claude, por classe |
+| `max_per_class` | `200` | Capturas mais novas mantidas por classe de requisição (no mínimo 1) |
+
+### `[shadow]`
+
+Quando um shadow replay conta como evidência para mandar uma classe a um alvo local (M3). O
+tuner nunca propõe mandar uma classe primeiro para um alvo local sem um run aprovado, seja qual
+for o `probes.required`.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `min_agreement` | `0.9` | Fração das requisições reexecutadas em que a resposta local precisa concordar, de `0.0` a `1.0` |
+| `min_samples` | `20` | Mínimo de requisições reexecutadas para uma rodada contar (no mínimo 1) |
+
+### `[otel]`
+
+Exportação OpenTelemetry, usada quando `features.otel` está ligado (M3, ADR-023).
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `endpoint` | `"http://127.0.0.1:4318/v1/traces"` | Endpoint de traces OTLP/HTTP, `http://` ou `https://` |
+| `headers_env` | nenhum | Nome de uma variável de ambiente com cabeçalhos extras no formato `chave=valor,chave2=valor2` |
+| `service_name` | `"turbid"` | O atributo de recurso `service.name` |
+
+### `[self_repair]`
+
+Como o `turbid improve` prepara uma correção (M3, ADR-013).
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `repo` | nenhum | Um checkout git do Turbid-Harness onde as branches de correção são criadas |
+| `claude` | `["claude"]` | O comando `claude`, programa primeiro, executado sem interface com `-p` |
+| `max_turns` | `40` | `--max-turns` da sessão sem interface (no mínimo 1) |
+| `base` | `"main"` | Branch de onde a branch de correção parte |
 
 ### `[pricing]`
 
@@ -213,7 +265,14 @@ Além do schema, uma configuração carregada é verificada quanto a:
 - um `proxy.listen` que não é um `host:porta` de loopback;
 - um `proxy.upstream` que não é `http://` nem `https://`, ou um `proxy.api_key_env` vazio;
 - um `quota.threshold` fora de `0.0` a `1.0`;
-- um `probes.max_age_days` igual a 0.
+- um `probes.max_age_days` igual a 0;
+- um `capture.max_per_class` igual a 0;
+- um `shadow.min_agreement` fora de `0.0` a `1.0`, ou um `shadow.min_samples` igual a 0;
+- um `otel.endpoint` que não é `http://` nem `https://`, ou um `otel.headers_env` ou
+  `otel.service_name` vazio;
+- um `self_repair.claude` sem programa, um `self_repair.max_turns` igual a 0, ou um
+  `self_repair.base` vazio ou com espaços;
+- um `plugins.budget_ms` igual a 0.
 
 Cada problema aparece numa linha própria, por exemplo
 `routes[1].to[0]: unknown backend "spark2"`.

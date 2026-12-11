@@ -19,7 +19,8 @@ use tokio::task::JoinHandle;
 use turbid_core::paths::Paths;
 use turbid_core::privacy::FingerprintStore;
 use turbid_core::probe::{Scorecard, ScorecardStore};
-use turbid_core::protocol::{TraceRecord, Verdict};
+use turbid_core::protocol::{ShadowRun, TraceRecord, Verdict};
+use turbid_core::shadow::ShadowRunStore;
 use turbid_core::trace::TraceStore;
 use turbid_core::types::RequestClass;
 use turbid_daemon::{DaemonOptions, run};
@@ -28,14 +29,25 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const WAIT: Duration = Duration::from_secs(15);
 
-/// An environment variable every `cargo test` run sets; it stands in for the API key so no
-/// test has to change the process environment.
-const KEY_ENV: &str = "CARGO_PKG_NAME";
+/// The variable holding the test API key: PATH, which is set in a test run whether it
+/// comes from cargo or the test binary is run directly, so no test has to change the
+/// process environment (a variable only cargo sets, such as CARGO_PKG_NAME, made the proxy
+/// answer a misleading 529 when the binary ran outside cargo).
+const KEY_ENV: &str = "PATH";
+
+/// Fails with the reason when [`KEY_ENV`] is unset or empty: the daemon would have no API
+/// key and answer Claude-bound requests with errors that look like proxy bugs.
+fn assert_key_env() {
+    assert!(
+        std::env::var_os(KEY_ENV).is_some_and(|v| !v.is_empty()),
+        "{KEY_ENV} must be set: these tests use its value as the Anthropic API key"
+    );
+}
 /// An environment variable nobody sets: no API key.
 const NO_KEY_ENV: &str = "TURBID_TEST_NO_SUCH_KEY_VARIABLE";
 
 fn api_key() -> String {
-    std::env::var(KEY_ENV).expect("cargo sets CARGO_PKG_NAME for test runs")
+    std::env::var(KEY_ENV).expect("PATH is set; see assert_key_env")
 }
 
 fn now_ms() -> i64 {
@@ -282,6 +294,23 @@ fn scorecards(paths: &Paths) -> ScorecardStore {
     ScorecardStore::new(paths.data_dir.join("scorecards.json"))
 }
 
+/// Saves a passing shadow run of `target` on `class`, which the tuner needs (with
+/// `probes.required`, the default) before it proposes sending that class local.
+fn passing_shadow(paths: &Paths, target: &str, class: RequestClass) {
+    ShadowRunStore::new(paths.data_dir.join("shadow_runs.json"))
+        .save(&ShadowRun {
+            id: format!("s-{target}-{class:?}"),
+            target: target.parse().unwrap(),
+            class,
+            ts_ms: now_ms(),
+            samples: 20,
+            agreed: 20,
+            agreement: 1.0,
+            details: Vec::new(),
+        })
+        .unwrap();
+}
+
 fn all_classes() -> Vec<RequestClass> {
     vec![
         RequestClass::Main,
@@ -302,6 +331,7 @@ struct Proxy {
 }
 
 async fn start(setup: &Setup, prep: impl FnOnce(&Paths)) -> Proxy {
+    assert_key_env();
     let home = tempfile::tempdir().unwrap();
     let paths = Paths::under(home.path().to_path_buf());
     std::fs::create_dir_all(&paths.config_dir).unwrap();
@@ -955,6 +985,39 @@ async fn a_pin_set_over_rpc_overrides_the_rules_until_cleared() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shadow_methods_answer_and_status_carries_m3_fields() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_mock().await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |_| {}).await;
+    let mut c = p.conn().await;
+    // Shadow replay is answered since T8 (tests/shadow.rs covers runs).
+    let r = c
+        .call(json!({"method": "shadow", "params": {"target": "local:qwen", "class": "auxiliary"}}))
+        .await;
+    assert_eq!(r["error"]["code"], "bad_request", "{r}");
+    assert_eq!(
+        r["error"]["message"],
+        "there are no captured auxiliary requests to replay; turn on capture.enabled and let Claude serve some first",
+        "{r}"
+    );
+    let r = c.call(json!({"method": "shadow_runs"})).await;
+    assert_eq!(r["result"], json!([]), "{r}");
+    // Incidents are answered since T7.
+    let r = c
+        .call(json!({"method": "incidents", "params": {"state": "open"}}))
+        .await;
+    assert_eq!(r["result"], json!([]), "{r}");
+    let r = c
+        .call(json!({"method": "set_incident_state", "params": {"id": "i-0123abcd", "state": "dismissed"}}))
+        .await;
+    assert_eq!(r["error"]["code"], "bad_request", "{r}");
+    let s = c.call(json!({"method": "status"})).await;
+    assert_eq!(s["result"]["escalations"], json!([]), "{s}");
+    assert_eq!(s["result"]["open_incidents"], json!(0), "{s}");
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_keeps_its_target_while_the_cache_is_warm() {
     let ollama = ollama_mock().await;
     local_streams(&ollama, "local").await;
@@ -1204,6 +1267,7 @@ fn claude_trace(i: usize) -> TraceRecord {
         detail: None,
         escalated_to: None,
         cost_avoided_usd: 0.0,
+        guard: None,
     }
 }
 
@@ -1216,6 +1280,7 @@ async fn tune_proposes_and_approval_writes_the_file_and_reloads() {
         scorecards(paths)
             .save(&card("local:qwen", &all_classes()))
             .unwrap();
+        passing_shadow(paths, "local:qwen", RequestClass::Auxiliary);
         let store = TraceStore::open(&paths.traces_db()).unwrap();
         for i in 0..25 {
             store.insert(&claude_trace(i)).unwrap();
@@ -1277,6 +1342,7 @@ async fn a_proposal_whose_file_changed_is_stale_and_not_applied() {
         scorecards(paths)
             .save(&card("local:qwen", &all_classes()))
             .unwrap();
+        passing_shadow(paths, "local:qwen", RequestClass::Auxiliary);
         let store = TraceStore::open(&paths.traces_db()).unwrap();
         for i in 0..25 {
             store.insert(&claude_trace(i)).unwrap();
@@ -1614,6 +1680,7 @@ async fn approving_a_proposal_keeps_routes_and_comments_added_by_hand() {
         scorecards(paths)
             .save(&card("local:qwen", &all_classes()))
             .unwrap();
+        passing_shadow(paths, "local:qwen", RequestClass::Auxiliary);
         let store = TraceStore::open(&paths.traces_db()).unwrap();
         for i in 0..25 {
             store.insert(&claude_trace(i)).unwrap();
