@@ -180,7 +180,7 @@ async fn slow_broken_and_lying_plugins_fail_open() {
         dir.path(),
         "slow",
         "",
-        "time.sleep(2)\nreply(msg, {\"candidates\": []})",
+        "time.sleep(5)\nreply(msg, {\"candidates\": []})",
     );
     let garbage = plugin(
         dir.path(),
@@ -205,17 +205,25 @@ async fn slow_broken_and_lying_plugins_fail_open() {
         .join("does-not-exist")
         .to_string_lossy()
         .into_owned();
-    let mut c = cfg(300);
+    // Long enough for a loaded machine to answer, far shorter than the slow plugin.
+    let mut c = cfg(1500);
     c.route = vec![
         slow.clone(),
         garbage.clone(),
         stranger.clone(),
         error.clone(),
-        missing,
+        missing.clone(),
     ];
     let host = PluginHost::start(&c, true);
-    // The missing executable never becomes ready; give the others time to start.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The missing executable never becomes ready (so `ready` would time out); wait for the
+    // others to be up.
+    wait_for(|| {
+        host.stats()
+            .iter()
+            .filter(|s| s.name != missing)
+            .all(|s| s.running)
+    })
+    .await;
     let original = ["local:a", "claude:sonnet"];
     let out = host
         .route(route_params(RequestClass::Main, &original))
@@ -351,9 +359,13 @@ async fn a_plugin_that_exits_is_restarted() {
     let mut c = cfg(5000);
     c.route = vec![once];
     let host = started(&c).await;
+    // Count from here: a start that had to be retried already counts as a restart.
+    let before = host.stats()[0].restarts;
     let params = || route_params(RequestClass::Main, &["local:a", "local:b"]);
     assert_eq!(host.route(params()).await, vec![t("local:b"), t("local:a")]);
-    wait_for(|| host.stats()[0].restarts == 1 && host.stats()[0].running).await;
+    // The process that answered exits; its successor is up once the count moved on and the
+    // plugin runs again.
+    wait_for(|| host.stats()[0].restarts == before + 1 && host.stats()[0].running).await;
     assert_eq!(
         host.route(params()).await,
         vec![t("local:b"), t("local:a")],
