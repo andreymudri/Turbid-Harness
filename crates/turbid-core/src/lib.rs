@@ -7,6 +7,7 @@
 pub mod client;
 pub mod config;
 pub mod fsutil;
+pub mod guard;
 pub mod incident;
 pub mod paths;
 pub mod privacy;
