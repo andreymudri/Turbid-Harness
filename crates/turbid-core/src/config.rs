@@ -437,6 +437,13 @@ pub struct Privacy {
 pub struct Escalation {
     pub max_bad_tool_calls: u32,
     pub cooloff_turns: u32,
+    /// The same tool call this many times in a row is a loop; 0 turns the check off.
+    pub max_repeats: u32,
+    /// Characters of recent answer text searched for a repeated passage; 0 turns the
+    /// text-loop check off (useful for models that write repetitive HTML, code or tables).
+    pub loop_window: u32,
+    /// Repeats of one 40-character passage within `loop_window` that make a loop (2 or more).
+    pub loop_repeats: u32,
 }
 
 impl Default for Escalation {
@@ -444,6 +451,9 @@ impl Default for Escalation {
         Self {
             max_bad_tool_calls: 2,
             cooloff_turns: 3,
+            max_repeats: 3,
+            loop_window: 200,
+            loop_repeats: 3,
         }
     }
 }

@@ -1025,7 +1025,12 @@ impl Job {
             IncidentKind::BackendError,
             &signature,
             &format!("local backend {name} failed: {signature}"),
-            Some(json!({"request": redact(&self.p.body), "status": status, "error": error})),
+            Some(json!({
+                "request": redact(&self.p.body),
+                "status": status,
+                "error": error,
+                "local_only": self.kept_local(),
+            })),
             Some(&self.trace_id),
         );
     }
@@ -1061,6 +1066,14 @@ impl Job {
                 kind: TargetKind::Claude,
                 name: router::alias_from_model(&self.p.model),
             })
+    }
+
+    /// Whether this request was pinned to a local model or came from a local-only run: the
+    /// user wants it kept on this machine, so its incidents stay out of `turbid improve`.
+    fn kept_local(&self) -> bool {
+        self.p.local_only.is_some()
+            || self.decision.rule == "pin"
+            || self.decision.rule == crate::routing::LOCAL_ONLY_RULE
     }
 
     /// Starts a cool-off of `escalation.cooloff_turns` turns sending this session's
@@ -1137,6 +1150,7 @@ impl Job {
             Some(json!({
                 "request": redact(&self.p.body),
                 "failure": serde_json::to_value(&f).unwrap_or(Value::Null),
+                "local_only": self.kept_local(),
             })),
             Some(&self.trace_id),
         );

@@ -1311,3 +1311,28 @@ async fn init_detects_a_vllm_server() {
     let checked = env.run(&["config", "check"]);
     checked.ok();
 }
+
+#[test]
+fn improve_leaves_out_incidents_of_requests_kept_local() {
+    let env = Env::new();
+    let (claude, _) = fake_claude(&env, 0);
+    let repo = turbid_checkout(&env);
+    env.write_user_config(&improve_config(&repo, &claude, ""));
+    let local = env
+        .incidents()
+        .record_traced(
+            IncidentKind::GuardFailure,
+            "qwen: invalid tool call",
+            "local model qwen: invalid tool call",
+            versions(),
+            Some(json!({"request": {}, "local_only": true})),
+            Some("t-9"),
+        )
+        .unwrap();
+    let out = env.run(&["improve", "--dry-run"]).ok();
+    assert!(out.contains("no open incidents to draft"), "{out}");
+    assert!(out.contains("local-only"), "{out}");
+    // Named, it is drafted all the same.
+    let out = env.run(&["improve", "--dry-run", &local.id]).ok();
+    assert!(out.contains(&format!("improve/{}", local.id)), "{out}");
+}

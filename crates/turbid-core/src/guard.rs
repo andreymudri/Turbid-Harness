@@ -30,8 +30,10 @@ pub struct GuardLimits {
     /// starts the count again), or this many times within the current answer, is a
     /// [`GuardFailure::RepeatedToolCall`]. 0 disables the check.
     pub max_repeats: u32,
-    /// Characters of recent text searched for a loop.
+    /// Characters of recent text searched for a loop. 0 disables the text-loop check.
     pub loop_window: usize,
+    /// Non-overlapping repeats of one passage within `loop_window` that make a loop.
+    pub loop_repeats: u32,
 }
 
 impl Default for GuardLimits {
@@ -40,6 +42,7 @@ impl Default for GuardLimits {
             max_bad_tool_calls: 2,
             max_repeats: 3,
             loop_window: 200,
+            loop_repeats: LOOP_REPEATS,
         }
     }
 }
@@ -49,7 +52,9 @@ impl GuardLimits {
     pub fn from_escalation(e: &crate::config::Escalation) -> Self {
         Self {
             max_bad_tool_calls: e.max_bad_tool_calls,
-            ..Self::default()
+            max_repeats: e.max_repeats,
+            loop_window: e.loop_window as usize,
+            loop_repeats: e.loop_repeats.max(2),
         }
     }
 }
@@ -445,14 +450,14 @@ impl Guard {
 
     /// Add answer text to the loop window; true when it now holds a loop.
     fn observe(&mut self, text: &str) -> bool {
-        if text.is_empty() {
+        if text.is_empty() || self.limits.loop_window == 0 {
             return false;
         }
         self.recent.extend(text.chars());
         while self.recent.len() > self.limits.loop_window {
             self.recent.pop_front();
         }
-        has_loop(self.recent.make_contiguous())
+        has_loop(self.recent.make_contiguous(), self.limits.loop_repeats)
     }
 }
 
@@ -543,8 +548,8 @@ const LOOP_MIN_DISTINCT: usize = 8;
 
 /// True when some `LOOP_MIN`-char substring with at least `LOOP_MIN_DISTINCT` distinct
 /// non-whitespace chars occurs `LOOP_REPEATS` times without overlap.
-fn has_loop(window: &[char]) -> bool {
-    if window.len() < LOOP_MIN * LOOP_REPEATS as usize {
+fn has_loop(window: &[char], repeats: u32) -> bool {
+    if window.len() < LOOP_MIN * repeats as usize {
         return false;
     }
     // substring -> (start of its last counted occurrence, occurrences counted)
@@ -557,7 +562,7 @@ fn has_loop(window: &[char]) -> bool {
         let entry = seen.entry(unit).or_insert((i, 0));
         if entry.1 == 0 || i >= entry.0 + LOOP_MIN {
             *entry = (i, entry.1 + 1);
-            if entry.1 >= LOOP_REPEATS {
+            if entry.1 >= repeats {
                 return true;
             }
         }
@@ -1796,5 +1801,30 @@ mod tests {
             serde_json::to_value(&f).unwrap(),
             json!({"kind": "schema_violation", "tool": "read", "detail": "missing required key `path`"})
         );
+    }
+}
+
+#[cfg(test)]
+mod configurable_limits {
+    use super::*;
+
+    #[test]
+    fn loop_limits_come_from_the_escalation_table() {
+        let mut e = crate::config::Escalation::default();
+        let l = GuardLimits::from_escalation(&e);
+        assert_eq!((l.max_repeats, l.loop_window, l.loop_repeats), (3, 200, 3));
+        let text: Vec<char> = "<td>row value cell</td><td>another cell</td>"
+            .repeat(4)
+            .chars()
+            .collect();
+        assert!(has_loop(&text, l.loop_repeats));
+        e.loop_repeats = 6;
+        assert!(!has_loop(
+            &text,
+            GuardLimits::from_escalation(&e).loop_repeats
+        ));
+        e.loop_window = 0;
+        let mut g = Guard::new(&[], GuardLimits::from_escalation(&e));
+        assert!(!g.observe(&"<td>row value cell</td><td>another cell</td>".repeat(8)));
     }
 }
