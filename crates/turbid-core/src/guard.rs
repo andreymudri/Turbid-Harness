@@ -1481,11 +1481,11 @@ mod tests {
             format!("{banner}Title\n{banner}{banner}Body\n{banner}"),
             format!("{indent}x = 1\n{indent}y = 2\n{indent}z = 3\n"),
             format!("{dashes}{dashes}{dashes}{dashes}"),
-            format!("{}", "\t".repeat(200)),
+            "\t".repeat(200),
         ] {
             let mut g = Guard::new(&tools(), GuardLimits::default());
             run(&mut g, &start());
-            let out = run(&mut g, &text_block(0, &[text.clone()]));
+            let out = run(&mut g, &text_block(0, std::slice::from_ref(&text)));
             assert_eq!(failure(&out), None, "{text:?}");
         }
     }
