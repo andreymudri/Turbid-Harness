@@ -122,6 +122,7 @@ fn claude_trace(i: usize) -> TraceRecord {
         escalated_to: None,
         cost_avoided_usd: 0.0,
         guard: None,
+        signals: Default::default(),
     }
 }
 

@@ -53,6 +53,68 @@ pub struct Config {
     /// `turbid improve` (ADR-013). Trust-gated in repo files.
     #[serde(default)]
     pub self_repair: SelfRepairConfig,
+    /// The risk check on `Bash` tool calls from local models, used when
+    /// `features.command_risk` is on.
+    #[serde(default)]
+    pub command_risk: CommandRiskConfig,
+    /// The prefix-cache miss monitor for local backends, used when `features.prefix_monitor`
+    /// is on.
+    #[serde(default)]
+    pub prefix_cache: PrefixCacheConfig,
+    /// Tool-schema normalization per backend dialect, used when `features.schema_dialects`
+    /// is on.
+    #[serde(default)]
+    pub schema_dialects: SchemaDialectConfig,
+}
+
+/// What happens to a `Bash` tool call from a local model that the risk check rates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandRiskAction {
+    #[default]
+    Block,
+    Warn,
+    Off,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommandRiskConfig {
+    /// `block` replaces a destructive call with a notice; `warn` forwards it and marks the
+    /// trace; `off` skips the check.
+    pub action: CommandRiskAction,
+    /// Extra tool names treated like Claude Code's `Bash` (input field `command`).
+    pub extra_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrefixCacheConfig {
+    /// Estimated tokens to reprocess below which a miss is not reported.
+    pub min_missed_tokens: u32,
+}
+
+impl Default for PrefixCacheConfig {
+    fn default() -> Self {
+        Self {
+            min_missed_tokens: 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SchemaDialectConfig {
+    /// Keep a dropped constraint as a hint in the property's description.
+    pub describe_dropped: bool,
+}
+
+impl Default for SchemaDialectConfig {
+    fn default() -> Self {
+        Self {
+            describe_dropped: true,
+        }
+    }
 }
 
 /// The capture store shadow replay reads from. Off by default: when on, request bodies and
@@ -308,6 +370,16 @@ pub struct Features {
     pub socket_activation: bool,
     pub self_update: SelfUpdate,
     pub otel: bool,
+    /// Learn the context a local server really serves, cap the prompt limit to it and flag
+    /// answers that look truncated.
+    pub served_context: bool,
+    /// Rate every `Bash` tool call from a local model by blast radius and act on
+    /// `command_risk.action`.
+    pub command_risk: bool,
+    /// Normalize tool schemas to the keywords each local backend kind accepts.
+    pub schema_dialects: bool,
+    /// Report why a local backend had to reprocess its prompt (prefix-cache misses).
+    pub prefix_monitor: bool,
 }
 
 impl Default for Features {
@@ -325,6 +397,10 @@ impl Default for Features {
             socket_activation: true,
             self_update: SelfUpdate::Notify,
             otel: false,
+            served_context: true,
+            command_risk: true,
+            schema_dialects: true,
+            prefix_monitor: true,
         }
     }
 }
@@ -1803,6 +1879,66 @@ budget_ms = 50
         c.shadow.min_agreement = 1.0;
         c.otel.endpoint = "http://otel.lan:4318/v1/traces".into();
         assert!(check(&c).is_empty());
+    }
+
+    #[test]
+    fn jcode_features_default_on_and_tables_parse_with_defaults() {
+        let f = Features::default();
+        assert!(f.served_context);
+        assert!(f.command_risk);
+        assert!(f.schema_dialects);
+        assert!(f.prefix_monitor);
+        let c: Config = toml::from_str("").unwrap();
+        assert!(c.features.served_context && c.features.prefix_monitor);
+        assert_eq!(c.command_risk.action, CommandRiskAction::Block);
+        assert!(c.command_risk.extra_tools.is_empty());
+        assert_eq!(c.prefix_cache.min_missed_tokens, 1024);
+        assert!(c.schema_dialects.describe_dropped);
+
+        let c: Config = toml::from_str(
+            "[features]\ncommand_risk = false\n[command_risk]\naction = \"warn\"\nextra_tools = [\"shell\"]\n[prefix_cache]\nmin_missed_tokens = 64\n[schema_dialects]\ndescribe_dropped = false\n",
+        )
+        .unwrap();
+        assert!(!c.features.command_risk);
+        assert!(c.features.served_context, "default kept");
+        assert_eq!(c.command_risk.action, CommandRiskAction::Warn);
+        assert_eq!(c.command_risk.extra_tools, ["shell"]);
+        assert_eq!(c.prefix_cache.min_missed_tokens, 64);
+        assert!(!c.schema_dialects.describe_dropped);
+        let off: Config = toml::from_str("[command_risk]\naction = \"off\"\n").unwrap();
+        assert_eq!(off.command_risk.action, CommandRiskAction::Off);
+
+        // A partial table keeps the other defaults.
+        let c: Config = toml::from_str("[command_risk]\nextra_tools = [\"sh\"]\n").unwrap();
+        assert_eq!(c.command_risk.action, CommandRiskAction::Block);
+    }
+
+    #[test]
+    fn jcode_tables_reject_unknown_keys_and_merge_across_layers() {
+        for table in ["command_risk", "prefix_cache", "schema_dialects"] {
+            let err = toml::from_str::<Config>(&format!("[{table}]\nbogus = 1\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("bogus"), "{table}: {err}");
+        }
+
+        let fx = Fixture::new();
+        fx.write_user(
+            "[command_risk]\naction = \"warn\"\n[prefix_cache]\nmin_missed_tokens = 10\n",
+        );
+        fx.write_repo(
+            "[prefix_cache]\nmin_missed_tokens = 20\n[schema_dialects]\ndescribe_dropped = false\n",
+        );
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.command_risk.action, CommandRiskAction::Warn);
+        assert_eq!(r.config.prefix_cache.min_missed_tokens, 20);
+        assert!(!r.config.schema_dialects.describe_dropped);
+        assert_eq!(r.provenance.get("command_risk.action"), Some(&Layer::User));
+        assert_eq!(
+            r.provenance.get("prefix_cache.min_missed_tokens"),
+            Some(&Layer::Repo)
+        );
+        assert!(r.untrusted_ignored.is_empty());
     }
 
     const SPEC_EXAMPLE: &str = r#"

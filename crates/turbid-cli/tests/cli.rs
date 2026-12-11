@@ -464,6 +464,7 @@ fn trace(id: &str, age_ms: i64, origin: &str, target: &str, verdict: Verdict) ->
         escalated_to: None,
         cost_avoided_usd: 0.0081,
         guard: None,
+        signals: Default::default(),
     }
 }
 

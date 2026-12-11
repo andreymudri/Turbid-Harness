@@ -152,6 +152,7 @@ mod tests {
             escalated_to: None,
             cost_avoided_usd: 0.01,
             guard: Some("PROMPT-SENTINEL guard".into()),
+            signals: Default::default(),
         }
     }
 
