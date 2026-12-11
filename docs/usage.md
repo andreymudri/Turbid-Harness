@@ -3,7 +3,9 @@
 > [Leia em português](usage.pt-BR.md)
 
 This guide walks through installing turbid, pointing it at a local model server, and using it
-with Claude Code. For every config key, see [configuration.md](configuration.md).
+with Claude Code. For every config key, see [configuration.md](configuration.md). To route each
+of Claude Code's requests to a local model or to Claude with an Anthropic API key, see
+[api-key-mode.md](api-key-mode.md).
 
 ## What you need
 
@@ -61,7 +63,9 @@ turbid doctor
 - `claude` on `PATH` and its version;
 - an `ANTHROPIC_BASE_URL` in `~/.claude/settings.json`, which conflicts with subscription mode;
 - vault-mcp, when `features.vault` is on;
-- the daemon, and whether the systemd units are installed.
+- the daemon, and whether the systemd units are installed;
+- in API-key mode (`auth = "api-key"`): the API key's variable is set, the proxy listens, and
+  every local target the routes use has a fresh scorecard.
 
 It exits with code 1 when any line is a failure. Every warning or failure with a safe fix prints
 it on a `fix:` line under it. `turbid doctor --fix` offers those fixes one by one with a y/N
@@ -93,23 +97,33 @@ Use `turbid run` where you would type `claude`. It:
 `turbid run --dry-run` prints the exact `claude` command line and the two generated files,
 without starting or writing anything.
 
+`turbid run --api-key` (or `auth = "api-key"` in the config) starts Claude Code in API-key
+mode instead: it talks to turbid's proxy, which sends each request to a local model or to
+Claude by your routes. See [api-key-mode.md](api-key-mode.md).
+
 The status line at the bottom of Claude Code shows whether turbid's daemon answers, the local
 backend, how many local calls ran today and the estimated cost they saved. It shows
 `turbid: no daemon` when no daemon answers.
 
 ## The dashboard: `turbid`
 
-Run `turbid` with no command to open the TUI. It has two screens, Overview and Traffic.
+Run `turbid` with no command to open the TUI. It has four screens: Overview (backends, the
+proxy address and active pins), Traffic (requests, with the rule and reason of the selected
+one), Probes (each local target's pass or fail per class, and its age) and Proposals (the
+tuner's proposals, with the selected one's rationale, evidence and diff).
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` | Overview / Traffic |
-| `Tab` | Switch screen |
+| `1` / `2` / `3` / `4` | Overview / Traffic / Probes / Proposals |
+| `Tab` / `Shift-Tab` | Next / previous screen |
 | `↑` `↓` or `j` `k` | Select a request (Traffic) |
 | `PgUp` `PgDn`, `Home` `End` or `g` `G` | Jump through the list (Traffic) |
 | `/` | Filter requests (Traffic); `Enter` keeps the filter, `Esc` clears it |
+| `↑` `↓` | Select a target (Probes) or a proposal (Proposals) |
+| `r` | Re-probe the selected target (Probes) |
+| `a` / `x`, then `y` | Approve / reject the selected open proposal (Proposals); any other key cancels |
 | `p` | Pause local models (Claude does the work), or resume them |
-| `r` | Refresh now |
+| `r` | Refresh now (other screens) |
 | `Esc` | Dismiss an error |
 | `?` | Help; any key closes it |
 | `q` or `Ctrl-C` | Quit |
@@ -169,7 +183,22 @@ turbid traces --json --limit 100
 Filters: `--origin`, `--target` (such as `local:qwen3-8b`), `--verdict` (`ok`, `repaired`,
 `failed`, `escalated`, `paused`) and `--since` (`30m`, `1h`, `2d`, `1w` or Unix milliseconds).
 Traces hold metadata only (timing, tokens, verdict), never prompt or response text. They need a
-running daemon.
+running daemon. In API-key mode every request through the proxy is traced too, with origin
+`proxy`; `turbid why [trace-id]` explains where one went and why.
+
+## Routing commands (API-key mode)
+
+| Command | What it does |
+| --- | --- |
+| `turbid route pin <target> [--session S]` | Send every request (or one session's) to a target, until `route auto` or a daemon restart |
+| `turbid route auto [--session S]` | Go back to routing by the rules |
+| `turbid why [trace-id]` | Explain where a request went and why (the latest without an id) |
+| `turbid probe <local:backend>` | Run the admission probes against a local target and print each case |
+| `turbid probes` | The latest scorecard of every probed target |
+| `turbid tune` | Run the tuner now |
+| `turbid proposals [list\|show <id>\|approve <id>\|reject <id>]` | Review the tuner's config proposals |
+
+All of them need a running daemon. The details are in [api-key-mode.md](api-key-mode.md).
 
 ## Repo config and trust
 
@@ -231,6 +260,7 @@ socket is active, `turbid daemon stop` stops the daemon until the next connectio
 | User config | `~/.config/turbid/config.toml` |
 | Tool manifests | `~/.config/turbid/tools/` |
 | Traces, trust store, incidents, daemon log | `~/.local/share/turbid/` |
+| Probe scorecards, tuner proposals, fingerprints of local-only content | `scorecards.json`, `proposals/` and `fingerprints.db` in `~/.local/share/turbid/` |
 | Control socket | `$XDG_RUNTIME_DIR/turbid/turbid.sock`, or `~/.local/share/turbid/run/turbid.sock` when `XDG_RUNTIME_DIR` is unset |
 | Daemon pid file (`pid` in `turbid daemon status --json`) | `turbid.pid` next to the control socket |
 
@@ -250,4 +280,6 @@ Start with `turbid doctor`: it covers most problems and prints the fix for each 
 - **Tools say the daemon is not running.** Start Claude Code through `turbid run`, or run
   `turbid daemon` in a terminal.
 - **You do not use a vault.** `turbid feature vault off` silences the vault warning.
+- **API-key mode problems.** See the troubleshooting list in
+  [api-key-mode.md](api-key-mode.md#troubleshooting).
 - **More detail.** Add `--verbose` to any command for debug logs on stderr.
