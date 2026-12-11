@@ -278,7 +278,10 @@ pode propor:
 
 Uma proposta é um diff do arquivo que tem as rotas (o `.turbid.toml` do repositório quando as
 rotas vêm dele, senão o `config.toml`), com a justificativa e os ids de trace que a sustentam.
-Nada muda até você aprovar:
+Ela parte das rotas desse arquivo como ele está no disco (das carregadas só quando o arquivo não
+tem nenhuma), então rotas que você adicionou à mão ficam, e reescreve só as entradas
+`[[routes]]`: comentários, layout e todas as outras chaves ficam como estão. Nada muda até você
+aprovar:
 
 ```sh
 turbid proposals                 # lista

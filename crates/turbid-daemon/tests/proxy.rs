@@ -1605,3 +1605,57 @@ async fn an_error_event_mid_stream_is_traced_failed() {
     assert_eq!(t.verdict, Verdict::Failed, "{t:?}");
     p.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approving_a_proposal_keeps_routes_and_comments_added_by_hand() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_mock().await;
+    let p = start(&Setup::new(&ollama.uri(), &anthropic.uri()), |paths| {
+        scorecards(paths)
+            .save(&card("local:qwen", &all_classes()))
+            .unwrap();
+        let store = TraceStore::open(&paths.traces_db()).unwrap();
+        for i in 0..25 {
+            store.insert(&claude_trace(i)).unwrap();
+        }
+    })
+    .await;
+    // Edited by hand after the daemon loaded the file.
+    let mut text = std::fs::read_to_string(p.paths.user_config()).unwrap();
+    text.insert_str(0, "# tuned by hand, keep this\n");
+    text.push_str(&route(&["main"], &["claude:opus"]));
+    std::fs::write(p.paths.user_config(), &text).unwrap();
+
+    let mut c = p.conn().await;
+    let r = c.call(json!({"method": "tune"})).await;
+    let id = r["result"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{r}"))
+        .to_owned();
+    let r = c
+        .call(json!({"method": "decide_proposal", "params": {"id": id, "approve": true}}))
+        .await;
+    assert_eq!(r["result"]["state"], "approved", "{r}");
+    let after = std::fs::read_to_string(p.paths.user_config()).unwrap();
+    assert!(after.starts_with("# tuned by hand, keep this\n"), "{after}");
+    let cfg = turbid_core::config::load(&turbid_core::config::Sources {
+        user_file: Some(p.paths.user_config()),
+        ..Default::default()
+    })
+    .unwrap()
+    .config;
+    assert!(
+        cfg.routes
+            .iter()
+            .any(|r| r.matcher.class == [RequestClass::Main]
+                && r.to == ["claude:opus".parse().unwrap()]),
+        "{after}"
+    );
+    assert!(
+        cfg.routes
+            .iter()
+            .any(|r| r.matcher.class == [RequestClass::Auxiliary]),
+        "{after}"
+    );
+    p.stop().await;
+}

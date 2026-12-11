@@ -272,8 +272,10 @@ evidence, may propose:
 - turning a pin that every request of a class used into a rule.
 
 A proposal is a diff of the file that holds the routes (the repo `.turbid.toml` when the routes
-come from it, else `config.toml`), with a rationale and the trace ids behind it. Nothing changes
-until you approve it:
+come from it, else `config.toml`), with a rationale and the trace ids behind it. It starts from
+the routes in that file as it is on disk (the loaded ones only when the file has none), so routes
+you added by hand are kept, and it rewrites only the `[[routes]]` entries: comments, layout and
+every other key stay as they are. Nothing changes until you approve it:
 
 ```sh
 turbid proposals                 # list
