@@ -1019,6 +1019,76 @@ async fn an_approved_proposal_is_filed_as_a_learning() {
     assert!(body.contains("+cache_sticky = false"), "{body}");
 }
 
+#[tokio::test]
+async fn probing_a_first_seen_model_files_a_learning_after_a_preview() {
+    let env = Env::new();
+    let Some((vault, log)) = fake_vault(&env, "vault_search,vault_learn", true) else {
+        return;
+    };
+    let server = MockServer::start().await;
+    for (p, body) in [
+        ("/health", json!({})),
+        ("/version", json!({"version": "0.11.0"})),
+        (
+            "/v1/models",
+            json!({"object": "list", "data": [{"id": "qwen3-probe", "object": "model"}]}),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "qwen3-probe",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn", "stop_sequence": null,
+            "usage": {"input_tokens": 5, "output_tokens": 1}
+        })))
+        .mount(&server)
+        .await;
+    env.write_user_config(&format!(
+        "[features]\nvault = false\ngpu_scheduler = false\ntuner = false\n\n\
+         [backends.gpu]\nkind = \"vllm\"\nurl = \"{}\"\nmodel = \"qwen3-probe\"\ncontext = 8192\n\n{vault}",
+        server.uri()
+    ));
+    let _daemon = env.daemon().await;
+
+    let out = run_async(env.cmd(&["probe", "local:gpu", "--yes"]))
+        .await
+        .ok();
+    assert!(out.contains("PREVIEW: "), "{out}");
+    assert!(out.contains("filed: "), "{out}");
+    let calls = vault_calls(&log);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls.iter().all(|c| c["name"] == "vault_learn"),
+        "{calls:?}"
+    );
+    assert_eq!(calls[0]["arguments"]["preview"], true);
+    assert_eq!(calls[1]["arguments"]["preview"], false);
+    assert_eq!(
+        calls[1]["arguments"]["title"],
+        "Turbid: probe of qwen3-probe on local:gpu"
+    );
+    assert_eq!(
+        calls[0]["arguments"]["title"],
+        calls[1]["arguments"]["title"]
+    );
+    let body = calls[1]["arguments"]["body"].as_str().unwrap();
+    assert!(body.contains("for the first time"), "{body}");
+    assert!(body.contains("cases passed"), "{body}");
+
+    // The same model probed again is not news: nothing more is filed.
+    run_async(env.cmd(&["probe", "local:gpu", "--yes"]))
+        .await
+        .ok();
+    assert_eq!(vault_calls(&log).len(), 2);
+}
+
 // ---- turbid run and the bundled plugin ----
 
 const PLUGIN_FILES: [&str; 6] = [
