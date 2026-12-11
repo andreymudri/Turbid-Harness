@@ -5,8 +5,13 @@
 //! Files the daemon keeps under the data directory besides traces and incidents:
 //! `scorecards.json` (probe results), `proposals/` (Tuner proposals) and `fingerprints.db`
 //! (fingerprints of local-only content, read by the proxy for privacy routing).
+//!
+//! From M3: [`plugins::PluginHost`] runs the plugin hooks (ADR-007) and
+//! [`otel::OtelExporter`] exports traces as OTLP/HTTP JSON spans (ADR-023).
 
 mod infer;
+pub mod otel;
+pub mod plugins;
 mod probes;
 mod proxy;
 mod routing;
