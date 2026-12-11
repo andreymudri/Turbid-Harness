@@ -577,6 +577,24 @@ fn fake_claude_saying(env: &Env, code: i32, line: &str) -> (PathBuf, PathBuf) {
     (script, record)
 }
 
+/// The worktree `improve` printed (`  worktree  <path>`), checked to be a fresh name in the
+/// private `<data_dir>/improve` for `id`.
+fn worktree_in(env: &Env, out: &str, id: &str) -> PathBuf {
+    let line = out
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("worktree"))
+        .unwrap_or_else(|| panic!("no worktree line in {out}"));
+    let path = PathBuf::from(line.trim());
+    assert_eq!(
+        path.parent(),
+        Some(env.paths().data_dir.join("improve").as_path()),
+        "{out}"
+    );
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with(&format!("improve-{id}-")), "{name}");
+    path
+}
+
 fn improve_config(repo: &Path, claude: &Path, extra: &str) -> String {
     format!(
         "[features]\nvault = false\ngpu_scheduler = false\n\n[self_repair]\nrepo = {}\nclaude = [{}]\n{extra}",
@@ -635,9 +653,8 @@ fn improve_dry_run_prints_the_plan_and_runs_nothing() {
 
     let out = env.run(&["improve", "--dry-run"]).ok();
     let branch = format!("improve/{}", incident.id);
-    let worktree = env.tmp().join(format!("improve-{}", incident.id));
+    let worktree = worktree_in(&env, &out, &incident.id);
     assert!(out.contains(&branch), "{out}");
-    assert!(out.contains(&worktree.display().to_string()), "{out}");
     assert!(
         out.contains(&format!(
             "crates/turbid-daemon/tests/fixtures/conformance/incident-{}.json",
@@ -668,7 +685,14 @@ fn improve_drafts_a_fix_in_a_new_worktree() {
 
     let out = env.run(&["improve", &incident.id]).ok();
     let branch = format!("improve/{}", incident.id);
-    let worktree = env.tmp().join(format!("improve-{}", incident.id));
+    let worktree = worktree_in(&env, &out, &incident.id);
+    // Its parent is private to this user.
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(worktree.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
 
     // The worktree is on the new branch, made from main, and left for review.
     assert!(worktree.is_dir(), "{out}");
@@ -744,7 +768,7 @@ fn improve_keeps_the_incident_open_when_claude_fails() {
         IncidentState::Open
     );
     // The worktree stays for a look at what happened.
-    assert!(env.tmp().join(format!("improve-{}", incident.id)).is_dir());
+    assert!(worktree_in(&env, &out.stdout(), &incident.id).is_dir());
 }
 
 #[test]

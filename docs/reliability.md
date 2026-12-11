@@ -144,7 +144,9 @@ For each incident it:
 
 1. refuses when `features.self_repair = "off"`, when `self_repair.repo` is unset, or when that
    folder is not a git checkout of Turbid-Harness (it must have `crates/turbid-daemon`);
-2. runs `git -C <repo> worktree add -b improve/<id> <tmp>/improve-<id> <base>`;
+2. runs `git -C <repo> worktree add -b improve/<id> <data_dir>/improve/improve-<id>-<random> <base>`.
+   `<data_dir>/improve` is made private to you (0700; a symlink there is refused), the random
+   suffix makes the path unpredictable, and a path that already exists is refused;
 3. writes the incident as `crates/turbid-daemon/tests/fixtures/conformance/incident-<id>.json`
    in the worktree: its metadata and its redacted fixture;
 4. runs `claude -p <prompt> --max-turns <max_turns> --permission-mode acceptEdits` in the

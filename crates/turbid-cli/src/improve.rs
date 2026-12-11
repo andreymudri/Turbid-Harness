@@ -1,6 +1,7 @@
 //! `turbid improve`: turn an incident into a draft fix pull request (ADR-013). For each
 //! incident it makes a git worktree on a new branch in the Turbid-Harness checkout named by
-//! `self_repair.repo`, writes the incident's redacted fixture there as a conformance fixture,
+//! `self_repair.repo`, at a fresh unpredictable path in the private (0700)
+//! `<data_dir>/improve`, writes the incident's redacted fixture there as a conformance fixture,
 //! and runs headless `claude -p` in it with [`PROMPT`]. It never merges anything and leaves
 //! the worktree for review.
 
@@ -120,7 +121,9 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub fn new(incident: Incident, repo: &Path, cfg: &SelfRepairConfig, tmp: &Path) -> Self {
+    /// A plan whose worktree is a fresh, unpredictable path in `parent` (see
+    /// [`private_parent`]).
+    pub fn new(incident: Incident, repo: &Path, cfg: &SelfRepairConfig, parent: &Path) -> Self {
         let id = incident.id.clone();
         let branch = format!("improve/{id}");
         let fixture_rel = format!("{FIXTURE_DIR}/incident-{id}.json");
@@ -143,7 +146,7 @@ impl Plan {
             repo: repo.to_path_buf(),
             branch,
             base: cfg.base.clone(),
-            worktree: tmp.join(format!("improve-{id}")),
+            worktree: parent.join(format!("improve-{id}-{}", uuid::Uuid::new_v4().simple())),
             fixture_rel,
             claude,
             incident,
@@ -205,6 +208,43 @@ impl Plan {
             quote(&self.claude)
         );
     }
+}
+
+/// `<data_dir>/improve`, the parent of every worktree: a real directory (not a symlink)
+/// that only this user can enter (0700), created when missing and tightened when wider.
+pub fn private_parent(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let parent = data_dir.join("improve");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&parent)
+        .with_context(|| format!("could not create {}", parent.display()))?;
+    let meta = std::fs::symlink_metadata(&parent)
+        .with_context(|| format!("could not read {}", parent.display()))?;
+    if !meta.file_type().is_dir() {
+        anyhow::bail!(
+            "{} is not a directory (a symlink or a file); remove it and run turbid improve again",
+            parent.display()
+        );
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("could not make {} private", parent.display()))?;
+    }
+    Ok(parent)
+}
+
+/// Refuses a worktree `path` that already exists in any form: git would accept an empty
+/// directory someone else made there.
+fn ensure_free(path: &Path) -> anyhow::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        anyhow::bail!(
+            "{} already exists; turbid improve only uses a fresh worktree path, remove it or run again",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// The incidents to work on: the named ones, else the most recent open one (every open one
@@ -279,10 +319,10 @@ pub async fn run(args: ImproveArgs) -> anyhow::Result<ExitCode> {
         println!("no open incidents; turbid records one whenever it fails to handle something");
         return Ok(ExitCode::SUCCESS);
     }
-    let tmp = std::env::temp_dir();
+    let parent = paths.data_dir.join("improve");
     let plans: Vec<Plan> = chosen
         .into_iter()
-        .map(|i| Plan::new(i, &repo, &config.self_repair, &tmp))
+        .map(|i| Plan::new(i, &repo, &config.self_repair, &parent))
         .collect();
 
     if args.dry_run {
@@ -296,6 +336,7 @@ pub async fn run(args: ImproveArgs) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    private_parent(&paths.data_dir)?;
     let mut failures = Vec::new();
     for plan in &plans {
         plan.print();
@@ -358,6 +399,7 @@ pub async fn run(args: ImproveArgs) -> anyhow::Result<ExitCode> {
 /// if any (`None` means nothing was drafted). An error says what failed; the worktree stays
 /// either way.
 async fn draft(plan: &Plan, style: &Style) -> anyhow::Result<Option<String>> {
+    ensure_free(&plan.worktree)?;
     let out = tokio::process::Command::new("git")
         .args(plan.git_args())
         .stdin(Stdio::null())
@@ -461,14 +503,19 @@ mod tests {
             base: "dev".into(),
             ..SelfRepairConfig::default()
         };
-        let plan = Plan::new(incident(), Path::new("/src/th"), &cfg, Path::new("/tmp"));
+        let plan = Plan::new(
+            incident(),
+            Path::new("/src/th"),
+            &cfg,
+            Path::new("/d/improve"),
+        );
         assert_eq!(plan.branch, "improve/i-0123abcd");
-        assert_eq!(plan.worktree, Path::new("/tmp/improve-i-0123abcd"));
+        let wt = plan.worktree.display().to_string();
+        assert!(wt.starts_with("/d/improve/improve-i-0123abcd-"), "{wt}");
         assert_eq!(
             plan.fixture_path(),
-            Path::new(
-                "/tmp/improve-i-0123abcd/crates/turbid-daemon/tests/fixtures/conformance/incident-i-0123abcd.json"
-            )
+            plan.worktree
+                .join("crates/turbid-daemon/tests/fixtures/conformance/incident-i-0123abcd.json")
         );
         assert_eq!(
             plan.git_args(),
@@ -479,7 +526,7 @@ mod tests {
                 "add",
                 "-b",
                 "improve/i-0123abcd",
-                "/tmp/improve-i-0123abcd",
+                wt.as_str(),
                 "dev"
             ]
         );
@@ -529,6 +576,52 @@ mod tests {
         let title = learning_title(&i);
         assert!(!title.contains("Ignore"), "{title}");
         assert_eq!(title, "Turbid self-repair: i-0123abcd (guard_failure)");
+    }
+
+    #[test]
+    fn worktrees_go_in_a_private_dir_under_unpredictable_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = tempfile::tempdir().unwrap();
+        let parent = private_parent(data.path()).unwrap();
+        assert_eq!(parent, data.path().join("improve"));
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        // A parent left with wider permissions is tightened.
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        private_parent(data.path()).unwrap();
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+
+        let cfg = SelfRepairConfig::default();
+        let a = Plan::new(incident(), Path::new("/src/th"), &cfg, &parent);
+        let b = Plan::new(incident(), Path::new("/src/th"), &cfg, &parent);
+        assert_ne!(a.worktree, b.worktree);
+        for p in [&a, &b] {
+            assert_eq!(p.worktree.parent(), Some(parent.as_path()));
+            let name = p
+                .worktree
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert!(name.starts_with("improve-i-0123abcd-"), "{name}");
+            assert!(name.len() >= "improve-i-0123abcd-".len() + 16, "{name}");
+        }
+
+        // An existing target is refused, even an empty directory.
+        std::fs::create_dir(&a.worktree).unwrap();
+        let err = ensure_free(&a.worktree).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{err}");
+        assert!(ensure_free(&b.worktree).is_ok());
+    }
+
+    #[test]
+    fn a_symlinked_worktree_parent_is_refused() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), data.path().join("improve")).unwrap();
+        let err = private_parent(data.path()).unwrap_err().to_string();
+        assert!(err.contains("not a directory"), "{err}");
     }
 
     #[test]

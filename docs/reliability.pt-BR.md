@@ -153,7 +153,9 @@ Para cada incidente ele:
 1. se recusa quando `features.self_repair = "off"`, quando `self_repair.repo` não está
    definido, ou quando essa pasta não é um checkout git do Turbid-Harness (precisa ter
    `crates/turbid-daemon`);
-2. roda `git -C <repo> worktree add -b improve/<id> <tmp>/improve-<id> <base>`;
+2. roda `git -C <repo> worktree add -b improve/<id> <data_dir>/improve/improve-<id>-<aleatório> <base>`.
+   O `<data_dir>/improve` fica privado para você (0700; um symlink ali é recusado), o sufixo
+   aleatório deixa o caminho imprevisível, e um caminho que já existe é recusado;
 3. grava o incidente como
    `crates/turbid-daemon/tests/fixtures/conformance/incident-<id>.json` na worktree: os
    metadados e a fixture redigida;
