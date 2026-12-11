@@ -196,16 +196,19 @@ impl RoutingState {
 
     /// Writes the live pins to `path`, so a daemon that restarts (`turbid run` restarts a
     /// crashed one) keeps them instead of silently routing by the rules.
+    /// The snapshot and the write happen under the pins lock, so saves never interleave; the
+    /// file is private to the user (it names sessions).
     pub fn save_pins(&self, path: &std::path::Path) -> anyhow::Result<()> {
-        let pins: Vec<Value> = self
-            .pins()
-            .into_iter()
+        let pins = lock(&self.pins);
+        let list: Vec<Value> = pins
+            .iter()
             .map(|(s, t)| serde_json::json!({"session": s, "target": t.to_string()}))
             .collect();
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&pins)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        turbid_core::fsutil::write_atomic(
+            path,
+            &serde_json::to_vec_pretty(&list)?,
+            turbid_core::fsutil::PRIVATE_FILE,
+        )
     }
 
     /// Reads the pins [`Self::save_pins`] wrote; a missing file is no pins.

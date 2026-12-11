@@ -513,7 +513,7 @@ async fn messages(
         Err(r) => return *r,
     };
     let trace_id = uuid::Uuid::new_v4().simple().to_string();
-    record_unknown_fields(&shared, &p.body, &trace_id);
+    record_unknown_fields(&shared, &p.body, &trace_id, kept_local(&shared, &p));
     let decision = match route(&shared, &p, true) {
         Ok(d) => d,
         Err(e) => {
@@ -613,14 +613,43 @@ async fn messages(
     r
 }
 
+/// Whether the user wants `p` kept on this machine before it is routed: a local-only run, a
+/// local pin covering its session, or a config that pins a local model.
+fn kept_local(shared: &Shared, p: &Parsed) -> bool {
+    if p.local_only.is_some() {
+        return true;
+    }
+    let pins = shared.routing.pins();
+    let find = |s: Option<&str>| {
+        pins.iter()
+            .find(|(k, _)| k.as_deref() == s)
+            .map(|(_, t)| t.kind == TargetKind::Local)
+    };
+    let live = p
+        .session
+        .as_deref()
+        .and_then(|s| find(Some(s)))
+        .or_else(|| find(None));
+    live.unwrap_or_else(|| {
+        p.cfg.mode == turbid_core::config::Mode::Pin
+            && p.cfg
+                .pin
+                .as_ref()
+                .is_some_and(|t| t.kind == TargetKind::Local)
+    })
+}
+
 /// Records each top-level request field outside Anthropic's documented Messages fields as
 /// an `unknown_field` incident named by the field; the request is still served.
-fn record_unknown_fields(shared: &Shared, body: &Value, trace_id: &str) {
+fn record_unknown_fields(shared: &Shared, body: &Value, trace_id: &str, local: bool) {
     let fields = unknown_fields(body);
     if fields.is_empty() {
         return;
     }
-    let fixture = redact(body);
+    let mut fixture = redact(body);
+    if local && let Some(obj) = fixture.as_object_mut() {
+        obj.insert("local_only".into(), Value::Bool(true));
+    }
     for field in fields {
         shared.record_incident_traced(
             IncidentKind::UnknownField,
@@ -867,6 +896,17 @@ impl Job {
         let count = candidates.len();
         for (i, target) in candidates.into_iter().enumerate() {
             let last = i + 1 == count;
+            // A local pin set while this request was in flight holds for its fallbacks too.
+            if target.kind == TargetKind::Claude && i > 0 && kept_local(&self.shared, &self.p) {
+                failed.push((
+                    target,
+                    Failure::overloaded(
+                        "a local pin now covers this session, so the fallback to Claude was skipped"
+                            .to_owned(),
+                    ),
+                ));
+                break;
+            }
             let attempt = match target.kind {
                 TargetKind::Local => self.local(&target, &mut usage).await,
                 TargetKind::Claude => self.claude(&target, last, &mut usage).await,
@@ -878,6 +918,7 @@ impl Job {
                     // Nor does an answer an escalation cool-off sent to Claude.
                     if (200..300).contains(&status)
                         && self.decision.rule != "pin"
+                        && self.decision.rule != crate::routing::LOCAL_ONLY_RULE
                         && self.decision.rule != ESCALATION_RULE
                         && let Some(s) = &self.p.session
                     {
@@ -1085,7 +1126,7 @@ impl Job {
         let session = self.p.session.clone()?;
         if turns == 0
             || self.p.private
-            || self.p.local_only.is_some()
+            || kept_local(&self.shared, &self.p)
             || self.decision.rule == "pin"
             || self.decision.rule == crate::routing::LOCAL_ONLY_RULE
         {
@@ -1288,7 +1329,11 @@ impl Job {
                         IncidentKind::UnparsedEvent,
                         &format!("{name} sse {shown}"),
                         &format!("local backend {name} sent the unknown SSE event {shown}"),
-                        Some(json!({"event": shown, "data": redact(&data)})),
+                        Some(json!({
+                            "event": shown,
+                            "data": redact(&data),
+                            "local_only": self.kept_local(),
+                        })),
                         Some(&self.trace_id),
                     );
                 }

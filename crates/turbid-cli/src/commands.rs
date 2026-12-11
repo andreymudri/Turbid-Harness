@@ -940,9 +940,22 @@ pub async fn statusline() -> anyhow::Result<ExitCode> {
         anyhow::Ok((status?, traces?))
     })
     .await;
+    // A local-only run is shown as such even when the daemon is slow or gone.
+    let local_only = std::env::var(crate::run::LOCAL_ONLY_ENV)
+        .ok()
+        .filter(|v| !v.is_empty());
+    let marker = local_only
+        .as_deref()
+        .map(|t| paint(color, TEAL, &format!("[LOCAL-ONLY {t}]")));
     let line = match answer {
-        Err(_) => return Ok(ExitCode::SUCCESS),
-        Ok(Err(_)) => paint(color, GREY, "turbid: no daemon"),
+        Err(_) => match &marker {
+            Some(m) => format!("turbid {m}"),
+            None => return Ok(ExitCode::SUCCESS),
+        },
+        Ok(Err(_)) => match &marker {
+            Some(m) => format!("{} {m}", paint(color, GREY, "turbid: no daemon")),
+            None => paint(color, GREY, "turbid: no daemon"),
+        },
         Ok(Ok((status, traces))) => {
             let offset = match tokio::time::timeout(Duration::from_millis(5), offset).await {
                 Ok(Ok(o)) => o,
@@ -950,7 +963,7 @@ pub async fn statusline() -> anyhow::Result<ExitCode> {
             };
             let day_start = turbid_tui::day_start_ms(now_ms(), offset);
             let session = rx
-                .recv_timeout(Duration::from_millis(20))
+                .recv_timeout(Duration::from_millis(10))
                 .ok()
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                 .and_then(|v| {
@@ -958,9 +971,6 @@ pub async fn statusline() -> anyhow::Result<ExitCode> {
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                 });
-            let local_only = std::env::var(crate::run::LOCAL_ONLY_ENV)
-                .ok()
-                .filter(|v| !v.is_empty());
             let route = route_segment(
                 &status,
                 &traces,
@@ -1253,27 +1263,9 @@ pub async fn route(cmd: RouteCmd) -> anyhow::Result<ExitCode> {
         }
         RouteCmd::Auto { session, force } => (session, None, force),
     };
-    let wants_claude = target.as_ref().is_none_or(|t| t.kind == TargetKind::Claude);
-    if wants_claude && !force {
-        let pins = client.status().await?.pins;
-        let local: Vec<String> = pins
-            .iter()
-            // Only the pin this command replaces or clears: a session pin still beats the
-            // global one, so other pins keep their sessions where they are.
-            .filter(|(s, t)| t.kind == TargetKind::Local && *s == session)
-            .map(|(s, t)| match s {
-                Some(s) => format!("session {s} -> {t}"),
-                None => format!("every session -> {t}"),
-            })
-            .collect();
-        if !local.is_empty() {
-            anyhow::bail!(
-                "a local pin is live ({}); leaving it would send those sessions' history to Claude on their next turn. Start a new session for cloud work, or add --force",
-                local.join(", ")
-            );
-        }
-    }
-    client.pin(session.as_deref(), target.clone()).await?;
+    client
+        .pin_with(session.as_deref(), target.clone(), force)
+        .await?;
     let who = match &session {
         Some(s) => format!("session {s}"),
         None => "every session".to_owned(),

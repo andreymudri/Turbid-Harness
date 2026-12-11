@@ -46,6 +46,10 @@ pub enum Method {
         session: Option<String>,
         #[serde(default)]
         target: Option<Target>,
+        /// Allow leaving a live local pin (clearing it or pinning to Claude). Without it the
+        /// daemon refuses, since that would send those sessions' history to Claude.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     /// -> [`WhyReport`] for `trace_id`, or for the latest trace when `None`
     Why {
@@ -358,6 +362,7 @@ mod tests {
                 Method::Pin {
                     session: Some("s1".into()),
                     target: Some(t.clone()),
+                    force: false,
                 },
                 r#"{"id":1,"method":{"method":"pin","params":{"session":"s1","target":"local:qwen8b"}}}"#,
             ),
@@ -365,6 +370,7 @@ mod tests {
                 Method::Pin {
                     session: None,
                     target: None,
+                    force: false,
                 },
                 r#"{"id":1,"method":{"method":"pin","params":{"session":null,"target":null}}}"#,
             ),
@@ -408,7 +414,8 @@ mod tests {
             req.method,
             Method::Pin {
                 session: None,
-                target: None
+                target: None,
+                force: false,
             }
         );
         let req: RpcRequest =

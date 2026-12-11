@@ -854,6 +854,15 @@ pub fn check(config: &Config) -> Vec<String> {
     if config.capture.max_per_class < 1 {
         problems.push("capture.max_per_class: must be at least 1".to_owned());
     }
+    let e = &config.escalation;
+    if e.loop_window > 0 && e.loop_window < 40 * e.loop_repeats.max(2) {
+        problems.push(format!(
+            "escalation.loop_window: {} cannot hold {} repeats of a 40-character passage, so the text-loop check would never fire; raise it to at least {} (or set it to 0 to turn the check off)",
+            e.loop_window,
+            e.loop_repeats.max(2),
+            40 * e.loop_repeats.max(2)
+        ));
+    }
     if !(0.0..=1.0).contains(&config.shadow.min_agreement) {
         problems.push(format!(
             "shadow.min_agreement: {} is outside 0.0..=1.0",
@@ -1287,6 +1296,21 @@ command = ["sh", "-c", "boom"]
 [plugins]
 route = ["/tmp/x"]
 "#;
+
+    #[test]
+    fn a_loop_window_too_small_for_its_repeats_is_a_problem() {
+        let mut c = Config::default();
+        c.escalation.loop_repeats = 6;
+        let problems = check(&c);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("escalation.loop_window")),
+            "{problems:?}"
+        );
+        c.escalation.loop_window = 0;
+        assert!(!check(&c).iter().any(|p| p.contains("loop_window")));
+    }
 
     #[test]
     fn untrusted_repo_drops_gated_keys() {

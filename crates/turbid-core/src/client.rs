@@ -124,9 +124,19 @@ impl ControlClient {
     /// Pins `session` (every session when `None`) to `target`; a `None` target goes back
     /// to automatic routing.
     pub async fn pin(&self, session: Option<&str>, target: Option<Target>) -> anyhow::Result<()> {
+        self.pin_with(session, target, false).await
+    }
+    /// [`Self::pin`]; `force` also leaves a live local pin (the daemon refuses otherwise).
+    pub async fn pin_with(
+        &self,
+        session: Option<&str>,
+        target: Option<Target>,
+        force: bool,
+    ) -> anyhow::Result<()> {
         self.call_unit(Method::Pin {
             session: session.map(str::to_owned),
             target,
+            force,
         })
         .await
     }
@@ -831,11 +841,13 @@ mod tests {
             vec![
                 Method::Pin {
                     session: Some("s1".into()),
-                    target: Some(t.clone())
+                    target: Some(t.clone()),
+                    force: false,
                 },
                 Method::Pin {
                     session: None,
-                    target: None
+                    target: None,
+                    force: false,
                 },
                 Method::Why {
                     trace_id: Some("t1".into())

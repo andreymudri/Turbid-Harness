@@ -14,7 +14,8 @@ Pick one of these two ways:
   `.turbid.toml` with `mode = "pin"` and `pin = "local:<backend>"` and trusts it. From then on,
   every `turbid run` started there is local-only.
 - **One run:** use `turbid run --local [backend]`. With a single enabled backend you can leave
-  out the name.
+  out the name. Put Claude Code's own arguments after `--`, as in
+  `turbid run --local -- --resume <id>`.
 
 Neither needs an Anthropic API key. If your key is in the environment, Turbid removes it from
 Claude Code's environment.
@@ -30,20 +31,27 @@ turbid: local-only run: every request goes to local:qwen (qwen3:8b); nothing is 
 
 The run's proxy token is bound to the local backend. For every request with that token:
 
-- the request goes to that backend alone, with no fallback, no escalation cool-off and no
-  stickiness;
+- the request goes to that backend alone, with no fallback and no escalation cool-off;
 - no live pin can change it: `/turbid:pin claude:opus` typed in another window does not apply;
 - `count_tokens` is estimated or asked of the local backend, never of Anthropic;
 - if the backend is down, the request fails with an error (status 529). It is not sent to Claude;
 - if the backend does not exist, the request fails with status 400.
 
-The binding survives a daemon restart: `turbid run` restarts a crashed daemon and registers the
-token again. A daemon you restart yourself (for example through systemd) forgets the token, and
-requests then fail with 401 rather than go anywhere.
+The binding survives a daemon crash for the `turbid run` that started the daemon: it restarts
+the daemon and registers its token again. Any other run, and any daemon you restart yourself
+(for example through systemd), loses its token: its requests then fail with 401 rather than go
+anywhere, and you start that run again.
 
 If the directory's `.turbid.toml` is not trusted, or it changed after you trusted it, its pin is
-ignored. `turbid run` there then refuses to start and tells you to run `turbid trust`. It does not
-fall back to Claude.
+ignored. `turbid run` there then refuses to start and tells you to run `turbid trust`, even when
+another config layer pins Claude. It does not fall back to Claude.
+
+Claude Code's own settings cannot redirect the run. `turbid run` writes the proxy address and
+token into the `env` of its own `--settings` file, which overrides an `ANTHROPIC_BASE_URL` in
+`~/.claude/settings.json` or in the repo's `.claude/settings.json`. It also turns off
+`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` and `CLAUDE_CODE_USE_FOUNDRY`.
+`turbid doctor --local` warns about settings files that name an endpoint or a provider, because
+plain `claude` would still follow them.
 
 Claude Code itself is started lean:
 
@@ -65,8 +73,9 @@ Claude Code itself is started lean:
 - **Live pins.** `/turbid:local` and `turbid route local` set a live pin. A live pin is weaker
   than a local-only run: if the command fails (a mistyped backend, for example), that turn has
   already gone wherever the rules point. Prefer `turbid run --local` or `turbid init --local`.
-  A live local pin is never cleared or replaced by a Claude pin without `--force`, and it is kept
-  across daemon restarts.
+  The daemon never clears a live local pin, or replaces it with a Claude pin, for any session it
+  covers unless you pass `--force`. A request already in flight when you set a local pin does not
+  fall back to Claude. Live pins are kept across daemon restarts, in a file only you can read.
 - **Going back to Claude.** Do not unpin a sensitive session. Its next turn would carry the
   whole history to Claude. Start a new session for cloud work.
 

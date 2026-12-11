@@ -368,7 +368,11 @@ async fn handle(shared: Arc<Shared>, stream: UnixStream) {
                 stream_events(rx, lines, w).await;
                 return;
             }
-            Method::Pin { session, target } => pin(&shared, id, session, target),
+            Method::Pin {
+                session,
+                target,
+                force,
+            } => pin(&shared, id, session, target, force),
             Method::Why { trace_id } => why(&shared, id, trace_id.as_deref()),
             Method::Probe { target } => {
                 let _guard = InflightGuard::new(&shared);
@@ -527,7 +531,32 @@ fn pin(
     id: u64,
     session: Option<String>,
     target: Option<Target>,
+    force: bool,
 ) -> ServerMessage {
+    // Leaving a live local pin, by clearing it or pinning to Claude, would send the history
+    // of the sessions it covers to Claude on their next turn: only with `force`.
+    let to_local = target.as_ref().is_some_and(|t| t.kind == TargetKind::Local);
+    if !force && !to_local {
+        let pins = shared.routing.pins();
+        let find = |s: &Option<String>| pins.iter().find(|(k, _)| k == s).map(|(_, t)| t);
+        // The session's own pin, else the global one it falls under (for `None`, the
+        // global pin, which covers every session without a pin of its own).
+        let covering = match &session {
+            Some(_) => find(&session).or_else(|| find(&None)),
+            None => find(&None),
+        }
+        .filter(|t| t.kind == TargetKind::Local)
+        .map(ToString::to_string);
+        if let Some(t) = covering {
+            return err(
+                id,
+                RpcErrorCode::BadRequest,
+                format!(
+                    "a local pin ({t}) covers this; leaving it would send those sessions' history to Claude on their next turn. Start a new session for cloud work, or force it (--force)"
+                ),
+            );
+        }
+    }
     if let Some(t) = &target
         && t.kind == TargetKind::Local
     {

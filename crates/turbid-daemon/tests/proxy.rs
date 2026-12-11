@@ -967,8 +967,13 @@ async fn a_pin_set_over_rpc_overrides_the_rules_until_cleared() {
     assert_eq!(t.rule.as_deref(), Some("pin"));
     assert_eq!(t.target, "local:qwen");
 
+    // Leaving a local pin needs force.
     let r = c
         .call(json!({"method": "pin", "params": {"session": null, "target": null}}))
+        .await;
+    assert_eq!(r["error"]["code"], "bad_request", "{r}");
+    let r = c
+        .call(json!({"method": "pin", "params": {"session": null, "target": null, "force": true}}))
         .await;
     assert!(r.get("error").is_none(), "{r}");
     let (status, _) = p
@@ -1758,7 +1763,7 @@ async fn a_cleared_pin_leaves_no_stickiness_behind() {
         assert_eq!(t[0].target, "local:qwen");
         // `turbid route auto`.
         let r = c
-            .call(json!({"method": "pin", "params": {"session": session, "target": null}}))
+            .call(json!({"method": "pin", "params": {"session": session, "target": null, "force": true}}))
             .await;
         assert!(r.get("error").is_none(), "{r}");
         let _ = send(&p).await.unwrap().text().await.unwrap();
@@ -2022,7 +2027,13 @@ async fn pins_are_saved_for_a_daemon_restart() {
         .call(json!({"method": "pin", "params": {"session": "s1", "target": "local:qwen"}}))
         .await;
     assert!(r.get("error").is_none(), "{r}");
-    let saved = std::fs::read_to_string(p.paths.data_dir.join("pins.json")).unwrap();
+    let file = p.paths.data_dir.join("pins.json");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "pins.json names sessions: it must be private");
+    }
+    let saved = std::fs::read_to_string(&file).unwrap();
     assert!(
         saved.contains("local:qwen") && saved.contains("s1"),
         "{saved}"

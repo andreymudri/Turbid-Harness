@@ -159,7 +159,7 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
     }
     let status = check_daemon(&mut report, &paths).await;
     let local = match &resolved {
-        Some(r) => check_local_only(&mut report, &r.config, args.local.as_deref()),
+        Some(r) => check_local_only(&mut report, r, args.local.as_deref()),
         None => false,
     };
     if let Some(resolved) = &resolved
@@ -822,8 +822,13 @@ const LOCAL_ONLY_MIN_CONTEXT: u32 = 24_576;
 
 /// The local-only run `turbid run --local` (or a local `mode = "pin"`) would make: its
 /// backend and context. Returns whether one applies.
-fn check_local_only(report: &mut Report, config: &Config, local: Option<&str>) -> bool {
-    let target = match crate::run::local_target(config, local) {
+fn check_local_only(
+    report: &mut Report,
+    resolved: &turbid_core::config::Resolved,
+    local: Option<&str>,
+) -> bool {
+    let config = &resolved.config;
+    let target = match crate::run::run_local_target(resolved, local) {
         Ok(Some(t)) => t,
         Ok(None) => return false,
         Err(e) => {
@@ -831,6 +836,7 @@ fn check_local_only(report: &mut Report, config: &Config, local: Option<&str>) -
             return true;
         }
     };
+    check_claude_settings_env(report);
     report.add(Finding::ok(format!(
         "local-only: `turbid run{}` sends every request to {target} and nothing to Anthropic (no API key needed)",
         if local.is_some() { " --local" } else { "" }
@@ -854,6 +860,47 @@ fn check_local_only(report: &mut Report, config: &Config, local: Option<&str>) -
         ),
     }
     true
+}
+
+/// Claude Code settings files whose `env` names an endpoint or a provider. `turbid run`
+/// overrides them through its own `--settings` file, but plain `claude` would follow them.
+fn check_claude_settings_env(report: &mut Report) {
+    let mut files = Vec::new();
+    if let Ok(home) = crate::init::home() {
+        files.push(home.join(".claude/settings.json"));
+    }
+    if let Ok(cwd) = commands::cwd() {
+        files.push(cwd.join(".claude/settings.json"));
+        files.push(cwd.join(".claude/settings.local.json"));
+    }
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let keys: Vec<String> = v
+            .get("env")
+            .and_then(serde_json::Value::as_object)
+            .map(|env| {
+                env.keys()
+                    .filter(|k| k.starts_with("ANTHROPIC_") || k.starts_with("CLAUDE_CODE_USE_"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !keys.is_empty() {
+            report.add(
+                Finding::warn(format!(
+                    "local-only: {} sets {}; `turbid run` overrides it, but plain `claude` here would follow it",
+                    file.display(),
+                    keys.join(", ")
+                ))
+                .hint("always start local-only work with `turbid run`"),
+            );
+        }
+    }
 }
 
 /// Local targets the routes send traffic to, in config order. A pin is not held to its

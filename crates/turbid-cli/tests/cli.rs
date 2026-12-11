@@ -1628,7 +1628,11 @@ async fn route_pin_and_auto_change_the_live_pins() {
     assert!(out.contains("local:qwen"), "{out}");
     assert_eq!(pins().await, vec![(None, "local:qwen".parse().unwrap())]);
 
-    run_async(env.cmd(&["route", "pin", "claude:opus", "--session", "s1"]))
+    // s1 falls under the global local pin: leaving it needs --force.
+    let out = run_async(env.cmd(&["route", "pin", "claude:opus", "--session", "s1"])).await;
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("--force"), "{}", out.stderr());
+    run_async(env.cmd(&["route", "pin", "claude:opus", "--session", "s1", "--force"]))
         .await
         .ok();
     let mut got = pins().await;
@@ -2102,7 +2106,7 @@ fn run_local_dry_run_needs_no_key_and_is_lean() {
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS=16384",
         "--strict-mcp-config",
-        "--disallowedTools WebFetch,WebSearch",
+        "--disallowedTools=WebFetch,WebSearch",
         "\"mcpServers\": {}",
     ] {
         assert!(text.contains(want), "missing {want}: {text}");
@@ -2167,6 +2171,31 @@ async fn run_local_binds_the_token_to_the_local_model() {
             env_value(&vars, "KEY"),
             "UNSET",
             "the API key reached claude"
+        );
+        let args: Vec<String> = vars
+            .iter()
+            .filter(|(k, _)| k == "ARG")
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert_eq!(&args[args.len() - 2..], ["-p", "hi"], "{args:?}");
+        // The proxy address is also in the --settings file's env, which beats an
+        // ANTHROPIC_BASE_URL in the user's or the repo's Claude Code settings.
+        let settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(env.paths().runtime_dir.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            settings["env"]["ANTHROPIC_BASE_URL"],
+            base.as_str(),
+            "{settings}"
+        );
+        assert_eq!(
+            settings["env"]["CLAUDE_CODE_USE_BEDROCK"], "0",
+            "{settings}"
+        );
+        assert_eq!(
+            settings["env"]["TURBID_LOCAL_ONLY"], "local:qwen",
+            "{settings}"
         );
         // A global pin to Claude from another window changes nothing for this run.
         env.client()
@@ -2239,4 +2268,64 @@ fn init_local_makes_a_trusted_local_only_directory() {
         .unwrap());
     assert_eq!(out.code(), 1);
     assert!(out.stderr().contains("turbid trust"), "{}", out.stderr());
+}
+
+#[test]
+fn an_untrusted_local_pin_refuses_even_with_a_claude_pin_elsewhere() {
+    let env = Env::new();
+    // The user's own config pins Claude; the directory's untrusted file pins local.
+    env.write_user_config(&format!(
+        "pin = \"claude:opus\"\n{}",
+        local_config(false, "http://127.0.0.1:9")
+    ));
+    env.script("claude", "exit 0");
+    let repo = env.dir.path().join("secret-work");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join(".turbid.toml"),
+        "mode = \"pin\"\npin = \"local:qwen\"\n",
+    )
+    .unwrap();
+    let out = Out(env
+        .cmd(&["run", "--dry-run"])
+        .current_dir(&repo)
+        .output()
+        .unwrap());
+    assert_eq!(out.code(), 1, "{}", out.stdout());
+    assert!(out.stderr().contains("turbid trust"), "{}", out.stderr());
+    // `--local` with a flag right after it says where claude's arguments go.
+    let out = Out(env
+        .cmd(&["run", "--local", "-p", "hi", "--dry-run"])
+        .output()
+        .unwrap());
+    assert_eq!(out.code(), 1);
+    assert!(out.stderr().contains("after `--`"), "{}", out.stderr());
+}
+
+#[test]
+fn init_local_takes_a_backend_name() {
+    let env = Env::new();
+    env.write_user_config(&local_config(true, "http://127.0.0.1:9"));
+    let repo = env.dir.path().join("w");
+    std::fs::create_dir_all(&repo).unwrap();
+    let text = Out(env
+        .cmd(&["init", "--local", "big"])
+        .current_dir(&repo)
+        .output()
+        .unwrap())
+    .ok();
+    assert!(text.contains("local:big"), "{text}");
+}
+
+#[test]
+fn the_status_line_shows_a_local_only_run_without_a_daemon() {
+    let env = Env::new();
+    env.quiet_config();
+    let out = Out(env
+        .cmd(&["statusline"])
+        .env("TURBID_LOCAL_ONLY", "local:qwen")
+        .output()
+        .unwrap())
+    .ok();
+    assert!(out.contains("[LOCAL-ONLY local:qwen]"), "{out}");
 }

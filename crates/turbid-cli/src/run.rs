@@ -199,6 +199,9 @@ pub const LOCAL_ONLY_ENV: &str = "TURBID_LOCAL_ONLY";
 /// `mode = "pin"` in the effective config (a repo's pin counts only when it is trusted).
 pub fn local_target(config: &Config, local: Option<&str>) -> anyhow::Result<Option<Target>> {
     let name = match local {
+        Some(n) if n.starts_with('-') => anyhow::bail!(
+            "--local took `{n}` as a backend name; put claude's arguments after `--` (turbid run --local -- {n} ...)"
+        ),
         Some(n) => n.trim().trim_start_matches("local:").to_owned(),
         None => {
             return match (&config.mode, &config.pin) {
@@ -256,6 +259,24 @@ pub fn local_target(config: &Config, local: Option<&str>) -> anyhow::Result<Opti
     }
 }
 
+/// [`local_target`] for a run in a directory: also refuses when the directory's
+/// `.turbid.toml` sets `mode = "pin"` but its `pin` was ignored for want of trust, whatever
+/// pin another layer sets (that pin may well be Claude).
+pub fn run_local_target(
+    resolved: &turbid_core::config::Resolved,
+    local: Option<&str>,
+) -> anyhow::Result<Option<Target>> {
+    if local.is_none()
+        && resolved.config.mode == Mode::Pin
+        && resolved.untrusted_ignored.iter().any(|k| k == "pin")
+    {
+        anyhow::bail!(
+            "this directory's .turbid.toml pins a model but is not trusted, so its pin is ignored; trust it with `turbid trust` (or use `turbid run --local`)"
+        );
+    }
+    local_target(&resolved.config, local)
+}
+
 /// The environment variable that holds the Anthropic API key in API-key mode, after
 /// checking that it is set and not empty.
 pub fn require_api_key(config: &Config) -> anyhow::Result<&str> {
@@ -302,8 +323,35 @@ impl ApiKeyEnv {
         vars
     }
 
+    /// Providers that would send claude's requests somewhere other than the proxy.
+    const OTHER_PROVIDERS: [&'static str; 3] = [
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ];
+
+    /// The `env` block of the `--settings` file. Claude Code lets a settings file's `env`
+    /// override the process environment, and the `--settings` file overrides the user's and
+    /// the repo's settings, so the proxy address is written here too: otherwise an
+    /// `ANTHROPIC_BASE_URL` in `~/.claude/settings.json` would win.
+    fn settings_env(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut env: serde_json::Map<String, serde_json::Value> = self
+            .vars()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), serde_json::Value::String(v)))
+            .collect();
+        for name in Self::OTHER_PROVIDERS {
+            env.insert(name.to_owned(), serde_json::Value::String("0".to_owned()));
+        }
+        env
+    }
+
     fn removed(&self) -> Vec<&str> {
         let mut names = vec!["ANTHROPIC_API_KEY"];
+        names.extend(Self::OTHER_PROVIDERS);
+        if self.local.is_none() {
+            names.push(LOCAL_ONLY_ENV);
+        }
         if self.key_env != "ANTHROPIC_API_KEY" {
             names.push(&self.key_env);
         }
@@ -422,8 +470,9 @@ impl Launch {
         // servers could reach the network), and no web tools.
         if local_only {
             argv.push("--strict-mcp-config".to_owned());
-            argv.push("--disallowedTools".to_owned());
-            argv.push("WebFetch,WebSearch".to_owned());
+            // One argument: `--disallowedTools` takes several values and would swallow a
+            // prompt that follows it.
+            argv.push("--disallowedTools=WebFetch,WebSearch".to_owned());
         } else if delegate {
             argv.push("--append-system-prompt".to_owned());
             argv.push(skill_body().to_owned());
@@ -451,6 +500,8 @@ impl Launch {
     fn command(&self) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.claude);
         cmd.args(&self.argv);
+        // Only a local-only run sets it; one inherited from an outer run would lie.
+        cmd.env_remove(LOCAL_ONLY_ENV);
         if let Some(api) = &self.api_key {
             for name in api.removed() {
                 cmd.env_remove(name);
@@ -473,9 +524,16 @@ impl Launch {
             serde_json::to_string_pretty(v)
                 .context("could not encode a launch file; this is a turbid bug, please report it")
         };
+        let mut settings = self.settings.clone();
+        if let (Some(api), Some(obj)) = (&self.api_key, settings.as_object_mut()) {
+            obj.insert(
+                "env".to_owned(),
+                serde_json::Value::Object(api.settings_env()),
+            );
+        }
         Ok([
             (self.mcp_path.as_path(), pretty(&self.mcp)?),
-            (self.settings_path.as_path(), pretty(&self.settings)?),
+            (self.settings_path.as_path(), pretty(&settings)?),
         ])
     }
 
@@ -511,7 +569,7 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     let cwd = commands::cwd()?;
     let resolved = commands::load_config(&paths, &cwd)?;
     let config = &resolved.config;
-    let local = local_target(config, args.local.as_deref())?;
+    let local = run_local_target(&resolved, args.local.as_deref())?;
     let api_key = local.is_some() || args.api_key || config.auth == AuthMode::ApiKey;
     // A local-only run talks to the proxy alone and needs no Anthropic key.
     let key_env = if !api_key {
@@ -543,10 +601,15 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
             let api = ApiKeyEnv {
                 listen: config.proxy.listen.clone(),
                 token: "<a new token for each run>".to_owned(),
-                haiku_model: config
-                    .proxy
-                    .model_for("haiku")
-                    .unwrap_or_else(|| "<the newest Haiku model Anthropic lists>".to_owned()),
+                haiku_model: config.proxy.model_for("haiku").unwrap_or_else(|| {
+                    if local.is_some() {
+                        turbid_core::config::fallback_claude_model("haiku")
+                            .unwrap_or("claude-haiku-4-5")
+                            .to_owned()
+                    } else {
+                        "<the newest Haiku model Anthropic lists>".to_owned()
+                    }
+                }),
                 key_env,
                 local: local_env.clone(),
             };

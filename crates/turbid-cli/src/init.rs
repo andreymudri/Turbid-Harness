@@ -38,8 +38,14 @@ pub struct InitArgs {
     pub repo: bool,
     /// Make this directory local-only: write a .turbid.toml with `mode = "pin"` and a local
     /// `pin`, and trust it, so `turbid run` here never sends anything to Anthropic
-    #[arg(long, conflicts_with = "repo")]
-    pub local: bool,
+    #[arg(
+        long,
+        value_name = "BACKEND",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with = "repo"
+    )]
+    pub local: Option<String>,
     /// Also install the delegation skill to ~/.claude/skills/turbid-delegate/
     #[arg(long)]
     pub install_skill: bool,
@@ -509,7 +515,7 @@ pub async fn run(args: InitArgs) -> anyhow::Result<ExitCode> {
     let style = Style::detect();
     let paths = Paths::resolve()?;
     let config_path = paths.user_config();
-    let extras = args.repo || args.local || args.install_skill || args.systemd;
+    let extras = args.repo || args.local.is_some() || args.install_skill || args.systemd;
     let interactive = !args.yes && std::io::stdin().is_terminal();
 
     // Decide about config.toml before touching the network.
@@ -625,19 +631,20 @@ pub async fn run(args: InitArgs) -> anyhow::Result<ExitCode> {
         );
     }
 
-    if args.local {
+    if let Some(wanted) = &args.local {
         let file = commands::cwd()?.join(REPO_CONFIG);
         if file.exists() && !args.force {
             anyhow::bail!(
-                "{} already exists; pass --force to replace it",
-                file.display()
+                "{} already exists; delete it first, or pass --force (which also replaces {})",
+                file.display(),
+                config_path.display()
             );
         }
-        let name = match backend.clone() {
-            Some(n) => n,
-            None => {
+        let name = match (backend.clone(), wanted.is_empty()) {
+            (Some(n), true) => n,
+            _ => {
                 let resolved = commands::load_config(&paths, &commands::cwd()?)?;
-                crate::run::local_target(&resolved.config, Some(""))?
+                crate::run::local_target(&resolved.config, Some(wanted))?
                     .map(|t| t.name)
                     .ok_or_else(|| anyhow::anyhow!("no local backend to pin"))?
             }
