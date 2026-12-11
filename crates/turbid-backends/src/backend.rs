@@ -142,6 +142,11 @@ pub trait Backend: Send + Sync {
         let _ = body;
         Ok(None)
     }
+    /// The context the server serves right now, in tokens, or `None` when unknown. It can
+    /// be smaller than the configured `context`: Ollama silently truncates a prompt to it.
+    async fn served_context(&self) -> Result<Option<u32>, BackendError> {
+        Ok(None)
+    }
 }
 
 /// Remove request fields the backend does not support (`tool_choice`, `cache_control`
@@ -785,6 +790,11 @@ mod tests {
         assert_eq!(events.first().unwrap().event, "message_start");
         assert_eq!(events.last().unwrap().event, "message_stop");
         assert!(events.iter().any(|e| e.data.contains("\"text_delta\"")));
+    }
+
+    #[tokio::test]
+    async fn default_served_context_is_unknown() {
+        assert_eq!(Fixed(reply()).served_context().await.unwrap(), None);
     }
 
     #[tokio::test]
