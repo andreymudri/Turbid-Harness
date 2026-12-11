@@ -1,0 +1,432 @@
+//! The router's view of the daemon (ADR-003, ADR-019, ADR-020): backend health, GPU pause,
+//! scorecards, the Anthropic quota snapshot, cache-sticky sessions and live pins.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use turbid_backends::backend::Backend;
+use turbid_backends::scheduler::Scheduler;
+use turbid_core::config::Config;
+use turbid_core::privacy::FingerprintStore;
+use turbid_core::probe::Scorecard;
+use turbid_core::router::RouteView;
+use turbid_core::types::{RequestClass, Target, TargetKind};
+
+use crate::state::{Shared, lock, now_ms, read, server_key};
+
+/// How long a session's prompt cache stays warm at Anthropic, so how long it keeps its
+/// target for a class.
+pub(crate) const STICKY_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// The live-layer key prefix under which `turbid run` registers a per-run proxy token:
+/// `proxy.tokens.<lowercase hex sha256 of the token>` set to `true` (or `false` to forget
+/// it). These keys are kept in memory only, never in the config.
+pub(crate) const TOKEN_KEY_PREFIX: &str = "proxy.tokens.";
+
+/// Most sticky entries kept; expired ones are dropped first, then everything.
+const STICKY_MAX: usize = 4096;
+
+/// Fraction of Anthropic's rate-limit window used, by limit kind (`requests`, `tokens`,
+/// `input-tokens`, `output-tokens`), from the latest response that carried it.
+#[derive(Debug, Default)]
+pub(crate) struct Quota {
+    used: BTreeMap<String, f64>,
+}
+
+impl Quota {
+    /// The most used of the known limits.
+    fn used(&self) -> Option<f64> {
+        self.used.values().copied().reduce(f64::max)
+    }
+}
+
+/// Routing state kept by the daemon, in memory only.
+#[derive(Default)]
+pub(crate) struct RoutingState {
+    /// Live pins: `None` is the global pin.
+    pub pins: Mutex<BTreeMap<Option<String>, Target>>,
+    /// `(session, class) -> (target, last used)`.
+    pub sticky: Mutex<HashMap<(String, RequestClass), (Target, Instant)>>,
+    pub quota: Mutex<Quota>,
+    /// sha256 (hex) of the per-run tokens the proxy accepts.
+    pub tokens: Mutex<HashSet<String>>,
+    /// Where the proxy listens, while it runs.
+    pub proxy_addr: Mutex<Option<SocketAddr>>,
+    /// The Anthropic upstream, built for `(upstream, key env, key hash)`.
+    anthropic: Mutex<Option<(String, Arc<dyn Backend>)>>,
+    fingerprints: Mutex<Option<Arc<FingerprintStore>>>,
+}
+
+pub(crate) fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Whether `hash` is a lowercase hex sha256.
+pub(crate) fn is_token_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+impl RoutingState {
+    /// Registers (`true`) or forgets (`false`) the token whose sha256 is `hash`.
+    pub fn set_token(&self, hash: &str, value: &Value) -> anyhow::Result<()> {
+        if !is_token_hash(hash) {
+            anyhow::bail!(
+                "proxy.tokens.<hash> takes the lowercase hex sha256 of the token (64 characters)"
+            );
+        }
+        match value.as_bool() {
+            Some(true) => {
+                lock(&self.tokens).insert(hash.to_owned());
+            }
+            Some(false) => {
+                lock(&self.tokens).remove(hash);
+            }
+            None => anyhow::bail!("proxy.tokens.<hash> takes true or false"),
+        }
+        Ok(())
+    }
+
+    pub fn token_ok(&self, token: &str) -> bool {
+        lock(&self.tokens).contains(&sha256_hex(token))
+    }
+
+    pub fn set_pin(&self, session: Option<String>, target: Option<Target>) {
+        let mut pins = lock(&self.pins);
+        match target {
+            Some(t) => {
+                pins.insert(session, t);
+            }
+            None => {
+                pins.remove(&session);
+            }
+        }
+    }
+
+    pub fn pins(&self) -> Vec<(Option<String>, Target)> {
+        lock(&self.pins)
+            .iter()
+            .map(|(s, t)| (s.clone(), t.clone()))
+            .collect()
+    }
+
+    /// Remembers that `session` used `target` for `class` just now.
+    pub fn touch_sticky(&self, session: &str, class: RequestClass, target: &Target) {
+        let mut map = lock(&self.sticky);
+        if map.len() >= STICKY_MAX {
+            map.retain(|_, (_, at)| at.elapsed() < STICKY_TTL);
+            if map.len() >= STICKY_MAX {
+                map.clear();
+            }
+        }
+        map.insert(
+            (session.to_owned(), class),
+            (target.clone(), Instant::now()),
+        );
+    }
+
+    fn sticky(&self, session: &str, class: RequestClass) -> Option<Target> {
+        let map = lock(&self.sticky);
+        map.get(&(session.to_owned(), class))
+            .filter(|(_, at)| at.elapsed() < STICKY_TTL)
+            .map(|(t, _)| t.clone())
+    }
+
+    /// Updates the quota snapshot from an Anthropic response's
+    /// `anthropic-ratelimit-<kind>-limit` / `-remaining` headers.
+    pub fn update_quota(&self, headers: &[(String, String)]) {
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+        };
+        let mut quota = lock(&self.quota);
+        for (k, _) in headers {
+            let k = k.to_ascii_lowercase();
+            let Some(kind) = k
+                .strip_prefix("anthropic-ratelimit-")
+                .and_then(|r| r.strip_suffix("-limit"))
+            else {
+                continue;
+            };
+            let limit = get(&k);
+            let remaining = get(&format!("anthropic-ratelimit-{kind}-remaining"));
+            if let (Some(limit), Some(remaining)) = (limit, remaining)
+                && limit > 0.0
+            {
+                let used = (1.0 - remaining / limit).clamp(0.0, 1.0);
+                quota.used.insert(kind.to_owned(), used);
+            }
+        }
+    }
+
+    /// The fingerprint store, opened on first use.
+    pub fn fingerprints(&self, shared: &Shared) -> anyhow::Result<Arc<FingerprintStore>> {
+        let mut slot = lock(&self.fingerprints);
+        if let Some(s) = slot.as_ref() {
+            return Ok(s.clone());
+        }
+        let store = Arc::new(FingerprintStore::open(&fingerprints_db(shared))?);
+        *slot = Some(store.clone());
+        Ok(store)
+    }
+
+    /// The Anthropic upstream for `cfg.proxy`, or `None` when the API-key variable is
+    /// unset or empty.
+    pub fn anthropic(&self, cfg: &Config) -> Option<Arc<dyn Backend>> {
+        let key = api_key(cfg)?;
+        let id = format!(
+            "{}|{}|{}",
+            cfg.proxy.upstream,
+            cfg.proxy.api_key_env,
+            sha256_hex(&key)
+        );
+        let mut slot = lock(&self.anthropic);
+        if let Some((have, b)) = slot.as_ref()
+            && *have == id
+        {
+            return Some(b.clone());
+        }
+        match turbid_backends::anthropic::AnthropicBackend::new(
+            "anthropic",
+            &cfg.proxy.upstream,
+            key,
+        ) {
+            Ok(b) => {
+                let b: Arc<dyn Backend> = Arc::new(b);
+                *slot = Some((id, b.clone()));
+                Some(b)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not set up the Anthropic upstream");
+                None
+            }
+        }
+    }
+}
+
+/// The API key from the variable named in `proxy.api_key_env`, when set and not empty.
+pub(crate) fn api_key(cfg: &Config) -> Option<String> {
+    std::env::var(&cfg.proxy.api_key_env)
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+}
+
+/// `<data_dir>/fingerprints.db`: fingerprints of local-only content (ADR-019).
+pub(crate) fn fingerprints_db(shared: &Shared) -> std::path::PathBuf {
+    shared.paths.data_dir.join("fingerprints.db")
+}
+
+/// The scheduler priority a proxied request of `class` runs at on a local backend.
+pub(crate) fn priority(class: RequestClass) -> turbid_core::types::Priority {
+    use turbid_core::types::Priority;
+    match class {
+        RequestClass::Compaction => Priority::Compaction,
+        RequestClass::Auxiliary => Priority::Background,
+        _ => Priority::Interactive,
+    }
+}
+
+/// The backend instance and scheduler for local backend `name` in `cfg`.
+pub(crate) fn local_backend(
+    shared: &Shared,
+    cfg: &Config,
+    name: &str,
+) -> Result<(Arc<dyn Backend>, Arc<Scheduler>), String> {
+    let bcfg = cfg.backends.get(name);
+    if bcfg.is_some_and(|b| !b.enabled) {
+        return Err(format!(
+            "backend {name} is disabled; enable it in the turbid config"
+        ));
+    }
+    let backend = if shared.injected {
+        read(&shared.backends).get(name).cloned()
+    } else {
+        match bcfg {
+            Some(b) => Some(
+                shared
+                    .instance(name, b)
+                    .map_err(|e| format!("backend {name} could not be started: {e}"))?,
+            ),
+            None => None,
+        }
+    };
+    let backend = backend
+        .ok_or_else(|| format!("no backend named {name}; check `backends` in the turbid config"))?;
+    let key = server_key(shared.injected, name, bcfg);
+    let slots = bcfg.map_or_else(|| backend.capabilities().slots, |b| b.slots);
+    Ok((backend, shared.scheduler(&key, slots)))
+}
+
+/// The session a proxied request belongs to: the `x-claude-code-session-id` header, else
+/// the body's `metadata.user_id`.
+pub(crate) fn session_id(headers: &[(String, String)], body: &Value) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-claude-code-session-id"))
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            body.pointer("/metadata/user_id")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+/// [`RouteView`] over the daemon's state, for one request under `cfg`.
+pub(crate) struct View<'a> {
+    pub shared: &'a Shared,
+    pub cfg: &'a Config,
+    pub cards: Vec<Scorecard>,
+    pub now_ms: i64,
+}
+
+impl<'a> View<'a> {
+    pub fn new(shared: &'a Shared, cfg: &'a Config) -> Self {
+        let cards = match crate::probes::store(shared).all() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the scorecards; treating local targets as never probed");
+                Vec::new()
+            }
+        };
+        Self {
+            shared,
+            cfg,
+            cards,
+            now_ms: now_ms(),
+        }
+    }
+}
+
+impl RouteView for View<'_> {
+    fn available(&self, t: &Target) -> bool {
+        match t.kind {
+            TargetKind::Claude => api_key(self.cfg).is_some(),
+            TargetKind::Local => {
+                if !self.cfg.features.local_agents || lock(&self.shared.gpu_paused).is_some() {
+                    return false;
+                }
+                let Some(b) = self.cfg.backends.get(&t.name) else {
+                    return self.shared.injected
+                        && read(&self.shared.backends).contains_key(&t.name);
+                };
+                if !b.enabled {
+                    return false;
+                }
+                // Not checked yet counts as healthy; a failure falls back anyway.
+                lock(&self.shared.health).get(&t.name).is_none_or(|h| h.ok)
+            }
+        }
+    }
+
+    fn probe_passed(&self, t: &Target, class: RequestClass) -> Option<bool> {
+        self.cards
+            .iter()
+            .find(|c| &c.target == t)
+            .filter(|c| c.is_fresh(self.cfg.probes.max_age_days, self.now_ms))
+            .map(|c| c.passes(class))
+    }
+
+    fn quota_used(&self) -> Option<f64> {
+        lock(&self.shared.routing.quota).used()
+    }
+
+    fn sticky(&self, session: &str, class: RequestClass) -> Option<Target> {
+        self.shared.routing.sticky(session, class)
+    }
+
+    fn pin(&self, session: Option<&str>) -> Option<Target> {
+        lock(&self.shared.routing.pins)
+            .get(&session.map(str::to_owned))
+            .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn h(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn quota_takes_the_most_used_limit() {
+        let r = RoutingState::default();
+        assert_eq!(lock(&r.quota).used(), None);
+        r.update_quota(&h(&[
+            ("anthropic-ratelimit-requests-limit", "100"),
+            ("anthropic-ratelimit-requests-remaining", "90"),
+            ("Anthropic-RateLimit-Tokens-Limit", "1000"),
+            ("anthropic-ratelimit-tokens-remaining", "250"),
+        ]));
+        let used = lock(&r.quota).used().unwrap();
+        assert!((used - 0.75).abs() < 1e-9, "{used}");
+        // A later answer replaces the kind it carries.
+        r.update_quota(&h(&[
+            ("anthropic-ratelimit-tokens-limit", "1000"),
+            ("anthropic-ratelimit-tokens-remaining", "1000"),
+        ]));
+        let used = lock(&r.quota).used().unwrap();
+        assert!((used - 0.1).abs() < 1e-9, "{used}");
+    }
+
+    #[test]
+    fn tokens_are_kept_by_hash() {
+        let r = RoutingState::default();
+        let hash = sha256_hex("secret-token");
+        assert!(!r.token_ok("secret-token"));
+        r.set_token(&hash, &Value::Bool(true)).unwrap();
+        assert!(r.token_ok("secret-token"));
+        assert!(!r.token_ok("other"));
+        r.set_token(&hash, &Value::Bool(false)).unwrap();
+        assert!(!r.token_ok("secret-token"));
+        assert!(r.set_token("abc", &Value::Bool(true)).is_err());
+        assert!(r.set_token(&hash, &Value::from(1)).is_err());
+    }
+
+    #[test]
+    fn session_comes_from_the_header_then_the_body() {
+        let body = serde_json::json!({"metadata": {"user_id": "u1"}});
+        assert_eq!(
+            session_id(&h(&[("X-Claude-Code-Session-Id", "s9")]), &body).as_deref(),
+            Some("s9")
+        );
+        assert_eq!(session_id(&[], &body).as_deref(), Some("u1"));
+        assert_eq!(session_id(&[], &serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn sticky_entries_expire_and_pins_clear() {
+        let r = RoutingState::default();
+        let t: Target = "local:q".parse().unwrap();
+        r.touch_sticky("s", RequestClass::Auxiliary, &t);
+        assert_eq!(r.sticky("s", RequestClass::Auxiliary), Some(t.clone()));
+        assert_eq!(r.sticky("s", RequestClass::Main), None);
+        if let Some(long_ago) = Instant::now().checked_sub(STICKY_TTL + Duration::from_secs(1)) {
+            lock(&r.sticky).insert(("old".into(), RequestClass::Main), (t.clone(), long_ago));
+        }
+        assert_eq!(r.sticky("old", RequestClass::Main), None);
+
+        r.set_pin(None, Some(t.clone()));
+        r.set_pin(Some("s".into()), Some(t.clone()));
+        assert_eq!(r.pins().len(), 2);
+        r.set_pin(None, None);
+        assert_eq!(r.pins(), vec![(Some("s".to_owned()), t)]);
+    }
+}
