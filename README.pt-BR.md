@@ -80,7 +80,10 @@ turbid                                    # abre o painel (TUI)
 Use `turbid run` onde você digitaria `claude`; os argumentos depois de `--` vão para o `claude`
 sem mudança, como em `turbid run -- --resume <id-da-sessão>`. Com uma API key da Anthropic
 exportada, o `turbid run --api-key` abre o Claude Code no modo API key; o guia está em
-[docs/api-key-mode.pt-BR.md](docs/api-key-mode.pt-BR.md).
+[docs/api-key-mode.pt-BR.md](docs/api-key-mode.pt-BR.md). Para trabalho que só o seu modelo
+local deve ver, o `turbid run --local` (ou `turbid init --local` para uma pasta) manda toda
+requisição para ele e nada para a Anthropic, sem chave de API: veja
+[docs/local-only.pt-BR.md](docs/local-only.pt-BR.md).
 
 O guia completo, com as teclas da TUI, as ferramentas MCP, confiança, features, systemd e
 resolução de problemas, está em [docs/usage.pt-BR.md](docs/usage.pt-BR.md). Todas as chaves de
