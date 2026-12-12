@@ -79,3 +79,37 @@ Data: 2026-12-12. Branch `claude/project-thread-faflvv`. Tasks 6–8 de
   gravado do claude 2.1.346 contra o mock.
 - O valor de `provider` que o Claude Code grava numa execução direta por assinatura (assumido
   diferente de `customEndpoint`; só `customEndpoint` foi visto).
+
+## Phase gate (C2)
+
+A primeira rodada do gate **falhou**: dois revisores acharam, de forma independente, que uma
+mensagem na fila de uma rota local podia chegar ao Claude. Corrigido, cada item com um teste que
+falha quando o fix é revertido (12 mutações, todas vermelhas):
+
+- **Grave.** Mensagens digitadas enquanto uma rota subia ficavam na fila durante a troca para o
+  Claude e eram enviadas a ele quando conectava. Agora todo relançamento para uma conversa nova
+  descarta a fila (com aviso).
+- **Grave.** Antes da primeira rota conectar (ou depois de falhar), a rota era um marcador que o
+  `/clear` mapeava para o Claude e o Ctrl+T tratava como não local. Agora o marcador vira a rota
+  padrão, e toda rota que não se sabe ser o Claude conta como local para a regra de privacidade.
+- Uma troca ainda subindo não podia ser desfeita ("Already on …"); agora a comparação é com a
+  rota que está subindo.
+- Uma troca que falhava deixava o chat enfileirando para sempre; agora ele fica na rota antiga,
+  avisa e descarta o que foi digitado para a nova.
+- Uma sessão que o chat só viu no Claude mas cujo arquivo cita um endpoint customizado
+  (continuada localmente fora do chat) podia ser retomada no Claude; agora conta como talvez local.
+- Depois do `/resume`, o id de um eco podia cair numa mensagem do histórico e o rewind usava o
+  ponto errado.
+- O nome de pasta do Claude Code troca todo caractere não alfanumérico (por unidade UTF-16) e
+  corta caminhos longos com um hash; o `/resume` usava uma regra mais estreita e não achava essas
+  pastas.
+- Itens desabilitados nos seletores aparecem com "(unavailable)", visíveis sem cor, e escolher um
+  explica o motivo. Sem `HOME` nem `CLAUDE_CONFIG_DIR`, nenhuma sessão é listada.
+- Testes novos também cobrem os helpers de geração e id do chat, a consulta ao journal ao listar
+  sessões, o limite de tamanho, "continuar planejando" pela escolha, Esc simples e o desenho do
+  menu e dos seletores.
+
+Refutado: descartar os prompts do processo antigo ao relançar não é alcançável por teclas (um
+prompt captura todas), então fica como defesa sem teste próprio. Ainda não verificado: F2 e
+Ctrl+Z dentro do tmux e no console do Linux; a ordem entre aprovar o `ExitPlanMode` e a troca de
+modo do próprio Claude Code com um modelo real.

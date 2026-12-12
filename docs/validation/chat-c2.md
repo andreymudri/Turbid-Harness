@@ -76,3 +76,34 @@ Date: 2026-12-12. Branch `claude/project-thread-faflvv`. Plan tasks 6–8 of
   recorded from claude 2.1.346 against the mock.
 - The `provider` value Claude Code writes for a direct subscription run (assumed not
   `customEndpoint`; only `customEndpoint` was seen).
+
+## Phase gate (C2)
+
+The first gate run **failed**: two lenses independently found that a message queued for a local
+route could reach Claude. Fixed, each with a test that fails when the fix is reverted (12
+mutations, all red):
+
+- **High.** Messages typed while a route was starting stayed queued across a switch to Claude
+  and were sent to Claude when it attached. Now any relaunch into a new conversation drops the
+  queue (with a note).
+- **High.** Before the first route attached (or after it failed), the route was a placeholder that
+  `/clear` mapped to Claude and Ctrl+T treated as not local. A placeholder now maps to the default
+  route, and any route not known to be Claude counts as local for the privacy rule.
+- A switch still starting could not be taken back ("Already on …"); switches now compare against
+  the route being started.
+- A failed switch left the chat queuing forever; it now stays on the old route, says so, and drops
+  what was typed for the new one.
+- A session the chat saw only on Claude but whose file names a custom endpoint (continued locally
+  outside the chat) was resumable on Claude; it now counts as maybe local.
+- After `/resume`, an echo id could land on a history message, so rewind used the wrong point.
+- Claude Code's folder name replaces every non-alphanumeric character (per UTF-16 unit) and cuts
+  long paths with a hash; `/resume` used a narrower rule and missed such folders.
+- Disabled picker rows are marked "(unavailable)" so they show without colour, and choosing one
+  says why. With neither `HOME` nor `CLAUDE_CONFIG_DIR`, no sessions are listed.
+- New tests also cover the launch-generation and chat-id helpers, the journal lookup when listing
+  sessions, the size cap, plan "keep planning" by choice, single Esc, and the drawn menu/picker.
+
+Refuted: dropping the old child's prompts on relaunch is not reachable by keys (a prompt takes all
+keys), so it stays as a defence without a dedicated test. Still unverified: F2 and Ctrl+Z inside
+tmux and on a Linux console; the order of `ExitPlanMode` approval vs Claude Code's own mode change
+against a real model.
