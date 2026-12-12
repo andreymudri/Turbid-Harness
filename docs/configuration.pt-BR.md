@@ -47,6 +47,7 @@ arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nes
 - `capture`
 - `otel`
 - `self_repair`
+- `claude_plugins`
 
 A confiança é registrada sobre o conteúdo do arquivo e de cada manifesto de ferramenta que as
 entradas de `tools` trazem do repositório (um arquivo listado, ou os `*.toml` de uma pasta
@@ -199,6 +200,21 @@ Comandos de hook (M3). As quatro listas de hook têm padrão `[]`.
 | --- | --- | --- |
 | `route`, `request`, `stream_end`, `event` | `[]` | Executáveis de plugin para cada hook |
 | `budget_ms` | `20` | Milissegundos que qualquer chamada de hook (`route`, `request`, `stream_end`) pode levar antes de a resposta ser ignorada (no mínimo 1); as notificações `event` não são esperadas |
+
+### `[claude_plugins]`
+
+Quais plugins do Claude Code carregam em cada tipo de run; veja
+[claude-plugins.pt-BR.md](claude-plugins.pt-BR.md). O nome pode ser o nome do plugin, o nome
+da entrada no marketplace ou o id (`nome@origem`).
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `claude_off` | `[]` | Plugins fora dos runs que falam com o Claude |
+| `local_off` | `[]` | Plugins fora dos runs local-only |
+| `local_mcp` | `[]` | Plugins cujos servidores MCP sobem nos runs local-only |
+| `skill_listing` | `"auto"` | `auto` limita a lista de skills de um run local-only a `listing_share` da janela quando a lista dos plugins não cabe nela; `full` nunca limita |
+| `listing_share` | `5` | Porcentagem da janela local que a lista pode ocupar com `auto` (1 a 100) |
+| `listing_chars` | ausente | Um limite fixo em caracteres para runs local-only, acima de `skill_listing` |
 
 ### `[vault]`
 

@@ -11,6 +11,7 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use turbid_core::claude_plugins::{ClaudePlugin, PluginList};
 use turbid_core::config::{AuthMode, BackendKind, Features, Mode, SelfRepair, SelfUpdate};
 use turbid_core::incident::{Incident, IncidentState};
 use turbid_core::probe::Scorecard;
@@ -63,6 +64,7 @@ fn full(frame: &mut Frame, area: Rect, app: &App, status: &StatusReport, theme: 
         Screen::Probes => probes(frame, body, app, theme),
         Screen::Proposals => proposals(frame, body, app, theme),
         Screen::Incidents => incidents(frame, body, app, theme),
+        Screen::Plugins => plugins(frame, body, app, theme),
     }
     footer_line(frame, footer, app, theme);
 }
@@ -123,6 +125,8 @@ fn tab_line(frame: &mut Frame, area: Rect, screen: Screen, open_incidents: u32, 
         tab(" 4 Proposals ", screen == Screen::Proposals),
         Span::raw(" "),
         tab(" 5 Incidents ", screen == Screen::Incidents),
+        Span::raw(" "),
+        tab(" 6 Plugins ", screen == Screen::Plugins),
     ]);
     let mut line = line;
     if open_incidents > 0 {
@@ -208,7 +212,7 @@ fn footer_line(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         } else {
             "pause local"
         };
-        let mut keys: Vec<(&str, &str)> = vec![("1-5", "screens")];
+        let mut keys: Vec<(&str, &str)> = vec![("1-6", "screens")];
         match app.screen {
             Screen::Traffic if !app.compact => keys.extend([("↑↓", "select"), ("/", "filter")]),
             Screen::Traffic => keys.push(("/", "filter")),
@@ -225,6 +229,13 @@ fn footer_line(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             Screen::Incidents => {
                 keys.extend([("↑↓", "select"), ("d", "dismiss"), ("i", "improve")])
             }
+            Screen::Plugins if !app.compact => keys.extend([
+                ("↑↓", "select"),
+                ("l", "local"),
+                ("c", "claude"),
+                ("m", "local MCP"),
+            ]),
+            Screen::Plugins => keys.extend([("l", "local"), ("c", "claude"), ("m", "MCP")]),
             Screen::Overview => {}
         }
         keys.push(("p", pause));
@@ -975,6 +986,7 @@ fn compact(frame: &mut Frame, area: Rect, app: &App, status: &StatusReport, them
         Screen::Probes => compact_probes(app, body, theme),
         Screen::Proposals => compact_proposals(app, body, theme),
         Screen::Incidents => compact_incidents(app, body, theme),
+        Screen::Plugins => compact_plugins(app, body, theme),
     };
     frame.render_widget(Paragraph::new(lines), body);
     footer_line(frame, footer, app, theme);
@@ -1844,6 +1856,276 @@ fn compact_incidents(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'static>>
 }
 
 // ---------------------------------------------------------------------------------------
+// Plugins
+
+/// A plugin's state in one route: loads, left out by `[claude_plugins]`, or off in Claude
+/// Code's own settings.
+fn route_span(p: &ClaudePlugin, list: PluginList, app: &App, theme: &Theme) -> Span<'static> {
+    if !p.enabled {
+        Span::styled("off", theme.dim)
+    } else if list.contains(&app.plugin_config, p) {
+        Span::styled("left out", theme.warn)
+    } else if list == PluginList::LocalOff {
+        Span::styled("loads", theme.local)
+    } else {
+        Span::styled("loads", theme.claude)
+    }
+}
+
+fn mcp_span(p: &ClaudePlugin, app: &App, theme: &Theme) -> Span<'static> {
+    if p.mcp.is_empty() {
+        Span::styled("-", theme.dim)
+    } else if PluginList::LocalMcp.contains(&app.plugin_config, p) {
+        Span::styled(format!("{} on", p.mcp.len()), theme.local)
+    } else {
+        Span::styled(format!("{} off", p.mcp.len()), theme.dim)
+    }
+}
+
+/// Tokens of skill listing the plugins add to a local-only run.
+fn local_tokens(app: &App) -> usize {
+    app.plugins
+        .plugins
+        .iter()
+        .filter(|p| p.enabled && !PluginList::LocalOff.contains(&app.plugin_config, p))
+        .map(ClaudePlugin::listing_tokens)
+        .sum()
+}
+
+fn plugins_title(app: &App) -> String {
+    let tokens = local_tokens(app);
+    let of = app.local_window.map_or(String::new(), |w| {
+        format!(" ({}% of {w})", tokens * 100 / (w as usize).max(1))
+    });
+    format!(
+        "Plugins · {} · local listing ~{tokens} tokens{of}",
+        app.plugins.plugins.len()
+    )
+}
+
+fn empty_plugins(theme: &Theme) -> Vec<Line<'static>> {
+    vec![
+        Line::styled("No Claude Code plugins.", theme.bright),
+        Line::styled(
+            "Plugins you install with /plugin in Claude Code, or turn on for your claude.ai account, show up here.",
+            theme.dim,
+        ),
+    ]
+}
+
+fn plugins(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let [list, detail] =
+        Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .spacing(1)
+            .areas(area);
+    let title = plugins_title(app);
+    if app.plugins.plugins.is_empty() {
+        frame.render_widget(
+            Paragraph::new(empty_plugins(theme))
+                .wrap(Wrap { trim: false })
+                .block(panel(&title, theme)),
+            list,
+        );
+    } else {
+        let right = |s: &'static str| Cell::from(Line::from(s).alignment(Alignment::Right));
+        let header = Row::new(vec![
+            Cell::from(""),
+            Cell::from("plugin"),
+            Cell::from("from"),
+            Cell::from("claude"),
+            Cell::from("local"),
+            Cell::from("mcp"),
+            right("tokens"),
+        ])
+        .style(theme.dim);
+        let rows = app.plugins.plugins.iter().enumerate().map(|(i, p)| {
+            let marker = if i == app.plugin_selected { "▸" } else { " " };
+            Row::new(vec![
+                Cell::from(Span::styled(marker, theme.local)),
+                Cell::from(Span::styled(p.name.clone(), theme.text)),
+                Cell::from(Span::styled(truncate(p.origin.label(), 10), theme.dim)),
+                Cell::from(route_span(p, PluginList::ClaudeOff, app, theme)),
+                Cell::from(route_span(p, PluginList::LocalOff, app, theme)),
+                Cell::from(mcp_span(p, app, theme)),
+                Cell::from(
+                    Line::styled(format!("~{}", p.listing_tokens()), theme.text)
+                        .alignment(Alignment::Right),
+                ),
+            ])
+        });
+        let widths = [
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(10),
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Length(6),
+            Constraint::Length(7),
+        ];
+        let table = Table::new(rows, widths)
+            .header(header)
+            .column_spacing(1)
+            .row_highlight_style(theme.selected)
+            .block(panel(&title, theme));
+        let mut state = TableState::new().with_selected(Some(app.plugin_selected));
+        frame.render_stateful_widget(table, list, &mut state);
+    }
+    let (detail_title, lines) = match app.selected_plugin() {
+        Some(p) => (p.id(), plugin_detail(app, p, theme)),
+        None => ("Plugin".to_owned(), Vec::new()),
+    };
+    let block = panel(&detail_title, theme).padding(ratatui::widgets::Padding::horizontal(1));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        detail,
+    );
+}
+
+fn plugin_detail(app: &App, p: &ClaudePlugin, theme: &Theme) -> Vec<Line<'static>> {
+    let kv = |k: &str, v: String, style| {
+        Line::from(vec![
+            Span::styled(format!("{k:<9}"), theme.dim),
+            Span::styled(v, style),
+        ])
+    };
+    let mut lines = Vec::new();
+    if let Some(d) = &p.description {
+        lines.push(Line::styled(d.clone(), theme.text));
+        lines.push(Line::default());
+    }
+    if let Some(v) = &p.version {
+        lines.push(kv("version", v.clone(), theme.text));
+    }
+    let names = |items: &[turbid_core::claude_plugins::Component]| {
+        if items.is_empty() {
+            "-".to_owned()
+        } else {
+            items
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    lines.push(kv("skills", names(&p.skills), theme.text));
+    if !p.commands.is_empty() {
+        lines.push(kv("commands", names(&p.commands), theme.text));
+    }
+    if !p.agents.is_empty() {
+        lines.push(kv("agents", names(&p.agents), theme.text));
+    }
+    if !p.hook_events.is_empty() {
+        let mut hooks = p.hook_events.join(", ");
+        if p.injects_context() {
+            hooks.push_str(" (can add text of unknown size)");
+        }
+        lines.push(kv("hooks", hooks, theme.text));
+    }
+    if !p.mcp.is_empty() {
+        let on = PluginList::LocalMcp.contains(&app.plugin_config, p);
+        let servers = p
+            .mcp
+            .iter()
+            .map(|m| {
+                if m.needs_user_config() {
+                    format!("{} ({}, needs plugin settings)", m.name, m.transport())
+                } else {
+                    format!("{} ({})", m.name, m.transport())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(kv("mcp", servers, theme.text));
+        lines.push(kv(
+            "",
+            if on {
+                "starts in local-only runs".to_owned()
+            } else {
+                "stays off in local-only runs".to_owned()
+            },
+            if on { theme.local } else { theme.dim },
+        ));
+    }
+    lines.push(kv(
+        "listing",
+        format!("~{} tokens", p.listing_tokens()),
+        theme.text,
+    ));
+    if !p.enabled {
+        lines.push(Line::default());
+        lines.push(Line::styled(
+            "Off in Claude Code's own settings: turn it on there with /plugin.".to_owned(),
+            theme.warn,
+        ));
+    }
+    for n in &p.notes {
+        lines.push(Line::default());
+        lines.push(Line::styled(n.clone(), theme.warn));
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        "Changes are saved to config.toml and apply from the next turbid run.".to_owned(),
+        theme.dim,
+    ));
+    lines
+}
+
+fn compact_plugins(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = vec![rule(&plugins_title(app), area.width, theme)];
+    if app.plugins.plugins.is_empty() {
+        lines.extend(empty_plugins(theme));
+        return lines;
+    }
+    let room = usize::from(area.height)
+        .saturating_sub(5)
+        .clamp(1, 12)
+        .min(app.plugins.plugins.len());
+    let start = app.plugin_selected.saturating_sub(room - 1);
+    let name_width = usize::from(area.width).saturating_sub(1 + 9 + 9 + 7 + 7);
+    for (i, p) in app
+        .plugins
+        .plugins
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(room)
+    {
+        let selected = i == app.plugin_selected;
+        let pad = |mut sp: Span<'static>, w: usize| {
+            sp.content = format!("{:<w$}", sp.content).into();
+            sp
+        };
+        let line = Line::from(vec![
+            Span::styled(if selected { "▸" } else { " " }, theme.local),
+            Span::styled(
+                format!("{:<name_width$}", truncate(&p.name, name_width)),
+                theme.text,
+            ),
+            pad(route_span(p, PluginList::ClaudeOff, app, theme), 9),
+            pad(route_span(p, PluginList::LocalOff, app, theme), 9),
+            pad(mcp_span(p, app, theme), 7),
+            Span::styled(
+                format!("{:>6}", format!("~{}", p.listing_tokens())),
+                theme.text,
+            ),
+        ]);
+        lines.push(if selected {
+            line.style(theme.selected)
+        } else {
+            line
+        });
+    }
+    if let Some(p) = app.selected_plugin() {
+        lines.push(rule(&p.id(), area.width, theme));
+        lines.extend(plugin_detail(app, p, theme));
+    }
+    lines.truncate(usize::from(area.height));
+    lines
+}
+
+// ---------------------------------------------------------------------------------------
 // Onboarding
 
 fn onboarding(
@@ -1962,12 +2244,13 @@ fn help(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     } else {
         "pause local models; Claude does the work"
     };
-    let keys: [(&str, &str); 18] = [
+    let keys: [(&str, &str); 20] = [
         ("1", "Overview"),
         ("2", "Traffic"),
         ("3", "Probes"),
         ("4", "Proposals"),
         ("5", "Incidents"),
+        ("6", "Plugins"),
         ("tab", "switch screen"),
         ("↑↓ j k", "select a row"),
         ("/", "filter requests (Traffic)"),
@@ -1978,6 +2261,7 @@ fn help(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         ("d", "dismiss, then y (Incidents)"),
         ("i", "show the turbid improve command (Incidents)"),
         ("pgup pgdn", "scroll the incident detail"),
+        ("l c m", "toggle local / Claude / MCP (Plugins)"),
         ("esc", "dismiss an error"),
         ("?", "this help"),
         ("q", "quit"),

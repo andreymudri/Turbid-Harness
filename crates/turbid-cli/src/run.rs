@@ -11,6 +11,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+use turbid_core::claude_plugins;
 use turbid_core::client::ControlClient;
 use turbid_core::config::{AuthMode, Config, Mode};
 use turbid_core::fsutil;
@@ -444,6 +445,10 @@ struct Launch {
     settings_path: PathBuf,
     settings: serde_json::Value,
     api_key: Option<ApiKeyEnv>,
+    /// Variables for claude set in both its environment and the `--settings` `env`.
+    extra_env: Vec<(String, String)>,
+    /// Where the user's own arguments start in `argv`.
+    user_args_at: usize,
 }
 
 impl Launch {
@@ -481,6 +486,7 @@ impl Launch {
             argv.push("--plugin-dir".to_owned());
             argv.push(dir.display().to_string());
         }
+        let user_args_at = argv.len();
         argv.extend(user_args.iter().cloned());
         Self {
             claude,
@@ -494,6 +500,39 @@ impl Launch {
             settings_path,
             settings: json!({"statusLine": {"type": "command", "command": format!("{exe} statusline")}}),
             api_key: None,
+            extra_env: Vec::new(),
+            user_args_at,
+        }
+    }
+
+    /// Applies the run's Claude Code plugin plan: `enabledPlugins` overrides, synced plugins
+    /// as `--plugin-dir` (before the user's own arguments), opted-in MCP servers, and the
+    /// skill listing cap.
+    fn apply_plugins(&mut self, plan: &claude_plugins::RunPlan, listing_cap: Option<usize>) {
+        if !plan.disable.is_empty()
+            && let Some(obj) = self.settings.as_object_mut()
+        {
+            obj.insert("enabledPlugins".to_owned(), json!(plan.disable));
+        }
+        let at = self.user_args_at;
+        let dirs = plan
+            .plugin_dirs
+            .iter()
+            .flat_map(|d| ["--plugin-dir".to_owned(), d.display().to_string()]);
+        self.argv.splice(at..at, dirs);
+        self.user_args_at += 2 * plan.plugin_dirs.len();
+        if let Some(servers) = self
+            .mcp
+            .get_mut("mcpServers")
+            .and_then(|v| v.as_object_mut())
+        {
+            for (name, cfg) in &plan.mcp {
+                servers.entry(name.clone()).or_insert_with(|| cfg.clone());
+            }
+        }
+        if let Some(cap) = listing_cap {
+            self.extra_env
+                .push(("SLASH_COMMAND_TOOL_CHAR_BUDGET".to_owned(), cap.to_string()));
         }
     }
 
@@ -508,6 +547,7 @@ impl Launch {
             }
             cmd.envs(api.vars());
         }
+        cmd.envs(self.extra_env.iter().map(|(k, v)| (k, v)));
         cmd
     }
 
@@ -525,11 +565,18 @@ impl Launch {
                 .context("could not encode a launch file; this is a turbid bug, please report it")
         };
         let mut settings = self.settings.clone();
-        if let (Some(api), Some(obj)) = (&self.api_key, settings.as_object_mut()) {
-            obj.insert(
-                "env".to_owned(),
-                serde_json::Value::Object(api.settings_env()),
-            );
+        let mut env = self
+            .api_key
+            .as_ref()
+            .map(ApiKeyEnv::settings_env)
+            .unwrap_or_default();
+        for (k, v) in &self.extra_env {
+            env.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        if !env.is_empty()
+            && let Some(obj) = settings.as_object_mut()
+        {
+            obj.insert("env".to_owned(), serde_json::Value::Object(env));
         }
         Ok([
             (self.mcp_path.as_path(), pretty(&self.mcp)?),
@@ -562,6 +609,107 @@ pub fn shell_quote(s: &str) -> String {
     } else {
         format!("'{}'", s.replace('\'', r"'\''"))
     }
+}
+
+/// The Claude Code plugin plan for this run and, in a local-only run, the skill listing cap
+/// in characters. Without a Claude Code home the plan is empty.
+pub fn plugin_plan(
+    config: &Config,
+    kind: claude_plugins::RunKind,
+    project: &Path,
+    window: Option<u32>,
+) -> (claude_plugins::RunPlan, Option<usize>) {
+    let Some(home) = claude_plugins::claude_home() else {
+        return Default::default();
+    };
+    let inv = claude_plugins::discover(&home, project);
+    let cp = &config.claude_plugins;
+    let off = if kind == claude_plugins::RunKind::LocalOnly {
+        &cp.local_off
+    } else {
+        &cp.claude_off
+    };
+    let plan = claude_plugins::plan(&inv, kind, off, &cp.local_mcp, &home, project);
+    let cap = (kind == claude_plugins::RunKind::LocalOnly)
+        .then(|| match (cp.listing_chars, cp.skill_listing) {
+            (Some(chars), _) => Some(chars as usize),
+            (None, turbid_core::config::SkillListing::Full) => None,
+            (None, turbid_core::config::SkillListing::Auto) => {
+                claude_plugins::listing_budget(window, plan.listing_chars, cp.listing_share)
+            }
+        })
+        .flatten();
+    (plan, cap)
+}
+
+/// What `turbid run` says about plugins before claude starts: in a local-only run, which
+/// load and what they cost; in any run, the notes of the plan.
+pub fn plugin_lines(
+    config: &Config,
+    kind: claude_plugins::RunKind,
+    plan: &claude_plugins::RunPlan,
+    cap: Option<usize>,
+    window: Option<u32>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if kind == claude_plugins::RunKind::LocalOnly
+        && !(plan.loaded.is_empty() && plan.left_out.is_empty())
+    {
+        let tokens = plan.listing_chars.div_ceil(4);
+        let of = window.map_or(String::new(), |w| format!(" of {w}"));
+        let mut line = if plan.loaded.is_empty() {
+            "turbid: no Claude Code plugin loads".to_owned()
+        } else {
+            format!(
+                "turbid: plugins: {} (~{tokens} tokens{of} of skill listing)",
+                plan.loaded.join(", ")
+            )
+        };
+        if !plan.left_out.is_empty() {
+            line.push_str(&format!(
+                "; left out by claude_plugins.local_off: {}",
+                plan.left_out.join(", ")
+            ));
+        }
+        lines.push(line);
+        if !plan.mcp_off.is_empty() {
+            lines.push(format!(
+                "turbid: MCP servers of {} stay off in a local-only run; `turbid plugins mcp <name> on` starts them",
+                plan.mcp_off.join(", ")
+            ));
+        }
+        if !plan.mcp.is_empty() {
+            lines.push(format!(
+                "turbid: plugin MCP servers: {}",
+                plan.mcp.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !plan.remote_mcp.is_empty() {
+            lines.push(format!(
+                "turbid: remote MCP servers, so what the local model sends them leaves this machine: {}",
+                plan.remote_mcp.join(", ")
+            ));
+        }
+        if let Some(cap) = cap {
+            let share = match (config.claude_plugins.listing_chars, window) {
+                (None, Some(_)) => {
+                    format!(" ({}% of the window)", config.claude_plugins.listing_share)
+                }
+                _ => String::new(),
+            };
+            lines.push(format!(
+                "turbid: the skill listing is capped at {cap} characters{share}, so skills past it show by name only; claude_plugins.skill_listing = \"full\" lifts the cap"
+            ));
+        }
+        if !plan.hooks_inject.is_empty() {
+            lines.push(format!(
+                "turbid: hooks of {} add text to the context; its size is only known when they run",
+                plan.hooks_inject.join(", ")
+            ));
+        }
+    }
+    lines.extend(plan.notes.iter().cloned());
+    lines
 }
 
 /// How long a local-only run waits for the backend to say what context it serves.
@@ -682,6 +830,19 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
         &args.claude_args,
         local.is_some(),
     );
+    let kind = if local.is_some() {
+        claude_plugins::RunKind::LocalOnly
+    } else if api_key {
+        claude_plugins::RunKind::Proxied
+    } else {
+        claude_plugins::RunKind::Direct
+    };
+    let window = local_env.as_ref().and_then(|(_, c)| *c);
+    let (plugin_plan, listing_cap) = plugin_plan(config, kind, &cwd, window);
+    for line in plugin_lines(config, kind, &plugin_plan, listing_cap, window) {
+        eprintln!("{line}");
+    }
+    launch.apply_plugins(&plugin_plan, listing_cap);
     if args.dry_run {
         if let Some(key_env) = key_env {
             let api = ApiKeyEnv {
@@ -704,6 +865,9 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
                 println!("{name}={}", shell_quote(&value));
             }
             println!();
+        }
+        for (name, value) in &launch.extra_env {
+            println!("{name}={}", shell_quote(value));
         }
         println!("{}", launch.command_line());
         for (path, text) in launch.files()? {

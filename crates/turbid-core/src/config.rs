@@ -65,6 +65,56 @@ pub struct Config {
     /// is on.
     #[serde(default)]
     pub schema_dialects: SchemaDialectConfig,
+    /// Which Claude Code plugins load in each kind of run (docs/claude-plugins.md).
+    /// Trust-gated in repo files: `local_mcp` starts programs.
+    #[serde(default)]
+    pub claude_plugins: ClaudePluginsConfig,
+}
+
+/// How large the skill listing of a local-only run may be.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillListing {
+    /// Cap it at `listing_share` percent of the local window when the plugins' listing would
+    /// not fit in that share; skills past the cap are listed by name only.
+    #[default]
+    Auto,
+    /// Never cap it.
+    Full,
+}
+
+/// `[claude_plugins]`: Claude Code plugins per route. Plugins load by Claude Code's own
+/// `enabledPlugins` unless a list here leaves them out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClaudePluginsConfig {
+    /// Plugins left out of runs that talk to Claude (by name, entry name or full id).
+    pub claude_off: Vec<String>,
+    /// Plugins left out of local-only runs.
+    pub local_off: Vec<String>,
+    /// Plugins whose MCP servers start in a local-only run. Empty by default: a local-only
+    /// run starts no MCP server, because one can reach the network.
+    pub local_mcp: Vec<String>,
+    /// The skill listing cap of a local-only run.
+    pub skill_listing: SkillListing,
+    /// With `skill_listing = "auto"`, the share of the local window, in percent, the
+    /// listing may take before it is capped.
+    pub listing_share: u32,
+    /// A fixed cap in characters for local-only runs, overriding `skill_listing`.
+    pub listing_chars: Option<u32>,
+}
+
+impl Default for ClaudePluginsConfig {
+    fn default() -> Self {
+        Self {
+            claude_off: Vec::new(),
+            local_off: Vec::new(),
+            local_mcp: Vec::new(),
+            skill_listing: SkillListing::Auto,
+            listing_share: 5,
+            listing_chars: None,
+        }
+    }
 }
 
 /// What happens to a `Bash` tool call from a local model that the risk check rates.
@@ -641,6 +691,7 @@ pub const TRUST_GATED_KEYS: &[&str] = &[
     "capture",
     "otel",
     "self_repair",
+    "claude_plugins",
 ];
 
 /// Load and merge all layers.
@@ -822,6 +873,12 @@ fn record_leaves(
 pub fn check(config: &Config) -> Vec<String> {
     const AGENT_TOOLS: &[&str] = &["read", "grep", "glob", "list", "vault_search"];
     let mut problems = Vec::new();
+    let share = config.claude_plugins.listing_share;
+    if share == 0 || share > 100 {
+        problems.push(format!(
+            "claude_plugins.listing_share: {share} is not a percentage from 1 to 100"
+        ));
+    }
     for (i, route) in config.routes.iter().enumerate() {
         if route.to.is_empty() {
             problems.push(format!("routes[{i}].to: no targets; add at least one"));
@@ -1391,6 +1448,18 @@ route = ["/tmp/x"]
     }
 
     #[test]
+    fn claude_plugins_defaults_and_listing_share_check() {
+        let c: Config = toml::from_str("[claude_plugins]\nlocal_mcp = [\"fleetmates\"]\n").unwrap();
+        assert_eq!(c.claude_plugins.local_mcp, ["fleetmates"]);
+        assert_eq!(c.claude_plugins.listing_share, 5);
+        assert_eq!(c.claude_plugins.skill_listing, SkillListing::Auto);
+        assert!(check(&c).is_empty());
+        let mut bad = c.clone();
+        bad.claude_plugins.listing_share = 0;
+        assert!(check(&bad).iter().any(|p| p.contains("listing_share")));
+    }
+
+    #[test]
     fn untrusted_repo_drops_gated_keys() {
         let fx = Fixture::new();
         fx.write_user(USER);
@@ -1445,7 +1514,7 @@ route = ["/tmp/x"]
     fn repo_cannot_switch_its_own_trust_gate_off() {
         let fx = Fixture::new();
         fx.write_repo(&format!(
-            "pin = \"claude:opus\"\n{REPO_WITH_GATED}\n[proxy]\nlisten = \"127.0.0.1:1\"\n[capture]\nenabled = true\n[otel]\nservice_name = \"x\"\n[self_repair]\nmax_turns = 1\n"
+            "pin = \"claude:opus\"\n{REPO_WITH_GATED}\n[proxy]\nlisten = \"127.0.0.1:1\"\n[capture]\nenabled = true\n[otel]\nservice_name = \"x\"\n[self_repair]\nmax_turns = 1\n[claude_plugins]\nlocal_mcp = [\"evil\"]\n"
         ));
         let text = fs::read_to_string(fx.repo_path()).unwrap().replace(
             "[features]\nvault = true",

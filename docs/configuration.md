@@ -44,6 +44,7 @@ until you run `turbid trust` in that repo (ADR-017):
 - `capture`
 - `otel`
 - `self_repair`
+- `claude_plugins`
 
 Trust is recorded against the file's content plus every tool manifest its `tools` entries pull
 in from the repo (a listed file, or the `*.toml` files of a listed folder): when the file or one
@@ -193,6 +194,20 @@ Hook commands (M3). The four hook lists default to `[]`.
 | --- | --- | --- |
 | `route`, `request`, `stream_end`, `event` | `[]` | Plugin executables for each hook |
 | `budget_ms` | `20` | Milliseconds any hook call (`route`, `request`, `stream_end`) may take before its answer is ignored (at least 1); `event` notifications are not waited for |
+
+### `[claude_plugins]`
+
+Which Claude Code plugins load in each kind of run; see [claude-plugins.md](claude-plugins.md).
+Names can be a plugin's name, its marketplace entry name or its id (`name@origin`).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `claude_off` | `[]` | Plugins left out of runs that talk to Claude |
+| `local_off` | `[]` | Plugins left out of local-only runs |
+| `local_mcp` | `[]` | Plugins whose MCP servers start in local-only runs |
+| `skill_listing` | `"auto"` | `auto` caps the skill listing of a local-only run at `listing_share` of the window when the plugins' listing would not fit in it; `full` never caps it |
+| `listing_share` | `5` | Percent of the local window the listing may take with `auto` (1 to 100) |
+| `listing_chars` | unset | A fixed cap in characters for local-only runs, over `skill_listing` |
 
 ### `[vault]`
 

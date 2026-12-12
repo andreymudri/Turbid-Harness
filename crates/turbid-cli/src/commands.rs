@@ -1406,7 +1406,7 @@ pub fn signal_lines(s: &Signals, configured: Option<u32>) -> Vec<String> {
 }
 
 /// Prints rows under a header, columns padded to their widest cell (the last one is not).
-fn print_table<const N: usize>(header: [&str; N], rows: &[[String; N]]) {
+pub fn print_table<const N: usize>(header: [&str; N], rows: &[[String; N]]) {
     let mut widths = header.map(|h| h.chars().count());
     for row in rows {
         for (w, cell) in widths.iter_mut().zip(row) {

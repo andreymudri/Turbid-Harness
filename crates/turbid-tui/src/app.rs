@@ -3,6 +3,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::VecDeque;
+use turbid_core::claude_plugins::{ClaudePlugin, Inventory, PluginList};
+use turbid_core::config::ClaudePluginsConfig;
 use turbid_core::incident::{Incident, IncidentKind, IncidentState};
 use turbid_core::probe::Scorecard;
 use turbid_core::protocol::{
@@ -32,15 +34,17 @@ pub enum Screen {
     Probes,
     Proposals,
     Incidents,
+    Plugins,
 }
 
 impl Screen {
-    const ORDER: [Screen; 5] = [
+    const ORDER: [Screen; 6] = [
         Screen::Overview,
         Screen::Traffic,
         Screen::Probes,
         Screen::Proposals,
         Screen::Incidents,
+        Screen::Plugins,
     ];
 
     fn step(self, forward: bool) -> Screen {
@@ -82,6 +86,13 @@ pub enum Action {
     /// Set this incident's state to `dismissed` (`SetIncidentState` RPC), after the user
     /// confirmed.
     DismissIncident(String),
+    /// Put a Claude Code plugin on a `[claude_plugins]` list of the user config, or take it
+    /// off. No daemon call: `turbid run` reads it at the next start.
+    SetPlugin {
+        list: PluginList,
+        name: String,
+        present: bool,
+    },
 }
 
 /// The latest `Escalated` event: a session's class moved from a local model to Claude.
@@ -176,6 +187,15 @@ pub struct App {
     /// Newest first.
     pub shadow_runs: Vec<ShadowRun>,
     pub last_escalation: Option<Escalation>,
+    /// Claude Code plugins on this machine, read from disk (no daemon needed).
+    pub plugins: Inventory,
+    /// `[claude_plugins]` as the user config sets it.
+    pub plugin_config: ClaudePluginsConfig,
+    /// Index into [`Inventory::plugins`] on the Plugins screen.
+    pub plugin_selected: usize,
+    /// The local window to measure plugins against: the smallest configured `context` of
+    /// an enabled local backend.
+    pub local_window: Option<u32>,
 }
 
 impl App {
@@ -533,6 +553,7 @@ impl App {
             KeyCode::Char('3') => self.screen = Screen::Probes,
             KeyCode::Char('4') => self.screen = Screen::Proposals,
             KeyCode::Char('5') => self.screen = Screen::Incidents,
+            KeyCode::Char('6') => self.screen = Screen::Plugins,
             KeyCode::Tab => self.screen = self.screen.step(true),
             KeyCode::BackTab => self.screen = self.screen.step(false),
             KeyCode::Char('?') => self.show_help = true,
@@ -562,9 +583,55 @@ impl App {
                 self.proposal_selected = move_selection(self.proposal_selected, last, key.code);
             }
             _ if self.screen == Screen::Incidents => self.incidents_key(key.code),
+            _ if self.screen == Screen::Plugins => return self.plugins_key(key.code),
             _ => {}
         }
         Action::None
+    }
+
+    /// The plugin under the cursor on the Plugins screen.
+    pub fn selected_plugin(&self) -> Option<&ClaudePlugin> {
+        self.plugins.plugins.get(self.plugin_selected)
+    }
+
+    /// Replace the plugin inventory and config, keeping the cursor on the same plugin.
+    pub fn set_plugins(&mut self, inv: Inventory, config: ClaudePluginsConfig) {
+        let keep = self.selected_plugin().map(ClaudePlugin::id);
+        self.plugins = inv;
+        self.plugin_config = config;
+        self.plugin_selected = keep
+            .and_then(|id| self.plugins.plugins.iter().position(|p| p.id() == id))
+            .unwrap_or(self.plugin_selected)
+            .min(self.plugins.plugins.len().saturating_sub(1));
+    }
+
+    /// Keys of the Plugins screen: `l` local, `c` Claude, `m` local MCP toggle the selected
+    /// plugin; the rest move the selection.
+    fn plugins_key(&mut self, code: KeyCode) -> Action {
+        let list = match code {
+            KeyCode::Char('l') => PluginList::LocalOff,
+            KeyCode::Char('c') => PluginList::ClaudeOff,
+            KeyCode::Char('m') => PluginList::LocalMcp,
+            _ => {
+                let last = self.plugins.plugins.len().saturating_sub(1);
+                self.plugin_selected = move_selection(self.plugin_selected, last, code);
+                return Action::None;
+            }
+        };
+        let Some(p) = self.selected_plugin() else {
+            return Action::None;
+        };
+        if list == PluginList::LocalMcp && p.mcp.is_empty() {
+            self.error = Some(format!("{} has no MCP server", p.name));
+            return Action::None;
+        }
+        let action = Action::SetPlugin {
+            list,
+            name: p.id(),
+            present: !list.contains(&self.plugin_config, p),
+        };
+        self.error = None;
+        action
     }
 
     /// `r` on the Probes screen: re-probe the selected target unless a run is in flight.
@@ -1162,11 +1229,93 @@ mod tests {
         app.on_key(key(KeyCode::Char('5')));
         assert_eq!(app.screen, Screen::Incidents);
         app.on_key(key(KeyCode::Tab));
+        assert_eq!(app.screen, Screen::Plugins);
+        app.on_key(key(KeyCode::Tab));
         assert_eq!(app.screen, Screen::Overview);
         app.on_key(key(KeyCode::BackTab));
-        assert_eq!(app.screen, Screen::Incidents);
+        assert_eq!(app.screen, Screen::Plugins);
         app.on_key(key(KeyCode::BackTab));
-        assert_eq!(app.screen, Screen::Proposals);
+        assert_eq!(app.screen, Screen::Incidents);
+    }
+
+    fn plugin(name: &str, mcp: bool) -> ClaudePlugin {
+        ClaudePlugin {
+            name: name.into(),
+            key_name: name.into(),
+            origin: turbid_core::claude_plugins::Origin::Synced,
+            version: None,
+            description: None,
+            root: std::path::PathBuf::from("/p"),
+            enabled: true,
+            skills: vec![],
+            commands: vec![],
+            agents: vec![],
+            hook_events: vec![],
+            mcp: if mcp {
+                vec![turbid_core::claude_plugins::McpServer {
+                    name: "s".into(),
+                    config: serde_json::json!({"command": "x"}),
+                }]
+            } else {
+                vec![]
+            },
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn plugins_screen_keys_toggle_the_selected_plugin() {
+        let mut app = App::new(false);
+        app.on_key(key(KeyCode::Char('6')));
+        assert_eq!(app.screen, Screen::Plugins);
+        // Nothing to toggle yet.
+        assert_eq!(app.on_key(key(KeyCode::Char('l'))), Action::None);
+        let inv = Inventory {
+            plugins: vec![plugin("a", false), plugin("b", true)],
+            problems: vec![],
+        };
+        let config = ClaudePluginsConfig {
+            local_off: vec!["b".into()],
+            ..Default::default()
+        };
+        app.set_plugins(inv.clone(), config.clone());
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.selected_plugin().unwrap().name, "b");
+        // b is left out locally, so `l` brings it back; `c` and `m` put it on their lists.
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('l'))),
+            Action::SetPlugin {
+                list: PluginList::LocalOff,
+                name: "b@synced".into(),
+                present: false
+            }
+        );
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('c'))),
+            Action::SetPlugin {
+                list: PluginList::ClaudeOff,
+                name: "b@synced".into(),
+                present: true
+            }
+        );
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('m'))),
+            Action::SetPlugin {
+                list: PluginList::LocalMcp,
+                name: "b@synced".into(),
+                present: true
+            }
+        );
+        // `a` has no MCP server: `m` explains instead of saving.
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.on_key(key(KeyCode::Char('m'))), Action::None);
+        assert_eq!(app.error.as_deref(), Some("a has no MCP server"));
+        // A reload keeps the cursor on the same plugin even when the order changes.
+        app.on_key(key(KeyCode::Down));
+        let mut swapped = inv;
+        swapped.plugins.reverse();
+        app.set_plugins(swapped, config);
+        assert_eq!(app.selected_plugin().unwrap().name, "b");
     }
 
     #[test]
