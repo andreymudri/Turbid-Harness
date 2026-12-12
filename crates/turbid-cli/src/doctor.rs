@@ -159,6 +159,10 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
         check_self_repair(&mut report, &resolved.config);
         check_otel(&mut report, &resolved.config).await;
         check_plugins(&mut report, &resolved.config);
+        if let Some(home) = turbid_core::claude_plugins::claude_home() {
+            let inv = turbid_core::claude_plugins::discover(&home, &cwd);
+            check_claude_plugins(&mut report, &resolved.config, &inv);
+        }
     }
     let status = check_daemon(&mut report, &paths).await;
     let local = match &resolved {
@@ -893,6 +897,88 @@ fn check_plugins(report: &mut Report, config: &Config) {
                 Finding::fail(format!("plugin {exe}: does not exist ({hooks})"))
                     .hint("fix the path in [plugins] or remove the entry"),
             ),
+        }
+    }
+}
+
+/// The Claude Code plugins and what they cost a local-only run.
+fn check_claude_plugins(
+    report: &mut Report,
+    config: &Config,
+    inv: &turbid_core::claude_plugins::Inventory,
+) {
+    use turbid_core::claude_plugins::PluginList;
+    let cp = &config.claude_plugins;
+    for problem in &inv.problems {
+        report.add(Finding::warn(format!("Claude Code plugins: {problem}")));
+    }
+    for (key, list) in [
+        ("claude_off", &cp.claude_off),
+        ("local_off", &cp.local_off),
+        ("local_mcp", &cp.local_mcp),
+    ] {
+        for n in list {
+            if inv.find(n).is_none() {
+                report.add(
+                    Finding::warn(format!(
+                        "claude_plugins.{key} names {n}, which is not installed or synced"
+                    ))
+                    .hint("`turbid plugins` lists the plugin names; fix or remove the entry"),
+                );
+            }
+        }
+    }
+    if inv.plugins.is_empty() {
+        return;
+    }
+    let local: Vec<&turbid_core::claude_plugins::ClaudePlugin> = inv
+        .plugins
+        .iter()
+        .filter(|p| p.enabled && !PluginList::LocalOff.contains(cp, p, inv))
+        .collect();
+    let tokens: usize = local.iter().map(|p| p.listing_tokens()).sum();
+    report.add(Finding::ok(format!(
+        "Claude Code plugins: {} installed or synced, {} load in local-only runs (~{tokens} tokens of skill listing)",
+        inv.plugins.len(),
+        local.len()
+    )));
+    for p in local
+        .iter()
+        .filter(|p| PluginList::LocalMcp.contains(cp, p, inv))
+    {
+        for m in p.mcp.iter().filter(|m| m.needs_user_config()) {
+            report.add(Finding::warn(format!(
+                "plugin {}: MCP server {} needs the plugin's settings, which only Claude Code reads, so it never starts in a local-only run",
+                p.name, m.name
+            )));
+        }
+    }
+    for (name, b) in &config.backends {
+        if !b.enabled {
+            continue;
+        }
+        let Some(window) = b.context else { continue };
+        let share = tokens * 100 / (window as usize).max(1);
+        if share >= 15 {
+            let mut biggest: Vec<_> = local
+                .iter()
+                .map(|p| (p.listing_tokens(), &p.name))
+                .collect();
+            biggest.sort_by(|a, b| b.cmp(a));
+            let top: Vec<String> = biggest
+                .iter()
+                .take(3)
+                .map(|(t, n)| format!("{n} ~{t}"))
+                .collect();
+            report.add(
+                Finding::warn(format!(
+                    "plugins list ~{tokens} tokens of skills, {share}% of {name}'s {window}-token window, before any work starts"
+                ))
+                .hint(format!(
+                    "leave the ones you do not use locally out with `turbid plugins local <name> off` (largest: {})",
+                    top.join(", ")
+                )),
+            );
         }
     }
 }

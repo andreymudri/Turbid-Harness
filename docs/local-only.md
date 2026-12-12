@@ -58,7 +58,9 @@ Claude Code itself is started lean:
 - `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, which turns off telemetry, error reports, updates
   and feature flags;
 - `--strict-mcp-config` with no MCP servers, so neither turbid's tools nor your own servers are
-  loaded;
+  loaded, except the servers of the Claude Code plugins you name in `claude_plugins.local_mcp`
+  (your plugins' skills, commands, agents and hooks still load; see
+  [claude-plugins.md](claude-plugins.md));
 - the `WebFetch` and `WebSearch` tools are turned off;
 - no delegation skill;
 - `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is set to the window the backend serves, so Claude Code

@@ -282,7 +282,7 @@ fn overview_two_backends_one_paused() {
     let (text, buffer) = render(&app, 120, 32);
     insta::assert_snapshot!(text, @r#"
  turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents
+ 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins
 
 ╭ Backends ─────────────────────────────────────────────────────────────────────╮ ╭ Today ───────────────────────────╮
 │  backend   kind      model                           ctx  slots queue state   │ │ requests      5                  │
@@ -312,7 +312,7 @@ fn overview_two_backends_one_paused() {
 │                                                                               │ │                                  │
 │                                                                               │ │                                  │
 ╰───────────────────────────────────────────────────────────────────────────────╯ ╰──────────────────────────────────╯
-1-5 screens  p pause local  r refresh  ? help  q quit
+1-6 screens  p pause local  r refresh  ? help  q quit
 "#);
     assert!(has_fg(&buffer, theme::TEAL), "local is teal");
     assert!(has_fg(&buffer, theme::AMBER), "paused is amber");
@@ -329,7 +329,7 @@ fn traffic_with_selected_trace_shows_why() {
     let (text, buffer) = render(&app, 120, 32);
     insta::assert_snapshot!(text, @r#"
  turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents
+ 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins
 
 ╭ Requests · 5 of 5 ─────────────────────────────────────────────────╮ ╭ Why · request 20:41:14 ─────────────────────╮
 │  time     origin          target          verdict     tokens     ms│ │ 1 · request                                 │
@@ -359,7 +359,7 @@ fn traffic_with_selected_trace_shows_why() {
 │                                                                    │ │                                             │
 │                                                                    │ │                                             │
 ╰────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
-1-5 screens  ↑↓ select  / filter  p pause local  r refresh  ? help  q quit
+1-6 screens  ↑↓ select  / filter  p pause local  r refresh  ? help  q quit
 "#);
     let selected = buffer
         .content()
@@ -400,7 +400,7 @@ fn compact_overview_at_80x24() {
 
 
 
-1-5 screens  p pause local  ? help  q quit
+1-6 screens  p pause local  ? help  q quit
 "#);
 }
 
@@ -443,10 +443,12 @@ fn help_overlay_lists_every_key() {
         "3",
         "4",
         "5",
+        "6",
         "/",
         "p",
         "r",
         "a x",
+        "l c m",
         "d ",
         "i ",
         "pgup pgdn",
@@ -455,40 +457,40 @@ fn help_overlay_lists_every_key() {
     ] {
         assert!(text.contains(k), "{k} missing in help");
     }
-    insta::assert_snapshot!(text, @r#"
- turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents
+    insta::assert_snapshot!(text, @"
+     turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
+     1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins
 
-╭ Backends ─────────────────────────────────────────────────────────────────────╮ ╭ Today ───────────────────────────╮
-│  backend   kind      model                           ctx  slots queue state   │ │ requests      5                  │
-│● qwen8b    ollama    qwen3-╭ Keys ────────────────────────────────────────────────────╮local    3 / 5 · 60%        │
-│◐ spark     llama.cpp qwen3.│  1         Overview                                      │■■■■■■■■■■■■■■■□□□□□□□□□□□□ │
-│                      GPU he│  2         Traffic                                       │s local  32.7k              │
-╰────────────────────────────│  3         Probes                                        │avoided  $0.12              │
-╭ Recent traffic ────────────│  4         Proposals                                     │────────────────────────────╯
-│  time     origin           │  5         Incidents                                     │res ────────────────────────╮
-│  20:42:28 local_review     │  tab       switch screen                                 │al_agents                   │
-│  20:41:51 local_summarize  │  ↑↓ j k    select a row                                  │lt                          │
-│  20:41:14 local_review     │  /         filter requests (Traffic)                     │_scheduler                  │
-│  20:40:37 local_explore    │  p         pause local models; Claude does the work      │o_trust                     │
-│  20:40:00 local_ask        │  r         refresh now                                   │he_sticky                   │
-│                            │  r         re-probe the selected target (Probes)         │ta_routing                  │
-│                            │  a x       approve / reject, then y (Proposals)          │er                          │
-│                            │  d         dismiss, then y (Incidents)                   │vacy_routing                │
-│                            │  i         show the turbid improve command (Incidents)   │ket_activation              │
-│                            │  pgup pgdn scroll the incident detail                    │l                           │
-│                            │  esc       dismiss an error                              │f_repair       manual       │
-│                            │  ?         this help                                     │f_update       notify       │
-│                            │  q         quit                                          │                            │
-│                            │                                                          │                            │
-│                            │  Any key closes this help.                               │                            │
-│                            ╰──────────────────────────────────────────────────────────╯                            │
-│                                                                               │ │                                  │
-│                                                                               │ │                                  │
-│                                                                               │ │                                  │
-╰───────────────────────────────────────────────────────────────────────────────╯ ╰──────────────────────────────────╯
-1-5 screens  p pause local  r refresh  ? help  q quit
-"#);
+    ╭ Backends ─────────────────────────────────────────────────────────────────────╮ ╭ Today ───────────────────────────╮
+    │  backend   kind      model ╭ Keys ────────────────────────────────────────────────────╮sts      5                  │
+    │● qwen8b    ollama    qwen3-│  1         Overview                                      │local    3 / 5 · 60%        │
+    │◐ spark     llama.cpp qwen3.│  2         Traffic                                       │■■■■■■■■■■■■■■■□□□□□□□□□□□□ │
+    │                      GPU he│  3         Probes                                        │s local  32.7k              │
+    ╰────────────────────────────│  4         Proposals                                     │avoided  $0.12              │
+    ╭ Recent traffic ────────────│  5         Incidents                                     │────────────────────────────╯
+    │  time     origin           │  6         Plugins                                       │res ────────────────────────╮
+    │  20:42:28 local_review     │  tab       switch screen                                 │al_agents                   │
+    │  20:41:51 local_summarize  │  ↑↓ j k    select a row                                  │lt                          │
+    │  20:41:14 local_review     │  /         filter requests (Traffic)                     │_scheduler                  │
+    │  20:40:37 local_explore    │  p         pause local models; Claude does the work      │o_trust                     │
+    │  20:40:00 local_ask        │  r         refresh now                                   │he_sticky                   │
+    │                            │  r         re-probe the selected target (Probes)         │ta_routing                  │
+    │                            │  a x       approve / reject, then y (Proposals)          │er                          │
+    │                            │  d         dismiss, then y (Incidents)                   │vacy_routing                │
+    │                            │  i         show the turbid improve command (Incidents)   │ket_activation              │
+    │                            │  pgup pgdn scroll the incident detail                    │l                           │
+    │                            │  l c m     toggle local / Claude / MCP (Plugins)         │f_repair       manual       │
+    │                            │  esc       dismiss an error                              │f_update       notify       │
+    │                            │  ?         this help                                     │                            │
+    │                            │  q         quit                                          │                            │
+    │                            │                                                          │                            │
+    │                            │  Any key closes this help.                               │                            │
+    │                            ╰──────────────────────────────────────────────────────────╯                            │
+    │                                                                               │ │                                  │
+    │                                                                               │ │                                  │
+    ╰───────────────────────────────────────────────────────────────────────────────╯ ╰──────────────────────────────────╯
+    1-6 screens  p pause local  r refresh  ? help  q quit
+    ");
 }
 
 #[test]
@@ -535,7 +537,7 @@ fn compact_traffic_at_80x24() {
 
 
 
-1-5 screens  / filter  p pause local  ? help  q quit
+1-6 screens  / filter  p pause local  ? help  q quit
 "#);
 }
 
@@ -666,7 +668,7 @@ fn probes_screen_shows_per_class_results() {
     let (text, buffer) = render(&app, 120, 32);
     insta::assert_snapshot!(text, @r#"
  turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents
+ 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins
 
 ╭ Probes · 2 targets ────────────────────────────────────────────────╮ ╭ Results · local:qwen8b ─────────────────────╮
 │  target        model        auxiliary  compaction subagent age     │ │   model    qwen3:8b                         │
@@ -696,7 +698,7 @@ fn probes_screen_shows_per_class_results() {
 │                                                                    │ │                                             │
 │                                                                    │ │                                             │
 ╰────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
-1-5 screens  ↑↓ select  r re-probe  p pause local  ? help  q quit
+1-6 screens  ↑↓ select  r re-probe  p pause local  ? help  q quit
 "#);
     assert!(has_fg(&buffer, theme::RED), "the failed class is red");
     assert!(has_fg(&buffer, theme::GREEN), "passed classes are green");
@@ -716,7 +718,7 @@ fn probes_r_re_probes_the_selected_target() {
     let (text, _) = render(&app, 120, 32);
     insta::assert_snapshot!(text, @r#"
  turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents
+ 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins
 
 ╭ Probes · 2 targets ────────────────────────────────────────────────╮ ╭ Results · local:spark ──────────────────────╮
 │  target        model        auxiliary  compaction subagent age     │ │ Probing… the scorecard appears when the run │
@@ -746,7 +748,7 @@ fn probes_r_re_probes_the_selected_target() {
 │                                                                    │ │                                             │
 │                                                                    │ │                                             │
 ╰────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
-1-5 screens  ↑↓ select  r re-probe  p pause local  ? help  q quit
+1-6 screens  ↑↓ select  r re-probe  p pause local  ? help  q quit
 "#);
 }
 
@@ -779,7 +781,7 @@ fn compact_probes_at_80x24() {
 
 
 
-1-5 screens  ↑↓ select  r re-probe  p pause local  ? help  q quit
+1-6 screens  ↑↓ select  r re-probe  p pause local  ? help  q quit
 "#);
 }
 
@@ -804,7 +806,7 @@ fn proposals_screen_shows_rationale_evidence_and_diff() {
     let (text, buffer) = render(&app, 120, 32);
     insta::assert_snapshot!(text, @r#"
  turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents
+ 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins
 
 ╭ Proposals · 2 ──────────────────────────────────────────╮ ╭ Proposal p-3f9a1c2b7d10 ───────────────────────────────╮
 │  state    title                          evidence    age│ │ Send auxiliary to local:qwen8b first                   │
@@ -834,7 +836,7 @@ fn proposals_screen_shows_rationale_evidence_and_diff() {
 │                                                         │ │                                                        │
 │                                                         │ │                                                        │
 ╰─────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────╯
-1-5 screens  ↑↓ select  a approve  x reject  p pause local  r refresh  ? help  q quit
+1-6 screens  ↑↓ select  a approve  x reject  p pause local  r refresh  ? help  q quit
 "#);
     assert!(has_fg(&buffer, theme::GREEN), "added lines are green");
     assert!(has_fg(&buffer, theme::AMBER), "removed lines are amber");
@@ -902,7 +904,7 @@ probes and failed 0 of 23 requests elsewhere.
 
 
 
-1-5 screens  ↑↓ select  a approve  x reject  p pause local  ? help  q quit
+1-6 screens  ↑↓ select  a approve  x reject  p pause local  ? help  q quit
 "#);
 }
 
@@ -974,7 +976,7 @@ fn traffic_why_shows_proxy_rule_reason_and_class() {
     let (text, buffer) = render(&app, 120, 32);
     insta::assert_snapshot!(text, @r#"
  turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents
+ 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins
 
 ╭ Requests · 6 of 6 ─────────────────────────────────────────────────╮ ╭ Why · request 20:45:00 ─────────────────────╮
 │  time     origin          target          verdict     tokens     ms│ │ 1 · request                                 │
@@ -1004,7 +1006,7 @@ fn traffic_why_shows_proxy_rule_reason_and_class() {
 │                                                                    │ │                                             │
 │                                                                    │ │                                             │
 ╰────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
-1-5 screens  ↑↓ select  / filter  p pause local  r refresh  ? help  q quit
+1-6 screens  ↑↓ select  / filter  p pause local  r refresh  ? help  q quit
 "#);
     assert!(has_fg(&buffer, theme::AMBER), "the Claude target is amber");
 }
@@ -1033,7 +1035,7 @@ fn overview_shows_proxy_and_pins() {
     let (text, _) = render(&app, 120, 32);
     insta::assert_snapshot!(text, @r#"
  turbid  v0.1.0  mode AUTO  auth api-key  repo /home/andrey/code/turbid/.turbid.toml                 ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents
+ 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins
 
 ╭ Backends ─────────────────────────────────────────────────────────────────────╮ ╭ Today ───────────────────────────╮
 │  backend   kind      model                           ctx  slots queue state   │ │ requests      5                  │
@@ -1063,7 +1065,7 @@ fn overview_shows_proxy_and_pins() {
 │                                                                               │ │                                  │
 │                                                                               │ │                                  │
 ╰───────────────────────────────────────────────────────────────────────────────╯ ╰──────────────────────────────────╯
-1-5 screens  p pause local  r refresh  ? help  q quit
+1-6 screens  p pause local  r refresh  ? help  q quit
 "#);
 }
 
@@ -1097,7 +1099,7 @@ proxy 127.0.0.1:4791 · pin local:qwen8b (all) · pin claude:opus (a41f)
 
 
 
-1-5 screens  p pause local  ? help  q quit
+1-6 screens  p pause local  ? help  q quit
 "#);
 }
 
@@ -1166,7 +1168,7 @@ fn incidents_screen_lists_and_details_the_selected_incident() {
     let (text, buffer) = render(&app, 120, 32);
     insta::assert_snapshot!(text, @r#"
  turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   1 open
+ 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins   1 open
 
 ╭ Incidents · 2 · 1 open ──────────────────────────────────────╮ ╭ Incident i-3f2a9c1e ──────────────────────────────╮
 │  kind            title                 count   seen state    │ │ tool input failed its schema (Read.file_path      │
@@ -1196,7 +1198,7 @@ fn incidents_screen_lists_and_details_the_selected_incident() {
 │                                                              │ │   ]                                               │
 │                                                              │ │ }                                                 │
 ╰──────────────────────────────────────────────────────────────╯ ╰───────────────────────────────────────────────────╯
-1-5 screens  ↑↓ select  pgup pgdn scroll  d dismiss  i improve  p pause local  r refresh  ? help  q quit
+1-6 screens  ↑↓ select  pgup pgdn scroll  d dismiss  i improve  p pause local  r refresh  ? help  q quit
 "#);
     assert!(
         text.contains("<redacted 412 chars>"),
@@ -1278,7 +1280,7 @@ guard_failure · open · ×4
       "name": "Read"
     }
   ]
-1-5 screens  ↑↓ select  d dismiss  i improve  p pause local  ? help  q quit
+1-6 screens  ↑↓ select  d dismiss  i improve  p pause local  ? help  q quit
 "#);
 }
 
@@ -1340,7 +1342,7 @@ fn overview_shows_escalations_and_the_open_incident_badge() {
     let (text, _) = render(&app, 120, 32);
     insta::assert_snapshot!(text, @r#"
  turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   2 open
+ 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins   2 open
 
 ╭ Backends ─────────────────────────────────────────────────────────────────────╮ ╭ Today ───────────────────────────╮
 │  backend   kind      model                           ctx  slots queue state   │ │ requests      5                  │
@@ -1370,7 +1372,7 @@ fn overview_shows_escalations_and_the_open_incident_badge() {
 │                                                                               │ │                                  │
 │                                                                               │ │                                  │
 ╰───────────────────────────────────────────────────────────────────────────────╯ ╰──────────────────────────────────╯
-1-5 screens  p pause local  r refresh  ? help  q quit
+1-6 screens  p pause local  r refresh  ? help  q quit
 "#);
 }
 
@@ -1403,7 +1405,7 @@ fn compact_overview_shows_escalations_and_open_incidents() {
 
 
 
-1-5 screens  p pause local  ? help  q quit
+1-6 screens  p pause local  ? help  q quit
 "#);
 }
 
@@ -1432,7 +1434,7 @@ fn traffic_why_shows_the_guard_verdict() {
     let (text, buffer) = render(&app, 120, 32);
     insta::assert_snapshot!(text, @r#"
  turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents
+ 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins
 
 ╭ Requests · 6 of 6 ─────────────────────────────────────────────────╮ ╭ Why · request 20:43:05 ─────────────────────╮
 │  time     origin          target          verdict     tokens     ms│ │ 1 · request                                 │
@@ -1462,7 +1464,7 @@ fn traffic_why_shows_the_guard_verdict() {
 │                                                                    │ │                                             │
 │                                                                    │ │                                             │
 ╰────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────────────────────────╯
-1-5 screens  ↑↓ select  / filter  p pause local  r refresh  ? help  q quit
+1-6 screens  ↑↓ select  / filter  p pause local  r refresh  ? help  q quit
 "#);
     assert!(has_fg(&buffer, theme::RED), "a failed guard verdict is red");
     app.compact = true;
@@ -1522,7 +1524,7 @@ fn proposals_detail_shows_the_cited_shadow_run() {
     let (text, _) = render(&app, 120, 32);
     insta::assert_snapshot!(text, @r#"
  turbid  v0.1.0  mode AUTO  auth subscription  repo /home/andrey/code/turbid/.turbid.toml            ● daemon up 2h14m
- 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents
+ 1 Overview   2 Traffic   3 Probes   4 Proposals   5 Incidents   6 Plugins
 
 ╭ Proposals · 1 ──────────────────────────────────────────╮ ╭ Proposal p-77aa01c2e9f0 ───────────────────────────────╮
 │  state    title                          evidence    age│ │ Send auxiliary to local:qwen8b first                   │
@@ -1552,9 +1554,126 @@ fn proposals_detail_shows_the_cited_shadow_run() {
 │                                                         │ │                                                        │
 │                                                         │ │                                                        │
 ╰─────────────────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────╯
-1-5 screens  ↑↓ select  a approve  x reject  p pause local  r refresh  ? help  q quit
+1-6 screens  ↑↓ select  a approve  x reject  p pause local  r refresh  ? help  q quit
 "#);
     app.compact = true;
     let (text, _) = render(&app, 80, 24);
     assert!(text.contains("agreed   18 of 20 (90%)"), "{text}");
+}
+
+fn plugins_app() -> App {
+    use turbid_core::claude_plugins::{ClaudePlugin, Component, Inventory, McpServer, Origin};
+    let comp = |n: &str| Component {
+        name: n.to_owned(),
+        description: "Use when it fits".to_owned(),
+    };
+    let plugin = |name: &str, origin: Origin, skills: &[&str], mcp: bool| ClaudePlugin {
+        name: name.to_owned(),
+        key_name: name.to_owned(),
+        origin,
+        version: Some("1.0.0".to_owned()),
+        description: Some(format!("The {name} plugin.")),
+        root: format!("/home/andrey/.claude/plugins/{name}").into(),
+        enabled: true,
+        skills: skills.iter().map(|s| comp(s)).collect(),
+        commands: vec![],
+        agents: vec![],
+        hook_events: if name == "fleetmates" {
+            vec!["SessionStart".to_owned()]
+        } else {
+            vec![]
+        },
+        mcp: if mcp {
+            vec![McpServer {
+                name: "docs".to_owned(),
+                config: serde_json::json!({"command": "node"}),
+            }]
+        } else {
+            vec![]
+        },
+        notes: vec![],
+    };
+    let mut legal = plugin("legal", Origin::Synced, &["triage-nda"], false);
+    legal.enabled = false;
+    let mut app = overview_app();
+    app.screen = Screen::Plugins;
+    app.local_window = Some(40960);
+    app.set_plugins(
+        Inventory {
+            plugins: vec![
+                plugin(
+                    "fleetmates",
+                    Origin::Marketplace("fleetmates".to_owned()),
+                    &["brainstorming", "writing-plans", "phase-gate"],
+                    false,
+                ),
+                legal,
+                plugin("productivity", Origin::Synced, &["start", "update"], true),
+            ],
+            problems: vec![],
+        },
+        turbid_core::config::ClaudePluginsConfig {
+            local_mcp: vec!["productivity".to_owned()],
+            claude_off: vec!["productivity".to_owned()],
+            ..Default::default()
+        },
+    );
+    app
+}
+
+#[test]
+fn plugins_screen_shows_routes_mcp_and_cost() {
+    let mut app = plugins_app();
+    app.on_key(key(KeyCode::Down));
+    app.on_key(key(KeyCode::Down));
+    let (text, buffer) = render(&app, 120, 24);
+    for want in [
+        "6 Plugins",
+        "local listing ~53 tokens (0% of 40960)",
+        "fleetmates",
+        "fleetmates",
+        "left out",
+        "1 on",
+        "starts in local-only runs",
+        "l local  c claude  m local MCP",
+    ] {
+        assert!(text.contains(want), "missing {want}:\n{text}");
+    }
+    assert!(has_fg(&buffer, theme::TEAL), "local routes are teal");
+    app.compact = true;
+    let (compact, _) = render(&app, 80, 24);
+    app.compact = false;
+    for want in [
+        "fleetmates",
+        "productivity",
+        "left out",
+        "l local  c claude  m MCP",
+    ] {
+        assert!(
+            compact.contains(want),
+            "missing {want} in compact:\n{compact}"
+        );
+    }
+    let (plain, buffer) = render(
+        &App {
+            no_color: true,
+            ..app
+        },
+        120,
+        24,
+    );
+    assert!(plain.contains("fleetmates"));
+    assert_no_colour(&buffer);
+}
+
+#[test]
+fn plugins_title_counts_only_what_loads_locally() {
+    let mut app = plugins_app();
+    app.local_window = Some(400);
+    app.plugin_config.local_off = vec!["fleetmates".to_owned()];
+    let (text, _) = render(&app, 120, 24);
+    assert!(
+        text.contains("local listing ~20 tokens (5% of 400)"),
+        "{text}"
+    );
 }

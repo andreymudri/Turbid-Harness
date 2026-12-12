@@ -49,6 +49,10 @@ What M3 adds:
   run before it proposes sending a class local.
 - **Plugins**: your own programs can reorder or veto routing, rewrite local requests, ask for
   escalation and receive every trace, over JSON-RPC on stdio, failing open.
+- **Your Claude Code plugins in every run**, local-only included: `turbid plugins` (and the
+  Plugins screen) chooses which load for Claude and which for the local model, which MCP
+  servers start locally, and shows what each costs in context
+  ([docs/claude-plugins.md](docs/claude-plugins.md)).
 - **`/turbid:*` slash commands** in Claude Code (`status`, `why`, `pin`, `auto`, `proposals`).
 - **Learnings** filed in your vault after approvals, first probes and drafted fixes, only with
   `vault.learn` on and after a preview.

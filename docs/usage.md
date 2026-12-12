@@ -173,17 +173,18 @@ even when turbid is not on Claude Code's `PATH`.
 
 ## The dashboard: `turbid`
 
-Run `turbid` with no command to open the TUI. It has five screens: Overview (backends, the
+Run `turbid` with no command to open the TUI. It has six screens: Overview (backends, the
 proxy address, active pins, escalations with their turns left, and the open-incident count),
 Traffic (requests, with the rule, reason and guard verdict of the selected one), Probes (each
 local target's pass or fail per class, and its age), Proposals (the tuner's proposals, with the
-selected one's rationale, evidence and diff, and the shadow run a proposal cites) and Incidents
+selected one's rationale, evidence and diff, and the shadow run a proposal cites), Incidents
 (kind, title, count, last seen and state; the selected one's versions, trace id and redacted
-fixture).
+fixture) and Plugins (your Claude Code plugins, where each loads, its MCP servers and its
+context cost; see [claude-plugins.md](claude-plugins.md)).
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` / `3` / `4` / `5` | Overview / Traffic / Probes / Proposals / Incidents |
+| `1` / `2` / `3` / `4` / `5` / `6` | Overview / Traffic / Probes / Proposals / Incidents / Plugins |
 | `Tab` / `Shift-Tab` | Next / previous screen |
 | `↑` `↓` or `j` `k` | Select a request (Traffic) |
 | `PgUp` `PgDn`, `Home` `End` or `g` `G` | Jump through the list (Traffic) |
@@ -194,6 +195,7 @@ fixture).
 | `d`, then `y` | Dismiss the selected open or drafted incident (Incidents); any other key cancels |
 | `i` | Show the `turbid improve <id>` command for the selected incident (Incidents); the TUI never runs it |
 | `PgUp` `PgDn` | Scroll the incident detail (Incidents) |
+| `l` / `c` / `m` | Load the selected plugin in local-only runs / in Claude runs, or start its MCP servers locally, or undo it (Plugins); saved to `config.toml` |
 | `p` | Pause local models (Claude does the work), or resume them |
 | `r` | Refresh now (other screens) |
 | `Esc` | Dismiss an error |
@@ -280,6 +282,13 @@ Filters: `--origin`, `--target` (such as `local:qwen3-8b`), `--verdict` (`ok`, `
 Traces hold metadata only (timing, tokens, verdict), never prompt or response text. They need a
 running daemon. In API-key mode every request through the proxy is traced too, with origin
 `proxy`; `turbid why [trace-id]` explains where one went and why.
+
+## Claude Code plugins
+
+| Command | What it does |
+| --- | --- |
+| `turbid plugins [list\|show <name>]` | Your Claude Code plugins, where each loads, their MCP servers and size ([claude-plugins.md](claude-plugins.md)) |
+| `turbid plugins local\|claude\|mcp <name> on\|off` | Load a plugin in local-only or Claude runs, or start its MCP servers in local-only runs |
 
 ## Routing commands (API-key mode)
 

@@ -57,6 +57,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         .map(|p| p.user_config().is_file());
     app.set_day_start(day_start_ms(now_ms(), app.utc_offset_s));
     app.now_ms = now_ms();
+    load_plugins(&mut app);
 
     let mut session = TerminalSession::enter()?;
     let result = event_loop(&mut session.terminal, &mut app, &opts).await;
@@ -113,7 +114,11 @@ async fn event_loop(
                     match app.on_key(key) {
                         Action::Quit => break,
                         Action::None => {}
+                        Action::SetPlugin { list, name, present } => {
+                            set_plugin(app, list, &name, present);
+                        }
                         Action::Refresh => {
+                            load_plugins(app);
                             match &conn {
                                 Some(c) => refresh(c, app, true).await,
                                 None => conn = connect(&opts.socket, app).await,
@@ -397,11 +402,82 @@ fn check_socket_owner(socket: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// `p`: pause or resume local work through the live config layer.
+/// Reads the Claude Code plugins from disk and `[claude_plugins]` from the user config
+/// (the file the Plugins screen writes), plus the smallest configured local window.
+pub fn load_plugins(app: &mut App) {
+    let Some(home) = turbid_core::claude_plugins::claude_home() else {
+        return;
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let inv = turbid_core::claude_plugins::discover(&home, &cwd);
+    // The same layers `turbid run` reads: the user file, then a trusted repo file.
+    let config = match effective_config(&cwd) {
+        Ok(r) => r.config,
+        Err(e) => {
+            app.error = Some(format!("could not read the config: {e:#}"));
+            turbid_core::config::Config::default()
+        }
+    };
+    app.local_window = config
+        .backends
+        .values()
+        .filter(|b| b.enabled)
+        .filter_map(|b| b.context)
+        .min();
+    app.set_plugins(inv, config.claude_plugins);
+}
+
+/// The user file and the repo file found from `cwd`, the latter only when trusted.
+fn effective_config(cwd: &std::path::Path) -> anyhow::Result<turbid_core::config::Resolved> {
+    let paths = turbid_core::paths::Paths::resolve()?;
+    let repo_trusted = match turbid_core::config::find_repo_file(cwd) {
+        Some(file) => {
+            turbid_core::trust::TrustStore::new(&paths.trust_store()).is_trusted(&file)?
+        }
+        None => false,
+    };
+    turbid_core::config::load(&turbid_core::config::Sources {
+        user_file: Some(paths.user_config()),
+        start_dir: Some(cwd.to_path_buf()),
+        live: Default::default(),
+        repo_trusted,
+    })
+}
+
+/// `l`, `c` or `m` on the Plugins screen: writes the user config, then reads it back and
+/// says so when a repo file keeps the old state.
+fn set_plugin(
+    app: &mut App,
+    list: turbid_core::claude_plugins::PluginList,
+    id: &str,
+    present: bool,
+) {
+    let Some(p) = app.plugins.find(id).cloned() else {
+        return;
+    };
+    let inv = app.plugins.clone();
+    let result = turbid_core::paths::Paths::resolve().and_then(|paths| {
+        turbid_core::claude_plugins::set_in_config(&paths.user_config(), list, &p, present, &inv)
+    });
+    match result {
+        Ok(_) => {
+            load_plugins(app);
+            let cwd = std::env::current_dir().unwrap_or_default();
+            if let Ok(r) = effective_config(&cwd)
+                && let Some(why) =
+                    turbid_core::claude_plugins::shadowed(&r, list, &p, present, &app.plugins)
+            {
+                app.error = Some(format!("saved, but {why}"));
+            }
+        }
+        Err(e) => app.error = Some(format!("could not save the plugin setting: {e:#}")),
+    }
+}
+
 /// The RPC an action sends to the daemon, if any.
 pub fn method_for(action: &Action) -> Option<Method> {
     match action {
-        Action::None | Action::Quit | Action::Refresh => None,
+        Action::None | Action::Quit | Action::Refresh | Action::SetPlugin { .. } => None,
         Action::Pause | Action::Resume => Some(Method::SetLive {
             key: "features.local_agents".to_owned(),
             value: serde_json::Value::Bool(matches!(action, Action::Resume)),
