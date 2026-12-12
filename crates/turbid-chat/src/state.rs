@@ -1173,8 +1173,8 @@ fn open_history(s: &mut ChatState) {
     s.picker = Some(Picker::new(PickKind::History, "Search prompts", items));
 }
 
-/// Keys while the transcript search is open: type to search, Enter or n for the next older
-/// hit, N for the next newer one, Esc to close.
+/// Keys while the transcript search is open: type to search, Enter for the next older hit,
+/// Shift+Enter for the next newer one, Esc to close.
 fn search_key(s: &mut ChatState, k: KeyEvent) {
     let Some(se) = s.search.as_mut() else {
         return;
