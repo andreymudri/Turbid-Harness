@@ -72,6 +72,16 @@ pub struct ChatOptions {
     pub socket: PathBuf,
 }
 
+// Signal numbers differ between Linux and the BSDs (macOS): SIGCONT 18/19, SIGTSTP 20/18.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SIGCONT: i32 = 18;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SIGTSTP: i32 = 20;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const SIGCONT: i32 = 19;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const SIGTSTP: i32 = 18;
+
 /// Minimum time between two frames.
 const FRAME: Duration = Duration::from_millis(16);
 /// Tick while something animates.
@@ -193,6 +203,65 @@ async fn next_engine(e: &mut Option<Engine>) -> Option<EngineEvent> {
     }
 }
 
+/// One process as `/proc/<pid>/stat` describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgrp: u32,
+    pub sid: u32,
+}
+
+fn proc_stat(text: &str) -> Option<Proc> {
+    // `pid (comm) state ppid pgrp session …`; comm may hold spaces and parentheses.
+    let pid = text.split(' ').next()?.parse().ok()?;
+    let mut f = text.get(text.rfind(')')? + 2..)?.split(' ');
+    let _state = f.next()?;
+    Some(Proc {
+        pid,
+        ppid: f.next()?.parse().ok()?,
+        pgrp: f.next()?.parse().ok()?,
+        sid: f.next()?.parse().ok()?,
+    })
+}
+
+/// Whether a shell can resume the process group `pgrp` after it stops: the group is not
+/// orphaned, i.e. some member has a parent in another group of the same session (a shell
+/// running it as a job, even through wrappers such as `sh -c` or `cargo run`).
+pub fn resumable(pgrp: u32, sid: u32, procs: &[Proc]) -> bool {
+    procs.iter().filter(|p| p.pgrp == pgrp).any(|m| {
+        procs
+            .iter()
+            .any(|parent| parent.pid == m.ppid && parent.pgrp != pgrp && parent.sid == sid)
+    })
+}
+
+/// [`resumable`] for this process, from `/proc`. Unknown (no `/proc`) counts as no: a chat
+/// stopped with nothing to resume it is worse than one that refuses to stop.
+pub fn job_control() -> bool {
+    let Some(me) = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|t| proc_stat(&t))
+    else {
+        return false;
+    };
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let procs: Vec<Proc> = dir
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|e| std::fs::read_to_string(e.path().join("stat")).ok())
+        .filter_map(|t| proc_stat(&t))
+        .filter(|p| p.sid == me.sid)
+        .collect();
+    resumable(me.pgrp, me.sid, &procs)
+}
+
 /// A new launch: a later generation, and with `new_chat` a new chat id, so the engine drops
 /// whatever the old chat still had pending (the local → Claude rule depends on it).
 pub fn next_launch(chat_id: &mut String, generation: &mut u64, new_chat: bool) {
@@ -254,7 +323,11 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut guards: Vec<Box<dyn Guard>> = Vec::new();
     let mut term_sig = signal(SignalKind::terminate())?;
     let mut hup_sig = signal(SignalKind::hangup())?;
-    let mut cont_sig = signal(SignalKind::from_raw(18))?; // SIGCONT on Linux
+    let mut cont_sig = signal(SignalKind::from_raw(SIGCONT))?;
+    // An external `kill -TSTP` would stop the chat with the terminal still raw; handled, it
+    // suspends like Ctrl+Z.
+    let mut tstp_sig = signal(SignalKind::from_raw(SIGTSTP))?;
+    let mut urgent = false;
     let mut dirty = false;
     let mut quit = false;
 
@@ -272,6 +345,8 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                 Some(Input::Term(e)) => if let Some(m) = to_msg(e) {
                     effects = update(&mut state, m);
                     dirty = true;
+                    // What the user typed shows at once; only the stream waits for the frame.
+                    urgent = true;
                 },
                 Some(Input::Closed) | None => quit = true,
             },
@@ -323,6 +398,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
             },
             _ = term_sig.recv() => quit = true,
             _ = hup_sig.recv() => quit = true,
+            _ = tstp_sig.recv() => effects = vec![Effect::Suspend],
             () = tokio::time::sleep(wait) => {
                 update(&mut state, Msg::Tick(now()));
                 dirty = dirty || state.animating();
@@ -392,31 +468,59 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                         let _ = tx.send(Msg::History(crate::sessions::history(&path, 200)));
                     });
                 }
+                Effect::LoadFiles => {
+                    let tx = aux_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        // Claude Code runs in this folder and resolves `@path` against it.
+                        let files = std::env::current_dir()
+                            .map(|d| crate::mentions::files(&d))
+                            .unwrap_or_default();
+                        let _ = tx.send(Msg::Files(files));
+                    });
+                }
+                Effect::ReadClipboard => {
+                    let tx = aux_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let r = crate::images::clipboard_png()
+                            .map(|b| crate::images::block("image/png", &b))
+                            .ok_or_else(|| {
+                                "No image on the clipboard (needs wl-paste or xclip)".to_owned()
+                            });
+                        let _ = tx.send(Msg::ClipboardImage(r));
+                    });
+                }
                 Effect::Suspend => {
                     restore();
-                    // Stop like any job on Ctrl+Z; `fg` sends SIGCONT and the chat comes back.
-                    let _ = std::process::Command::new("kill")
-                        .args(["-TSTP", &std::process::id().to_string()])
-                        .status();
-                    // Without job control (an orphaned process group: `tmux new 'turbid run'`,
-                    // `kitty turbid run`) the kernel discards SIGTSTP and no SIGCONT ever comes;
-                    // never wait for it forever. A real stop resumes with SIGCONT pending.
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(300),
-                        cont_sig.recv(),
-                    )
-                    .await;
+                    if job_control() {
+                        // Stop like any job; `fg` sends SIGCONT and the chat comes back. SIGSTOP,
+                        // not SIGTSTP: this process handles SIGTSTP itself.
+                        let _ = std::process::Command::new("kill")
+                            .args(["-STOP", &std::process::id().to_string()])
+                            .status();
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(300),
+                            cont_sig.recv(),
+                        )
+                        .await;
+                    } else {
+                        // An orphaned process group (`tmux new 'turbid run'`, `kitty turbid
+                        // run`): nothing could ever continue a stopped chat.
+                        update(&mut state, Msg::Notice(
+                            "Not suspended: this terminal has no job control (nothing could resume the chat)".to_owned(),
+                        ));
+                    }
                     enter()?;
                     term.redraw_all()?;
                     dirty = true;
                 }
             }
         }
-        if dirty && last_draw.elapsed() >= FRAME {
+        if dirty && (urgent || last_draw.elapsed() >= FRAME) {
             state.now_ms = now();
             term.terminal.draw(|f| view::draw(f, &mut state))?;
             last_draw = Instant::now();
             dirty = false;
+            urgent = false;
         }
     }
 
@@ -441,6 +545,42 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stat_lines_with_odd_command_names_parse() {
+        let p = proc_stat("42 (we ird) name)) S 7 42 3 34816 42 0").unwrap();
+        assert_eq!(
+            p,
+            Proc {
+                pid: 42,
+                ppid: 7,
+                pgrp: 42,
+                sid: 3
+            }
+        );
+        assert_eq!(proc_stat("garbage"), None);
+    }
+
+    #[test]
+    fn a_job_is_resumable_and_an_orphaned_group_is_not() {
+        let p = |pid, ppid, pgrp, sid| Proc {
+            pid,
+            ppid,
+            pgrp,
+            sid,
+        };
+        // bash (10, its own group) runs the chat (20) as a job.
+        let shell = [p(10, 1, 10, 10), p(20, 10, 20, 10)];
+        assert!(resumable(20, 10, &shell));
+        // Through a wrapper in the same job: `sh -c 'turbid run'` (20) -> chat (21).
+        let wrapped = [p(10, 1, 10, 10), p(21, 20, 20, 10), p(20, 10, 20, 10)];
+        assert!(resumable(20, 10, &wrapped));
+        // `tmux new 'turbid run'`: the chat leads its own session; its parent is elsewhere.
+        let orphan = [p(5, 1, 5, 5), p(30, 5, 30, 30)];
+        assert!(!resumable(30, 30, &orphan));
+        // Parent in the same group only.
+        assert!(!resumable(20, 10, &[p(20, 1, 20, 10), p(21, 20, 20, 10)]));
+    }
 
     #[test]
     fn a_new_chat_gets_a_new_id_and_every_launch_a_new_generation() {

@@ -695,15 +695,50 @@ async fn check_claude(report: &mut Report) {
     match out {
         Ok(Ok(o)) if o.status.success() => {
             let version = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-            report.add(Finding::ok(format!(
-                "claude: {} ({version})",
-                claude.display()
-            )));
+            report.add(claude_version_finding(&claude, &version));
         }
         _ => report.add(
             Finding::warn(format!("claude: `{} --version` failed", claude.display()))
                 .hint("reinstall Claude Code or point TURBID_CLAUDE_BIN at a working binary"),
         ),
+    }
+}
+
+/// The Claude Code versions Turbid's chat was tested against: `>=2.1.346,<2.2`.
+pub const CLAUDE_TESTED: ((u64, u64, u64), (u64, u64)) = ((2, 1, 346), (2, 2));
+
+/// `major.minor.patch` at the start of `claude --version` output (`2.1.346 (Claude Code)`).
+pub fn parse_claude_version(out: &str) -> Option<(u64, u64, u64)> {
+    let word = out.split_whitespace().next()?;
+    let mut parts = word.split('.').map(|p| {
+        p.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u64>()
+            .ok()
+    });
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+fn claude_version_finding(claude: &std::path::Path, version: &str) -> Finding {
+    let ((lmaj, lmin, lpat), (umaj, umin)) = CLAUDE_TESTED;
+    let range = format!(">={lmaj}.{lmin}.{lpat},<{umaj}.{umin}");
+    match parse_claude_version(version) {
+        Some(v) if v >= (lmaj, lmin, lpat) && (v.0, v.1) < (umaj, umin) => Finding::ok(format!(
+            "claude: {} ({version}), in the tested range {range}",
+            claude.display()
+        )),
+        Some(v) if v < (lmaj, lmin, lpat) => Finding::warn(format!(
+            "claude: {version} is older than the chat needs ({range})"
+        ))
+        .hint("update Claude Code: `claude update` or `npm install -g @anthropic-ai/claude-code`"),
+        Some(_) => Finding::warn(format!(
+            "claude: {version} is newer than the range the chat was tested with ({range})"
+        ))
+        .hint("the chat may still work; if it misbehaves, `turbid run --claude-ui` opens Claude Code's own interface"),
+        None => Finding::warn(format!(
+            "claude: could not read a version from `{version}`; the chat is tested with {range}"
+        )),
     }
 }
 
@@ -1359,6 +1394,27 @@ fn remove_backend_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_claude_version_is_checked_against_the_tested_range() {
+        assert_eq!(
+            parse_claude_version("2.1.346 (Claude Code)"),
+            Some((2, 1, 346))
+        );
+        assert_eq!(parse_claude_version("2.1.400-beta.1"), Some((2, 1, 400)));
+        assert_eq!(parse_claude_version("Claude Code"), None);
+        let c = Path::new("/bin/claude");
+        let mark = |v: &str| claude_version_finding(c, v).mark;
+        assert_eq!(mark("2.1.346 (Claude Code)"), Mark::Ok);
+        assert_eq!(mark("2.1.999 (Claude Code)"), Mark::Ok);
+        assert_eq!(mark("2.1.345 (Claude Code)"), Mark::Warn);
+        assert_eq!(mark("2.0.900 (Claude Code)"), Mark::Warn);
+        assert_eq!(mark("2.2.0 (Claude Code)"), Mark::Warn);
+        assert_eq!(mark("3.0.0 (Claude Code)"), Mark::Warn);
+        assert_eq!(mark("garbage"), Mark::Warn);
+        assert!(claude_version_finding(c, "2.2.1").text.contains("newer"));
+        assert!(claude_version_finding(c, "2.1.1").text.contains("older"));
+    }
 
     #[test]
     fn follow_fix_removes_only_the_context_line() {

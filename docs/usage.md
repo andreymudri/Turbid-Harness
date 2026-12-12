@@ -124,7 +124,10 @@ turbid run
 turbid run -- --resume <session-id>   # anything after `--` goes to claude unchanged
 ```
 
-Use `turbid run` where you would type `claude`. It:
+Use `turbid run` where you would type `claude`. It opens Turbid's own chat, which drives
+Claude Code headless; the keys, commands, route switching and measured targets are in
+[chat.md](chat.md). `turbid run --claude-ui` opens Claude Code's own interface instead. Either
+way it:
 
 1. connects to the turbid daemon, or starts one in the background (its log goes to
    `~/.local/share/turbid/daemon.log`);

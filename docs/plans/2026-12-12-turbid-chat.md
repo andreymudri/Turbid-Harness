@@ -275,14 +275,17 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T8
 
-- [ ] **Step 1:** Check `@path` expansion with the real binary (record a fixture). If expanded,
+- [x] **Step 1:** Check `@path` expansion with the real binary (record a fixture). If expanded,
   send as text; else attach a `<file path=..>` text block (cap 256 KB, refuse binaries).
-- [ ] **Step 2:** `@` picker over `ignore::WalkBuilder` + nucleo.
-- [ ] **Step 3:** Images: pasted text that is an existing png/jpg/gif/webp path, or Ctrl+V reads
+- [x] **Step 2:** `@` picker over `ignore::WalkBuilder` + nucleo.
+- [x] **Step 3:** Images: pasted text that is an existing png/jpg/gif/webp path, or Ctrl+V reads
   `wl-paste --type image/png` / `xclip -selection clipboard -t image/png -o`; base64 `image`
   block; `[image 1]` chip in the input.
-- [ ] **Step 4:** Ctrl+R prompt-history search (journal, all sessions); `/` search in transcript
+- [x] **Step 4:** Ctrl+R prompt-history search (journal, all sessions); `/` search in transcript
   mode with n/N.
+  _Done as: Claude Code expands `@path` itself (fixture `mention.jsonl`), so mentions go as
+  text. Transcript search is Ctrl+F (Enter older, Shift+Enter newer), since `/` opens the
+  command menu._
 
 ### Task 10: quality gates in CI, docs
 
@@ -303,12 +306,12 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T9
 
-- [ ] **Step 1:** PTY tests (portable-pty, release build): first frame < 50 ms p95 of 20; key →
+- [x] **Step 1:** PTY tests (portable-pty, release build): first frame < 50 ms p95 of 20; key →
   frame < 16 ms p99 under a 5,000 tok/s scenario; 10,000-message scroll frame < 16 ms; RSS
   < 60 MB. Terminal restored after SIGTERM, SIGHUP and a forced panic; after SIGTSTP the
   terminal is cooked, and after SIGCONT the chat redraws. The first-frame test uses a route whose
   preparation is slowed to 2 s, proving it is off the first-frame path.
-- [ ] **Step 2:** Theme lint: no `Color::` literal outside `turbid-tui/src/theme.rs`.
-- [ ] **Step 3:** CI job `chat-gates` (release) runs them; doctor checks `claude --version`
+- [x] **Step 2:** Theme lint: no `Color::` literal outside `turbid-tui/src/theme.rs`.
+- [x] **Step 3:** CI job `chat-gates` (release) runs them; doctor checks `claude --version`
   against the tested range `>=2.1.346,<2.2`.
-- [ ] **Step 4:** Docs EN + PT-BR, validation report C3.
+- [x] **Step 4:** Docs EN + PT-BR, validation report C3.
