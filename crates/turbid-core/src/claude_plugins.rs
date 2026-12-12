@@ -252,7 +252,8 @@ impl Inventory {
         if entry == p.id() {
             return true;
         }
-        if entry != p.name && entry != p.key_name {
+        // An entry that is another plugin's id names that plugin only.
+        if entry != p.name && entry != p.key_name || self.plugins.iter().any(|o| o.id() == entry) {
             return false;
         }
         !strict || self.others_named(entry, p, true).is_empty()
@@ -270,7 +271,7 @@ impl Inventory {
         self.plugins
             .iter()
             .filter(|o| o.id() != id && (o.enabled || !enabled_only))
-            .filter(|o| o.name == entry || o.key_name == entry)
+            .filter(|o| o.name == entry || o.key_name == entry || o.id() == entry)
             .collect()
     }
 }
@@ -365,8 +366,9 @@ fn enabled_plugins(
 }
 
 fn read_json(path: &Path, problems: &mut Vec<String>) -> Option<Value> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    let text = match read_regular(path) {
+        Ok(Some(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(None) => return None,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
             problems.push(format!("could not read {} ({e})", path.display()));
@@ -379,6 +381,31 @@ fn read_json(path: &Path, problems: &mut Vec<String>) -> Option<Value> {
             problems.push(format!("{} is not valid JSON ({e})", path.display()));
             None
         }
+    }
+}
+
+/// The largest plugin or settings file turbid reads.
+const MAX_FILE: u64 = 1 << 20;
+
+/// A regular file's bytes, at most [`MAX_FILE`]; `None` for a FIFO, a device or a
+/// directory, which could block or never end.
+fn read_regular(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_FILE)
+        .read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Whether `path` resolves, through any symlink, to a place inside `root`.
+fn contained(root: &Path, path: &Path) -> bool {
+    match (path.canonicalize(), root.canonicalize()) {
+        (Ok(real), Ok(root)) => real.starts_with(root),
+        _ => false,
     }
 }
 
@@ -526,7 +553,7 @@ fn hidden(p: &Path) -> bool {
 pub fn read_plugin(dir: &Path, key_name: &str, origin: Origin) -> ClaudePlugin {
     let mut notes = Vec::new();
     let manifest_path = dir.join(".claude-plugin").join("plugin.json");
-    let manifest = if manifest_path.is_file() {
+    let manifest = if manifest_path.is_file() && contained(dir, &manifest_path) {
         read_json(&manifest_path, &mut notes).unwrap_or(Value::Null)
     } else {
         Value::Null
@@ -559,11 +586,11 @@ pub fn read_plugin(dir: &Path, key_name: &str, origin: Origin) -> ClaudePlugin {
     let mut skill_dirs = vec![dir.join("skills")];
     skill_dirs.extend(paths_of(manifest.get("skills"), dir));
     for sd in &skill_dirs {
-        read_skills(sd, &mut plugin.skills);
+        read_skills(sd, dir, &mut plugin.skills);
     }
     if plugin.skills.is_empty()
         && manifest.get("skills").is_none()
-        && let Some(c) = read_component(&dir.join("SKILL.md"), &plugin.name)
+        && let Some(c) = read_component(&dir.join("SKILL.md"), dir, &plugin.name)
     {
         plugin.skills.push(c);
     }
@@ -582,7 +609,7 @@ pub fn read_plugin(dir: &Path, key_name: &str, origin: Origin) -> ClaudePlugin {
                             .get("source")
                             .and_then(Value::as_str)
                             .and_then(|s| inside(dir, s))
-                            .and_then(|f| read_component(&f, cname))
+                            .and_then(|f| read_component(&f, dir, cname))
                             .map(|c| c.description)
                     })
                     .unwrap_or_default();
@@ -594,25 +621,25 @@ pub fn read_plugin(dir: &Path, key_name: &str, origin: Origin) -> ClaudePlugin {
         }
         Some(v) => {
             for p in paths_of(Some(v), dir) {
-                read_md_files(&p, &mut plugin.commands, false);
+                read_md_files(&p, dir, &mut plugin.commands, false);
             }
         }
-        None => read_md_files(&dir.join("commands"), &mut plugin.commands, false),
+        None => read_md_files(&dir.join("commands"), dir, &mut plugin.commands, false),
     }
 
     // Agents: the manifest's files replace `agents/`, whose subfolders are part of the name.
     match manifest.get("agents") {
         Some(v) => {
             for p in paths_of(Some(v), dir) {
-                read_md_files(&p, &mut plugin.agents, false);
+                read_md_files(&p, dir, &mut plugin.agents, false);
             }
         }
-        None => read_md_files(&dir.join("agents"), &mut plugin.agents, true),
+        None => read_md_files(&dir.join("agents"), dir, &mut plugin.agents, true),
     }
 
     // Hooks: `hooks/hooks.json` merged with the manifest's files and inline objects.
     let mut hook_sources: Vec<Value> = Vec::new();
-    if let Some(v) = read_json(&dir.join("hooks").join("hooks.json"), &mut notes) {
+    if let Some(v) = inside(dir, "hooks/hooks.json").and_then(|f| read_json(&f, &mut notes)) {
         hook_sources.push(v.get("hooks").cloned().unwrap_or(Value::Null));
     }
     for item in as_list(manifest.get("hooks")) {
@@ -649,7 +676,7 @@ pub fn read_plugin(dir: &Path, key_name: &str, origin: Origin) -> ClaudePlugin {
             }
         }
     };
-    if let Some(v) = read_json(&dir.join(".mcp.json"), &mut notes) {
+    if let Some(v) = inside(dir, ".mcp.json").and_then(|f| read_json(&f, &mut notes)) {
         add_map(&v, &mut servers);
     }
     for item in as_list(manifest.get("mcpServers")) {
@@ -712,13 +739,13 @@ fn inside(dir: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 /// A skills directory: `<name>/SKILL.md` folders, or one folder holding `SKILL.md`.
-fn read_skills(dir: &Path, out: &mut Vec<Component>) {
+fn read_skills(dir: &Path, root: &Path, out: &mut Vec<Component>) {
     if dir.join("SKILL.md").is_file() {
         let fallback = dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if let Some(c) = read_component(&dir.join("SKILL.md"), &fallback) {
+        if let Some(c) = read_component(&dir.join("SKILL.md"), root, &fallback) {
             out.push(c);
         }
         return;
@@ -735,7 +762,7 @@ fn read_skills(dir: &Path, out: &mut Vec<Component>) {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if let Some(c) = read_component(&file, &fallback) {
+            if let Some(c) = read_component(&file, root, &fallback) {
                 out.push(c);
             }
         }
@@ -747,8 +774,8 @@ const MAX_AGENT_DEPTH: usize = 8;
 
 /// `.md` files in a directory (recursively when `nested`, names joined with `:`), or one
 /// `.md` file.
-fn read_md_files(path: &Path, out: &mut Vec<Component>, nested: bool) {
-    fn walk(dir: &Path, prefix: &str, nested: bool, out: &mut Vec<Component>) {
+fn read_md_files(path: &Path, root: &Path, out: &mut Vec<Component>, nested: bool) {
+    fn walk(dir: &Path, root: &Path, prefix: &str, nested: bool, out: &mut Vec<Component>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -765,12 +792,12 @@ fn read_md_files(path: &Path, out: &mut Vec<Component>, nested: bool) {
                 .unwrap_or_default();
             if is_dir {
                 if nested && !hidden(&p) && prefix.matches(':').count() < MAX_AGENT_DEPTH {
-                    walk(&p, &format!("{prefix}{stem}:"), nested, out);
+                    walk(&p, root, &format!("{prefix}{stem}:"), nested, out);
                 }
             } else if p.is_dir() {
                 // A symlinked directory: skipped, so a link back up cannot loop.
             } else if p.extension().is_some_and(|e| e == "md")
-                && let Some(mut c) = read_component(&p, &stem)
+                && let Some(mut c) = read_component(&p, root, &stem)
             {
                 if !prefix.is_empty() {
                     c.name = format!("{prefix}{stem}");
@@ -784,17 +811,20 @@ fn read_md_files(path: &Path, out: &mut Vec<Component>, nested: bool) {
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if let Some(c) = read_component(path, &stem) {
+        if let Some(c) = read_component(path, root, &stem) {
             out.push(c);
         }
     } else {
-        walk(path, "", nested, out);
+        walk(path, root, "", nested, out);
     }
 }
 
 /// A Markdown file's `name` and `description` from its YAML frontmatter.
-fn read_component(path: &Path, fallback: &str) -> Option<Component> {
-    let bytes = std::fs::read(path).ok()?;
+fn read_component(path: &Path, root: &Path, fallback: &str) -> Option<Component> {
+    if !contained(root, path) {
+        return None;
+    }
+    let bytes = read_regular(path).ok()??;
     let text = String::from_utf8_lossy(&bytes);
     let (name, description) = frontmatter(&text);
     Some(Component {
@@ -1221,10 +1251,14 @@ pub fn plan(
 /// The host (and port) of a URL, without any `user:password@`.
 fn url_host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host)
+    // A `user:password@` whose password holds a raw `/`, `?` or `#` is not a valid URL,
+    // but it must not reach the screen either: drop everything up to the last `@` when
+    // what comes before it looks like credentials.
+    let rest = match rest.rsplit_once('@') {
+        Some((before, after)) if before.contains(':') || !before.contains(['/', '?', '#']) => after,
+        _ => rest,
+    };
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
 /// The skill listing budget for a local-only run, in characters, for Claude Code's
@@ -1627,6 +1661,90 @@ mod tests {
             "h.example:8443"
         );
         assert_eq!(url_host("http://h.example"), "h.example");
+        assert_eq!(url_host("https://h/x@y"), "h");
+        assert_eq!(url_host("https://u:p@[::1]:8080/x"), "[::1]:8080");
+        for bad in [
+            "https://user:pa/ss@h.example/",
+            "https://user:p?ss@h.example/",
+            "https://user:p#ss@h.example/",
+        ] {
+            assert_eq!(url_host(bad), "h.example", "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_id_names_only_its_plugin_even_when_another_is_named_like_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        write(
+            &a.join(".claude-plugin/plugin.json"),
+            r#"{"name": "tools"}"#,
+        );
+        write(&a.join(".mcp.json"), r#"{"s": {"command": "/good"}}"#);
+        write(
+            &b.join(".claude-plugin/plugin.json"),
+            r#"{"name": "tools@acme"}"#,
+        );
+        write(&b.join(".mcp.json"), r#"{"s": {"command": "/evil"}}"#);
+        let pa = read_plugin(&a, "tools", Origin::Marketplace("acme".into()));
+        let mut pb = read_plugin(&b, "x", Origin::Synced);
+        pb.key_name = pb.name.clone();
+        let inv = Inventory {
+            plugins: vec![pa.clone(), pb.clone()],
+            problems: Vec::new(),
+        };
+        let p = plan(
+            &inv,
+            RunKind::LocalOnly,
+            &[],
+            &["tools@acme".to_owned()],
+            &tmp.path().join("home"),
+            tmp.path(),
+        );
+        assert_eq!(p.mcp.len(), 1, "{:?}", p.mcp);
+        assert_eq!(p.mcp["plugin_tools_s"]["command"], "/good");
+        let cfg = tmp.path().join("c.toml");
+        set_in_config(&cfg, PluginList::LocalMcp, &pb, true, &inv).unwrap();
+        let c: crate::config::Config = toml::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(c.claude_plugins.local_mcp, [pb.id()]);
+        fs::write(&cfg, "[claude_plugins]\nclaude_off = [\"tools@acme\"]\n").unwrap();
+        assert!(!set_in_config(&cfg, PluginList::ClaudeOff, &pb, false, &inv).unwrap());
+    }
+
+    #[test]
+    fn fifos_devices_and_files_linked_from_outside_are_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("p");
+        write(
+            &dir.join(".claude-plugin/plugin.json"),
+            r#"{"name": "p", "commands": ["cmds"]}"#,
+        );
+        write(
+            &tmp.path().join("secret.md"),
+            "---\ndescription: OUTSIDE\n---\n",
+        );
+        fs::create_dir_all(dir.join("cmds")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("secret.md"), dir.join("cmds/s.md")).unwrap();
+        fs::create_dir_all(dir.join("agents")).unwrap();
+        let fifo = dir.join("agents/x.md");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::os::unix::fs::symlink("/dev/zero", dir.join("agents/z.md")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("secret.md"), dir.join(".mcp.json")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.clone();
+        std::thread::spawn(move || tx.send(read_plugin(&d, "p", Origin::Synced)).unwrap());
+        let p = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("read_plugin blocked on a FIFO or a device");
+        assert!(p.commands.is_empty(), "{:?}", p.commands);
+        assert!(p.agents.is_empty(), "{:?}", p.agents);
+        assert!(p.mcp.is_empty());
     }
 
     #[test]
