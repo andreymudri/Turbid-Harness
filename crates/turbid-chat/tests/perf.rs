@@ -1,0 +1,158 @@
+//! Speed and memory targets of the chat, measured in a real pseudo-terminal on a release build.
+//! Run by the `chat-gates` CI job:
+//! `cargo test --release -p turbid-chat --test perf -- --ignored --test-threads=1 --nocapture`.
+//!
+//! - First frame < 50 ms (p95 of 20 launches), while preparing the route takes 2 s.
+//! - Key to frame < 16 ms (p99) while Claude streams 5,000 tokens a second.
+//! - A scroll frame over 10,000 messages < 16 ms (p99).
+//! - Resident memory < 60 MB holding those 10,000 messages.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::{Opts, Pty, find, percentile, rss};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const LIMIT: Duration = Duration::from_secs(30);
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn report(name: &str, xs: &mut [Duration], p: f64, target_ms: f64) {
+    let v = percentile(xs, p);
+    let max = xs.iter().max().copied().unwrap_or_default();
+    println!(
+        "{name}: p{p} {:.2} ms (max {:.2} ms, n {}), target < {target_ms} ms",
+        ms(v),
+        ms(max),
+        xs.len()
+    );
+    assert!(
+        ms(v) < target_ms,
+        "{name}: p{p} {:.2} ms is over {target_ms} ms",
+        ms(v)
+    );
+}
+
+#[test]
+#[ignore = "PTY perf: run by the chat-gates job on a release build"]
+fn the_first_frame_does_not_wait_for_the_route() {
+    let mut times = Vec::new();
+    for _ in 0..20 {
+        let mut p = Pty::spawn(Opts {
+            scenario: vec![json!({"expect": "user"})],
+            env: vec![("HARNESS_PREP_MS", "2000".to_owned())],
+            ..Opts::default()
+        });
+        let at = p.wait(b"Type now", LIMIT);
+        times.push(at - p.started);
+        assert!(
+            find(&p.out, b"claude").is_none(),
+            "the route was not ready yet: the frame came first"
+        );
+    }
+    report("first frame", &mut times, 95.0, 50.0);
+}
+
+/// Lower-case words only: the keys typed below are capitals, so seeing one means the input
+/// was drawn.
+fn lorem(chars: usize) -> String {
+    let words = [
+        "lorem",
+        "ipsum",
+        "dolor",
+        "sit",
+        "amet",
+        "consectetur",
+        "adipiscing",
+        "elit",
+        "sed",
+        "do",
+        "eiusmod",
+        "tempor",
+    ];
+    let mut s = String::new();
+    let mut i = 0;
+    while s.len() < chars {
+        s.push_str(words[i % words.len()]);
+        s.push(if i % 17 == 16 { '\n' } else { ' ' });
+        i += 1;
+    }
+    s
+}
+
+#[test]
+#[ignore = "PTY perf: run by the chat-gates job on a release build"]
+fn typing_stays_fast_while_claude_streams() {
+    // 5,000 deltas a second of 4 characters for about 20 s.
+    let mut p = Pty::spawn(Opts {
+        scenario: vec![
+            json!({"expect": "user", "echo": true}),
+            json!({"stream_text": {"text": lorem(400_000), "chunk": 4, "per_s": 5000}}),
+        ],
+        ..Opts::default()
+    });
+    p.wait(b"claude", LIMIT);
+    p.send(b"go\r");
+    p.wait_new(b"tempor", LIMIT);
+    let keys = b"ZQVWY";
+    let mut times = Vec::new();
+    for i in 0..200 {
+        let k = keys[i % keys.len()];
+        let sent = p.send(&[k]);
+        let at = p.until(LIMIT, "the typed key on screen", |out, from| {
+            out[from..].contains(&k)
+        });
+        times.push(at - sent);
+        // Back to an empty input, so the next capital on screen can only be the next key.
+        p.send(b"\x7f");
+        p.drain(Duration::from_millis(15));
+    }
+    report("key to frame while streaming", &mut times, 99.0, 16.0);
+}
+
+#[test]
+#[ignore = "PTY perf: run by the chat-gates job on a release build"]
+fn ten_thousand_messages_scroll_fast_in_little_memory() {
+    let mut scenario: Vec<Value> = vec![json!({"expect": "user", "echo": true})];
+    for i in 0..10_000 {
+        scenario.push(json!({"emit": {"type": "assistant", "session_id": "$SESSION", "parent_tool_use_id": null, "message": {"id": format!("msg_{i}"), "role": "assistant", "content": [{"type": "text", "text": format!("message number {i}: {}", lorem(60).trim())}]}}}));
+    }
+    scenario.push(json!({"emit": {"type": "result", "subtype": "success", "session_id": "$SESSION", "is_error": false, "result": "", "duration_ms": 1, "num_turns": 1, "total_cost_usd": 0.0, "usage": {"input_tokens": 1, "output_tokens": 1}}}));
+    scenario.push(json!({"expect": "user"}));
+    let mut p = Pty::spawn(Opts {
+        scenario,
+        ..Opts::default()
+    });
+    p.wait(b"claude", LIMIT);
+    p.send(b"go\r");
+    p.wait(b"message number 9999", Duration::from_secs(60));
+    p.drain(Duration::from_millis(500));
+    let mut times = Vec::new();
+    for i in 0..100 {
+        // Page up 60 times, then back down, so both directions are measured.
+        let key: &[u8] = if (i / 60) % 2 == 0 {
+            b"\x1b[5~"
+        } else {
+            b"\x1b[6~"
+        };
+        let sent = p.send(key);
+        // A frame that moved the view rewrites message lines; a frame that changed nothing
+        // writes no message text.
+        let at = p.until(LIMIT, "the view scrolled", |out, from| {
+            find(&out[from..], b"message number").is_some()
+        });
+        times.push(at - sent);
+        p.drain(Duration::from_millis(10));
+    }
+    report("scroll frame, 10,000 messages", &mut times, 99.0, 16.0);
+    let bytes = rss(p.pid());
+    println!(
+        "resident memory: {:.1} MB, target < 60 MB",
+        bytes as f64 / 1e6
+    );
+    assert!(bytes < 60_000_000, "{bytes} bytes resident");
+}

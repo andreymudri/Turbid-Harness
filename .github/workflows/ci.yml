@@ -55,6 +55,28 @@ jobs:
         env:
           # A missing turbid binary fails the bench instead of skipping the startup metric.
           TURBID_BENCH_REQUIRE_CLI: "1"
+  chat-gates:
+    # The chat's measured targets and terminal safety, in a real PTY on a release build:
+    # first frame, key to frame while streaming, 10,000-message scroll, memory, and the
+    # terminal restored after SIGTERM, SIGHUP, a panic and Ctrl+Z (docs/chat.md).
+    runs-on: ubuntu-latest
+    steps:
+      # The repo uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Checkout (sha256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p turbid-engine -p turbid-chat --bins
+      - run: cargo test --release -p turbid-chat --test pty --test perf --test theme_lint -- --include-ignored --test-threads=1 --nocapture
   deny:
     runs-on: ubuntu-latest
     steps:

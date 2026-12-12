@@ -234,9 +234,12 @@ impl Input {
     /// The word being typed at the cursor, if it starts with `prefix` (for `/` and `@`).
     pub fn token_at_cursor(&self, prefix: char) -> Option<(usize, &str)> {
         let before = &self.text[..self.cursor];
+        // After the last whitespace character, which may be wider than a byte (U+00A0, U+3000).
         let start = before
-            .rfind(|c: char| c.is_whitespace())
-            .map_or(0, |i| i + 1);
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8());
         let tok = &before[start..];
         tok.starts_with(prefix).then_some((start, tok))
     }

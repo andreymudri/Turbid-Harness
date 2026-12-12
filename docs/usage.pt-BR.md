@@ -128,7 +128,10 @@ turbid run
 turbid run -- --resume <id-da-sessão>   # tudo depois de `--` vai para o claude sem mudança
 ```
 
-Use `turbid run` onde você digitaria `claude`. Ele:
+Use `turbid run` onde você digitaria `claude`. Ele abre o chat próprio do Turbid, que controla o
+Claude Code em modo headless; teclas, comandos, troca de rota e metas medidas estão em
+[chat.pt-BR.md](chat.pt-BR.md). `turbid run --claude-ui` abre a interface do próprio Claude Code.
+Nos dois casos ele:
 
 1. conecta ao daemon do turbid, ou sobe um em segundo plano (o log dele vai para
    `~/.local/share/turbid/daemon.log`);
