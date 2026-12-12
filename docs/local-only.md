@@ -61,12 +61,16 @@ Claude Code itself is started lean:
   loaded;
 - the `WebFetch` and `WebSearch` tools are turned off;
 - no delegation skill;
-- `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is set to the backend's `context`, so Claude Code compacts
-  before the window is full. With `features.served_context` on (the default), `turbid run` first
-  asks the server what it really serves (Ollama only knows while the model is loaded; it waits
-  at most 2 s) and uses that when it is smaller, printing a line such as
-  `turbid: qwen serves 4096 tokens of context, less than the configured 16384; see turbid doctor`.
-  When the server does not say, the configured `context` is used.
+- `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is set to the window the backend serves, so Claude Code
+  compacts before it is full. With `features.served_context` on (the default), `turbid run` first
+  asks the server what it really serves (it waits at most 2 s). With the backend's `context`
+  unset, that served window is the limit, whatever its size; when an Ollama model is not loaded
+  yet, `turbid run` loads it first (up to 120 s, without sending a `num_ctx`) so it can read it.
+  With `context` set, the smaller of the two is used, and a line says when they differ, such as
+  `turbid: qwen serves 4096 tokens of context, less than the configured 16384; see turbid doctor`
+  or `turbid: qwen serves 40960 tokens of context, but backends.qwen.context = 32768 caps this
+  run at 32768; remove it to follow the server (turbid doctor --fix)`. When the server does not
+  say, the configured `context` is used.
 
 ## Destructive commands are blocked
 
@@ -117,13 +121,29 @@ tokens. A backend with `context = 8192` cannot take it. Turbid estimates every r
 and Turbid has read it (see [reliability.md](reliability.md#served-context-and-truncation)), and
 answers `prompt is too long` before calling the backend. Run `turbid doctor --local` to check.
 
-For Ollama on 8 GB, serve a larger window with less memory:
+For Ollama on 8 GB, serve a larger window with less memory. The window is set on the server,
+in one of two ways; use as many tokens as fit in VRAM (32768 is a safe start on 8 GB):
 
 ```sh
+# 1. For every model the server runs (systemd: put it in the service's Environment=)
 OLLAMA_CONTEXT_LENGTH=32768 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve
+
+# 2. For one model, in its Modelfile (wins over OLLAMA_CONTEXT_LENGTH)
+printf 'FROM richardyoung/qwen3-8b-abliterated:Q4_K_M\nPARAMETER num_ctx 40960\n' > Modelfile
+ollama create qwen3-8b-40k -f Modelfile   # then set backends.<name>.model = "qwen3-8b-40k"
 ```
 
-Then set `context = 32768` for that backend. If an 8B model writes repetitive HTML, code or
+Then leave `context` unset for that backend: Turbid reads the window from Ollama and follows it,
+so raising it on the server is enough, with no number to keep in step in the config. Set
+`context` only to cap Turbid lower than the server. Ollama serves no more than the model was
+trained for (40960 tokens for Qwen3 8B), whatever either setting asks; `turbid doctor` says
+where the window comes from and warns when `context` is above it.
+
+Turbid never sends `num_ctx` itself: Ollama reloads a model whose options differ from the next
+request's, and requests through the Anthropic-compatible endpoint carry none, so a `num_ctx`
+sent when loading would fall back to the server's window on the next turn.
+
+If an 8B model writes repetitive HTML, code or
 tables that trip the loop guard, raise `escalation.loop_repeats`, or set
 `escalation.loop_window = 0` to turn the text-loop check off.
 

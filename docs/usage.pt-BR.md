@@ -64,13 +64,16 @@ O `doctor` mostra uma linha por verificação, marcada com `✓`, `!` ou `✗` (
 - se existe um `.turbid.toml` no repositório e se ele precisa de `turbid trust`;
 - cada backend ativo: se está saudável, se o modelo existe, se o contexto servido tem pelo menos
   16384 tokens (o Ollama serve 4k por padrão abaixo de 24 GiB de VRAM; ajuste
-  `OLLAMA_CONTEXT_LENGTH` ou o `context` do backend) e se `OLLAMA_NUM_PARALLEL` bate com `slots`;
+  `OLLAMA_CONTEXT_LENGTH` ou o `num_ctx` do Modelfile), de onde vem a janela do Ollama (o
+  `num_ctx` do Modelfile, ou o `OLLAMA_CONTEXT_LENGTH` e o padrão do Ollama), um `context` acima
+  do que o modelo foi treinado, e se `OLLAMA_NUM_PARALLEL` bate com `slots`;
 - com `features.served_context` ligado, para cada backend Ollama e llama.cpp, o contexto que ele
   serve de verdade: o `doctor` manda uma requisição real de 1 token (que carrega o modelo se
   precisar, então pode levar até 60 s) e depois lê o contexto servido, porque um modelo
   carregado por uma requisição anterior pode servir menos do que a config diz. Abaixo do
   `context` do backend ele avisa, e a linha `fix:` logo abaixo é a mudança a fazer no servidor
-  (veja o exemplo abaixo);
+  (veja o exemplo abaixo). Acima dele, avisa que o `context` limita o Turbid abaixo do servidor,
+  e o `--fix` remove o `context` do seu arquivo de usuário para o Turbid acompanhar o servidor;
 - a GPU e qualquer outro processo que a esteja ocupando;
 - o `claude` no `PATH` e a versão dele;
 - um `ANTHROPIC_BASE_URL` em `~/.claude/settings.json`, que conflita com o modo assinatura;
@@ -88,21 +91,32 @@ Para um backend Ollama configurado com `context = 16384` cujo servidor serve 409
 duas verificações de contexto mostram (aqui sem terminal):
 
 ```
-warn backend qwen: serves 4096 tokens; Ollama defaults to 4k context below 24 GiB VRAM; set OLLAMA_CONTEXT_LENGTH or `context`
-     fix: set backends.qwen.context = 4096 in ~/.config/turbid/config.toml (`turbid doctor --fix`)
 warn backend qwen: served context: 4096 tokens, less than backends.qwen.context = 16384; longer prompts are cut
-     fix: restart Ollama with `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`; a num_ctx set when the model is loaded is not guaranteed to survive requests through the Anthropic-compatible endpoint
+     fix: restart Ollama with `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`, or put `PARAMETER num_ctx 16384` in the model's Modelfile and `ollama create` it (the Modelfile wins); a num_ctx sent only when the model is loaded does not survive requests through the Anthropic-compatible endpoint
+warn backend qwen: serves 4096 tokens; Ollama defaults to 4k context below 24 GiB VRAM; set OLLAMA_CONTEXT_LENGTH or the Modelfile's num_ctx
+     fix: restart Ollama with OLLAMA_CONTEXT_LENGTH=16384 or more (or set PARAMETER num_ctx in the Modelfile), and leave backends.qwen.context unset to follow it
 ```
 
-O `--fix` só consegue baixar o `context` para o que o servidor serve. Para ter a janela maior,
-faça a mudança no servidor, como diz a segunda linha `fix:` (no llama.cpp é
-`llama-server -c <context × slots>`), e rode o `doctor` de novo. Por que uma janela curta
+E para um cujo servidor foi aumentado para 40960 tokens enquanto a config ainda diz 32768:
+
+```
+warn backend qwen: served context: 40960 tokens, but backends.qwen.context = 32768 caps Turbid at 32768
+     fix: remove backends.qwen.context to follow what the server serves, or raise it to 40960
+warn backend qwen: serves 40960 tokens (from the Modelfile's num_ctx) but backends.qwen.context says 32768
+     fix: remove backends.qwen.context from ~/.config/turbid/config.toml, so Turbid follows the 40960 tokens the server serves (`turbid doctor --fix`)
+```
+
+O `--fix` nunca baixa o `context`: o Turbid já usa o menor entre ele e a janela servida. Ele
+remove o `context` do seu arquivo de usuário quando o servidor serve mais (não quando quem define
+é um arquivo do repositório). Para ter uma janela maior, faça a mudança no servidor, como diz a
+primeira linha
+`fix:` (no llama.cpp é `llama-server -c <context × slots>`), e rode o `doctor` de novo. Por que uma janela curta
 atrapalha está em [reliability.pt-BR.md](reliability.pt-BR.md#contexto-servido-e-truncamento).
 
 Ele sai com código 1 quando alguma linha é uma falha. Todo aviso ou falha que tem uma correção
 segura mostra essa correção numa linha `fix:` logo abaixo. O `turbid doctor --fix` oferece as
 correções uma a uma, com um prompt y/N, e o `turbid doctor --fix --yes` aplica todas. As
-correções seguras são: criar uma config inicial, gravar o contexto servido na config do backend,
+correções seguras são: criar uma config inicial, remover um `context` de backend que limita uma janela servida maior,
 confiar num arquivo do repositório (depois de mostrar o conteúdo dele) e instalar as units do
 systemd. O `doctor` nunca edita o `~/.claude/settings.json`; nesse conflito ele mostra a linha
 exata que você deve remover.
@@ -408,8 +422,9 @@ Comece pelo `turbid doctor`: ele cobre a maioria dos problemas e mostra a corre�
 - **O `init` não acha servidor.** Suba o Ollama ou o llama.cpp, ou passe
   `--detect-url http://host:porta`.
 - **Respostas cortadas ou o agente se perde.** O contexto servido é pequeno demais. O `doctor`
-  avisa abaixo de 16384 tokens; aumente o `OLLAMA_CONTEXT_LENGTH` (Ollama) ou o contexto do
-  servidor e depois ajuste o `context` do backend.
+  avisa abaixo de 16384 tokens; aumente o `OLLAMA_CONTEXT_LENGTH` ou o `num_ctx` do Modelfile
+  (Ollama) ou o contexto do servidor, e deixe o `context` do backend sem valor para o Turbid
+  acompanhar.
 - **O Claude Code fala com o endpoint errado.** Tire o `ANTHROPIC_BASE_URL` do
   `~/.claude/settings.json`; o `doctor` mostra a linha exata.
 - **`claude` não encontrado.** Instale o Claude Code ou aponte `TURBID_CLAUDE_BIN` para ele.

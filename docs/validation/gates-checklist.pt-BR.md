@@ -21,9 +21,10 @@ escolhe o local você mesmo antes de começar. O Turbid não detecta recusas e n
 conta própria (não existe código para isso). Veja [local-only.pt-BR.md](../local-only.pt-BR.md).
 
 - [ ] Sirva uma janela que caiba a primeira requisição do Claude Code (uns 15-20 mil tokens): no
-      Ollama com 8 GB, `OLLAMA_CONTEXT_LENGTH=32768 OLLAMA_FLASH_ATTENTION=1
-      OLLAMA_KV_CACHE_TYPE=q8_0`, e defina o `context` do backend. O `turbid doctor --local` não
-      deve mostrar aviso.
+      Ollama com 8 GB, `OLLAMA_CONTEXT_LENGTH=<tokens> OLLAMA_FLASH_ATTENTION=1
+      OLLAMA_KV_CACHE_TYPE=q8_0` ou `PARAMETER num_ctx <tokens>` no Modelfile do modelo, o maior
+      que couber (32768 ou mais), e deixe o `context` do backend sem valor para o Turbid
+      acompanhar. O `turbid doctor --local` não deve mostrar aviso.
 - [ ] Crie uma pasta para esse trabalho e rode `turbid init --local` nela.
 - [ ] Prove que nada sai: na sua config de usuário defina `[proxy] upstream = "http://127.0.0.1:9"`
       (um endereço que não responde nada). Depois rode `turbid run` nessa pasta e faça uma tarefa

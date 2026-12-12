@@ -88,6 +88,70 @@ impl Http {
             _ => None,
         }
     }
+
+    /// POST `body` and parse a 2xx response as JSON, or `None`.
+    async fn post_ok(&self, url: &str, body: &Value) -> Option<Value> {
+        let resp = self
+            .0
+            .http
+            .post(url)
+            .json(body)
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        serde_json::from_str(&resp.text().await.ok()?).ok()
+    }
+}
+
+/// Where an Ollama model's context window comes from, read from `/api/show`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OllamaContext {
+    /// `PARAMETER num_ctx` in the model's Modelfile. When set it wins over
+    /// `OLLAMA_CONTEXT_LENGTH`; when absent the server default applies.
+    pub modelfile: Option<u32>,
+    /// The longest context the model was trained for (`<arch>.context_length`). Ollama
+    /// serves no more than this, whatever `num_ctx` or `OLLAMA_CONTEXT_LENGTH` ask.
+    pub trained: Option<u32>,
+}
+
+/// Ollama `/api/show` for `model`: its Modelfile `num_ctx` and trained context. `None` when
+/// the server does not answer.
+pub async fn ollama_show(http: &Http, url: &str, model: &str) -> Option<OllamaContext> {
+    let show = http
+        .post_ok(
+            &format!("{url}/api/show"),
+            &serde_json::json!({"model": model}),
+        )
+        .await?;
+    Some(parse_ollama_show(&show))
+}
+
+fn parse_ollama_show(show: &Value) -> OllamaContext {
+    let modelfile = show
+        .get("parameters")
+        .and_then(Value::as_str)
+        .and_then(|p| {
+            p.lines().find_map(|line| {
+                let mut words = line.split_whitespace();
+                (words.next() == Some("num_ctx"))
+                    .then(|| words.next()?.parse::<u32>().ok())
+                    .flatten()
+            })
+        });
+    let trained = show
+        .get("model_info")
+        .and_then(Value::as_object)
+        .and_then(|info| {
+            info.iter()
+                .find(|(k, _)| k.ends_with(".context_length"))
+                .and_then(|(_, v)| v.as_u64())
+        })
+        .and_then(|c| u32::try_from(c).ok());
+    OllamaContext { modelfile, trained }
 }
 
 /// A model a server offers.
@@ -341,11 +405,20 @@ pub fn render_config(server: &Server, model: &Model) -> String {
         BackendKind::LmStudio => "lm-studio",
         BackendKind::Anthropic => "anthropic",
     };
-    let context = match model.context {
-        Some(c) => format!(
+    let context = match (server.kind, model.context) {
+        // Ollama is asked per request, so a number written now would only cap a window the
+        // server may later grow (a new Modelfile `num_ctx` or OLLAMA_CONTEXT_LENGTH).
+        (BackendKind::Ollama, detected) => format!(
+            "# Context: unset, so Turbid follows the window Ollama serves (the Modelfile's\n\
+             # PARAMETER num_ctx, else OLLAMA_CONTEXT_LENGTH), read again as it changes.\n\
+             # Set a number only to cap it lower. `turbid doctor` checks it.\n\
+             # context = {}\n",
+            detected.unwrap_or(32768)
+        ),
+        (_, Some(c)) => format!(
             "# Context the server serves, in tokens (detected). Keep it at 16384 or more.\ncontext = {c}\n"
         ),
-        None => "# Context the server serves, in tokens. Set it once known; `turbid doctor` checks it.\n# context = 32768\n".to_owned(),
+        (_, None) => "# Context the server serves, in tokens. Set it once known; `turbid doctor` checks it.\n# context = 32768\n".to_owned(),
     };
     let slots_hint = match server.kind {
         BackendKind::Ollama => " (match OLLAMA_NUM_PARALLEL)",
@@ -729,6 +802,37 @@ mod tests {
             .map(|(_, m)| m.name.as_str())
             .collect();
         assert_eq!(names, ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn ollama_show_reads_the_modelfile_num_ctx_and_the_trained_context() {
+        let show = serde_json::json!({
+            "parameters": "stop                           \"<|im_end|>\"\nnum_ctx                        40960\ntemperature                    0.6",
+            "model_info": {"general.architecture": "qwen3", "qwen3.context_length": 40960}
+        });
+        assert_eq!(
+            parse_ollama_show(&show),
+            OllamaContext {
+                modelfile: Some(40960),
+                trained: Some(40960)
+            }
+        );
+        // No num_ctx in the Modelfile: OLLAMA_CONTEXT_LENGTH or Ollama's default applies.
+        let show = serde_json::json!({
+            "parameters": "temperature 0.6",
+            "model_info": {"llama.context_length": 131072}
+        });
+        assert_eq!(
+            parse_ollama_show(&show),
+            OllamaContext {
+                modelfile: None,
+                trained: Some(131072)
+            }
+        );
+        assert_eq!(
+            parse_ollama_show(&serde_json::json!({})),
+            OllamaContext::default()
+        );
     }
 
     #[test]
