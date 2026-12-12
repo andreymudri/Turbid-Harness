@@ -282,3 +282,52 @@ fn a_search_hit_in_a_tall_block_shows_the_top_of_the_block() {
     let shown = screen(&mut s, 60, 12);
     assert!(shown.contains("NEEDLE at the top"), "{shown}");
 }
+
+fn with_image(s: &mut ChatState) {
+    update(
+        s,
+        Msg::ClipboardImage(Ok(turbid_chat::images::block("image/png", b"SECRET"))),
+    );
+}
+
+fn image_count(fx: &[Effect]) -> usize {
+    sent(fx)
+        .content
+        .iter()
+        .filter(|b| b["type"] == "image")
+        .count()
+}
+
+#[test]
+fn an_image_does_not_outlive_its_input() {
+    // Cleared with Ctrl+C, then text with the chip pasted in.
+    let mut s = ready();
+    with_image(&mut s);
+    update(&mut s, ctrl('c'));
+    update(&mut s, Msg::Paste("[image 1] again".into()));
+    assert_eq!(image_count(&update(&mut s, key(KeyCode::Enter))), 0);
+
+    // Replaced by an earlier prompt from Ctrl+R while the input still had text.
+    let mut s = ready();
+    s.input.set_history(vec!["compare [image 1]".into()]);
+    with_image(&mut s);
+    typed(&mut s, "x");
+    update(&mut s, ctrl('r'));
+    update(&mut s, key(KeyCode::Enter));
+    assert_eq!(s.input.text(), "compare [image 1]");
+    assert_eq!(image_count(&update(&mut s, key(KeyCode::Enter))), 0);
+
+    // Replaced by an earlier prompt from Up.
+    let mut s = ready();
+    s.input.set_history(vec!["compare [image 1]".into()]);
+    with_image(&mut s);
+    update(&mut s, key(KeyCode::Up));
+    assert_eq!(s.input.text(), "compare [image 1]");
+    assert_eq!(image_count(&update(&mut s, key(KeyCode::Enter))), 0);
+
+    // Kept while it is the text being typed.
+    let mut s = ready();
+    with_image(&mut s);
+    typed(&mut s, "what is it");
+    assert_eq!(image_count(&update(&mut s, key(KeyCode::Enter))), 1);
+}

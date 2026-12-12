@@ -573,7 +573,7 @@ mod tests {
         let shell = [p(10, 1, 10, 10), p(20, 10, 20, 10)];
         assert!(resumable(20, 10, &shell));
         // Through a wrapper in the same job: `sh -c 'turbid run'` (20) -> chat (21).
-        let wrapped = [p(10, 1, 10, 10), p(20, 10, 20, 10), p(21, 20, 20, 10)];
+        let wrapped = [p(10, 1, 10, 10), p(21, 20, 20, 10), p(20, 10, 20, 10)];
         assert!(resumable(20, 10, &wrapped));
         // `tmux new 'turbid run'`: the chat leads its own session; its parent is elsewhere.
         let orphan = [p(5, 1, 5, 5), p(30, 5, 30, 30)];
