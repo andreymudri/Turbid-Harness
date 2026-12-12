@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use turbid_chat::state::{ChatState, Msg, update};
 use turbid_chat::view;
 use turbid_engine::EngineEvent;
-use turbid_engine::protocol::{Inbound, InitInfo};
+use turbid_engine::protocol::Inbound;
 use turbid_tui::theme::{AMBER, ChatTheme, TEAL};
 
 fn fixture(name: &str) -> Vec<Value> {
@@ -49,10 +49,7 @@ fn chat(theme: ChatTheme, route: &str) -> ChatState {
             notes: vec![],
         },
     );
-    update(
-        &mut s,
-        Msg::Engine(EngineEvent::Ready(Box::new(InitInfo::default()))),
-    );
+    update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
     s
 }
 
