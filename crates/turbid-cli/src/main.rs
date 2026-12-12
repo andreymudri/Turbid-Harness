@@ -1,6 +1,7 @@
 //! `turbid`: the CLI and TUI of Turbid, a harness that lets Claude Code delegate work to
 //! local models (plan task T11).
 
+mod chat;
 mod commands;
 mod doctor;
 mod improve;

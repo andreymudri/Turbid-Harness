@@ -132,7 +132,7 @@ const RESTART_WINDOW: Duration = Duration::from_secs(60);
 /// How long `turbid run` waits for Anthropic's model list.
 const MODELS_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct RunArgs {
     /// Print the claude command line and the files it would get, then exit without starting
     /// or writing anything
@@ -156,6 +156,10 @@ pub struct RunArgs {
     /// Do not load turbid's `/turbid:*` slash commands (the bundled plugin) into claude
     #[arg(long)]
     pub no_plugin: bool,
+    /// Open Claude Code's own interface instead of Turbid's chat (the chat also steps aside
+    /// when claude is asked to print with `-p`, or when turbid is not on a terminal)
+    #[arg(long)]
+    pub claude_ui: bool,
     /// Arguments passed to claude unchanged; put them after `--`
     #[arg(
         trailing_var_arg = true,
@@ -536,18 +540,28 @@ impl Launch {
         }
     }
 
+    /// The variables this launch sets, and the ones it removes from the inherited
+    /// environment.
+    fn env(&self) -> (Vec<(String, String)>, Vec<String>) {
+        // Only a local-only run sets it; one inherited from an outer run would lie.
+        let mut remove = vec![LOCAL_ONLY_ENV.to_owned()];
+        let mut set = Vec::new();
+        if let Some(api) = &self.api_key {
+            remove.extend(api.removed().into_iter().map(str::to_owned));
+            set.extend(api.vars().into_iter().map(|(k, v)| (k.to_owned(), v)));
+        }
+        set.extend(self.extra_env.iter().cloned());
+        (set, remove)
+    }
+
     fn command(&self) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.claude);
         cmd.args(&self.argv);
-        // Only a local-only run sets it; one inherited from an outer run would lie.
-        cmd.env_remove(LOCAL_ONLY_ENV);
-        if let Some(api) = &self.api_key {
-            for name in api.removed() {
-                cmd.env_remove(name);
-            }
-            cmd.envs(api.vars());
+        let (set, remove) = self.env();
+        for name in remove {
+            cmd.env_remove(name);
         }
-        cmd.envs(self.extra_env.iter().map(|(k, v)| (k, v)));
+        cmd.envs(set);
         cmd
     }
 
@@ -744,6 +758,7 @@ async fn local_context(
     name: &str,
     cfg: &turbid_core::config::BackendConfig,
     check_served: bool,
+    notes: &mut Vec<String>,
 ) -> (Option<u32>, Option<String>) {
     let context = cfg.context;
     if !check_served {
@@ -764,7 +779,9 @@ async fn local_context(
         && let Some(model) = cfg.model.as_deref()
         && !turbid_backends::ollama::is_cloud(model)
     {
-        eprintln!("turbid: loading {model} on {name} to read the context it serves");
+        notes.push(format!(
+            "turbid: loaded {model} on {name} to read the context it serves"
+        ));
         if matches!(
             tokio::time::timeout(WARM_TIMEOUT, b.load(None)).await,
             Ok(Ok(()))
@@ -790,12 +807,140 @@ async fn local_context(
     )
 }
 
-pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
-    let paths = Paths::resolve()?;
-    let cwd = commands::cwd()?;
-    let resolved = commands::load_config(&paths, &cwd)?;
+/// Which way a run's requests go, for a launch the chat asks for after a route switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// What the command line and config say (`--local`, `--api-key`, pins, `auth`).
+    Default,
+    /// Claude, the way the config reaches it (subscription or API key), whatever pin applies.
+    Claude,
+    /// A local-only run on this backend (`""`: the only enabled one).
+    Local(String),
+}
+
+/// What a run loads once and every launch reuses.
+#[derive(Clone)]
+pub struct RunContext {
+    pub paths: Paths,
+    pub cwd: PathBuf,
+    pub resolved: turbid_core::config::Resolved,
+    pub exe: PathBuf,
+    pub verbose: bool,
+    /// The claude binary, when not looked up ([`find_claude`]); tests set it.
+    pub claude_bin: Option<PathBuf>,
+}
+
+impl RunContext {
+    pub fn load(verbose: bool) -> anyhow::Result<Self> {
+        let paths = Paths::resolve()?;
+        let cwd = commands::cwd()?;
+        let resolved = commands::load_config(&paths, &cwd)?;
+        let exe = std::env::current_exe()
+            .context("could not find the turbid executable; run turbid by its full path")?;
+        Ok(Self {
+            paths,
+            cwd,
+            resolved,
+            exe,
+            verbose,
+            claude_bin: None,
+        })
+    }
+}
+
+/// One launch of claude, ready to start, with what must happen around it.
+pub struct Prepared {
+    launch: Launch,
+    /// The local target of a local-only run.
+    pub local: Option<Target>,
+    /// Lines for the user (plugin costs, context notes, the local-only notice). The Claude
+    /// Code path prints them on stderr; the chat shows them as notices.
+    pub notes: Vec<String>,
+    pub guard: RunGuard,
+}
+
+impl Prepared {
+    /// The route as the chat names it: `claude` or `local:<backend>`.
+    pub fn route_name(&self) -> String {
+        self.local
+            .as_ref()
+            .map_or_else(|| "claude".to_owned(), ToString::to_string)
+    }
+
+    /// The launch as an engine spec: claude's path, its arguments (the headless flags are
+    /// added by the engine), and the environment this launch sets and removes.
+    pub fn launch_spec(&self, cwd: &Path) -> turbid_engine::LaunchSpec {
+        let (env, env_remove) = self.launch.env();
+        turbid_engine::LaunchSpec {
+            program: self.launch.claude.clone(),
+            args: self.launch.argv.clone(),
+            env: env.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            env_remove: env_remove.into_iter().map(Into::into).collect(),
+            cwd: Some(cwd.to_path_buf()),
+            route: self.route_name(),
+        }
+    }
+}
+
+/// The lifecycle around one launch: the daemon supervisor this run started and the proxy
+/// token it must withdraw. [`RunGuard::finish`] withdraws the token; dropping the guard only
+/// stops the supervisor.
+#[derive(Default)]
+pub struct RunGuard {
+    supervisor: Option<tokio::task::JoinHandle<()>>,
+    token: Option<String>,
+    socket: PathBuf,
+}
+
+impl RunGuard {
+    pub async fn finish(mut self) {
+        if let Some(task) = self.supervisor.take() {
+            task.abort();
+        }
+        if let Some(token) = self.token.take() {
+            forget_token(&self.socket, &token).await;
+        }
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.supervisor.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Whether `turbid run` opens Turbid's chat: not with `--claude-ui`, not when claude is asked
+/// to print (`-p`/`--print`), and only on a terminal.
+pub fn wants_chat(args: &RunArgs, stdin_tty: bool, stdout_tty: bool) -> bool {
+    !args.claude_ui
+        && stdin_tty
+        && stdout_tty
+        && !args
+            .claude_args
+            .iter()
+            .any(|a| a == "-p" || a == "--print" || a.starts_with("--print="))
+}
+
+/// Builds one launch for `route`. With `dry_run` nothing is started or written and the token
+/// is a placeholder.
+pub async fn prepare(
+    ctx: &RunContext,
+    args: &RunArgs,
+    route: &Route,
+    dry_run: bool,
+) -> anyhow::Result<Prepared> {
+    let paths = &ctx.paths;
+    let cwd = &ctx.cwd;
+    let resolved = &ctx.resolved;
     let config = &resolved.config;
-    let local = run_local_target(&resolved, args.local.as_deref())?;
+    let mut notes = Vec::new();
+    let local = match route {
+        Route::Default => run_local_target(resolved, args.local.as_deref())?,
+        Route::Claude => None,
+        Route::Local(name) => local_target(config, Some(name))?,
+    };
     let api_key = local.is_some() || args.api_key || config.auth == AuthMode::ApiKey;
     // A local-only run talks to the proxy alone and needs no Anthropic key.
     let key_env = if !api_key {
@@ -810,10 +955,8 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
             let context = match config.backends.get(&t.name) {
                 Some(b) => {
                     let (limit, note) =
-                        local_context(&t.name, b, config.features.served_context).await;
-                    if let Some(note) = note {
-                        eprintln!("{note}");
-                    }
+                        local_context(&t.name, b, config.features.served_context, &mut notes).await;
+                    notes.extend(note);
                     limit
                 }
                 None => None,
@@ -822,13 +965,15 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
         }
         None => None,
     };
-    let claude = find_claude()?;
-    let exe = std::env::current_exe()
-        .context("could not find the turbid executable; run turbid by its full path")?;
-    let plugin = (!args.no_plugin).then(|| plugin_dir(&paths));
+    let claude = match &ctx.claude_bin {
+        Some(b) => b.clone(),
+        None => find_claude()?,
+    };
+    let exe = &ctx.exe;
+    let plugin = (!args.no_plugin).then(|| plugin_dir(paths));
     let mut launch = Launch::new(
-        &paths,
-        &exe,
+        paths,
+        exe,
         claude,
         config.features.local_agents,
         plugin.as_deref(),
@@ -843,66 +988,64 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
         claude_plugins::RunKind::Direct
     };
     let window = local_env.as_ref().and_then(|(_, c)| *c);
-    let (plugin_plan, listing_cap) = plugin_plan(config, kind, &cwd, window);
-    for line in plugin_lines(config, kind, &plugin_plan, listing_cap, window) {
-        eprintln!("{line}");
-    }
+    let (plugin_plan, listing_cap) = plugin_plan(config, kind, cwd, window);
+    notes.extend(plugin_lines(
+        config,
+        kind,
+        &plugin_plan,
+        listing_cap,
+        window,
+    ));
     launch.apply_plugins(&plugin_plan, listing_cap);
-    if args.dry_run {
+    let fallback_haiku = || {
+        config.proxy.model_for("haiku").unwrap_or_else(|| {
+            turbid_core::config::fallback_claude_model("haiku")
+                .unwrap_or("claude-haiku-4-5")
+                .to_owned()
+        })
+    };
+    if dry_run {
         if let Some(key_env) = key_env {
-            let api = ApiKeyEnv {
+            launch.api_key = Some(ApiKeyEnv {
                 listen: config.proxy.listen.clone(),
                 token: "<a new token for each run>".to_owned(),
-                haiku_model: config.proxy.model_for("haiku").unwrap_or_else(|| {
-                    if local.is_some() {
-                        turbid_core::config::fallback_claude_model("haiku")
-                            .unwrap_or("claude-haiku-4-5")
-                            .to_owned()
-                    } else {
-                        "<the newest Haiku model Anthropic lists>".to_owned()
-                    }
-                }),
+                haiku_model: if local.is_some() {
+                    fallback_haiku()
+                } else {
+                    config
+                        .proxy
+                        .model_for("haiku")
+                        .unwrap_or_else(|| "<the newest Haiku model Anthropic lists>".to_owned())
+                },
                 key_env,
                 local: local_env.clone(),
-            };
-            println!("environment (unset: {}):", api.removed().join(", "));
-            for (name, value) in api.vars() {
-                println!("{name}={}", shell_quote(&value));
-            }
-            println!();
+            });
         }
-        for (name, value) in &launch.extra_env {
-            println!("{name}={}", shell_quote(value));
-        }
-        println!("{}", launch.command_line());
-        for (path, text) in launch.files()? {
-            println!("\n{}:\n{text}", path.display());
-        }
-        println!("\n(dry run: no daemon was started and no file was written)");
-        return Ok(ExitCode::SUCCESS);
+        return Ok(Prepared {
+            launch,
+            local,
+            notes,
+            guard: RunGuard::default(),
+        });
     }
 
     let daemon = ensure_daemon(
-        &paths,
-        &exe,
-        &cwd,
-        resolved.config.features.socket_activation,
-        verbose,
+        paths,
+        exe,
+        cwd,
+        config.features.socket_activation,
+        ctx.verbose,
     )
     .await?;
     if let Some(key_env) = key_env {
         let haiku_model = if local.is_some() {
             // Never ask Anthropic anything in a local-only run; the name is only a label.
-            config.proxy.model_for("haiku").unwrap_or_else(|| {
-                turbid_core::config::fallback_claude_model("haiku")
-                    .unwrap_or("claude-haiku-4-5")
-                    .to_owned()
-            })
+            fallback_haiku()
         } else {
             haiku_model(config, &key_env).await
         };
         let token = new_token()?;
-        let listen = open_proxy(&paths.control_socket(), &token, &cwd, local.as_ref()).await?;
+        let listen = open_proxy(&paths.control_socket(), &token, cwd, local.as_ref()).await?;
         launch.api_key = Some(ApiKeyEnv {
             listen,
             token,
@@ -917,9 +1060,9 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
             .get(&t.name)
             .and_then(|b| b.model.clone())
             .unwrap_or_else(|| "its default model".to_owned());
-        eprintln!(
+        notes.push(format!(
             "turbid: local-only run: every request goes to {t} ({model}); nothing is sent to Anthropic"
-        );
+        ));
     }
     launch.write_files(&paths.runtime_dir)?;
     if let Some(dir) = &plugin {
@@ -936,26 +1079,83 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
             paths.clone(),
             exe.clone(),
             cwd.clone(),
-            verbose,
+            ctx.verbose,
             token.clone().map(|t| (t, local.clone())),
         ))
     });
+    Ok(Prepared {
+        launch,
+        local,
+        notes,
+        guard: RunGuard {
+            supervisor,
+            token,
+            socket: paths.control_socket(),
+        },
+    })
+}
+
+fn print_dry_run(p: &Prepared, chat: bool) -> anyhow::Result<()> {
+    let launch = &p.launch;
+    for line in &p.notes {
+        eprintln!("{line}");
+    }
+    if let Some(api) = &launch.api_key {
+        println!("environment (unset: {}):", api.removed().join(", "));
+        for (name, value) in api.vars() {
+            println!("{name}={}", shell_quote(&value));
+        }
+        println!();
+    }
+    for (name, value) in &launch.extra_env {
+        println!("{name}={}", shell_quote(value));
+    }
+    if chat {
+        println!(
+            "(turbid chat: claude runs headless with {})",
+            turbid_engine::HEADLESS_ARGS.join(" ")
+        );
+    }
+    println!("{}", launch.command_line());
+    for (path, text) in launch.files()? {
+        println!("\n{}:\n{text}", path.display());
+    }
+    println!("\n(dry run: no daemon was started and no file was written)");
+    Ok(())
+}
+
+pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
+    use std::io::IsTerminal as _;
+    let ctx = RunContext::load(verbose)?;
+    let chat = wants_chat(
+        &args,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    );
+    if args.dry_run {
+        let prepared = prepare(&ctx, &args, &Route::Default, true).await?;
+        print_dry_run(&prepared, chat)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if chat {
+        return crate::chat::run(ctx, args).await;
+    }
+    let prepared = prepare(&ctx, &args, &Route::Default, false).await?;
+    for line in &prepared.notes {
+        eprintln!("{line}");
+    }
     // Ctrl-C and Ctrl-\ belong to claude while it runs; keep them from killing turbid.
     let _int = ignore_signal(tokio::signal::unix::SignalKind::interrupt());
     let _quit = ignore_signal(tokio::signal::unix::SignalKind::quit());
 
+    let Prepared { launch, guard, .. } = prepared;
     let status = launch.command().status().await.with_context(|| {
         format!(
             "could not start {}; check that it is an executable Claude Code binary",
             launch.claude.display()
         )
     });
-    if let Some(task) = supervisor {
-        task.abort();
-    }
-    if let Some(token) = &token {
-        forget_token(&paths.control_socket(), token).await;
-    }
+    guard.finish().await;
     Ok(exit_code(status?))
 }
 
@@ -1402,8 +1602,13 @@ mod tests {
     #[tokio::test]
     async fn local_context_is_the_smaller_of_configured_and_served() {
         let server = ps_mock(4096, Duration::ZERO).await;
-        let (limit, note) =
-            local_context("qwen", &local_cfg(&server.uri(), Some(16384)), true).await;
+        let (limit, note) = local_context(
+            "qwen",
+            &local_cfg(&server.uri(), Some(16384)),
+            true,
+            &mut Vec::new(),
+        )
+        .await;
         assert_eq!(limit, Some(4096));
         assert_eq!(
             note.as_deref(),
@@ -1413,8 +1618,13 @@ mod tests {
         );
         // Serving more than configured keeps the configured cap, and says how to lift it.
         let server = ps_mock(40960, Duration::ZERO).await;
-        let (limit, note) =
-            local_context("qwen", &local_cfg(&server.uri(), Some(32768)), true).await;
+        let (limit, note) = local_context(
+            "qwen",
+            &local_cfg(&server.uri(), Some(32768)),
+            true,
+            &mut Vec::new(),
+        )
+        .await;
         assert_eq!(limit, Some(32768));
         assert_eq!(
             note.as_deref(),
@@ -1423,25 +1633,47 @@ mod tests {
             )
         );
         // With nothing configured, the whole served window is the limit, not a fixed cap.
-        let (limit, note) = local_context("qwen", &local_cfg(&server.uri(), None), true).await;
+        let (limit, note) = local_context(
+            "qwen",
+            &local_cfg(&server.uri(), None),
+            true,
+            &mut Vec::new(),
+        )
+        .await;
         assert_eq!((limit, note), (Some(40960), None));
         let server = ps_mock(32768, Duration::ZERO).await;
         // With nothing configured, the served context is the limit.
-        let (limit, note) = local_context("qwen", &local_cfg(&server.uri(), None), true).await;
+        let (limit, note) = local_context(
+            "qwen",
+            &local_cfg(&server.uri(), None),
+            true,
+            &mut Vec::new(),
+        )
+        .await;
         assert_eq!((limit, note), (Some(32768), None));
     }
 
     #[tokio::test]
     async fn local_context_falls_back_to_configured_when_served_is_unknown_or_off() {
         // Nothing listens on port 9 here: an error falls back to the configured context.
-        let (limit, note) =
-            local_context("qwen", &local_cfg("http://127.0.0.1:9", Some(16384)), true).await;
+        let (limit, note) = local_context(
+            "qwen",
+            &local_cfg("http://127.0.0.1:9", Some(16384)),
+            true,
+            &mut Vec::new(),
+        )
+        .await;
         assert_eq!((limit, note), (Some(16384), None));
         // A server slower than 2 s is not waited for.
         let server = ps_mock(4096, Duration::from_secs(5)).await;
         let started = Instant::now();
-        let (limit, note) =
-            local_context("qwen", &local_cfg(&server.uri(), Some(16384)), true).await;
+        let (limit, note) = local_context(
+            "qwen",
+            &local_cfg(&server.uri(), Some(16384)),
+            true,
+            &mut Vec::new(),
+        )
+        .await;
         assert_eq!((limit, note), (Some(16384), None));
         assert!(
             started.elapsed() < Duration::from_secs(4),
@@ -1450,8 +1682,13 @@ mod tests {
         );
         // With features.served_context off, the server is not asked.
         let server = ps_mock(4096, Duration::ZERO).await;
-        let (limit, note) =
-            local_context("qwen", &local_cfg(&server.uri(), Some(16384)), false).await;
+        let (limit, note) = local_context(
+            "qwen",
+            &local_cfg(&server.uri(), Some(16384)),
+            false,
+            &mut Vec::new(),
+        )
+        .await;
         assert_eq!((limit, note), (Some(16384), None));
         assert!(server.received_requests().await.unwrap().is_empty());
     }
@@ -1487,7 +1724,13 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let (limit, note) = local_context("qwen", &local_cfg(&server.uri(), None), true).await;
+        let (limit, note) = local_context(
+            "qwen",
+            &local_cfg(&server.uri(), None),
+            true,
+            &mut Vec::new(),
+        )
+        .await;
         assert_eq!((limit, note), (Some(40960), None));
     }
 
@@ -1506,18 +1749,217 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let (limit, note) =
-            local_context("qwen", &local_cfg(&server.uri(), Some(40960)), true).await;
+        let (limit, note) = local_context(
+            "qwen",
+            &local_cfg(&server.uri(), Some(40960)),
+            true,
+            &mut Vec::new(),
+        )
+        .await;
         assert_eq!((limit, note), (Some(40960), None));
         // Unset, but a cloud model never reports a window: no load either.
         let mut cfg = local_cfg(&server.uri(), None);
         cfg.model = Some("gpt-oss:cloud".into());
-        let (limit, _) = local_context("qwen", &cfg, true).await;
+        let (limit, _) = local_context("qwen", &cfg, true, &mut Vec::new()).await;
         assert_eq!(limit, None);
         // Unset, but the server is down: no load attempt, just the unknown note.
-        let (limit, note) =
-            local_context("qwen", &local_cfg("http://127.0.0.1:9", None), true).await;
+        let (limit, note) = local_context(
+            "qwen",
+            &local_cfg("http://127.0.0.1:9", None),
+            true,
+            &mut Vec::new(),
+        )
+        .await;
         assert_eq!(limit, None);
         assert!(note.unwrap().contains("is unknown"));
+    }
+}
+
+#[cfg(test)]
+mod chat_launch_tests {
+    use super::*;
+
+    fn ctx(dir: &Path, edit: impl FnOnce(&mut Config)) -> RunContext {
+        let mut resolved = turbid_core::config::Resolved::default();
+        edit(&mut resolved.config);
+        resolved.config.features.served_context = false;
+        RunContext {
+            paths: Paths::under(dir.join("home")),
+            cwd: dir.to_path_buf(),
+            resolved,
+            exe: dir.join("turbid"),
+            verbose: false,
+            claude_bin: Some(dir.join("claude")),
+        }
+    }
+
+    fn args(local: Option<&str>, api_key: bool) -> RunArgs {
+        RunArgs {
+            dry_run: false,
+            api_key,
+            local: local.map(str::to_owned),
+            no_plugin: true,
+            claude_ui: false,
+            claude_args: vec!["--model".into(), "opus".into()],
+        }
+    }
+
+    /// What `turbid run --claude-ui` would exec: argv and the environment changes.
+    fn claude_ui(p: &Prepared) -> (Vec<String>, Vec<(String, String)>, Vec<String>) {
+        let cmd = p.launch.command();
+        let std = cmd.as_std();
+        let argv = std
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let mut set = Vec::new();
+        let mut removed = Vec::new();
+        for (k, v) in std.get_envs() {
+            let k = k.to_string_lossy().into_owned();
+            match v {
+                Some(v) => set.push((k, v.to_string_lossy().into_owned())),
+                None => removed.push(k),
+            }
+        }
+        set.sort();
+        removed.sort();
+        (argv, set, removed)
+    }
+
+    fn chat(p: &Prepared, cwd: &Path) -> (Vec<String>, Vec<(String, String)>, Vec<String>) {
+        let spec = p.launch_spec(cwd);
+        let mut set: Vec<(String, String)> = spec
+            .env
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        // Later values win, as they do in a Command.
+        set.reverse();
+        let mut seen = std::collections::HashSet::new();
+        set.retain(|(k, _)| seen.insert(k.clone()));
+        let mut removed: Vec<String> = spec
+            .env_remove
+            .iter()
+            .map(|k| k.to_string_lossy().into_owned())
+            .filter(|k| !set.iter().any(|(s, _)| s == k))
+            .collect();
+        removed.sort();
+        removed.dedup();
+        set.sort();
+        (spec.args, set, removed)
+    }
+
+    #[tokio::test]
+    async fn the_chat_launches_claude_exactly_like_claude_ui() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cases: Vec<(&str, RunContext, RunArgs, Route)> = vec![
+            (
+                "subscription",
+                ctx(dir.path(), |_| {}),
+                args(None, false),
+                Route::Default,
+            ),
+            (
+                "api key",
+                // PATH is always set, so it stands in for the key's variable.
+                ctx(dir.path(), |c| c.proxy.api_key_env = "PATH".into()),
+                args(None, true),
+                Route::Default,
+            ),
+            (
+                "local only",
+                ctx(dir.path(), |c| {
+                    c.backends.insert(
+                        "qwen".into(),
+                        turbid_core::config::BackendConfig {
+                            kind: turbid_core::config::BackendKind::Ollama,
+                            url: "http://127.0.0.1:9".into(),
+                            model: Some("qwen3:8b".into()),
+                            context: Some(40960),
+                            slots: 1,
+                            enabled: true,
+                            api_key_env: None,
+                        },
+                    );
+                }),
+                args(Some("qwen"), false),
+                Route::Default,
+            ),
+        ];
+        for (name, ctx, args, route) in cases {
+            let p = prepare(&ctx, &args, &route, true).await.expect(name);
+            let (ui_argv, ui_set, ui_removed) = claude_ui(&p);
+            let (argv, set, removed) = chat(&p, &ctx.cwd);
+            assert_eq!(argv, ui_argv, "{name}: argv");
+            assert_eq!(set, ui_set, "{name}: environment");
+            assert_eq!(removed, ui_removed, "{name}: removed variables");
+            assert_eq!(p.launch_spec(&ctx.cwd).program, dir.path().join("claude"));
+        }
+    }
+
+    #[tokio::test]
+    async fn route_claude_overrides_a_local_pin_and_local_needs_a_backend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let c = ctx(dir.path(), |c| {
+            c.mode = Mode::Pin;
+            c.pin = Some(Target {
+                kind: TargetKind::Local,
+                name: "qwen".into(),
+            });
+            c.backends.insert(
+                "qwen".into(),
+                turbid_core::config::BackendConfig {
+                    kind: turbid_core::config::BackendKind::Ollama,
+                    url: "http://127.0.0.1:9".into(),
+                    model: None,
+                    context: Some(8192),
+                    slots: 1,
+                    enabled: true,
+                    api_key_env: None,
+                },
+            );
+        });
+        let a = args(None, false);
+        let pinned = prepare(&c, &a, &Route::Default, true)
+            .await
+            .expect("pinned");
+        assert_eq!(pinned.route_name(), "local:qwen");
+        let claude = prepare(&c, &a, &Route::Claude, true).await.expect("claude");
+        assert_eq!(claude.route_name(), "claude");
+        assert!(
+            prepare(&c, &a, &Route::Local("nope".into()), true)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ignored_untrusted_pin_still_refuses_in_the_chat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut c = ctx(dir.path(), |c| c.mode = Mode::Pin);
+        c.resolved.untrusted_ignored.push("pin".into());
+        let err = prepare(&c, &args(None, false), &Route::Default, true)
+            .await
+            .err()
+            .expect("refused");
+        assert!(format!("{err:#}").contains("not trusted"), "{err:#}");
+    }
+
+    #[test]
+    fn the_chat_opens_only_on_a_terminal_without_print_or_claude_ui() {
+        let mut a = args(None, false);
+        assert!(wants_chat(&a, true, true));
+        assert!(!wants_chat(&a, false, true));
+        assert!(!wants_chat(&a, true, false));
+        a.claude_args.push("-p".into());
+        assert!(!wants_chat(&a, true, true));
+        let mut b = args(None, false);
+        b.claude_ui = true;
+        assert!(!wants_chat(&b, true, true));
     }
 }
