@@ -1112,7 +1112,9 @@ async fn init_prefers_a_loaded_model_and_detects_llama_cpp() {
         .ok();
     let config = std::fs::read_to_string(env.user_config()).unwrap();
     assert!(config.contains("model = \"qwen3:8b\""), "{config}");
-    assert!(config.contains("context = 32768"), "{config}");
+    // Ollama's window is followed, not pinned: the detected value is only a comment.
+    assert!(config.contains("# context = 32768"), "{config}");
+    assert!(!config.contains("\ncontext ="), "{config}");
 }
 
 #[test]
@@ -1270,7 +1272,11 @@ async fn doctor_fails_on_an_unhealthy_backend_and_missing_model() {
 async fn doctor_fix_sets_context_and_writes_a_starter_config() {
     let env = Env::new();
     let server = doctor_mock(4096).await;
-    env.write_user_config(&ollama_config(&server.uri()));
+    // A configured context above what the server serves is lowered to it.
+    env.write_user_config(&format!(
+        "{}context = 16384\n",
+        ollama_config(&server.uri())
+    ));
     env.script("claude", "echo 2.1.0");
     let out = run_async(env.cmd(&["doctor", "--fix", "--yes"])).await;
     let text = out.stdout();
@@ -1281,11 +1287,49 @@ async fn doctor_fix_sets_context_and_writes_a_starter_config() {
 
     // Without --yes and with no answer on stdin, nothing is applied.
     let env = Env::new();
-    env.write_user_config(&ollama_config(&server.uri()));
+    env.write_user_config(&format!(
+        "{}context = 16384\n",
+        ollama_config(&server.uri())
+    ));
     let before = std::fs::read_to_string(env.user_config()).unwrap();
     let out = run_async(env.cmd(&["doctor", "--fix"])).await;
     assert!(out.stdout().contains("[y/N]"), "{}", out.stdout());
     assert_eq!(std::fs::read_to_string(env.user_config()).unwrap(), before);
+}
+
+#[tokio::test]
+async fn doctor_fix_lifts_a_context_that_caps_what_ollama_serves() {
+    let env = Env::new();
+    let server = doctor_mock(40960).await;
+    env.write_user_config(&format!(
+        "{}context = 32768\nslots = 1\n",
+        ollama_config(&server.uri())
+    ));
+    env.script("claude", "echo 2.1.0");
+    let out = run_async(env.cmd(&["doctor"])).await;
+    let text = out.stdout();
+    assert!(
+        text.lines().any(|l| l.starts_with("warn ")
+            && l.contains("serves 40960 tokens")
+            && l.contains("context says 32768")),
+        "{text}"
+    );
+    let out = run_async(env.cmd(&["doctor", "--fix", "--yes"])).await;
+    let text = out.stdout();
+    assert!(text.contains("removed backends.qwen.context"), "{text}");
+    let config = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(!config.contains("context ="), "{config}");
+    assert!(config.contains("slots = 1"), "{config}");
+    assert!(config.contains("# the local server"), "{config}");
+    // Unset, the whole served window is followed and nothing more is offered.
+    let out = run_async(env.cmd(&["doctor"])).await;
+    let text = out.stdout();
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("ok ") && l.contains("backend qwen: context 40960 tokens")),
+        "{text}"
+    );
+    assert!(!text.contains("safe fix"), "{text}");
 }
 
 #[tokio::test]

@@ -21,8 +21,10 @@ choose local yourself before you start. Turbid does not detect refusals and does
 anything on its own (there is no such code). See [local-only.md](../local-only.md).
 
 - [ ] Serve a window that fits Claude Code's first request (about 15-20k tokens): for Ollama on
-      8 GB, `OLLAMA_CONTEXT_LENGTH=32768 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0`,
-      then set `context` for the backend. `turbid doctor --local` should show no warning.
+      8 GB, `OLLAMA_CONTEXT_LENGTH=<tokens> OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0`
+      or `PARAMETER num_ctx <tokens>` in the model's Modelfile, as large as fits (32768 or
+      more), and leave the backend's `context` unset so Turbid follows it.
+      `turbid doctor --local` should show no warning.
 - [ ] Make a folder for that work and run `turbid init --local` in it.
 - [ ] Prove nothing leaves: in your user config set `[proxy] upstream = "http://127.0.0.1:9"`
       (an address that answers nothing). Then `turbid run` from that folder and do one real

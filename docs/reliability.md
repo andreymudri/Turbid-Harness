@@ -310,8 +310,11 @@ the variable is unset or empty).
 
 ## Served context and truncation
 
-A backend's `context` in the config is the window you expect the server to serve. The server
-may serve less, and Ollama does not refuse a prompt that is too long: it cuts it and answers
+A backend's `context` in the config is optional. Unset, Turbid follows the window the server
+serves, whatever its size. Set, it is a cap: Turbid uses the smaller of it and the served window,
+so a `context` left at an old value keeps Turbid below a window the server has since grown
+(`turbid run` and `turbid doctor` say so, and `turbid doctor --fix` removes it). The server
+may also serve less than `context`, and Ollama does not refuse a prompt that is too long: it cuts it and answers
 anyway, so the model works from a prompt missing its start without anyone noticing. Its
 Anthropic-compatible endpoint also offers no way to set `num_ctx` per request. With
 `features.served_context` on (the default), Turbid asks the server what it really serves:
@@ -333,14 +336,16 @@ What it does with it, in API-key mode and in [local-only runs](local-only.md):
 - **When it is learned.** The proxy never waits for the server before a request. After each
   local answer it reads the served context in the background and keeps it for 60 s. So the
   first request after the daemon starts, and a request more than 60 s after the value was
-  read, are checked against `context` alone.
+  read, are checked against `context` alone (with `context` unset, against no limit until the
+  value is read; `turbid run --local` reads it before starting).
 - **Truncation.** After an answer, Turbid compares the input tokens the server reports with the
   served context and with the estimate. When they come within 32 tokens of the served context,
   or are less than half the estimate (for estimates of 1024 tokens or more), the trace is marked
   `truncation suspected`, a `context_truncated` [incident](#incidents) is recorded with numbers
   only, and the served context is read again after that request.
-- **`turbid run --local`** sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` from the served context when
-  it is smaller (see [local-only.md](local-only.md#what-it-guarantees)).
+- **`turbid run --local`** sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` from the served context: all of
+  it with `context` unset, or when it is smaller than `context` (see
+  [local-only.md](local-only.md#what-it-guarantees)).
 
 What you see: `turbid why` prints `served context: 4096 (config says 16384) — see turbid
 doctor` when the server serves less than configured, and `truncation suspected`; the TUI's trace
@@ -348,11 +353,14 @@ detail has `served` and `truncated` rows, and the compact trace line ends with `
 `turbid doctor` measures the served context after a real request and prints the server-side fix
 (see [usage.md](usage.md#check-the-setup-turbid-doctor)).
 
-Limits: for Ollama the served context is set on the server, through `OLLAMA_CONTEXT_LENGTH`;
-Turbid only reads it and cannot raise it per request, and a `num_ctx` set when the model was
-loaded is not guaranteed to survive requests through the Anthropic-compatible endpoint. The
-fix is to restart Ollama with a larger `OLLAMA_CONTEXT_LENGTH`. The token estimate is rough,
-so a request close to the limit can pass and still be cut.
+Limits: for Ollama the served context is set on the server, by `PARAMETER num_ctx` in the
+model's Modelfile or, without one, by `OLLAMA_CONTEXT_LENGTH`, and never above the context the
+model was trained for. Turbid only reads it and cannot raise it per request. It never sends a
+`num_ctx` of its own, even when it loads a model: Ollama reloads a model whose options differ
+from the next request's, and requests through the Anthropic-compatible endpoint carry none, so
+the window would fall back on the next turn. The fix is to raise the window on the server (see
+[local-only.md](local-only.md#small-gpus-8-gb)). The token estimate is rough, so a request
+close to the limit can pass and still be cut.
 
 ## Command risk
 

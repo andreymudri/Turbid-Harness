@@ -46,7 +46,12 @@ impl OllamaBackend {
     }
 
     /// POST `/api/generate` with an empty prompt: loads the model, or unloads it with
-    /// `keep_alive: 0`.
+    /// `keep_alive: 0`. It never sends `options.num_ctx`: Ollama reloads a model whose
+    /// options differ from the next request's, and `/v1/messages` carries none, so a
+    /// `num_ctx` set here is dropped by the first Messages request (8192 fell to 4096 in CI).
+    /// The model is loaded at the window the server itself serves (the Modelfile's
+    /// `PARAMETER num_ctx`, else `OLLAMA_CONTEXT_LENGTH`, else Ollama's default), the same
+    /// window every later request gets.
     async fn generate(&self, keep_alive: Option<Value>) -> Result<(), BackendError> {
         let model = self.model.as_deref().ok_or_else(|| {
             BackendError::Invalid(format!(
@@ -57,9 +62,6 @@ impl OllamaBackend {
         let mut body = json!({"model": model, "prompt": "", "stream": false});
         if let Some(k) = keep_alive {
             body["keep_alive"] = k;
-        }
-        if let Some(ctx) = self.context {
-            body["options"] = json!({"num_ctx": ctx});
         }
         let url = self.endpoint("/api/generate");
         let resp = send(self.http.post(&url).json(&body), &self.name, &url).await?;
@@ -455,7 +457,16 @@ mod tests {
             .and(path("/api/generate"))
             .and(body_json(json!({
                 "model": "qwen3:8b", "prompt": "", "stream": false,
-                "keep_alive": "300s", "options": {"num_ctx": 8192}
+                "keep_alive": "300s"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .and(body_json(json!({
+                "model": "qwen3:8b", "prompt": "", "stream": false
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
             .expect(1)
@@ -465,17 +476,7 @@ mod tests {
             .and(path("/api/generate"))
             .and(body_json(json!({
                 "model": "qwen3:8b", "prompt": "", "stream": false,
-                "options": {"num_ctx": 8192}
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/generate"))
-            .and(body_json(json!({
-                "model": "qwen3:8b", "prompt": "", "stream": false,
-                "keep_alive": 0, "options": {"num_ctx": 8192}
+                "keep_alive": 0
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
             .expect(1)

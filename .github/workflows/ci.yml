@@ -124,6 +124,30 @@ jobs:
         run: cargo test -p turbid-cli --test proxy_e2e -- --ignored --nocapture
       - name: Real-model guard e2e
         run: cargo test -p turbid-cli --test guard_e2e -- --ignored --nocapture
+      # The two ways to set Ollama's window, each followed in full and kept after a
+      # /v1/messages request: OLLAMA_CONTEXT_LENGTH, then a Modelfile num_ctx (which wins).
+      - name: Served context set by OLLAMA_CONTEXT_LENGTH
+        env:
+          TURBID_E2E_OLLAMA_URL: ${{ env.TURBID_E2E_OLLAMA }}
+          TURBID_E2E_EXPECT_CONTEXT: "12288"
+        run: |
+          sudo systemctl stop ollama 2>/dev/null || true
+          pkill -f "ollama serve" || true
+          sleep 2
+          OLLAMA_CONTEXT_LENGTH=12288 nohup ollama serve >> "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:11434/api/version && break
+            sleep 1
+          done
+          cargo test -p turbid-backends --test ollama_served_context -- --ignored --nocapture
+      - name: Served context set by a Modelfile num_ctx
+        env:
+          TURBID_E2E_OLLAMA_URL: ${{ env.TURBID_E2E_OLLAMA }}
+          TURBID_E2E_EXPECT_CONTEXT: "10240"
+        run: |
+          printf 'FROM %s\nPARAMETER num_ctx 10240\n' "$TURBID_E2E_MODEL" > "$RUNNER_TEMP/Modelfile"
+          ollama create turbid-e2e-ctx -f "$RUNNER_TEMP/Modelfile"
+          TURBID_E2E_MODEL=turbid-e2e-ctx:latest cargo test -p turbid-backends --test ollama_served_context -- --ignored --nocapture
       - name: Upload daemon log and traces
         if: failure()
         uses: actions/upload-artifact@v4

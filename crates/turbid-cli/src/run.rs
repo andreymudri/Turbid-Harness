@@ -567,11 +567,26 @@ pub fn shell_quote(s: &str) -> String {
 /// How long a local-only run waits for the backend to say what context it serves.
 const SERVED_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The backend's served context, or `None` on an error or after [`SERVED_TIMEOUT`].
+async fn read_served(b: &dyn turbid_backends::backend::Backend) -> Option<u32> {
+    match tokio::time::timeout(SERVED_TIMEOUT, b.served_context()).await {
+        Ok(Ok(served)) => served,
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+/// How long a local-only run waits for the backend to load the model, when `context` is
+/// unset and the window can only be read from a loaded model.
+const WARM_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// The context a local-only run tells Claude Code to compact at: `min(context, served)`,
 /// with `served` from [`turbid_backends::backend::Backend::served_context`] when
 /// `check_served` (`features.served_context`) is on. An error or a server slower than 2 s
-/// falls back to the configured `context`. The second value is the line to print when the
-/// server serves less than configured.
+/// falls back to the configured `context`. With `context` unset Turbid follows the server:
+/// when the model is not loaded yet it is loaded first (at the window the server itself
+/// serves, never a `num_ctx` of Turbid's), so the run starts with a known limit. The second
+/// value is the line to print when the server serves less than configured, more than
+/// configured (the config caps it), or nothing Turbid could read.
 async fn local_context(
     name: &str,
     cfg: &turbid_core::config::BackendConfig,
@@ -581,16 +596,36 @@ async fn local_context(
     if !check_served {
         return (context, None);
     }
-    let served = match turbid_backends::backend::from_config(name, cfg) {
-        Ok(b) => match tokio::time::timeout(SERVED_TIMEOUT, b.served_context()).await {
-            Ok(Ok(served)) => served,
-            Ok(Err(_)) | Err(_) => None,
-        },
-        Err(_) => None,
+    let backend = turbid_backends::backend::from_config(name, cfg).ok();
+    let mut served = match &backend {
+        Some(b) => read_served(b.as_ref()).await,
+        None => None,
     };
+    if served.is_none()
+        && context.is_none()
+        && let Some(b) = &backend
+        && cfg.kind == turbid_core::config::BackendKind::Ollama
+    {
+        eprintln!(
+            "turbid: loading {} on {name} to read the context it serves",
+            cfg.model.as_deref().unwrap_or("the model")
+        );
+        if matches!(
+            tokio::time::timeout(WARM_TIMEOUT, b.load(None)).await,
+            Ok(Ok(()))
+        ) {
+            served = read_served(b.as_ref()).await;
+        }
+    }
     let note = match (context, served) {
         (Some(c), Some(s)) if s < c => Some(format!(
             "turbid: {name} serves {s} tokens of context, less than the configured {c}; see turbid doctor"
+        )),
+        (Some(c), Some(s)) if s > c => Some(format!(
+            "turbid: {name} serves {s} tokens of context, but backends.{name}.context = {c} caps this run at {c}; remove it to follow the server (turbid doctor --fix)"
+        )),
+        (None, None) => Some(format!(
+            "turbid: the context of {name} is unknown (backends.{name}.context is unset and the server reports none), so Claude Code will not compact in time; see turbid doctor"
         )),
         _ => None,
     };
@@ -1180,11 +1215,21 @@ mod tests {
                 "turbid: qwen serves 4096 tokens of context, less than the configured 16384; see turbid doctor"
             )
         );
-        // Serving more than configured keeps the configured context, silently.
-        let server = ps_mock(32768, Duration::ZERO).await;
+        // Serving more than configured keeps the configured cap, and says how to lift it.
+        let server = ps_mock(40960, Duration::ZERO).await;
         let (limit, note) =
-            local_context("qwen", &local_cfg(&server.uri(), Some(16384)), true).await;
-        assert_eq!((limit, note), (Some(16384), None));
+            local_context("qwen", &local_cfg(&server.uri(), Some(32768)), true).await;
+        assert_eq!(limit, Some(32768));
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "turbid: qwen serves 40960 tokens of context, but backends.qwen.context = 32768 caps this run at 32768; remove it to follow the server (turbid doctor --fix)"
+            )
+        );
+        // With nothing configured, the whole served window is the limit, not a fixed cap.
+        let (limit, note) = local_context("qwen", &local_cfg(&server.uri(), None), true).await;
+        assert_eq!((limit, note), (Some(40960), None));
+        let server = ps_mock(32768, Duration::ZERO).await;
         // With nothing configured, the served context is the limit.
         let (limit, note) = local_context("qwen", &local_cfg(&server.uri(), None), true).await;
         assert_eq!((limit, note), (Some(32768), None));
@@ -1213,5 +1258,60 @@ mod tests {
             local_context("qwen", &local_cfg(&server.uri(), Some(16384)), false).await;
         assert_eq!((limit, note), (Some(16384), None));
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unset_context_loads_the_model_without_num_ctx_and_follows_the_server() {
+        use wiremock::matchers::{body_json, method, path};
+        let server = wiremock::MockServer::start().await;
+        // Not loaded at first; after the load, /api/ps reports the server's own window.
+        wiremock::Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"models": []})))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(json!({"models": [
+                    {"name": "qwen3:8b", "context_length": 40960}
+                ]})),
+            )
+            .mount(&server)
+            .await;
+        // The exact body: no options.num_ctx, so the window is the Modelfile's or
+        // OLLAMA_CONTEXT_LENGTH's and a later /v1/messages does not reload it smaller.
+        wiremock::Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .and(body_json(
+                json!({"model": "qwen3:8b", "prompt": "", "stream": false}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"done": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (limit, note) = local_context("qwen", &local_cfg(&server.uri(), None), true).await;
+        assert_eq!((limit, note), (Some(40960), None));
+    }
+
+    #[tokio::test]
+    async fn a_configured_context_never_loads_the_model() {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"models": []})))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"done": true})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (limit, note) =
+            local_context("qwen", &local_cfg(&server.uri(), Some(40960)), true).await;
+        assert_eq!((limit, note), (Some(40960), None));
     }
 }

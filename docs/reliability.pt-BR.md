@@ -325,8 +325,11 @@ de uma variável de ambiente que guarda a chave; o Turbid então manda
 
 ## Contexto servido e truncamento
 
-O `context` de um backend na config é a janela que você espera que o servidor sirva. O servidor
-pode servir menos, e o Ollama não recusa um prompt grande demais: ele corta e responde mesmo
+O `context` de um backend na config é opcional. Sem valor, o Turbid acompanha a janela que o
+servidor serve, seja qual for o tamanho. Com valor, ele é um teto: o Turbid usa o menor entre ele
+e a janela servida, então um `context` esquecido num valor antigo deixa o Turbid abaixo de uma
+janela que o servidor já aumentou (o `turbid run` e o `turbid doctor` avisam, e o
+`turbid doctor --fix` remove). O servidor também pode servir menos que o `context`, e o Ollama não recusa um prompt grande demais: ele corta e responde mesmo
 assim, e o modelo trabalha com um prompt sem o começo sem que ninguém perceba. O endpoint
 compatível com a Anthropic também não deixa definir `num_ctx` por requisição. Com
 `features.served_context` ligado (o padrão), o Turbid pergunta ao servidor quanto ele serve de
@@ -349,14 +352,16 @@ O que ele faz com isso, no modo API key e nas [execuções só-local](local-only
 - **Quando ele é descoberto.** O proxy nunca espera o servidor antes de uma requisição. Depois de
   cada resposta local, ele lê o contexto servido em segundo plano e guarda o valor por 60 s.
   Por isso, a primeira requisição depois que o daemon sobe, e uma requisição feita mais de 60 s
-  depois da leitura, são comparadas só com o `context`.
+  depois da leitura, são comparadas só com o `context` (com o `context` sem valor, sem limite até
+  o valor ser lido; o `turbid run --local` lê antes de começar).
 - **Truncamento.** Depois de uma resposta, o Turbid compara os tokens de entrada que o servidor
   informa com o contexto servido e com a estimativa. Quando eles ficam a 32 tokens ou menos do
   contexto servido, ou abaixo da metade da estimativa (para estimativas de 1024 tokens ou mais),
   o trace é marcado com `truncation suspected`, um [incidente](#incidentes) `context_truncated`
   é registrado só com números, e o contexto servido é lido de novo depois dessa requisição.
-- **`turbid run --local`** define `CLAUDE_CODE_MAX_CONTEXT_TOKENS` pelo contexto servido quando
-  ele é menor (veja [local-only.pt-BR.md](local-only.pt-BR.md#o-que-é-garantido)).
+- **`turbid run --local`** define `CLAUDE_CODE_MAX_CONTEXT_TOKENS` pelo contexto servido: ele
+  inteiro com o `context` sem valor, ou quando ele é menor que o `context` (veja
+  [local-only.pt-BR.md](local-only.pt-BR.md#o-que-é-garantido)).
 
 O que você vê: o `turbid why` mostra `served context: 4096 (config says 16384) — see turbid
 doctor` quando o servidor serve menos que o configurado, e `truncation suspected`; o detalhe do
@@ -364,10 +369,13 @@ trace na TUI ganha as linhas `served` e `truncated`, e a linha compacta do trace
 `trunc?`. O `turbid doctor` mede o contexto servido depois de uma requisição de verdade e mostra
 a correção do lado do servidor (veja [usage.pt-BR.md](usage.pt-BR.md#verificando-a-instalação-turbid-doctor)).
 
-Limites: no Ollama, o contexto servido é definido no servidor, pelo `OLLAMA_CONTEXT_LENGTH`; o
-Turbid só lê esse valor e não tem como aumentá-lo por requisição, e um `num_ctx` definido quando
-o modelo foi carregado não tem garantia de sobreviver às requisições pelo endpoint compatível
-com a Anthropic. A correção é reiniciar o Ollama com um `OLLAMA_CONTEXT_LENGTH` maior. A
+Limites: no Ollama, o contexto servido é definido no servidor, pelo `PARAMETER num_ctx` no
+Modelfile do modelo ou, sem ele, pelo `OLLAMA_CONTEXT_LENGTH`, e nunca passa do contexto com que
+o modelo foi treinado. O Turbid só lê esse valor e não tem como aumentá-lo por requisição. Ele
+nunca manda um `num_ctx` próprio, nem quando carrega um modelo: o Ollama recarrega um modelo
+cujas opções diferem das da próxima requisição, e as requisições pelo endpoint compatível com a
+Anthropic não levam nenhuma, então a janela voltaria no turno seguinte. A correção é aumentar a
+janela no servidor (veja [local-only.pt-BR.md](local-only.pt-BR.md#gpus-pequenas-8-gb)). A
 estimativa de tokens é grosseira, então uma requisição perto do limite pode passar e ainda ser
 cortada.
 

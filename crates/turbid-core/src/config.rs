@@ -443,7 +443,9 @@ pub struct BackendConfig {
     pub url: String,
     #[serde(default)]
     pub model: Option<String>,
-    /// Context the server is configured to serve, in tokens.
+    /// Context window in tokens. Unset, Turbid follows what the server serves (read from
+    /// Ollama's `/api/ps` or llama.cpp's `/props` with `features.served_context` on). Set, it
+    /// caps the prompt limit: Turbid uses the smaller of it and the served window.
     #[serde(default)]
     pub context: Option<u32>,
     #[serde(default = "one")]

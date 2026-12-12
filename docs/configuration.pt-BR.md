@@ -101,7 +101,7 @@ Nenhum backend por padrão; `turbid init` escreve um para o servidor que encontr
 | `kind` | obrigatório | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` (`lmstudio` também é aceito) ou `anthropic` |
 | `url` | obrigatório | URL base `http://` ou `https://` do servidor |
 | `model` | nenhum | Nome do modelo que o servidor deve usar |
-| `context` | nenhum | Contexto que o servidor está configurado para servir, em tokens |
+| `context` | nenhum | Janela de contexto em tokens. Sem valor, o Turbid acompanha o que o servidor serve (`/api/ps` do Ollama, `/props` do llama.cpp); com valor, limita o Turbid ao menor entre ele e a janela servida. Veja [reliability.pt-BR.md](reliability.pt-BR.md#contexto-servido-e-truncamento) |
 | `slots` | `1` | Quantas requisições ele roda ao mesmo tempo (no mínimo 1) |
 | `enabled` | `true` | Use `false` para manter um backend declarado mas sem uso |
 | `api_key_env` | nenhum | `vllm`, `sglang`, `lm-studio`: variável de ambiente cujo valor vai como `Authorization: Bearer <chave>` (nada quando não definida ou vazia) |
@@ -344,7 +344,7 @@ prefix_monitor = true
 kind = "ollama"
 url = "http://127.0.0.1:11434"
 model = "richardyoung/qwen3-8b-abliterated:Q4_K_M"
-context = 32768
+# sem `context`: acompanha a janela que o Ollama serve (num_ctx do Modelfile ou OLLAMA_CONTEXT_LENGTH)
 slots = 1
 
 [backends.spark]              # future DGX Spark, disabled until it exists
