@@ -107,6 +107,8 @@ pub struct Transcript {
     detail_version: u64,
     /// User blocks Claude Code confirmed, with the uuid it echoed (for rewind).
     user_ids: Vec<(usize, String)>,
+    /// Blocks before this index came from a resumed session's file: no echo is theirs.
+    no_ack_before: usize,
 }
 
 impl Transcript {
@@ -127,18 +129,21 @@ impl Transcript {
         self.detail_version += 1;
     }
 
-    /// Claude Code echoed a user message: the oldest user block without an id is that one.
+    /// The blocks so far are a resumed session's history, not messages sent now.
+    pub fn history_loaded(&mut self) {
+        self.no_ack_before = self.blocks.len();
+    }
+
+    /// Claude Code echoed a user message: the oldest user block sent in this run without an id
+    /// is that one.
     pub fn ack_user(&mut self, uuid: &str) {
         if self.user_ids.iter().any(|(_, u)| u == uuid) {
             return;
         }
         let taken: HashSet<usize> = self.user_ids.iter().map(|(i, _)| *i).collect();
-        if let Some(i) = self
-            .blocks
-            .iter()
-            .enumerate()
-            .position(|(i, b)| matches!(b.kind, Kind::User { .. }) && !taken.contains(&i))
-        {
+        if let Some(i) = self.blocks.iter().enumerate().position(|(i, b)| {
+            i >= self.no_ack_before && matches!(b.kind, Kind::User { .. }) && !taken.contains(&i)
+        }) {
             self.user_ids.push((i, uuid.to_owned()));
         }
     }

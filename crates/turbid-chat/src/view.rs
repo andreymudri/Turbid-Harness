@@ -207,7 +207,13 @@ fn below_lines(s: &ChatState, w: usize, max: usize) -> Vec<Line<'static>> {
             } else {
                 theme.base.text
             };
-            let label = truncate(&it.label, w.saturating_sub(4) / 2);
+            // Marked in text too: dim is invisible without colour.
+            let label = if it.disabled {
+                format!("{} (unavailable)", it.label)
+            } else {
+                it.label.clone()
+            };
+            let label = truncate(&label, w.saturating_sub(4) / 2);
             let room = w.saturating_sub(4 + width(&label));
             out.push(Line::from(vec![
                 Span::styled(mark, theme.user),

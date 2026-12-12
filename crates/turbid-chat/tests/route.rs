@@ -170,3 +170,101 @@ fn clear_starts_a_fresh_chat_on_the_same_route() {
     assert!(new_chat);
     assert!(!has_secret(&s));
 }
+
+fn sends(fx: &[Effect]) -> Vec<String> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::Send(o) => Some(o.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn attach(s: &mut ChatState, route: &str) -> Vec<Effect> {
+    update(
+        s,
+        Msg::Attached {
+            route: route.into(),
+            notes: vec![],
+        },
+    )
+}
+
+#[test]
+fn a_message_queued_for_a_local_route_never_reaches_claude() {
+    // Typed while the pinned local route starts, then Ctrl+T.
+    let mut s = ChatState::new(ChatTheme::plain(), "…");
+    s.routes = vec!["claude".into(), "local:qwen".into()];
+    typed(&mut s, "a secret prompt");
+    update(&mut s, key(KeyCode::Enter));
+    let (req, new_chat) = relaunch(&update(&mut s, ctrl('t')));
+    assert_eq!(req.route, RouteChoice::Claude);
+    assert!(new_chat, "the route before was not known to be Claude");
+    assert!(s.queue.is_empty());
+    assert!(sends(&attach(&mut s, "claude")).is_empty());
+
+    // Typed while switching between local routes, then /route claude.
+    let mut s = on("local:qwen", "q");
+    command(&mut s, "/route local:llama");
+    typed(&mut s, "another secret");
+    update(&mut s, key(KeyCode::Enter));
+    assert_eq!(s.queue.len(), 1);
+    let (req, new_chat) = relaunch(&command(&mut s, "/route claude"));
+    assert_eq!(req.route, RouteChoice::Claude);
+    assert!(new_chat);
+    assert!(sends(&attach(&mut s, "claude")).is_empty());
+}
+
+#[test]
+fn clear_before_the_first_route_attaches_keeps_the_default_route() {
+    let mut s = ChatState::new(ChatTheme::plain(), "…");
+    s.routes = vec!["claude".into(), "local:qwen".into()];
+    let (req, _) = relaunch(&command(&mut s, "/clear"));
+    assert_eq!(req.route, RouteChoice::Default);
+    update(&mut s, Msg::AttachFailed("probe failed".into()));
+    let (req, _) = relaunch(&command(&mut s, "/clear"));
+    assert_eq!(req.route, RouteChoice::Default);
+}
+
+#[test]
+fn a_pending_switch_can_be_taken_back() {
+    let mut s = on("local:qwen", "q");
+    command(&mut s, "/route claude");
+    let (req, _) = relaunch(&command(&mut s, "/route local:qwen"));
+    assert_eq!(req.route, RouteChoice::Local("qwen".into()));
+    assert_eq!(s.target_route(), "local:qwen");
+}
+
+#[test]
+fn a_failed_switch_stays_on_the_old_route_and_sends_nothing_typed_meanwhile() {
+    let mut s = on("claude", "c");
+    command(&mut s, "/route local:qwen");
+    typed(&mut s, "for qwen");
+    update(&mut s, key(KeyCode::Enter));
+    update(&mut s, Msg::AttachFailed("backend down".into()));
+    assert!(s.attached);
+    assert_eq!(s.status.engine, EngineState::Ready);
+    assert!(s.queue.is_empty());
+    assert_eq!(s.target_route(), "claude");
+    typed(&mut s, "next");
+    assert_eq!(sends(&update(&mut s, key(KeyCode::Enter))), vec!["next"]);
+}
+
+#[test]
+fn no_switch_can_start_while_a_permission_prompt_is_open() {
+    let mut s = on("local:qwen", "q");
+    update(
+        &mut s,
+        Msg::Engine(EngineEvent::Line(Box::new(Inbound::from_value(
+            json!({"type": "control_request", "request_id": "r1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}}}),
+        )))),
+    );
+    assert_eq!(s.prompts.len(), 1);
+    // Keys belong to the prompt: neither a typed command nor Ctrl+T relaunches.
+    let mut fx = command(&mut s, "/route claude");
+    fx.extend(update(&mut s, ctrl('t')));
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::Relaunch { .. })),
+        "{fx:?}"
+    );
+}

@@ -176,8 +176,9 @@ fn double_esc_rewinds_the_files_to_before_a_message() {
             line(json!({"type": "result", "subtype": "success", "is_error": false})),
         );
     }
-    // One Esc arms; another key disarms.
+    // One Esc arms and opens nothing; another key disarms.
     update(&mut s, key(KeyCode::Esc));
+    assert!(s.picker.is_none());
     update(&mut s, key(KeyCode::Char('x')));
     update(&mut s, key(KeyCode::Backspace));
     update(&mut s, key(KeyCode::Esc));
@@ -194,4 +195,55 @@ fn double_esc_rewinds_the_files_to_before_a_message() {
             user_message_id: "u0".into()
         })]
     );
+}
+
+#[test]
+fn keep_planning_by_choice_stays_in_plan_mode() {
+    let mut s = ready();
+    s.status.permission_mode = "plan".into();
+    plan_ask(&mut s);
+    update(&mut s, key(KeyCode::Down));
+    update(&mut s, key(KeyCode::Down));
+    let fx = update(&mut s, key(KeyCode::Enter));
+    match &fx[..] {
+        [
+            Effect::Permission {
+                answer: PermissionAnswer::Deny { message, .. },
+                ..
+            },
+        ] => {
+            assert!(message.contains("keep planning"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(s.status.permission_mode, "plan");
+}
+
+#[test]
+fn the_menu_and_pickers_are_drawn() {
+    let mut s = ready();
+    for c in "/".chars() {
+        update(&mut s, key(KeyCode::Char(c)));
+    }
+    let text = screen(&mut s, 80, 24);
+    assert!(text.contains("› /model"), "{text}");
+    assert!(text.contains("/resume"), "{text}");
+    update(&mut s, key(KeyCode::Backspace));
+    for c in "/resume ".chars() {
+        update(&mut s, key(KeyCode::Char(c)));
+    }
+    update(&mut s, key(KeyCode::Enter));
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("p.jsonl"),
+        "{\"type\":\"api-request-route\",\"provider\":\"customEndpoint\"}\n{\"type\":\"user\",\"message\":{\"content\":\"maybe local\"}}\n",
+    )
+    .unwrap();
+    update(
+        &mut s,
+        Msg::Sessions(turbid_chat::sessions::list(tmp.path(), &|_| Vec::new())),
+    );
+    let text = screen(&mut s, 80, 24);
+    assert!(text.contains("Resume a session"), "{text}");
+    assert!(text.contains("maybe local (unavailable)"), "{text}");
 }

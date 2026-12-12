@@ -193,6 +193,20 @@ async fn next_engine(e: &mut Option<Engine>) -> Option<EngineEvent> {
     }
 }
 
+/// A new launch: a later generation, and with `new_chat` a new chat id, so the engine drops
+/// whatever the old chat still had pending (the local → Claude rule depends on it).
+pub fn next_launch(chat_id: &mut String, generation: &mut u64, new_chat: bool) {
+    if new_chat {
+        *chat_id = uuid::Uuid::new_v4().to_string();
+    }
+    *generation += 1;
+}
+
+/// A prepared launch from an earlier generation lost to a later switch and is not used.
+pub fn superseded(launch_generation: u64, current: u64) -> bool {
+    launch_generation != current
+}
+
 /// Run the chat until the user quits.
 pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let started = Instant::now();
@@ -266,7 +280,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                 dirty = true;
             },
             p = prep_rx.recv() => if let Some((g, chat, resume, r)) = p {
-                if g != generation {
+                if superseded(g, generation) {
                     // A later switch superseded this launch.
                     if let Ok(l) = r {
                         l.guard.finish().await;
@@ -359,10 +373,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     dirty = true;
                 }
                 Effect::Relaunch { request, new_chat } => {
-                    if new_chat {
-                        chat_id = uuid::Uuid::new_v4().to_string();
-                    }
-                    generation += 1;
+                    next_launch(&mut chat_id, &mut generation, new_chat);
                     launch(generation, chat_id.clone(), request, prep_tx.clone());
                 }
                 Effect::LoadSessions => {
@@ -370,13 +381,9 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     let journal = opts.journal.clone();
                     let tx = aux_tx.clone();
                     tokio::task::spawn_blocking(move || {
-                        let j = Journal::open(&journal).ok();
-                        let route_of = |id: &str| {
-                            j.as_ref()
-                                .and_then(|j| j.routes_of_session(id).ok())
-                                .unwrap_or_default()
-                        };
-                        let _ = tx.send(Msg::Sessions(crate::sessions::list(&dir, &route_of)));
+                        let _ = tx.send(Msg::Sessions(crate::sessions::list_with_journal(
+                            &dir, &journal,
+                        )));
                     });
                 }
                 Effect::LoadHistory(path) => {
@@ -429,4 +436,22 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     }
     drop(term);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_chat_gets_a_new_id_and_every_launch_a_new_generation() {
+        let mut id = "old".to_owned();
+        let mut g = 0;
+        next_launch(&mut id, &mut g, false);
+        assert_eq!((id.as_str(), g), ("old", 1));
+        next_launch(&mut id, &mut g, true);
+        assert_ne!(id, "old");
+        assert_eq!(g, 2);
+        assert!(superseded(1, g));
+        assert!(!superseded(2, g));
+    }
 }

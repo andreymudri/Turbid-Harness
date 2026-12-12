@@ -224,6 +224,10 @@ pub struct ChatState {
     pub todos: Vec<Todo>,
     /// Esc was pressed on an empty, idle input; a second Esc opens the rewind list.
     esc_armed: bool,
+    /// The route a relaunch asked for, until it attaches or fails.
+    pub pending_route: Option<String>,
+    /// A route has attached at least once, so an engine is running.
+    ever_attached: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,7 +300,14 @@ impl ChatState {
             sessions: Vec::new(),
             todos: Vec::new(),
             esc_armed: false,
+            pending_route: None,
+            ever_attached: false,
         }
+    }
+
+    /// The route the conversation is on, or is about to be on.
+    pub fn target_route(&self) -> &str {
+        self.pending_route.as_deref().unwrap_or(&self.status.route)
     }
 
     /// The `/` menu, when it is open: every command and the indexes matching what is typed.
@@ -405,6 +416,8 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         Msg::Key(k) => key(s, k, &mut fx),
         Msg::Attached { route, notes } => {
             s.attached = true;
+            s.ever_attached = true;
+            s.pending_route = None;
             s.status.route = route;
             s.status.engine = EngineState::Booting;
             for n in notes {
@@ -419,8 +432,30 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::AttachFailed(e) => {
-            s.status.engine = EngineState::Dead(e.clone());
-            s.transcript.notice(e, Level::Error);
+            let wanted = s.pending_route.take();
+            s.transcript.notice(e.clone(), Level::Error);
+            if s.ever_attached {
+                // The switch failed; the earlier Claude Code is still running on its route.
+                // What was typed for the new route is not sent anywhere else.
+                let dropped = std::mem::take(&mut s.queue).len();
+                s.attached = true;
+                s.status.engine = EngineState::Ready;
+                s.transcript.notice(
+                    format!(
+                        "Could not switch to {}; still on {}{}",
+                        wanted.as_deref().unwrap_or("the new route"),
+                        s.status.route,
+                        if dropped > 0 {
+                            format!(" ({dropped} message(s) typed meanwhile were not sent)")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    Level::Warn,
+                );
+            } else {
+                s.status.engine = EngineState::Dead(e);
+            }
         }
         Msg::Sessions(list) => open_sessions(s, list),
         Msg::History(items) => {
@@ -438,6 +473,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                     }),
                 };
             }
+            s.transcript.history_loaded();
             s.transcript
                 .notice(format!("{n} earlier messages shown"), Level::Info);
         }
@@ -575,6 +611,7 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
             if s.busy {
                 interrupt(s, fx);
             } else if s.input.is_empty() && s.esc_armed {
+                s.esc_armed = false;
                 open_rewind(s);
             } else if s.input.is_empty() {
                 s.esc_armed = true;
@@ -625,7 +662,7 @@ fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
     match name {
         "help" => s.transcript.notice(HELP, Level::Info),
         "clear" => {
-            let route = s.status.route.clone();
+            let route = s.target_route().to_owned();
             s.transcript.clear();
             relaunch(s, &route, None, true, fx);
             s.transcript.notice("Fresh session", Level::Info);
@@ -764,11 +801,19 @@ fn resolve_route(s: &ChatState, arg: &str) -> Result<String, String> {
     Ok(want)
 }
 
+/// A route name as a launch request. Anything but `claude` and `local:<backend>` (the
+/// placeholder before the first launch attaches) is the default route, never Claude.
 fn choice(route: &str) -> RouteChoice {
     match route.strip_prefix("local:") {
         Some(b) => RouteChoice::Local(b.to_owned()),
-        None => RouteChoice::Claude,
+        None if route == "claude" => RouteChoice::Claude,
+        None => RouteChoice::Default,
     }
+}
+
+/// For the privacy rule, a route that is not known to be Claude counts as local.
+fn maybe_local(route: &str) -> bool {
+    route != "claude"
 }
 
 /// Restart Claude Code on `route`. Messages typed until it is ready are queued for it.
@@ -780,10 +825,21 @@ fn relaunch(
     fx: &mut Vec<Effect>,
 ) {
     drop_prompts(s);
+    if new_chat {
+        // A new conversation: nothing typed for the old one may go to it.
+        let dropped = std::mem::take(&mut s.queue).len();
+        if dropped > 0 {
+            s.transcript.notice(
+                format!("{dropped} unsent message(s) of the old conversation dropped"),
+                Level::Info,
+            );
+        }
+    }
     s.busy = false;
     s.attached = false;
     s.status.engine = EngineState::Preparing;
     s.status.session = resume.clone();
+    s.pending_route = Some(route.to_owned());
     fx.push(Effect::Relaunch {
         request: RelaunchRequest {
             route: choice(route),
@@ -796,12 +852,15 @@ fn relaunch(
 /// Switch the conversation to another route, keeping the privacy rule: a local conversation
 /// never goes to Claude. Claude → local (and local → local) continues the same session.
 fn switch_route(s: &mut ChatState, to: &str, fx: &mut Vec<Effect>) {
-    let from = s.status.route.clone();
+    let from = s.target_route().to_owned();
     if to == from {
         s.transcript.notice(format!("Already on {to}"), Level::Info);
         return;
     }
-    if to == "claude" && from.starts_with("local:") {
+    // The conversation may hold local text if either where it runs or where it is going was
+    // (or may be) local.
+    let local_before = maybe_local(&s.status.route) || maybe_local(&from);
+    if to == "claude" && local_before {
         let n = s
             .transcript
             .blocks
@@ -841,7 +900,8 @@ fn cycle_route(s: &mut ChatState, fx: &mut Vec<Effect>) {
             .notice("No other route to switch to", Level::Info);
         return;
     }
-    let i = routes.iter().position(|r| *r == s.status.route);
+    let current = s.target_route().to_owned();
+    let i = routes.iter().position(|r| *r == current);
     let next = routes[i.map_or(0, |i| (i + 1) % routes.len())].clone();
     switch_route(s, &next, fx);
 }
@@ -948,6 +1008,8 @@ fn picker_key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
                 return;
             };
             if item.disabled {
+                s.transcript
+                    .notice(format!("Not available: {}", item.detail), Level::Warn);
                 return;
             }
             let kind = p.kind.clone();

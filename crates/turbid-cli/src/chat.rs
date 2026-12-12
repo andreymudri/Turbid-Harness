@@ -95,12 +95,20 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
     let resume = resume_arg(&args.claude_args);
     let routes = routes(&ctx, &args);
     let local_only = args.local.is_some();
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default();
-    let claude_dir =
-        turbid_chat::sessions::claude_dir(&home, std::env::var_os("CLAUDE_CONFIG_DIR").as_deref());
-    let sessions_dir = turbid_chat::sessions::project_dir(&claude_dir, &ctx.cwd);
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
+    // With neither, there is no knowing where Claude Code keeps sessions: list none rather
+    // than a relative `.claude` in the project.
+    let sessions_dir = match (&home, &config_dir) {
+        (None, None) => std::path::PathBuf::new(),
+        _ => turbid_chat::sessions::project_dir(
+            &turbid_chat::sessions::claude_dir(
+                std::path::Path::new(home.as_deref().unwrap_or_default()),
+                config_dir.as_deref(),
+            ),
+            &ctx.cwd,
+        ),
+    };
     let socket = ctx.paths.control_socket();
     let shared = Arc::new((ctx, args));
     let launcher: Launcher = Arc::new(move |req: RelaunchRequest| {

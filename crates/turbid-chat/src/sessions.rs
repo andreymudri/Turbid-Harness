@@ -55,14 +55,41 @@ pub fn claude_dir(home: &Path, config_dir: Option<&std::ffi::OsStr>) -> PathBuf 
     }
 }
 
-/// The projects folder Claude Code uses for `cwd`.
+/// Longest slug Claude Code uses as is; longer ones are cut and get a hash suffix.
+const MAX_SLUG: usize = 200;
+
+/// Claude Code's folder name for `cwd`: every character that is not an ASCII letter or digit
+/// becomes `-`, once per UTF-16 unit (so an emoji becomes `--`). Checked against claude
+/// 2.1.346.
+pub fn slug(cwd: &Path) -> String {
+    let mut out = String::new();
+    for c in cwd.to_string_lossy().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            out.push_str(&"-".repeat(c.len_utf16()));
+        }
+    }
+    out
+}
+
+/// The projects folder Claude Code uses for `cwd`. A slug over 200 characters is cut to 200
+/// and Claude Code adds `-<hash>`; the folder with that prefix is used.
 pub fn project_dir(claude_dir: &Path, cwd: &Path) -> PathBuf {
-    let slug: String = cwd
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c == '/' || c == '.' { '-' } else { c })
-        .collect();
-    claude_dir.join("projects").join(slug)
+    let projects = claude_dir.join("projects");
+    let slug = slug(cwd);
+    if slug.len() <= MAX_SLUG {
+        return projects.join(slug);
+    }
+    let prefix = format!("{}-", &slug[..MAX_SLUG]);
+    std::fs::read_dir(&projects)
+        .ok()
+        .and_then(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .find(|n| n.starts_with(&prefix))
+        })
+        .map_or_else(|| projects.join(&slug[..MAX_SLUG]), |n| projects.join(n))
 }
 
 /// The text of a user or assistant `message.content` (a string or blocks), or `None` for
@@ -134,6 +161,26 @@ fn scan(path: &Path) -> (String, String, bool) {
 /// The sessions in `dir`, newest first. `route_of` names the routes Turbid's journal recorded
 /// for a session id.
 pub fn list(dir: &Path, route_of: &dyn Fn(&str) -> Vec<String>) -> Vec<SessionInfo> {
+    list_capped(dir, route_of, MAX_SCAN)
+}
+
+/// The sessions in `dir`, with the routes Turbid's journal at `journal` recorded for each.
+pub fn list_with_journal(dir: &Path, journal: &Path) -> Vec<SessionInfo> {
+    let j = turbid_engine::Journal::open(journal).ok();
+    let route_of = |id: &str| {
+        j.as_ref()
+            .and_then(|j| j.routes_of_session(id).ok())
+            .unwrap_or_default()
+    };
+    list(dir, &route_of)
+}
+
+/// [`list`] with the size above which a file is not read (and counts as maybe local).
+pub fn list_capped(
+    dir: &Path,
+    route_of: &dyn Fn(&str) -> Vec<String>,
+    max_scan: u64,
+) -> Vec<SessionInfo> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -158,12 +205,12 @@ pub fn list(dir: &Path, route_of: &dyn Fn(&str) -> Vec<String>) -> Vec<SessionIn
         .into_iter()
         .filter_map(|(modified, path, len)| {
             let id = path.file_stem()?.to_string_lossy().into_owned();
-            let (title, last, custom_endpoint) = if len <= MAX_SCAN {
+            let (title, last, custom_endpoint) = if len <= max_scan {
                 scan(&path)
             } else {
                 (String::new(), String::new(), true)
             };
-            if title.is_empty() && last.is_empty() && len <= MAX_SCAN {
+            if title.is_empty() && last.is_empty() && len <= max_scan {
                 return None;
             }
             let routes = route_of(&id);
@@ -181,14 +228,13 @@ pub fn list(dir: &Path, route_of: &dyn Fn(&str) -> Vec<String>) -> Vec<SessionIn
         .collect()
 }
 
-/// Local if the journal ever saw it on a local route; Claude if the journal only saw Claude;
-/// otherwise Proxied when the file names a custom endpoint, else Claude.
+/// Local if the journal ever saw it on a local route. Otherwise Proxied when the file names a
+/// custom endpoint, even if the journal only saw Claude: the session may have been continued on
+/// a local model outside the chat (`turbid run --claude-ui --local`), which the journal does
+/// not see. Claude only when nothing points to a custom endpoint.
 pub fn classify(routes: &[String], custom_endpoint: bool) -> SessionRoute {
     if let Some(l) = routes.iter().find(|r| r.starts_with("local:")) {
         return SessionRoute::Local(l.clone());
-    }
-    if !routes.is_empty() {
-        return SessionRoute::Claude;
     }
     if custom_endpoint {
         SessionRoute::Proxied

@@ -182,3 +182,74 @@ fn history_is_shown_after_a_resume() {
     );
     assert_eq!(s.transcript.blocks.len(), 3);
 }
+
+#[test]
+fn slugs_follow_claude_code() {
+    let s = |p: &str| sessions::slug(Path::new(p));
+    assert_eq!(s("/tmp/a b_c.d+é~x"), "-tmp-a-b-c-d---x");
+    assert_eq!(s("/tmp/emo😀x"), "-tmp-emo--x");
+    let tmp = tempfile::tempdir().unwrap();
+    let long = format!("/{}", "a".repeat(232));
+    let cut = &sessions::slug(Path::new(&long))[..200];
+    std::fs::create_dir_all(tmp.path().join("projects").join(format!("{cut}-siz52x"))).unwrap();
+    assert_eq!(
+        sessions::project_dir(tmp.path(), Path::new(&long)),
+        tmp.path().join("projects").join(format!("{cut}-siz52x"))
+    );
+}
+
+#[test]
+fn a_custom_endpoint_session_is_proxied_even_if_the_chat_only_saw_claude() {
+    let tmp = tempfile::tempdir().unwrap();
+    session(tmp.path(), "s", Some("customEndpoint"), "then local", "ok");
+    let list = sessions::list(tmp.path(), &|_| vec!["claude".to_owned()]);
+    assert_eq!(list[0].route, SessionRoute::Proxied);
+}
+
+#[test]
+fn a_file_too_big_to_read_counts_as_maybe_local() {
+    let tmp = tempfile::tempdir().unwrap();
+    session(tmp.path(), "big", None, "hello", "ok");
+    let list = sessions::list_capped(tmp.path(), &|_| Vec::new(), 10);
+    assert_eq!(list[0].route, SessionRoute::Proxied);
+}
+
+#[test]
+fn listing_reads_the_routes_from_the_journal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("projects");
+    std::fs::create_dir_all(&dir).unwrap();
+    session(&dir, "s-local", None, "private", "ok");
+    let jp = tmp.path().join("chat.db");
+    let j = turbid_engine::Journal::open(&jp).unwrap();
+    j.set_chat("c", Some("s-local"), "local:qwen").unwrap();
+    drop(j);
+    let list = sessions::list_with_journal(&dir, &jp);
+    assert_eq!(list[0].route, SessionRoute::Local("local:qwen".into()));
+}
+
+#[test]
+fn resuming_clears_the_screen_and_echoes_never_land_on_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    session(tmp.path(), "s-claude", None, "hi", "ok");
+    let mut s = chat("claude", &["claude"]);
+    for c in "current".chars() {
+        update(&mut s, key(KeyCode::Char(c)));
+    }
+    update(&mut s, key(KeyCode::Enter));
+    update(&mut s, Msg::Sessions(listed(tmp.path())));
+    pick(&mut s, "s-claude");
+    assert!(!s.transcript.blocks.iter().any(|b| matches!(
+        &b.kind,
+        turbid_chat::transcript::Kind::User { text, .. } if text == "current"
+    )));
+    update(
+        &mut s,
+        Msg::History(vec![HistoryItem::User("old one".into())]),
+    );
+    s.transcript.ack_user("u-new");
+    assert!(
+        s.transcript.user_messages().is_empty(),
+        "history has no echo id"
+    );
+}
