@@ -73,18 +73,18 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 - Modify: `Cargo.toml`
 - Modify: `Cargo.lock`
 
-- [ ] **Step 1:** `protocol.rs`: `Inbound` (lines from claude: `System{subtype,..}`, `Assistant`,
+- [x] **Step 1:** `protocol.rs`: `Inbound` (lines from claude: `System{subtype,..}`, `Assistant`,
   `User`, `StreamEvent`, `Result`, `ControlRequest{request_id, request: ControlIn}`,
   `ControlResponse`, `Unknown(Value)`), `Outbound` (`User`, `ControlRequest{ControlOut}`,
   `ControlResponse`). `ControlIn::CanUseTool{tool_name,input,permission_suggestions,tool_use_id}`.
   `ControlOut::{Initialize, Interrupt, SetPermissionMode, SetModel, RewindFiles, GetContextUsage}`.
   `InitInfo{commands, agents, models, current_permission_mode, ..}`.
-- [ ] **Step 2:** `fake-claude`: reads a scenario path from `FAKE_CLAUDE_SCENARIO`; scenario is
+- [x] **Step 2:** `fake-claude`: reads a scenario path from `FAKE_CLAUDE_SCENARIO`; scenario is
   JSONL of `{"expect": ..}` / `{"emit": ..}` / `{"sleep_ms": n}` / `{"die": code}` /
   `{"garbage": "text"}` steps; records every stdin line and its argv to `FAKE_CLAUDE_LOG`.
-- [ ] **Step 3:** Fixtures from the real binary; tests parse every line; proptest that arbitrary
+- [x] **Step 3:** Fixtures from the real binary; tests parse every line; proptest that arbitrary
   and truncated lines never panic.
-- [ ] **Step 4:** Contract test: test-only mirror structs with `#[serde(deny_unknown_fields)]`
+- [x] **Step 4:** Contract test: test-only mirror structs with `#[serde(deny_unknown_fields)]`
   for the fields Turbid relies on (init commands/models/mode, can_use_tool, stream deltas, result
   usage) parse every fixture line of those kinds, so a renamed or moved field fails CI.
 
@@ -104,16 +104,16 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T1
 
-- [ ] **Step 1:** `Driver::spawn(LaunchSpec)` (program, args, env, cwd) adds
+- [x] **Step 1:** `Driver::spawn(LaunchSpec)` (program, args, env, cwd) adds
   `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages
   --replay-user-messages --permission-prompts host`; sends `initialize`; returns
   `(EngineHandle, mpsc::Receiver<EngineEvent>)`. Stderr kept in a ring buffer for error banners.
-- [ ] **Step 2:** `Journal` (SQLite in the state dir): `append(session, uuid, message)`,
+- [x] **Step 2:** `Journal` (SQLite in the state dir): `append(session, uuid, message)`,
   `ack(uuid)`, `unacked(session)`.
-- [ ] **Step 3:** `Supervisor`: on child exit not requested by the user, restart with
+- [x] **Step 3:** `Supervisor`: on child exit not requested by the user, restart with
   `--resume <session_id>` and re-send unacked messages; backoff 0.2/1/5 s, give up after 3 and emit
   `EngineEvent::Dead{stderr_tail}`.
-- [ ] **Step 4:** Test: kill at 20 random points of a long scenario, assert zero lost or
+- [x] **Step 4:** Test: kill at 20 random points of a long scenario, assert zero lost or
   duplicated user messages in `FAKE_CLAUDE_LOG`.
 
 ### Task 3: LaunchPlan extracted from run.rs, --claude-ui
@@ -123,13 +123,13 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 - Modify: `crates/turbid-cli/src/main.rs`
 - Modify: `crates/turbid-cli/tests/cli.rs`
 
-- [ ] **Step 1:** Move env/args/settings/plugin-dir/proxy-token computation into
+- [x] **Step 1:** Move env/args/settings/plugin-dir/proxy-token computation into
   `pub struct LaunchPlan { program, args, env, settings_path, run_guard }` built by
   `async LaunchPlan::build(&RunArgs, &Resolved, Route)`. It takes the whole `Resolved` so
   `run_local_target`'s refusal of an ignored untrusted pin still applies. `RunGuard` owns the
   lifecycle that sits in `run()` today: `ensure_daemon` before, the daemon `supervise` task during,
   `forget_token` and settings cleanup on drop. Both `--claude-ui` and the chat use it.
-- [ ] **Step 2:** `--claude-ui` flag; with it, behaviour is today's interactive exec of the plan.
+- [x] **Step 2:** `--claude-ui` flag; with it, behaviour is today's interactive exec of the plan.
   Existing run tests pass with `--claude-ui` added and an equality test on the dry-run output.
 
 ### Task 4: chat state, transcript and core views
@@ -153,27 +153,27 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T2
 
-- [ ] **Step 1:** `ChatState` + `update(&mut ChatState, Msg) -> Vec<Effect>`; `Msg` from keys,
+- [x] **Step 1:** `ChatState` + `update(&mut ChatState, Msg) -> Vec<Effect>`; `Msg` from keys,
   paste, resize, `EngineEvent`, tick; `Effect` = engine calls, quit, open picker.
-- [ ] **Step 2:** Transcript blocks (user, assistant text, thinking, tool card, tool result,
+- [x] **Step 2:** Transcript blocks (user, assistant text, thinking, tool card, tool result,
   system banner) with cached wrapped lines per width; streaming appends only to the tail block.
-- [ ] **Step 3:** Input editor: multi-line (Shift+Enter / Alt+Enter), cursor movement by word,
+- [x] **Step 3:** Input editor: multi-line (Shift+Enter / Alt+Enter), cursor movement by word,
   bracketed paste, history up/down; queues while the route is prepared and the engine boots.
-- [ ] **Step 3b:** Unknown inbound events become a dim "unsupported event: <type>" line; test
+- [x] **Step 3b:** Unknown inbound events become a dim "unsupported event: <type>" line; test
   feeds `Inbound::Unknown` and asserts the line and no panic.
-- [ ] **Step 4:** Markdown (pulldown-cmark) to ratatui lines; code fences through syntect;
+- [x] **Step 4:** Markdown (pulldown-cmark) to ratatui lines; code fences through syntect;
   diffs through `similar` with word highlights, unified below 120 columns, side-by-side above.
   After the tool result arrives, the diff collapses in the transcript to a one-line summary
   (`+N -M path`), expandable with Enter.
-- [ ] **Step 5:** Approval modal for `CanUseTool` (allow once / allow and remember / deny with
+- [x] **Step 5:** Approval modal for `CanUseTool` (allow once / allow and remember / deny with
   reason), Edit/Write/MultiEdit show the diff; Esc interrupts; status bar (route colour, model,
   permission mode, context %, boot state).
-- [ ] **Step 6:** `run.rs`: terminal session with panic hook; SIGTERM/SIGHUP restore and exit;
+- [x] **Step 6:** `run.rs`: terminal session with panic hook; SIGTERM/SIGHUP restore and exit;
   SIGTSTP restores the terminal and stops, SIGCONT re-enters raw mode and redraws. Event loop that
   draws only on change, 60 fps cap. `run` takes a `Future<Output = Result<LaunchSpec>>` and draws
   the first frame before awaiting it, so route preparation (daemon start, warm-up, model list) is
   off the first-frame path; the status bar shows "preparing route".
-- [ ] **Step 7:** Snapshots at 80×24, 120×40, 200×60, `NO_COLOR`; state tests per Msg; markdown
+- [x] **Step 7:** Snapshots at 80×24, 120×40, 200×60, `NO_COLOR`; state tests per Msg; markdown
   parity snapshots for headings, ordered and nested lists, tables, code fences, links and quotes.
 
 ### Task 5: turbid run opens the chat
@@ -187,13 +187,13 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T3, T4
 
-- [ ] **Step 1:** Without `--claude-ui`, `turbid run` starts `turbid_chat::run` at once and hands
+- [x] **Step 1:** Without `--claude-ui`, `turbid run` starts `turbid_chat::run` at once and hands
   it the future that builds the `LaunchPlan` and turns it into a `LaunchSpec`; the `RunGuard`
   lives as long as the chat. `TURBID_CLAUDE_BIN` still picks the binary, so CLI tests use
   `fake-claude`. Tests: subscription, `--api-key` (proxy env present, mocked daemon) and `--local`
   (local-only env, no Anthropic key) chat runs give `fake-claude` the same argv/env as the
   `--claude-ui` dry run, plus the headless flags; an ignored untrusted local pin still refuses.
-- [ ] **Step 2:** Validation report C0+C1.
+- [x] **Step 2:** Validation report C0+C1.
 
 ### Task 6: slash commands and native commands
 

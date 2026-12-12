@@ -27,6 +27,22 @@ pub const INK: Color = Color::Rgb(0x0D, 0x11, 0x17);
 /// Selected row background: `#1A2230`.
 pub const SELECTION: Color = Color::Rgb(0x1A, 0x22, 0x30);
 
+/// Added lines in a diff: `#12261E`.
+pub const DIFF_ADD_BG: Color = Color::Rgb(0x12, 0x26, 0x1E);
+/// Removed lines in a diff: `#2D1517`.
+pub const DIFF_DEL_BG: Color = Color::Rgb(0x2D, 0x15, 0x17);
+/// The changed words inside an added line: `#1F4A33`.
+pub const DIFF_ADD_WORD_BG: Color = Color::Rgb(0x1F, 0x4A, 0x33);
+/// The changed words inside a removed line: `#5A1E22`.
+pub const DIFF_DEL_WORD_BG: Color = Color::Rgb(0x5A, 0x1E, 0x22);
+/// Code block background: `#161B22`.
+pub const CODE_BG: Color = Color::Rgb(0x16, 0x1B, 0x22);
+
+/// A colour from a syntax highlighting theme. The only place a computed colour enters a view.
+pub fn syntax_color(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb(r, g, b)
+}
+
 /// Every style the views use, so a view never names a colour itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
@@ -122,6 +138,74 @@ impl Theme {
             self.claude
         } else {
             self.text
+        }
+    }
+}
+
+/// The chat's styles on top of [`Theme`]: prose, code and diffs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatTheme {
+    pub base: Theme,
+    /// The `>` before the user's own messages and the input prompt.
+    pub user: Style,
+    /// Thinking blocks.
+    pub thinking: Style,
+    /// Inline code and code blocks.
+    pub code: Style,
+    pub heading: Style,
+    pub link: Style,
+    pub quote: Style,
+    pub diff_add: Style,
+    pub diff_del: Style,
+    pub diff_add_word: Style,
+    pub diff_del_word: Style,
+    /// Whether code gets syntax colours (off for `NO_COLOR`).
+    pub syntax: bool,
+}
+
+impl ChatTheme {
+    pub fn dark() -> Self {
+        let bold = Modifier::BOLD;
+        Self {
+            base: Theme::dark(),
+            user: Style::new().fg(BRIGHT).add_modifier(bold),
+            thinking: Style::new().fg(GREY).add_modifier(Modifier::ITALIC),
+            code: Style::new().fg(TEXT).bg(CODE_BG),
+            heading: Style::new().fg(BRIGHT).add_modifier(bold),
+            link: Style::new().fg(TEAL).add_modifier(Modifier::UNDERLINED),
+            quote: Style::new().fg(GREY),
+            diff_add: Style::new().fg(TEXT).bg(DIFF_ADD_BG),
+            diff_del: Style::new().fg(TEXT).bg(DIFF_DEL_BG),
+            diff_add_word: Style::new().fg(BRIGHT).bg(DIFF_ADD_WORD_BG),
+            diff_del_word: Style::new().fg(BRIGHT).bg(DIFF_DEL_WORD_BG),
+            syntax: true,
+        }
+    }
+
+    /// No colour: emphasis by bold, italic, underline and reverse video only.
+    pub fn plain() -> Self {
+        let none = Style::new();
+        Self {
+            base: Theme::plain(),
+            user: none.add_modifier(Modifier::BOLD),
+            thinking: none.add_modifier(Modifier::ITALIC),
+            code: none,
+            heading: none.add_modifier(Modifier::BOLD),
+            link: none.add_modifier(Modifier::UNDERLINED),
+            quote: none,
+            diff_add: none,
+            diff_del: none,
+            diff_add_word: none.add_modifier(Modifier::REVERSED),
+            diff_del_word: none.add_modifier(Modifier::REVERSED),
+            syntax: false,
+        }
+    }
+
+    pub fn pick(no_color: bool) -> Self {
+        if no_color {
+            Self::plain()
+        } else {
+            Self::dark()
         }
     }
 }

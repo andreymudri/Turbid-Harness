@@ -1,0 +1,342 @@
+//! Draws the chat: transcript on top, then a permission panel when one is pending, the prompt
+//! editor, and a one-line status bar.
+
+use crate::diff::{self, Change};
+use crate::state::{ChatState, EngineState, Prompt};
+use crate::text::{Piece, truncate, width, wrap};
+use crate::transcript::tool_arg;
+use ratatui::Frame;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph};
+use serde_json::Value;
+
+const SPINNER: [&str; 8] = ["✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳"];
+/// The prompt editor grows to this many rows, then scrolls.
+const MAX_INPUT_ROWS: usize = 8;
+
+pub fn route_style(s: &ChatState) -> Style {
+    if s.status.route.starts_with("local") {
+        s.theme.base.local
+    } else {
+        s.theme.base.claude
+    }
+}
+
+pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
+    let area = f.area();
+    f.render_widget(Clear, area);
+    let w = usize::from(area.width);
+    let h = usize::from(area.height);
+    if w < 10 || h < 4 {
+        return;
+    }
+
+    // Bottom up: status bar, input, permission panel, transcript.
+    let (rows, cursor) = s.input.layout(w.saturating_sub(2));
+    let first_row = rows.len().saturating_sub(MAX_INPUT_ROWS).min(cursor.0);
+    let shown_rows = rows.len().min(MAX_INPUT_ROWS);
+    let input_h = shown_rows + 1;
+    let panel = s.prompts.front().map(|p| prompt_lines(s, p, w, h * 3 / 5));
+    let panel_h = panel.as_ref().map_or(0, Vec::len);
+    let used = 1 + input_h + panel_h;
+    let trans_h = h.saturating_sub(used);
+
+    let route = route_style(s);
+    let theme = s.theme;
+    let (lines, _top) = s.transcript.visible(w, trans_h, s.scroll, &theme, route);
+    // Keep the scroll position inside the conversation.
+    if lines.len() < trans_h && s.scroll > 0 {
+        s.scroll = s.scroll.saturating_sub(trans_h - lines.len());
+    }
+    let pad = trans_h.saturating_sub(lines.len());
+    let mut y = u16::try_from(pad).unwrap_or(0);
+    let trans_rect = Rect::new(
+        area.x,
+        area.y + y,
+        area.width,
+        u16::try_from(lines.len()).unwrap_or(0),
+    );
+    f.render_widget(Paragraph::new(lines), trans_rect);
+    y = u16::try_from(trans_h).unwrap_or(0);
+
+    if let Some(panel) = panel {
+        let r = Rect::new(
+            area.x,
+            area.y + y,
+            area.width,
+            u16::try_from(panel_h).unwrap_or(0),
+        );
+        f.render_widget(Paragraph::new(panel), r);
+        y += u16::try_from(panel_h).unwrap_or(0);
+    }
+
+    // Input: a rule, then the rows with a "> " prompt.
+    let rule_style = if s.prompts.is_empty() {
+        theme.base.border
+    } else {
+        theme.base.dim
+    };
+    let mut input_lines = vec![Line::from(Span::styled("─".repeat(w), rule_style))];
+    for (i, row) in rows.iter().enumerate().skip(first_row).take(shown_rows) {
+        let prompt = if i == 0 { "> " } else { "  " };
+        input_lines.push(Line::from(vec![
+            Span::styled(prompt, theme.user),
+            Span::styled(row.clone(), theme.base.text),
+        ]));
+    }
+    if s.input.is_empty() {
+        let hint = placeholder(s);
+        input_lines[1] = Line::from(vec![
+            Span::styled("> ", theme.user),
+            Span::styled(hint, theme.base.dim),
+        ]);
+    }
+    let input_rect = Rect::new(
+        area.x,
+        area.y + y,
+        area.width,
+        u16::try_from(input_h).unwrap_or(1),
+    );
+    f.render_widget(Paragraph::new(input_lines), input_rect);
+    if s.prompts.is_empty() {
+        let cy = input_rect.y + 1 + u16::try_from(cursor.0.saturating_sub(first_row)).unwrap_or(0);
+        let cx = area.x + 2 + u16::try_from(cursor.1).unwrap_or(0);
+        f.set_cursor_position(Position::new(cx.min(area.right().saturating_sub(1)), cy));
+    }
+    y += u16::try_from(input_h).unwrap_or(1);
+
+    let bar = Rect::new(area.x, area.y + y, area.width, 1);
+    f.render_widget(Paragraph::new(status_line(s, w)), bar);
+}
+
+fn placeholder(s: &ChatState) -> String {
+    match &s.status.engine {
+        EngineState::Preparing | EngineState::Booting if !s.attached || s.queue.is_empty() => {
+            "Type now; it is sent as soon as Claude Code is ready".to_owned()
+        }
+        _ if s.busy => "Esc to interrupt · type the next message".to_owned(),
+        _ => "Message Claude · / for commands · @ for files · shift+tab for modes".to_owned(),
+    }
+}
+
+fn prompt_lines(s: &ChatState, p: &Prompt, w: usize, max_h: usize) -> Vec<Line<'static>> {
+    let t = &s.theme;
+    let name = p
+        .ask
+        .display_name
+        .clone()
+        .unwrap_or_else(|| p.ask.tool_name.clone());
+    let title = format!(
+        "─ {} ",
+        if Change::from_tool(&p.ask.tool_name, &p.ask.input).is_some() {
+            "Edit file"
+        } else {
+            "Permission"
+        }
+    );
+    let mut out = vec![Line::from(vec![
+        Span::styled(title.clone(), t.base.warn),
+        Span::styled("─".repeat(w.saturating_sub(width(&title))), t.base.warn),
+    ])];
+    let arg = tool_arg(&p.ask.tool_name, &p.ask.input);
+    out.push(Line::from(vec![
+        Span::styled(" Claude wants to use ", t.base.text),
+        Span::styled(name, t.base.bright),
+        Span::styled(
+            if arg.is_empty() {
+                String::new()
+            } else {
+                format!("({})", truncate(&arg, w.saturating_sub(30)))
+            },
+            t.base.text,
+        ),
+    ]));
+    if let Some(d) = &p.ask.description
+        && !d.is_empty()
+        && *d != arg
+    {
+        out.extend(wrap(
+            &[Piece::new(d.clone(), t.base.dim)],
+            w,
+            &[Span::raw(" ")],
+            &[Span::raw(" ")],
+        ));
+    }
+    let choices = p.choices();
+    let reserve = choices.len() + 2;
+    let room = max_h.saturating_sub(out.len() + reserve).max(3);
+    let mut body: Vec<Line<'static>> = Vec::new();
+    if let Some(change) = Change::from_tool(&p.ask.tool_name, &p.ask.input) {
+        body.extend(
+            diff::render(&change, w.saturating_sub(2), t, room.saturating_sub(1))
+                .into_iter()
+                .map(|l| {
+                    let mut spans = vec![Span::raw(" ")];
+                    spans.extend(l.spans);
+                    Line::from(spans)
+                }),
+        );
+    } else if p.ask.tool_name == "Bash" {
+        let cmd = p
+            .ask
+            .input
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        body.extend(wrap(
+            &[Piece::new(cmd.to_owned(), t.code)],
+            w.saturating_sub(2),
+            &[Span::raw("   ")],
+            &[Span::raw("   ")],
+        ));
+    } else if let Some(plan) = p.ask.input.get("plan").and_then(Value::as_str) {
+        body.extend(crate::markdown::render(
+            plan,
+            w.saturating_sub(2),
+            t,
+            &[Span::raw("   ")],
+            &[Span::raw("   ")],
+        ));
+    } else {
+        let pretty = serde_json::to_string_pretty(&p.ask.input).unwrap_or_default();
+        for l in pretty.lines() {
+            body.push(Line::from(vec![
+                Span::raw("   "),
+                Span::styled(truncate(l, w.saturating_sub(4)), t.base.dim),
+            ]));
+        }
+    }
+    if body.len() > room {
+        let more = body.len() - room + 1;
+        body.truncate(room - 1);
+        body.push(Line::from(Span::styled(
+            format!("   … {more} more lines"),
+            t.base.dim,
+        )));
+    }
+    out.extend(body);
+    out.push(Line::default());
+    for (i, c) in choices.iter().enumerate() {
+        let sel = i == p.choice;
+        let marker = if sel { "❯ " } else { "  " };
+        let style = if sel { t.base.bright } else { t.base.text };
+        out.push(Line::from(vec![
+            Span::styled(format!(" {marker}"), t.base.warn),
+            Span::styled(format!("{}. ", i + 1), t.base.dim),
+            Span::styled(truncate(c, w.saturating_sub(8)), style),
+        ]));
+    }
+    if s.prompts.len() > 1 {
+        out.push(Line::from(Span::styled(
+            format!("   {} more requests waiting", s.prompts.len() - 1),
+            t.base.dim,
+        )));
+    }
+    out
+}
+
+fn tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+fn status_line(s: &ChatState, w: usize) -> Line<'static> {
+    let t = &s.theme;
+    let route = route_style(s);
+    let badge = if t.syntax {
+        route.patch(
+            Style::new()
+                .fg(t.base.badge.fg.unwrap_or_default())
+                .bg(route.fg.unwrap_or_default()),
+        )
+    } else {
+        t.base.badge
+    };
+    let mut left = vec![Span::styled(format!(" {} ", s.status.route), badge)];
+    if !s.status.model.is_empty() {
+        left.push(Span::styled(format!(" {}", s.status.model), t.base.dim));
+    }
+    let mode = match s.status.permission_mode.as_str() {
+        "acceptEdits" => Some(("⏵⏵ accept edits", t.base.warn)),
+        "plan" => Some(("⏸ plan mode", t.base.local)),
+        "bypassPermissions" => Some(("⏵⏵ bypass permissions", t.base.fail)),
+        _ => None,
+    };
+    if let Some((m, st)) = mode {
+        left.push(Span::styled(" · ", t.base.dim));
+        left.push(Span::styled(m, st));
+    }
+    let spin = SPINNER[usize::try_from(s.now_ms / 120).unwrap_or(0) % SPINNER.len()];
+    let state: Option<(String, Style)> = match &s.status.engine {
+        EngineState::Preparing => Some((format!("{spin} preparing route"), t.base.dim)),
+        EngineState::Booting => Some((format!("{spin} starting Claude Code"), t.base.dim)),
+        EngineState::Restarting { attempt } => {
+            Some((format!("{spin} restarting ({attempt}/3)"), t.base.warn))
+        }
+        EngineState::Dead(_) => Some(("Claude Code stopped".to_owned(), t.base.fail)),
+        EngineState::Stopped => Some(("stopped".to_owned(), t.base.dim)),
+        EngineState::Ready if s.busy => {
+            let secs = s.now_ms.saturating_sub(s.busy_since_ms) / 1000;
+            let what = s
+                .status
+                .activity
+                .clone()
+                .unwrap_or_else(|| "working".to_owned());
+            Some((format!("{spin} {what}… {secs}s"), route))
+        }
+        EngineState::Ready => None,
+    };
+    if let Some((text, st)) = state {
+        left.push(Span::styled(" · ", t.base.dim));
+        left.push(Span::styled(text, st));
+    }
+    let mut right = String::new();
+    if s.status.input_tokens > 0 || s.status.output_tokens > 0 {
+        right.push_str(&format!(
+            "↑{} ↓{}",
+            tokens(s.status.input_tokens),
+            tokens(s.status.output_tokens)
+        ));
+    }
+    if s.status.cost_usd > 0.0 {
+        right.push_str(&format!(" ${:.2}", s.status.cost_usd));
+    }
+    let hint = if s.quit_armed() {
+        "ctrl+c again to quit"
+    } else if !s.prompts.is_empty() {
+        "enter to choose · esc to deny"
+    } else if s.busy {
+        "esc to interrupt"
+    } else if s.scroll > 0 {
+        "pgdn to follow"
+    } else {
+        ""
+    };
+    if !hint.is_empty() {
+        if !right.is_empty() {
+            right.push_str("  ");
+        }
+        right.push_str(hint);
+    }
+    let left_w: usize = left.iter().map(|sp| width(&sp.content)).sum();
+    let room = w.saturating_sub(left_w + 1);
+    let right = truncate(&right, room);
+    let gap = w.saturating_sub(left_w + width(&right));
+    left.push(Span::raw(" ".repeat(gap)));
+    left.push(Span::styled(
+        right,
+        if s.quit_armed() {
+            t.base.warn
+        } else {
+            t.base.dim
+        },
+    ));
+    Line::from(left)
+}
