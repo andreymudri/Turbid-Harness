@@ -36,7 +36,8 @@ Andrey's plugins work in every run, and he decides per route what a small local 
 
 ## Out of Scope
 
-- MCP bundles (`.mcpb`), `${user_config.*}` servers in local-only runs, OAuth reuse checks.
+- MCP bundles (`.mcpb`, `.dxt`) in local-only runs — Claude Code extracts them itself; they still load in other runs.
+- Servers needing `${user_config.*}` in local-only runs — only Claude Code can read those values, sensitive ones from its credential store.
 
 ### Task 1: Claude Code plugins per route
 
