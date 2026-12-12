@@ -268,3 +268,59 @@ fn no_switch_can_start_while_a_permission_prompt_is_open() {
         "{fx:?}"
     );
 }
+
+fn image_blocks(fx: &[Effect]) -> usize {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::Send(o) => Some(o.content.iter().filter(|b| b["type"] == "image").count()),
+            _ => None,
+        })
+        .sum()
+}
+
+/// Gate finding (C3): an image attached on a local route, its chip cleared with Ctrl+C, rode
+/// along hidden and went to Claude when an earlier prompt with `[image 1]` was recalled.
+#[test]
+fn an_image_attached_on_a_local_route_never_reaches_claude() {
+    let block = turbid_chat::images::block("image/png", b"LOCAL-ONLY");
+    for recall in ["up", "ctrl_r", "ctrl_c_only"] {
+        let mut s = on("local:qwen", "s-local");
+        // Ctrl+T goes straight to Claude, with whatever is in the input left there.
+        s.routes = vec!["local:qwen".into(), "claude".into()];
+        update(&mut s, Msg::ClipboardImage(Ok(block.clone())));
+        if recall != "ctrl_c_only" {
+            update(&mut s, ctrl('c'));
+        }
+        let fx = update(&mut s, ctrl('t'));
+        assert!(relaunch(&fx).1, "local -> claude is a new chat");
+        attach(&mut s, "claude");
+        update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+        // An earlier prompt that carried a chip, as Up and Ctrl+R find it.
+        s.input.set_history(vec!["[image 1] what is this".into()]);
+        match recall {
+            "up" => {
+                update(&mut s, key(KeyCode::Up));
+            }
+            "ctrl_r" => {
+                update(&mut s, ctrl('r'));
+                update(&mut s, key(KeyCode::Enter));
+            }
+            _ => {
+                // The chip itself still in the input, sent on Claude.
+                typed(&mut s, "look");
+            }
+        }
+        assert!(
+            s.input.text().contains("[image 1]"),
+            "{recall}: {}",
+            s.input.text()
+        );
+        let fx = update(&mut s, key(KeyCode::Enter));
+        assert_eq!(
+            image_blocks(&fx),
+            0,
+            "{recall}: a local image went to Claude"
+        );
+        assert!(s.images.is_empty(), "{recall}");
+    }
+}

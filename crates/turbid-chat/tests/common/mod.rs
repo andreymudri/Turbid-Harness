@@ -233,6 +233,20 @@ impl Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        // A chat started by a shell in the PTY is not our child: find it (and fake-claude) by
+        // its working directory, so a failed test leaves nothing stopped behind.
+        let Ok(dir) = std::fs::canonicalize(self.dir.path()) else {
+            return;
+        };
+        for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            if std::fs::read_link(e.path().join("cwd")).is_ok_and(|c| c.starts_with(&dir))
+                && let Some(pid) = e.file_name().to_str()
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", pid])
+                    .status();
+            }
+        }
     }
 }
 

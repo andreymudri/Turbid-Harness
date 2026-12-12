@@ -32,12 +32,48 @@ pub fn pasted_path(text: &str) -> Option<PathBuf> {
         .and_then(|x| x.strip_suffix('\''))
         .or_else(|| t.strip_prefix('"').and_then(|x| x.strip_suffix('"')))
         .unwrap_or(t);
-    let t = t.strip_prefix("file://").unwrap_or(t);
-    let t = t.replace("\\ ", " ");
-    let p = PathBuf::from(t);
+    let p = match t.strip_prefix("file://") {
+        // A URL: an optional `localhost` host, then a percent-encoded path.
+        Some(rest) => {
+            let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+            if !rest.starts_with('/') {
+                return None;
+            }
+            path_from_bytes(percent_decode(rest)?)?
+        }
+        None => PathBuf::from(t.replace("\\ ", " ")),
+    };
     media_type(&p)?;
     let meta = std::fs::metadata(&p).ok()?;
     meta.is_file().then_some(p)
+}
+
+fn percent_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(unix)]
+fn path_from_bytes(b: Vec<u8>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(b)))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(b: Vec<u8>) -> Option<PathBuf> {
+    String::from_utf8(b).ok().map(PathBuf::from)
 }
 
 /// The base64 `image` block for `bytes`.
@@ -136,6 +172,13 @@ mod tests {
         assert_eq!(pasted_path(&format!("'{s}'")), Some(p.clone()));
         assert_eq!(pasted_path(&format!("file://{s}")), Some(p.clone()));
         assert_eq!(pasted_path(&s.replace(' ', "\\ ")), Some(p.clone()));
+        let encoded = format!("file://{}", s.replace(' ', "%20"));
+        assert_eq!(pasted_path(&encoded), Some(p.clone()));
+        assert_eq!(
+            pasted_path(&format!("file://localhost{s}")),
+            Some(p.clone())
+        );
+        assert_eq!(pasted_path("file://%zz.png"), None);
         assert_eq!(pasted_path("just some text"), None);
         assert_eq!(
             pasted_path(&d.path().join("missing.png").to_string_lossy()),

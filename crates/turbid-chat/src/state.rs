@@ -531,6 +531,10 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         }
         Msg::Engine(e) => engine(s, e, &mut fx),
     }
+    // Images go with the text that names them; an empty input names none.
+    if s.input.is_empty() {
+        s.images.clear();
+    }
     fx
 }
 
@@ -725,8 +729,18 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         KeyCode::Right if ctrl || alt => s.input.word_right(),
         KeyCode::Left => s.input.left(),
         KeyCode::Right => s.input.right(),
-        KeyCode::Up => s.input.up(),
-        KeyCode::Down => s.input.down(),
+        KeyCode::Up | KeyCode::Down => {
+            let before = s.input.text().to_owned();
+            if k.code == KeyCode::Up {
+                s.input.up();
+            } else {
+                s.input.down();
+            }
+            // A recalled prompt is other text: chips in it name nothing attached now.
+            if s.input.text() != before {
+                s.images.clear();
+            }
+        }
         KeyCode::Home => s.input.home(),
         KeyCode::End => s.input.end(),
         KeyCode::Char('a') if ctrl => s.input.home(),
@@ -938,6 +952,13 @@ fn relaunch(
     drop_prompts(s);
     if new_chat {
         // A new conversation: nothing typed for the old one may go to it.
+        if !s.images.is_empty() {
+            s.images.clear();
+            s.transcript.notice(
+                "Images attached for the old conversation were dropped",
+                Level::Info,
+            );
+        }
         let dropped = std::mem::take(&mut s.queue).len();
         if dropped > 0 {
             s.transcript.notice(
@@ -1135,6 +1156,7 @@ fn picker_key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
                 PickKind::Session => resume_session(s, &item.value, fx),
                 PickKind::Rewind => rewind(s, &item.value, fx),
                 PickKind::History => {
+                    s.images.clear();
                     s.input.clear();
                     s.input.insert(&item.value);
                 }

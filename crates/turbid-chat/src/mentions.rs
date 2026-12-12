@@ -19,12 +19,21 @@ pub fn files(root: &Path) -> Vec<String> {
         .filter_entry(|e| e.file_name() != ".git")
         .build()
         .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        // Files, and links to files (`CLAUDE.md -> AGENTS.md`); linked directories are not
+        // walked into.
+        .filter(|e| {
+            e.file_type().is_some_and(|t| {
+                t.is_file()
+                    || (t.is_symlink() && std::fs::metadata(e.path()).is_ok_and(|m| m.is_file()))
+            })
+        })
+        // A name that is not UTF-8 could only be offered mangled, as a path that does not exist.
         .filter_map(|e| {
             e.path()
                 .strip_prefix(root)
                 .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .and_then(Path::to_str)
+                .map(|p| p.replace('\\', "/"))
         })
         .take(MAX_FILES)
         .collect();
@@ -95,6 +104,15 @@ mod tests {
         assert!(f.contains(&".env.example".to_owned()), "{f:?}");
         assert!(!f.iter().any(|x| x.starts_with("target/")), "{f:?}");
         assert!(!f.iter().any(|x| x.starts_with(".git/")), "{f:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::os::unix::fs::symlink("README.md", p.join("CLAUDE.md")).unwrap();
+            std::fs::write(p.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")), "x").unwrap();
+            let f = files(p);
+            assert!(f.contains(&"CLAUDE.md".to_owned()), "{f:?}");
+            assert!(!f.iter().any(|x| x.contains('\u{fffd}')), "{f:?}");
+        }
         let m = matches(&f, "state");
         assert_eq!(f[m[0]], "src/deep/state.rs");
         assert_eq!(mention("a b.txt"), "@\"a b.txt\" ");

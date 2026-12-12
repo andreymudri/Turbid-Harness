@@ -140,8 +140,10 @@ fn ten_thousand_messages_scroll_fast_in_little_memory() {
             b"\x1b[6~"
         };
         let sent = p.send(key);
-        let at = p.until(LIMIT, "a frame after the scroll key", |out, from| {
-            out.len() > from
+        // A frame that moved the view rewrites message lines; a frame that changed nothing
+        // writes no message text.
+        let at = p.until(LIMIT, "the view scrolled", |out, from| {
+            find(&out[from..], b"message number").is_some()
         });
         times.push(at - sent);
         p.drain(Duration::from_millis(10));

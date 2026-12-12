@@ -6,7 +6,8 @@
 //! - `HARNESS_DIR`: a scratch directory (journal, fake-claude log and state).
 //! - `HARNESS_SCENARIO`: the fake-claude scenario (JSONL).
 //! - `HARNESS_PREP_MS`: how long preparing the route takes (default 0).
-//! - `HARNESS_PANIC_MS`: panic this long after start, to test that the terminal comes back.
+//! - `HARNESS_PANIC_MS`: panic on another thread this long after start, then exit 101, to test
+//!   that the panic hook gives the terminal back.
 
 use futures::future::BoxFuture;
 use std::path::PathBuf;
@@ -79,13 +80,18 @@ async fn main() -> anyhow::Result<()> {
         sessions_dir: PathBuf::new(),
         socket: dir.join("no-daemon.sock"),
     };
-    match ms("HARNESS_PANIC_MS") {
-        Some(after) => {
-            tokio::select! {
-                r = turbid_chat::run(opts) => r,
-                () = tokio::time::sleep(after) => panic!("forced panic for the restore test"),
-            }
+    if let Some(after) = ms("HARNESS_PANIC_MS") {
+        // A panic on another thread while the chat holds the terminal: only the panic hook can
+        // restore it before the message is printed.
+        let panicker = std::thread::spawn(move || {
+            std::thread::sleep(after);
+            panic!("forced panic for the restore test");
+        });
+        let joined = tokio::task::spawn_blocking(move || panicker.join());
+        tokio::select! {
+            r = turbid_chat::run(opts) => return r,
+            _ = joined => std::process::exit(101),
         }
-        None => turbid_chat::run(opts).await,
     }
+    turbid_chat::run(opts).await
 }

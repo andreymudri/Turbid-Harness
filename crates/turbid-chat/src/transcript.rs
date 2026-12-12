@@ -409,6 +409,21 @@ impl Transcript {
             .sum()
     }
 
+    /// How many rows block `index` takes at `width`.
+    pub fn block_rows(
+        &mut self,
+        index: usize,
+        width: usize,
+        theme: &ChatTheme,
+        route_style: Style,
+    ) -> usize {
+        let detail = self.detail;
+        let dv = self.detail_version;
+        self.blocks.get_mut(index).map_or(0, |b| {
+            block_lines(b, width, theme, route_style, detail, dv).len()
+        })
+    }
+
     pub fn visible(
         &mut self,
         width: usize,

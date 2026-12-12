@@ -72,6 +72,16 @@ pub struct ChatOptions {
     pub socket: PathBuf,
 }
 
+// Signal numbers differ between Linux and the BSDs (macOS): SIGCONT 18/19, SIGTSTP 20/18.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SIGCONT: i32 = 18;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SIGTSTP: i32 = 20;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const SIGCONT: i32 = 19;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const SIGTSTP: i32 = 18;
+
 /// Minimum time between two frames.
 const FRAME: Duration = Duration::from_millis(16);
 /// Tick while something animates.
@@ -193,27 +203,63 @@ async fn next_engine(e: &mut Option<Engine>) -> Option<EngineEvent> {
     }
 }
 
-/// Whether a shell can resume this process after it stops: its parent is in the same session
-/// but another process group (a shell's job). Unknown (no `/proc`) counts as no.
+/// One process as `/proc/<pid>/stat` describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgrp: u32,
+    pub sid: u32,
+}
+
+fn proc_stat(text: &str) -> Option<Proc> {
+    // `pid (comm) state ppid pgrp session …`; comm may hold spaces and parentheses.
+    let pid = text.split(' ').next()?.parse().ok()?;
+    let mut f = text.get(text.rfind(')')? + 2..)?.split(' ');
+    let _state = f.next()?;
+    Some(Proc {
+        pid,
+        ppid: f.next()?.parse().ok()?,
+        pgrp: f.next()?.parse().ok()?,
+        sid: f.next()?.parse().ok()?,
+    })
+}
+
+/// Whether a shell can resume the process group `pgrp` after it stops: the group is not
+/// orphaned, i.e. some member has a parent in another group of the same session (a shell
+/// running it as a job, even through wrappers such as `sh -c` or `cargo run`).
+pub fn resumable(pgrp: u32, sid: u32, procs: &[Proc]) -> bool {
+    procs.iter().filter(|p| p.pgrp == pgrp).any(|m| {
+        procs
+            .iter()
+            .any(|parent| parent.pid == m.ppid && parent.pgrp != pgrp && parent.sid == sid)
+    })
+}
+
+/// [`resumable`] for this process, from `/proc`. Unknown (no `/proc`) counts as no: a chat
+/// stopped with nothing to resume it is worse than one that refuses to stop.
 pub fn job_control() -> bool {
-    fn stat(pid: &str) -> Option<(String, String, String)> {
-        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // `pid (comm) state ppid pgrp session …`; comm may hold spaces and parentheses.
-        let mut f = s.get(s.rfind(')')? + 2..)?.split(' ');
-        let _state = f.next()?;
-        Some((
-            f.next()?.to_owned(),
-            f.next()?.to_owned(),
-            f.next()?.to_owned(),
-        ))
-    }
-    let Some((ppid, pgrp, sid)) = stat("self") else {
+    let Some(me) = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|t| proc_stat(&t))
+    else {
         return false;
     };
-    let Some((_, ppgrp, psid)) = stat(&ppid) else {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
         return false;
     };
-    psid == sid && ppgrp != pgrp
+    let procs: Vec<Proc> = dir
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|e| std::fs::read_to_string(e.path().join("stat")).ok())
+        .filter_map(|t| proc_stat(&t))
+        .filter(|p| p.sid == me.sid)
+        .collect();
+    resumable(me.pgrp, me.sid, &procs)
 }
 
 /// A new launch: a later generation, and with `new_chat` a new chat id, so the engine drops
@@ -277,10 +323,10 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut guards: Vec<Box<dyn Guard>> = Vec::new();
     let mut term_sig = signal(SignalKind::terminate())?;
     let mut hup_sig = signal(SignalKind::hangup())?;
-    let mut cont_sig = signal(SignalKind::from_raw(18))?; // SIGCONT on Linux
+    let mut cont_sig = signal(SignalKind::from_raw(SIGCONT))?;
     // An external `kill -TSTP` would stop the chat with the terminal still raw; handled, it
     // suspends like Ctrl+Z.
-    let mut tstp_sig = signal(SignalKind::from_raw(20))?; // SIGTSTP on Linux
+    let mut tstp_sig = signal(SignalKind::from_raw(SIGTSTP))?;
     let mut urgent = false;
     let mut dirty = false;
     let mut quit = false;
@@ -499,6 +545,42 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stat_lines_with_odd_command_names_parse() {
+        let p = proc_stat("42 (we ird) name)) S 7 42 3 34816 42 0").unwrap();
+        assert_eq!(
+            p,
+            Proc {
+                pid: 42,
+                ppid: 7,
+                pgrp: 42,
+                sid: 3
+            }
+        );
+        assert_eq!(proc_stat("garbage"), None);
+    }
+
+    #[test]
+    fn a_job_is_resumable_and_an_orphaned_group_is_not() {
+        let p = |pid, ppid, pgrp, sid| Proc {
+            pid,
+            ppid,
+            pgrp,
+            sid,
+        };
+        // bash (10, its own group) runs the chat (20) as a job.
+        let shell = [p(10, 1, 10, 10), p(20, 10, 20, 10)];
+        assert!(resumable(20, 10, &shell));
+        // Through a wrapper in the same job: `sh -c 'turbid run'` (20) -> chat (21).
+        let wrapped = [p(10, 1, 10, 10), p(20, 10, 20, 10), p(21, 20, 20, 10)];
+        assert!(resumable(20, 10, &wrapped));
+        // `tmux new 'turbid run'`: the chat leads its own session; its parent is elsewhere.
+        let orphan = [p(5, 1, 5, 5), p(30, 5, 30, 30)];
+        assert!(!resumable(30, 30, &orphan));
+        // Parent in the same group only.
+        assert!(!resumable(20, 10, &[p(20, 1, 20, 10), p(21, 20, 20, 10)]));
+    }
 
     #[test]
     fn a_new_chat_gets_a_new_id_and_every_launch_a_new_generation() {

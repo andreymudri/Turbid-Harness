@@ -227,3 +227,58 @@ fn ctrl_f_finds_text_in_the_conversation_and_steps_through_hits() {
         "typing went to the search, not the input"
     );
 }
+
+/// Gate finding (C3): a multi-byte space before the cursor panicked the `@`/`/` token lookup.
+#[test]
+fn multi_byte_spaces_do_not_crash_the_menus() {
+    let mut s = ready();
+    typed(&mut s, "hello\u{a0}x");
+    typed(&mut s, "\u{3000}@");
+    update(&mut s, Msg::Files(vec!["a.rs".into()]));
+    assert!(
+        s.mentions().is_some(),
+        "the @ after U+3000 still opens the menu"
+    );
+    update(&mut s, Msg::Paste("foo\u{a0}bar".into()));
+    let _ = screen(&mut s, 60, 10);
+}
+
+/// Gate finding (C3): an image whose chip was cleared stayed attached and went out with a
+/// later `[image 1]`.
+#[test]
+fn a_cleared_input_drops_its_images() {
+    let mut s = ready();
+    s.input.set_history(vec!["compare with [image 1]".into()]);
+    update(
+        &mut s,
+        Msg::ClipboardImage(Ok(turbid_chat::images::block("image/png", b"SECRET"))),
+    );
+    update(&mut s, ctrl('c'));
+    update(&mut s, ctrl('r'));
+    update(&mut s, key(KeyCode::Enter));
+    assert_eq!(s.input.text(), "compare with [image 1]");
+    let fx = update(&mut s, key(KeyCode::Enter));
+    assert_eq!(sent(&fx).content.len(), 1, "no image block");
+}
+
+/// Gate finding (C3): a hit near the top of a block taller than the screen stayed off screen.
+#[test]
+fn a_search_hit_in_a_tall_block_shows_the_top_of_the_block() {
+    let mut s = ready();
+    let body: String = (0..40).map(|i| format!("\n\nline {i}")).collect();
+    for (id, text) in [
+        ("m1", format!("NEEDLE at the top{body}")),
+        ("m2", "after".to_owned()),
+    ] {
+        update(
+            &mut s,
+            line(
+                json!({"type": "assistant", "message": {"id": id, "content": [{"type": "text", "text": text}]}}),
+            ),
+        );
+    }
+    update(&mut s, ctrl('f'));
+    typed(&mut s, "needle");
+    let shown = screen(&mut s, 60, 12);
+    assert!(shown.contains("NEEDLE at the top"), "{shown}");
+}

@@ -54,8 +54,9 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
     };
     let tw = w - todo_w;
     if let Some(i) = s.scroll_to.take() {
-        // A search hit: its last line at the bottom of the transcript area.
-        s.scroll = s.transcript.rows_after(i, tw, &theme, route);
+        // A search hit: the whole block in view, or its top when it is taller than the area.
+        let rows = s.transcript.block_rows(i, tw, &theme, route);
+        s.scroll = s.transcript.rows_after(i, tw, &theme, route) + rows.saturating_sub(trans_h);
     }
     let (lines, _top) = s.transcript.visible(tw, trans_h, s.scroll, &theme, route);
     if todo_w > 0 {

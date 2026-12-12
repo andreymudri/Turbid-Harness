@@ -60,9 +60,14 @@ fn a_panic_restores_the_terminal() {
     let mut p = idle(vec![("HARNESS_PANIC_MS", "1500".to_owned())]);
     let st = p.wait_exit(LIMIT);
     assert!(!st.success(), "the harness panicked");
+    // The hook restores the terminal before the message, so the message is visible: the first
+    // exit from the alternate screen comes before it.
+    let enter = find(&p.out, common::ENTER_ALT).expect("entered the alternate screen");
+    let first_leave = enter + find(&p.out[enter..], LEAVE_ALT).expect("left it");
+    let message = find(&p.out, b"forced panic").expect("the panic message is printed");
     assert!(
-        find(&p.out, b"forced panic").is_some(),
-        "the panic message is printed"
+        first_leave < message,
+        "the panic message went to the alternate screen"
     );
     assert_restored(&mut p);
 }
@@ -110,7 +115,10 @@ fn ctrl_z_under_a_shell_stops_cooked_and_fg_redraws() {
         leave < stopped,
         "terminal restored before the shell took over"
     );
-    p.wait_new(b"PROMPT$ ", LIMIT);
+    // The shell often prints its prompt in the same read as "Stopped".
+    p.until(LIMIT, "the prompt after Stopped", |out, _| {
+        find(&out[stopped..], b"PROMPT$ ").is_some()
+    });
     assert!(cooked(&p.stty()), "cooked while stopped");
     p.send(b"fg\r");
     p.until(LIMIT, "the chat redrawn after fg", |out, _| {

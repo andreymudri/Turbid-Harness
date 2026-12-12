@@ -1,5 +1,5 @@
-//! Every colour comes from the theme: no `Color::` in any crate's source outside
-//! `turbid-tui/src/theme.rs`, so `NO_COLOR` and the palette hold everywhere.
+//! Every colour comes from the theme: no `Color::` and no `Stylize` in any crate's source
+//! outside `turbid-tui/src/theme.rs`, so `NO_COLOR` and the palette hold everywhere.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -34,7 +34,8 @@ fn offenders(crates: &Path, allowed: &Path) -> Vec<String> {
         let text = std::fs::read_to_string(&f).unwrap();
         for (i, line) in text.lines().enumerate() {
             let code = line.split("//").next().unwrap_or_default();
-            if code.contains("Color::") {
+            // `Stylize` sets colours by method (`.red()`, `.on_blue()`), past the theme too.
+            if code.contains("Color::") || code.contains("Stylize") {
                 found.push(format!("{}:{}", f.display(), i + 1));
             }
         }
@@ -61,7 +62,14 @@ fn the_lint_catches_a_literal() {
     std::fs::create_dir_all(d.path().join("a/src/deep")).unwrap();
     std::fs::write(d.path().join("a/src/deep/x.rs"), "let c = Color::Red;\n").unwrap();
     std::fs::write(d.path().join("a/src/y.rs"), "// Color::Red in a comment\n").unwrap();
-    let found = offenders(d.path(), &d.path().join("none.rs"));
-    assert_eq!(found.len(), 1, "{found:?}");
+    std::fs::write(
+        d.path().join("a/src/z.rs"),
+        "use ratatui::style::Stylize as _;\n",
+    )
+    .unwrap();
+    let mut found = offenders(d.path(), &d.path().join("none.rs"));
+    found.sort();
+    assert_eq!(found.len(), 2, "{found:?}");
     assert!(found[0].ends_with("x.rs:1"));
+    assert!(found[1].ends_with("z.rs:1"));
 }
