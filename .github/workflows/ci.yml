@@ -130,15 +130,19 @@ jobs:
         env:
           TURBID_E2E_OLLAMA_URL: ${{ env.TURBID_E2E_OLLAMA }}
           TURBID_E2E_EXPECT_CONTEXT: "12288"
+        # install.sh runs Ollama as a systemd service under its own user, where the pulled
+        # model lives, so the variable goes into that service, as a user would set it.
         run: |
-          sudo systemctl stop ollama 2>/dev/null || true
-          pkill -f "ollama serve" || true
-          sleep 2
-          OLLAMA_CONTEXT_LENGTH=12288 nohup ollama serve >> "$RUNNER_TEMP/ollama.log" 2>&1 &
+          sudo mkdir -p /etc/systemd/system/ollama.service.d
+          printf '[Service]\nEnvironment="OLLAMA_CONTEXT_LENGTH=12288"\n' \
+            | sudo tee /etc/systemd/system/ollama.service.d/context.conf
+          sudo systemctl daemon-reload
+          sudo systemctl restart ollama
           for i in $(seq 1 60); do
             curl -fsS http://127.0.0.1:11434/api/version && break
             sleep 1
           done
+          ollama list
           cargo test -p turbid-backends --test ollama_served_context -- --ignored --nocapture
       - name: Served context set by a Modelfile num_ctx
         env:

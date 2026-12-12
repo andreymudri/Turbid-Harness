@@ -47,8 +47,6 @@ pub struct DoctorArgs {
 enum Fix {
     /// Write a starter config with `turbid init`.
     WriteConfig,
-    /// Record the served context in the backend's user config.
-    SetContext { backend: String, context: u32 },
     /// Remove the backend's `context` from the user config, so Turbid follows what the
     /// server serves instead of capping it lower.
     FollowServed { backend: String, served: u32 },
@@ -62,10 +60,6 @@ impl Fix {
     fn describe(&self, user_config: &Path) -> String {
         match self {
             Fix::WriteConfig => "write a starter config with `turbid init`".to_owned(),
-            Fix::SetContext { backend, context } => format!(
-                "set backends.{backend}.context = {context} in {}",
-                user_config.display()
-            ),
             Fix::FollowServed { backend, served } => format!(
                 "remove backends.{backend}.context from {}, so Turbid follows the {served} tokens the server serves",
                 user_config.display()
@@ -288,8 +282,10 @@ async fn check_backends(report: &mut Report, resolved: &Resolved) {
             report.add(Finding::ok(format!("backend {name}: disabled")));
             continue;
         }
+        // The context fix edits the user file, so it applies only when that file is where
+        // `context` comes from (a trusted repo file can set it too).
         let in_user_file =
-            resolved.provenance.get(&format!("backends.{name}.kind")) == Some(&Layer::User);
+            resolved.provenance.get(&format!("backends.{name}.context")) == Some(&Layer::User);
         check_backend(
             report,
             http.as_ref(),
@@ -395,7 +391,12 @@ async fn check_backend(
                 available.join(", ")
             )),
         ),
-        Some(model) => match models.iter().find(|m| &m.name == model) {
+        Some(model) => match models.iter().find(|m| {
+            &m.name == model
+                || (cfg.kind == BackendKind::Ollama
+                    && turbid_backends::ollama::with_tag(&m.name)
+                        == turbid_backends::ollama::with_tag(model))
+        }) {
             Some(m) => report.add(Finding::ok(format!(
                 "backend {name}: model {model} is available{}",
                 if m.loaded { " and loaded" } else { "" }
@@ -517,24 +518,25 @@ async fn check_ollama_context(
     in_user_file: bool,
 ) {
     let served = match (http, &cfg.model) {
-        (Some(http), Some(model)) => init::ollama_loaded(http, url)
-            .await
-            .into_iter()
-            .find(|(n, _)| n == model)
-            .and_then(|(_, c)| c),
+        (Some(http), Some(model)) => {
+            let want = turbid_backends::ollama::with_tag(model);
+            init::ollama_loaded(http, url)
+                .await
+                .into_iter()
+                .find(|(n, _)| turbid_backends::ollama::with_tag(n) == want)
+                .and_then(|(_, c)| c)
+        }
         _ => None,
     };
     let show = match (http, &cfg.model) {
         (Some(http), Some(model)) => init::ollama_show(http, url, model).await,
         _ => None,
     };
-    // A configured context above what the server serves is lowered to it; one below is
-    // removed, so Turbid follows the server. An unset context is already followed.
+    // A context below what the server serves caps Turbid, so removing it lets Turbid follow
+    // the server. One above is left alone: Turbid already uses the smaller value, and
+    // lowering a cap the user chose to a window the server serves for now would keep Turbid
+    // low after the server grows.
     let fix = match (served, cfg.context) {
-        (Some(s), Some(c)) if in_user_file && s < c => Some(Fix::SetContext {
-            backend: name.to_owned(),
-            context: s,
-        }),
         (Some(s), Some(c)) if in_user_file && s > c => Some(Fix::FollowServed {
             backend: name.to_owned(),
             served: s,
@@ -1219,15 +1221,6 @@ async fn apply(fix: &Fix, user_config: &Path) -> anyhow::Result<String> {
             .await?;
             Ok("starter config written".to_owned())
         }
-        Fix::SetContext { backend, context } => {
-            let mut doc = commands::read_document(user_config)?;
-            set_backend_context(&mut doc, backend, *context, user_config)?;
-            commands::write_atomic(user_config, &doc.to_string())?;
-            Ok(format!(
-                "set backends.{backend}.context = {context} in {}",
-                user_config.display()
-            ))
-        }
         Fix::FollowServed { backend, .. } => {
             let mut doc = commands::read_document(user_config)?;
             remove_backend_context(&mut doc, backend, user_config)?;
@@ -1252,31 +1245,6 @@ async fn apply(fix: &Fix, user_config: &Path) -> anyhow::Result<String> {
     }
 }
 
-fn set_backend_context(
-    doc: &mut toml_edit::DocumentMut,
-    backend: &str,
-    context: u32,
-    path: &Path,
-) -> anyhow::Result<()> {
-    let exists = doc
-        .get("backends")
-        .and_then(|b| b.get(backend))
-        .is_some_and(toml_edit::Item::is_table_like);
-    if !exists {
-        anyhow::bail!(
-            "{} has no [backends.{backend}] table; set its context by hand",
-            path.display()
-        );
-    }
-    commands::set_in_document(
-        doc,
-        &["backends", backend],
-        "context",
-        i64::from(context).into(),
-        path,
-    )
-}
-
 /// Removes `context` from `[backends.<backend>]`, keeping every other line and comment.
 fn remove_backend_context(
     doc: &mut toml_edit::DocumentMut,
@@ -1293,7 +1261,12 @@ fn remove_backend_context(
             path.display()
         );
     };
-    table.remove("context");
+    if table.remove("context").is_none() {
+        anyhow::bail!(
+            "{} sets no backends.{backend}.context; it comes from another config layer (see `turbid config explain`)",
+            path.display()
+        );
+    }
     Ok(())
 }
 
@@ -1313,19 +1286,8 @@ mod tests {
             "# top\n[backends.qwen] # here\nkind = \"ollama\"\nslots = 1\n"
         );
         assert!(remove_backend_context(&mut doc, "other", Path::new("c")).is_err());
-    }
-
-    #[test]
-    fn context_fix_edits_only_an_existing_backend() {
-        let mut doc: toml_edit::DocumentMut = "# top\n[backends.qwen] # here\nkind = \"ollama\"\n"
-            .parse()
-            .unwrap();
-        set_backend_context(&mut doc, "qwen", 8192, Path::new("c")).unwrap();
-        assert_eq!(
-            doc.to_string(),
-            "# top\n[backends.qwen] # here\nkind = \"ollama\"\ncontext = 8192\n"
-        );
-        assert!(set_backend_context(&mut doc, "other", 1, Path::new("c")).is_err());
+        // Nothing to remove is an error, not a silent success.
+        assert!(remove_backend_context(&mut doc, "qwen", Path::new("c")).is_err());
     }
 
     use serde_json::json;
@@ -1541,13 +1503,34 @@ mod tests {
                 .any(|(m, t, _)| *m == Mark::Warn && t.contains("trained for")),
             "{got:?}"
         );
+        // A cap above the served window is never lowered by a fix: Turbid already uses the
+        // smaller value.
+        assert!(r.findings.iter().all(|f| f.fix.is_none()));
+        // An untagged model name matches the `:latest` Ollama lists, and a cap below the
+        // served window gets the fix that removes it.
+        cfg.model = Some("qwen3".into());
+        cfg.context = Some(32768);
+        let server2 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+                {"name": "qwen3:latest", "context_length": 40960}
+            ]})))
+            .mount(&server2)
+            .await;
+        let mut r = report();
+        check_ollama_context(&mut r, Some(&http), "qwen", &cfg, &server2.uri(), true).await;
         assert_eq!(
             r.findings[0].fix,
-            Some(Fix::SetContext {
+            Some(Fix::FollowServed {
                 backend: "qwen".into(),
-                context: 40960
+                served: 40960
             })
         );
+        // The same cap set by another layer (a repo file) gets no fix the user file can't apply.
+        let mut r = report();
+        check_ollama_context(&mut r, Some(&http), "qwen", &cfg, &server2.uri(), false).await;
+        assert!(r.findings[0].fix.is_none());
     }
 
     #[test]

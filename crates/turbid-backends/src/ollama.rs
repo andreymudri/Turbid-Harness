@@ -82,9 +82,18 @@ fn thinking_off_unless_asked(mut body: Value) -> Value {
     body
 }
 
+/// Whether `model` runs on Ollama's cloud rather than the local runner: its tag is `cloud`
+/// or ends in `-cloud` (`gpt-oss:cloud`, `qwen3-coder:480b-cloud`). Its window is never in
+/// `/api/ps`.
+pub fn is_cloud(model: &str) -> bool {
+    let base = model.rsplit('/').next().unwrap_or(model);
+    base.rsplit_once(':')
+        .is_some_and(|(_, tag)| tag == "cloud" || tag.ends_with("-cloud"))
+}
+
 /// `name` with Ollama's implied `:latest` tag added when it has no tag (a `:` after the
 /// last `/`, so a registry port is not mistaken for a tag).
-fn with_tag(name: &str) -> String {
+pub fn with_tag(name: &str) -> String {
     let base = name.rsplit('/').next().unwrap_or(name);
     if base.contains(':') {
         name.to_owned()
@@ -195,7 +204,7 @@ impl Backend for OllamaBackend {
         let Some(model) = self.model.as_deref() else {
             return Ok(None);
         };
-        if model.ends_with(":cloud") {
+        if is_cloud(model) {
             return Ok(None);
         }
         let want = with_tag(model);
@@ -754,6 +763,16 @@ mod tests {
                 .unwrap(),
             Some(2048)
         );
+    }
+
+    #[test]
+    fn cloud_models_are_told_apart_by_their_tag() {
+        assert!(is_cloud("gpt-oss:cloud"));
+        assert!(is_cloud("qwen3-coder:480b-cloud"));
+        assert!(!is_cloud("qwen3:8b"));
+        assert!(!is_cloud("cloudy"));
+        assert!(!is_cloud("richardyoung/qwen3-8b-abliterated:Q4_K_M"));
+        assert!(!is_cloud("host:5000/cloud"));
     }
 
     #[tokio::test]

@@ -567,11 +567,11 @@ pub fn shell_quote(s: &str) -> String {
 /// How long a local-only run waits for the backend to say what context it serves.
 const SERVED_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The backend's served context, or `None` on an error or after [`SERVED_TIMEOUT`].
-async fn read_served(b: &dyn turbid_backends::backend::Backend) -> Option<u32> {
+/// The backend's served context; `Err` on an error or after [`SERVED_TIMEOUT`].
+async fn read_served(b: &dyn turbid_backends::backend::Backend) -> Result<Option<u32>, ()> {
     match tokio::time::timeout(SERVED_TIMEOUT, b.served_context()).await {
-        Ok(Ok(served)) => served,
-        Ok(Err(_)) | Err(_) => None,
+        Ok(Ok(served)) => Ok(served),
+        Ok(Err(_)) | Err(_) => Err(()),
     }
 }
 
@@ -597,24 +597,26 @@ async fn local_context(
         return (context, None);
     }
     let backend = turbid_backends::backend::from_config(name, cfg).ok();
-    let mut served = match &backend {
+    let first = match &backend {
         Some(b) => read_served(b.as_ref()).await,
-        None => None,
+        None => Err(()),
     };
-    if served.is_none()
+    let mut served = first.unwrap_or(None);
+    // Only a server that answered "not loaded" is worth a load: one that failed or timed
+    // out would fail again, and a cloud model never reports a window.
+    if first == Ok(None)
         && context.is_none()
-        && let Some(b) = &backend
         && cfg.kind == turbid_core::config::BackendKind::Ollama
+        && let Some(b) = &backend
+        && let Some(model) = cfg.model.as_deref()
+        && !turbid_backends::ollama::is_cloud(model)
     {
-        eprintln!(
-            "turbid: loading {} on {name} to read the context it serves",
-            cfg.model.as_deref().unwrap_or("the model")
-        );
+        eprintln!("turbid: loading {model} on {name} to read the context it serves");
         if matches!(
             tokio::time::timeout(WARM_TIMEOUT, b.load(None)).await,
             Ok(Ok(()))
         ) {
-            served = read_served(b.as_ref()).await;
+            served = read_served(b.as_ref()).await.unwrap_or(None);
         }
     }
     let note = match (context, served) {
@@ -1313,5 +1315,15 @@ mod tests {
         let (limit, note) =
             local_context("qwen", &local_cfg(&server.uri(), Some(40960)), true).await;
         assert_eq!((limit, note), (Some(40960), None));
+        // Unset, but a cloud model never reports a window: no load either.
+        let mut cfg = local_cfg(&server.uri(), None);
+        cfg.model = Some("gpt-oss:cloud".into());
+        let (limit, _) = local_context("qwen", &cfg, true).await;
+        assert_eq!(limit, None);
+        // Unset, but the server is down: no load attempt, just the unknown note.
+        let (limit, note) =
+            local_context("qwen", &local_cfg("http://127.0.0.1:9", None), true).await;
+        assert_eq!(limit, None);
+        assert!(note.unwrap().contains("is unknown"));
     }
 }
