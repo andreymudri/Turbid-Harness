@@ -12,6 +12,7 @@ description = "Turbid's own chat interface over headless Claude Code"
 anyhow.workspace = true
 crossterm.workspace = true
 futures.workspace = true
+nucleo-matcher.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true

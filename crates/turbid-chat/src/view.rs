@@ -40,7 +40,9 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
     let input_h = shown_rows + 1;
     let panel = s.prompts.front().map(|p| prompt_lines(s, p, w, h * 3 / 5));
     let panel_h = panel.as_ref().map_or(0, Vec::len);
-    let used = 1 + input_h + panel_h;
+    let below = below_lines(s, w, (h / 3).max(3));
+    let below_h = below.len();
+    let used = 1 + input_h + panel_h + below_h;
     let trans_h = h.saturating_sub(used);
 
     let route = route_style(s);
@@ -107,8 +109,123 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
     }
     y += u16::try_from(input_h).unwrap_or(1);
 
+    if below_h > 0 {
+        let r = Rect::new(
+            area.x,
+            area.y + y,
+            area.width,
+            u16::try_from(below_h).unwrap_or(0),
+        );
+        f.render_widget(Paragraph::new(below), r);
+        y += u16::try_from(below_h).unwrap_or(0);
+    }
+
     let bar = Rect::new(area.x, area.y + y, area.width, 1);
     f.render_widget(Paragraph::new(status_line(s, w)), bar);
+}
+
+/// What opens under the input: a picker, or the `/` menu.
+fn below_lines(s: &ChatState, w: usize, max: usize) -> Vec<Line<'static>> {
+    let theme = &s.theme;
+    if let Some(p) = &s.picker {
+        let mut out = vec![Line::from(vec![
+            Span::styled(format!(" {} ", p.title), theme.heading),
+            Span::styled(
+                if p.query.is_empty() {
+                    "type to filter · enter choose · esc close".to_owned()
+                } else {
+                    format!("filter: {}", p.query)
+                },
+                theme.base.dim,
+            ),
+        ])];
+        let vis = p.visible();
+        if vis.is_empty() {
+            out.push(Line::from(Span::styled("  no match", theme.base.dim)));
+            return out;
+        }
+        let rows = max.saturating_sub(1).max(1);
+        let start = p.selected.saturating_sub(rows.saturating_sub(1));
+        for (k, &i) in vis.iter().enumerate().skip(start).take(rows) {
+            let it = &p.items[i];
+            let sel = k == p.selected;
+            let mark = if sel { "› " } else { "  " };
+            let label_style = if it.disabled {
+                theme.base.dim
+            } else if sel {
+                theme.user
+            } else {
+                theme.base.text
+            };
+            let label = truncate(&it.label, w.saturating_sub(4) / 2);
+            let room = w.saturating_sub(4 + width(&label));
+            out.push(Line::from(vec![
+                Span::styled(mark, theme.user),
+                Span::styled(label, label_style),
+                Span::raw("  "),
+                Span::styled(truncate(&it.detail, room), theme.base.dim),
+            ]));
+        }
+        return out;
+    }
+    let Some((entries, matches)) = s.menu() else {
+        return Vec::new();
+    };
+    if matches.is_empty() {
+        return vec![Line::from(Span::styled(
+            "  no matching command; Enter sends it to Claude Code as typed",
+            theme.base.dim,
+        ))];
+    }
+    let sel = s.menu_sel.min(matches.len() - 1);
+    let rows = max.min(matches.len());
+    let start = sel.saturating_sub(rows.saturating_sub(1));
+    let name_w = matches
+        .iter()
+        .skip(start)
+        .take(rows)
+        .map(|&i| width(&entries[i].name) + 1)
+        .max()
+        .unwrap_or(0)
+        .min(w / 3);
+    matches
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(rows)
+        .map(|(k, &i)| {
+            let e = &entries[i];
+            let selected = k == sel;
+            let name = truncate(&format!("/{}", e.name), name_w);
+            let pad = " ".repeat(name_w.saturating_sub(width(&name)) + 2);
+            let mut spans = vec![
+                Span::styled(if selected { "› " } else { "  " }, theme.user),
+                Span::styled(
+                    name,
+                    if selected {
+                        theme.user
+                    } else {
+                        theme.base.text
+                    },
+                ),
+                Span::raw(pad),
+            ];
+            let tag = if e.tag.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", e.tag)
+            };
+            let hint = if e.hint.is_empty() {
+                String::new()
+            } else {
+                format!("{} ", e.hint)
+            };
+            let room = w.saturating_sub(name_w + 4);
+            let text = truncate(&format!("{hint}{}{tag}", e.description), room);
+            spans.push(Span::styled(text, theme.base.dim));
+            Line::from(spans)
+        })
+        .collect()
 }
 
 fn placeholder(s: &ChatState) -> String {

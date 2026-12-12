@@ -79,6 +79,11 @@ impl Journal {
                  sent_ms INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat, acked);
+             CREATE TABLE IF NOT EXISTS session_routes (
+                 claude_session TEXT NOT NULL,
+                 route TEXT NOT NULL,
+                 PRIMARY KEY (claude_session, route)
+             );
              CREATE TABLE IF NOT EXISTS chats (
                  chat TEXT PRIMARY KEY,
                  claude_session TEXT,
@@ -159,7 +164,23 @@ impl Journal {
                  route = excluded.route, updated_ms = excluded.updated_ms",
             params![chat, claude_session, route, now_ms()],
         )?;
+        if let Some(session) = claude_session {
+            self.db.execute(
+                "INSERT OR IGNORE INTO session_routes (claude_session, route) VALUES (?1, ?2)",
+                params![session, route],
+            )?;
+        }
         Ok(())
+    }
+
+    /// Every route a Claude Code session has run on. A session that ran on a local route even
+    /// once may hold prompts that must stay local.
+    pub fn routes_of_session(&self, claude_session: &str) -> anyhow::Result<Vec<String>> {
+        let mut st = self
+            .db
+            .prepare("SELECT route FROM session_routes WHERE claude_session = ?1 ORDER BY route")?;
+        let rows = st.query_map(params![claude_session], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// The route Turbid last used for a Claude Code session.
@@ -204,5 +225,18 @@ mod tests {
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
         let _j = Journal::open(&db).unwrap();
         assert_eq!(mode(&db), 0o600);
+    }
+
+    #[test]
+    fn a_session_remembers_every_route_it_ran_on() {
+        let j = Journal::in_memory().unwrap();
+        j.set_chat("c1", Some("s1"), "claude").unwrap();
+        j.set_chat("c1", Some("s1"), "local:qwen").unwrap();
+        j.set_chat("c1", Some("s1"), "claude").unwrap();
+        assert_eq!(
+            j.routes_of_session("s1").unwrap(),
+            vec!["claude".to_owned(), "local:qwen".to_owned()]
+        );
+        assert!(j.routes_of_session("nope").unwrap().is_empty());
     }
 }

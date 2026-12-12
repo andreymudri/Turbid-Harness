@@ -105,6 +105,8 @@ pub struct Transcript {
     /// Draw every tool's full output and every diff (Ctrl+O).
     pub detail: bool,
     detail_version: u64,
+    /// User blocks Claude Code confirmed, with the uuid it echoed (for rewind).
+    user_ids: Vec<(usize, String)>,
 }
 
 impl Transcript {
@@ -123,6 +125,44 @@ impl Transcript {
     pub fn toggle_detail(&mut self) {
         self.detail = !self.detail;
         self.detail_version += 1;
+    }
+
+    /// Claude Code echoed a user message: the oldest user block without an id is that one.
+    pub fn ack_user(&mut self, uuid: &str) {
+        if self.user_ids.iter().any(|(_, u)| u == uuid) {
+            return;
+        }
+        let taken: HashSet<usize> = self.user_ids.iter().map(|(i, _)| *i).collect();
+        if let Some(i) = self
+            .blocks
+            .iter()
+            .enumerate()
+            .position(|(i, b)| matches!(b.kind, Kind::User { .. }) && !taken.contains(&i))
+        {
+            self.user_ids.push((i, uuid.to_owned()));
+        }
+    }
+
+    /// Confirmed user messages, oldest first: (uuid, text).
+    pub fn user_messages(&self) -> Vec<(String, String)> {
+        self.user_ids
+            .iter()
+            .filter_map(|(i, u)| match &self.blocks.get(*i)?.kind {
+                Kind::User { text, .. } => Some((u.clone(), text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drop the user message `uuid` and everything after it.
+    pub fn truncate_at_user(&mut self, uuid: &str) {
+        let Some(&(at, _)) = self.user_ids.iter().find(|(_, u)| u == uuid) else {
+            return;
+        };
+        self.blocks.truncate(at);
+        self.user_ids.retain(|(i, _)| *i < at);
+        self.tools.retain(|_, a| a.0 < at);
+        self.live.retain(|_, a| a.0 < at);
     }
 
     pub fn clear(&mut self) {

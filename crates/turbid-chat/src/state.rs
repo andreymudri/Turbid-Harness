@@ -2,7 +2,10 @@
 //! and returns [`Effect`]s for the loop to carry out. Nothing here does I/O, so every behaviour
 //! is a plain unit test.
 
+use crate::commands::{self, Entry, PickItem, PickKind, Picker};
 use crate::input::Input;
+use crate::run::{RelaunchRequest, RouteChoice};
+use crate::sessions::{HistoryItem, SessionInfo, SessionRoute};
 use crate::transcript::{Kind, Level, ToolStatus, Transcript};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::Value;
@@ -144,6 +147,10 @@ pub enum Msg {
     },
     /// The route could not be prepared.
     AttachFailed(String),
+    /// The sessions `/resume` offers, newest first.
+    Sessions(Vec<SessionInfo>),
+    /// The messages of a resumed session, to show again.
+    History(Vec<HistoryItem>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +163,16 @@ pub enum Effect {
     Control(ControlOut),
     Quit,
     Suspend,
+    /// Prepare `request` and restart Claude Code on it. With `new_chat`, the engine drops
+    /// whatever the old chat still had pending (a local → Claude switch, `/clear`, a resume).
+    Relaunch {
+        request: RelaunchRequest,
+        new_chat: bool,
+    },
+    /// List the sessions for `/resume` (answered with [`Msg::Sessions`]).
+    LoadSessions,
+    /// Read a resumed session's messages (answered with [`Msg::History`]).
+    LoadHistory(std::path::PathBuf),
 }
 
 pub struct ChatState {
@@ -175,6 +192,19 @@ pub struct ChatState {
     pub init: Option<InitInfo>,
     /// Unknown line types already shown once.
     unknown_seen: std::collections::HashSet<String>,
+    /// An open picker (model, permission mode, route, session).
+    pub picker: Option<Picker>,
+    /// The highlighted row of the `/` menu.
+    pub menu_sel: usize,
+    /// Esc closed the menu; it opens again when the input changes.
+    menu_dismissed: bool,
+    /// Routes Ctrl+T and `/route` switch between: `claude` (unless local-only) and
+    /// `local:<backend>` for each enabled backend.
+    pub routes: Vec<String>,
+    /// A `turbid run --local` run: Claude is never offered.
+    pub local_only: bool,
+    /// The sessions last listed for `/resume`.
+    sessions: Vec<SessionInfo>,
 }
 
 impl ChatState {
@@ -206,7 +236,28 @@ impl ChatState {
             quit_armed: None,
             init: None,
             unknown_seen: std::collections::HashSet::new(),
+            picker: None,
+            menu_sel: 0,
+            menu_dismissed: false,
+            routes: vec!["claude".to_owned()],
+            local_only: false,
+            sessions: Vec::new(),
         }
+    }
+
+    /// The `/` menu, when it is open: every command and the indexes matching what is typed.
+    pub fn menu(&self) -> Option<(Vec<Entry>, Vec<usize>)> {
+        if self.menu_dismissed || self.picker.is_some() || !self.prompts.is_empty() {
+            return None;
+        }
+        let text = self.input.text();
+        let query = text.strip_prefix('/')?;
+        if query.chars().any(char::is_whitespace) || query.contains('/') {
+            return None;
+        }
+        let entries = commands::entries(self.init.as_ref());
+        let matches = commands::filter(&entries, query);
+        Some((entries, matches))
     }
 
     pub fn quit_armed(&self) -> bool {
@@ -259,6 +310,18 @@ impl ChatState {
         if text.trim().is_empty() {
             return;
         }
+        if let Some((name, args)) = commands::parse(&text)
+            && commands::NATIVE.iter().any(|(n, _, _)| *n == name)
+        {
+            native(self, name, args, effects);
+            return;
+        }
+        // A Claude Code command: no trailing blank left by the menu.
+        let text = if text.starts_with('/') {
+            text.trim_end().to_owned()
+        } else {
+            text
+        };
         let o = Outgoing {
             content: vec![out::text(&text)],
             text,
@@ -304,6 +367,25 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         Msg::AttachFailed(e) => {
             s.status.engine = EngineState::Dead(e.clone());
             s.transcript.notice(e, Level::Error);
+        }
+        Msg::Sessions(list) => open_sessions(s, list),
+        Msg::History(items) => {
+            let n = items.len();
+            for it in items {
+                match it {
+                    HistoryItem::User(text) => s.transcript.push(Kind::User {
+                        text,
+                        images: 0,
+                        queued: false,
+                    }),
+                    HistoryItem::Assistant(text) => s.transcript.push(Kind::Assistant {
+                        text,
+                        streaming: false,
+                    }),
+                };
+            }
+            s.transcript
+                .notice(format!("{n} earlier messages shown"), Level::Info);
         }
         Msg::Engine(e) => engine(s, e, &mut fx),
     }
@@ -378,6 +460,44 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         prompt_key(s, k, fx);
         return;
     }
+    if s.picker.is_some() {
+        picker_key(s, k, fx);
+        return;
+    }
+    if k.code == KeyCode::Char('t') && ctrl {
+        cycle_route(s, fx);
+        return;
+    }
+    if let Some((entries, matches)) = s.menu() {
+        let n = matches.len();
+        match k.code {
+            KeyCode::Up if n > 0 => {
+                s.menu_sel = (s.menu_sel + n - 1) % n;
+                return;
+            }
+            KeyCode::Down if n > 0 => {
+                s.menu_sel = (s.menu_sel + 1) % n;
+                return;
+            }
+            KeyCode::Esc => {
+                s.menu_dismissed = true;
+                return;
+            }
+            KeyCode::Tab | KeyCode::Enter if n > 0 && !shift && !alt => {
+                let e = &entries[matches[s.menu_sel.min(n - 1)]];
+                s.input.clear();
+                s.input.insert(&format!("/{} ", e.name));
+                s.menu_sel = 0;
+                // Enter runs it, unless it wants arguments Turbid cannot ask for.
+                if k.code == KeyCode::Enter && (e.native || e.hint.is_empty()) {
+                    s.submit(fx);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+    let before = s.input.text().to_owned();
 
     match k.code {
         KeyCode::Enter if shift || alt => s.input.insert("\n"),
@@ -420,6 +540,375 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         }
         _ => {}
     }
+    if s.input.text() != before {
+        s.menu_dismissed = false;
+        s.menu_sel = 0;
+    }
+}
+
+const HELP: &str = "Keys: Enter send · Shift+Enter or Ctrl+J or \\ newline · Esc interrupt · \
+Ctrl+C clear, interrupt, then twice to quit · Ctrl+D quit · Ctrl+O details · Shift+Tab permission \
+mode · Ctrl+T switch route · PgUp/PgDn scroll · Ctrl+Z suspend.\n\
+Commands: /model, /permissions, /resume, /route claude|local[:backend], /clear, /help; any other \
+/command goes to Claude Code (built-ins, your commands, plugin skills).\n\
+Privacy: switching from a local route to Claude starts a fresh session; nothing from the local \
+session is sent.";
+
+/// One of Turbid's own commands.
+fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
+    match name {
+        "help" => s.transcript.notice(HELP, Level::Info),
+        "clear" => {
+            let route = s.status.route.clone();
+            s.transcript.clear();
+            relaunch(s, &route, None, true, fx);
+            s.transcript.notice("Fresh session", Level::Info);
+        }
+        "model" if !args.is_empty() => set_model(s, args, fx),
+        "model" => {
+            let items: Vec<PickItem> = s
+                .init
+                .as_ref()
+                .map(|i| {
+                    i.models
+                        .iter()
+                        .map(|m| PickItem {
+                            label: if m.display_name.is_empty() {
+                                m.value.clone()
+                            } else {
+                                m.display_name.clone()
+                            },
+                            detail: m.description.clone(),
+                            value: m.value.clone(),
+                            disabled: false,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if items.is_empty() {
+                s.transcript
+                    .notice("No model list yet; type /model <name>", Level::Warn);
+            } else {
+                s.picker = Some(Picker::new(PickKind::Model, "Model", items));
+            }
+        }
+        "permissions" if !args.is_empty() => set_mode(s, args, fx),
+        "permissions" => {
+            let items = PERMISSION_MODES
+                .iter()
+                .map(|m| PickItem {
+                    label: mode_label(m).to_owned(),
+                    detail: (*m).to_owned(),
+                    value: (*m).to_owned(),
+                    disabled: false,
+                })
+                .collect();
+            s.picker = Some(Picker::new(PickKind::Permission, "Permission mode", items));
+        }
+        "route" if !args.is_empty() => match resolve_route(s, args) {
+            Ok(r) => switch_route(s, &r, fx),
+            Err(e) => s.transcript.notice(e, Level::Error),
+        },
+        "route" => {
+            let items = s
+                .routes
+                .iter()
+                .map(|r| PickItem {
+                    label: r.clone(),
+                    detail: if *r == s.status.route {
+                        "current".to_owned()
+                    } else {
+                        String::new()
+                    },
+                    value: r.clone(),
+                    disabled: false,
+                })
+                .collect();
+            s.picker = Some(Picker::new(PickKind::Route, "Route", items));
+        }
+        "resume" => fx.push(Effect::LoadSessions),
+        _ => {}
+    }
+}
+
+fn mode_label(m: &str) -> &'static str {
+    match m {
+        "acceptEdits" => "Accept edits",
+        "plan" => "Plan mode",
+        "bypassPermissions" => "Bypass permissions",
+        _ => "Ask before tools (default)",
+    }
+}
+
+fn set_model(s: &mut ChatState, model: &str, fx: &mut Vec<Effect>) {
+    fx.push(Effect::Control(ControlOut::SetModel {
+        model: Some(model.to_owned()),
+    }));
+    s.status.model = model.to_owned();
+    s.transcript
+        .notice(format!("Model set to {model}"), Level::Info);
+}
+
+fn set_mode(s: &mut ChatState, mode: &str, fx: &mut Vec<Effect>) {
+    if !PERMISSION_MODES.contains(&mode) {
+        s.transcript.notice(
+            format!(
+                "Unknown permission mode {mode}; one of {}",
+                PERMISSION_MODES.join(", ")
+            ),
+            Level::Error,
+        );
+        return;
+    }
+    s.status.permission_mode = mode.to_owned();
+    fx.push(Effect::Control(ControlOut::SetPermissionMode {
+        mode: mode.to_owned(),
+    }));
+}
+
+/// `claude`, `local`, `local:<backend>` or a bare backend name, as a route name.
+fn resolve_route(s: &ChatState, arg: &str) -> Result<String, String> {
+    let locals: Vec<&String> = s
+        .routes
+        .iter()
+        .filter(|r| r.starts_with("local:"))
+        .collect();
+    let want = match arg {
+        "claude" => "claude".to_owned(),
+        "local" => match locals.first() {
+            Some(r) => (*r).clone(),
+            None => return Err("No local backend is enabled".to_owned()),
+        },
+        a if a.starts_with("local:") => a.to_owned(),
+        a => format!("local:{a}"),
+    };
+    if want == "claude" && s.local_only {
+        return Err(
+            "This is a local-only run (turbid run --local): Claude is not available here. Start \
+             `turbid run` for Claude."
+                .to_owned(),
+        );
+    }
+    if !s.routes.contains(&want) {
+        return Err(format!(
+            "No route {want}; available: {}",
+            s.routes.join(", ")
+        ));
+    }
+    Ok(want)
+}
+
+fn choice(route: &str) -> RouteChoice {
+    match route.strip_prefix("local:") {
+        Some(b) => RouteChoice::Local(b.to_owned()),
+        None => RouteChoice::Claude,
+    }
+}
+
+/// Restart Claude Code on `route`. Messages typed until it is ready are queued for it.
+fn relaunch(
+    s: &mut ChatState,
+    route: &str,
+    resume: Option<String>,
+    new_chat: bool,
+    fx: &mut Vec<Effect>,
+) {
+    drop_prompts(s);
+    s.busy = false;
+    s.attached = false;
+    s.status.engine = EngineState::Preparing;
+    s.status.session = resume.clone();
+    fx.push(Effect::Relaunch {
+        request: RelaunchRequest {
+            route: choice(route),
+            resume,
+        },
+        new_chat,
+    });
+}
+
+/// Switch the conversation to another route, keeping the privacy rule: a local conversation
+/// never goes to Claude. Claude → local (and local → local) continues the same session.
+fn switch_route(s: &mut ChatState, to: &str, fx: &mut Vec<Effect>) {
+    let from = s.status.route.clone();
+    if to == from {
+        s.transcript.notice(format!("Already on {to}"), Level::Info);
+        return;
+    }
+    if to == "claude" && from.starts_with("local:") {
+        let n = s
+            .transcript
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, Kind::User { .. } | Kind::Assistant { .. }))
+            .count();
+        s.transcript.clear();
+        s.transcript.notice(
+            format!("{from} session: {n} messages, kept on this machine (not sent)"),
+            Level::Info,
+        );
+        relaunch(s, to, None, true, fx);
+        s.transcript.notice(
+            "Now on Claude, in a fresh session. Nothing from the local session was sent.",
+            Level::Warn,
+        );
+    } else {
+        let resume = s.status.session.clone();
+        relaunch(s, to, resume, false, fx);
+        s.transcript.notice(
+            format!("Switching to {to}; the conversation continues"),
+            Level::Info,
+        );
+    }
+}
+
+/// Ctrl+T: the next route in the list.
+fn cycle_route(s: &mut ChatState, fx: &mut Vec<Effect>) {
+    let routes: Vec<String> = s
+        .routes
+        .iter()
+        .filter(|r| !(s.local_only && *r == "claude"))
+        .cloned()
+        .collect();
+    if routes.len() < 2 {
+        s.transcript
+            .notice("No other route to switch to", Level::Info);
+        return;
+    }
+    let i = routes.iter().position(|r| *r == s.status.route);
+    let next = routes[i.map_or(0, |i| (i + 1) % routes.len())].clone();
+    switch_route(s, &next, fx);
+}
+
+fn open_sessions(s: &mut ChatState, list: Vec<SessionInfo>) {
+    let now = std::time::SystemTime::now();
+    let has_local = s.routes.iter().any(|r| r.starts_with("local:"));
+    let items: Vec<PickItem> = list
+        .iter()
+        .map(|si| {
+            let (tag, disabled) = match &si.route {
+                SessionRoute::Claude => ("claude".to_owned(), s.local_only),
+                SessionRoute::Local(r) => (r.clone(), !s.routes.contains(r)),
+                SessionRoute::Proxied => ("proxied: treated as local".to_owned(), !has_local),
+            };
+            let title = if si.title.is_empty() {
+                si.id.clone()
+            } else {
+                crate::text::truncate(&si.title, 60)
+            };
+            PickItem {
+                label: title,
+                detail: format!(
+                    "{} ago · {tag} · {}",
+                    crate::sessions::age(si.modified, now),
+                    crate::text::truncate(&si.last, 50)
+                ),
+                value: si.id.clone(),
+                disabled,
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        s.transcript
+            .notice("No earlier sessions in this folder", Level::Info);
+        return;
+    }
+    s.sessions = list;
+    s.picker = Some(Picker::new(PickKind::Session, "Resume a session", items));
+}
+
+/// Resume a session on the route it may run on: a local (or maybe-local) session only on a
+/// local route.
+fn resume_session(s: &mut ChatState, id: &str, fx: &mut Vec<Effect>) {
+    let Some(si) = s.sessions.iter().find(|x| x.id == id).cloned() else {
+        return;
+    };
+    let route = match &si.route {
+        SessionRoute::Claude if s.local_only => {
+            s.transcript.notice(
+                "That session ran on Claude; this run is local-only",
+                Level::Error,
+            );
+            return;
+        }
+        SessionRoute::Claude => "claude".to_owned(),
+        SessionRoute::Local(r) => r.clone(),
+        SessionRoute::Proxied => {
+            // Stay on the current local route if there is one, else the first local one.
+            match (
+                s.status.route.starts_with("local:"),
+                s.routes.iter().find(|r| r.starts_with("local:")),
+            ) {
+                (true, _) => s.status.route.clone(),
+                (false, Some(r)) => r.clone(),
+                (false, None) => {
+                    s.transcript.notice(
+                        "That session went through a custom endpoint and may be local; no local backend is enabled to resume it on",
+                        Level::Error,
+                    );
+                    return;
+                }
+            }
+        }
+    };
+    if route != "claude" && !s.routes.contains(&route) {
+        s.transcript.notice(
+            format!("That session ran on {route}, which is not enabled"),
+            Level::Error,
+        );
+        return;
+    }
+    s.transcript.clear();
+    relaunch(s, &route, Some(si.id.clone()), true, fx);
+    fx.push(Effect::LoadHistory(si.path.clone()));
+    s.transcript.notice(
+        format!("Resuming session {} on {route}", short(&si.id)),
+        Level::Info,
+    );
+}
+
+fn picker_key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
+    let Some(p) = s.picker.as_mut() else {
+        return;
+    };
+    match k.code {
+        KeyCode::Esc => s.picker = None,
+        KeyCode::Up => p.up(),
+        KeyCode::Down | KeyCode::Tab => p.down(),
+        KeyCode::Backspace => p.backspace(),
+        KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => p.type_char(c),
+        KeyCode::Enter => {
+            let Some(item) = p.current().cloned() else {
+                return;
+            };
+            if item.disabled {
+                return;
+            }
+            let kind = p.kind.clone();
+            s.picker = None;
+            match kind {
+                PickKind::Model => set_model(s, &item.value, fx),
+                PickKind::Permission => set_mode(s, &item.value, fx),
+                PickKind::Route => match resolve_route(s, &item.value) {
+                    Ok(r) => switch_route(s, &r, fx),
+                    Err(e) => s.transcript.notice(e, Level::Error),
+                },
+                PickKind::Session => resume_session(s, &item.value, fx),
+                PickKind::Rewind => rewind(s, &item.value, fx),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rewind the files to before an earlier user message and drop the turns after it.
+fn rewind(s: &mut ChatState, uuid: &str, fx: &mut Vec<Effect>) {
+    fx.push(Effect::Control(ControlOut::RewindFiles {
+        user_message_id: uuid.to_owned(),
+    }));
+    s.transcript.truncate_at_user(uuid);
+    s.transcript
+        .notice("Files rewound to before that message", Level::Info);
 }
 
 fn interrupt(s: &mut ChatState, fx: &mut Vec<Effect>) {
@@ -681,6 +1170,10 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
         Inbound::User(u) => {
             if !u.is_replay {
                 s.transcript.on_user(&u);
+            } else if u.parent_tool_use_id.is_none()
+                && let Some(id) = &u.uuid
+            {
+                s.transcript.ack_user(id);
             }
         }
         Inbound::Result(r) => {

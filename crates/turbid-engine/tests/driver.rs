@@ -503,3 +503,44 @@ async fn relaunch_into_a_new_chat_carries_nothing() {
         "{later:?}"
     );
 }
+
+#[tokio::test]
+async fn a_fresh_relaunch_drops_any_resume_from_the_command_line() {
+    // `turbid run -- --resume <local session>`, then a switch to Claude: no --resume survives.
+    let fake = Fake::new(&[]);
+    let (h, mut rx) = start(EngineConfig {
+        spec: fake.spec(&["--model", "m", "--resume", "local-session", "-c"]),
+        chat: "local".into(),
+        journal: Journal::open(&fake.path("journal.db")).expect("journal"),
+        resume: Some("local-session".into()),
+    });
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Ready(_)).then_some(())
+    })
+    .await;
+    h.relaunch(
+        fake.spec(&["--model", "m", "--resume", "local-session", "-c"]),
+        None,
+        "claude-fresh",
+    );
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Spawned { resumed: None }).then_some(())
+    })
+    .await;
+    h.shutdown();
+    until(&mut rx, |e| matches!(e, EngineEvent::Exited).then_some(())).await;
+    let argvs = fake.argvs();
+    assert_eq!(argvs.len(), 2);
+    assert!(
+        argvs[0]
+            .windows(2)
+            .any(|w| w == ["--resume", "local-session"])
+    );
+    for flag in ["--resume", "-c", "--continue", "local-session"] {
+        assert!(
+            !argvs[1].iter().any(|a| a == flag),
+            "{flag} in {:?}",
+            argvs[1]
+        );
+    }
+}

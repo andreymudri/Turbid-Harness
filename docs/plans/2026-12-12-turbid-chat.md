@@ -205,9 +205,9 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T5
 
-- [ ] **Step 1:** Menu on `/` fed by `InitInfo.commands`, fuzzy (nucleo) on name and aliases,
+- [x] **Step 1:** Menu on `/` fed by `InitInfo.commands`, fuzzy (nucleo) on name and aliases,
   argument hint inline, plugin tag from `descriptionEnding`.
-- [ ] **Step 2:** Native: `/model` (picker from `InitInfo.models`, `set_model`), `/permissions`
+- [x] **Step 2:** Native: `/model` (picker from `InitInfo.models`, `set_model`), `/permissions`
   and Shift+Tab (`set_permission_mode`), `/resume`, `/route claude|local[:backend]` (also
   Ctrl+T, which cycles Claude and the enabled local backends), `/clear` (fresh session), `/help`.
 
@@ -224,13 +224,13 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T6
 
-- [ ] **Step 1:** Session list from `~/.claude/projects/<slug>/*.jsonl` (slug = cwd with `/` and
+- [x] **Step 1:** Session list from `~/.claude/projects/<slug>/*.jsonl` (slug = cwd with `/` and
   `.` → `-`), first user line as title, last user or assistant text as last message, mtime as age;
   Turbid's route per session in the journal. Picker opened by `/resume`; Enter relaunches with
   `RelaunchRequest{route: the session's route, resume: Some(id)}` and reloads the transcript from
   the session file. A local session can only be resumed on a local route. Tests in
   `tests/sessions.rs` with a fake `~/.claude/projects` tree.
-- [ ] **Step 2:** Route switch: the CLI hands the chat a `Relauncher` closure,
+- [x] **Step 2:** Route switch: the CLI hands the chat a `Relauncher` closure,
   `Fn(RelaunchRequest{route, resume: Option<String>}) -> Future<Result<LaunchSpec>>`, that builds
   a new `LaunchPlan` (and `RunGuard`). Claude → local: restart with `--resume`. Local → Claude: restart with
   no `--resume`, clear the visible transcript into a collapsed "local session (not sent)" block
