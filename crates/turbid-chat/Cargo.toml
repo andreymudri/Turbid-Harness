@@ -1,0 +1,32 @@
+[package]
+name = "turbid-chat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Turbid's own chat interface over headless Claude Code"
+
+[dependencies]
+anyhow.workspace = true
+crossterm.workspace = true
+futures.workspace = true
+pulldown-cmark.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+syntect.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+turbid-engine.workspace = true
+turbid-tui.workspace = true
+unicode-width.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

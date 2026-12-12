@@ -1,0 +1,44 @@
+---
+source: crates/turbid-chat/tests/snapshots.rs
+expression: text(&b)
+---
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+> Create hello.txt with hi
+
+● I'll create the file.
+
+● Write(/nonexistent/turbid-test/hello.txt)
+  ⎿ +1 -0 /nonexistent/turbid-test/hello.txt
+
+● Done. hi written.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Message Claude · / for commands · @ for files · shift+tab for modes
+ claude  claude-sonnet-5-5                                                                                ↑240 ↓38 $0.00
