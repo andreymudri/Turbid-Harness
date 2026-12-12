@@ -58,3 +58,28 @@ vez só), e o modelo ficava em branco até o primeiro turno (agora vem o modelo 
 - Um turno com modelo real na Anthropic (o sandbox não tem login) e num backend local; a API mock
   faz o papel dos dois.
 - Imagens da área de transferência e Ctrl+Z ficam para fases seguintes (C3).
+
+## Phase gate (C0+C1)
+
+Quatro revisores (correção, segurança e privacidade, multiplataforma, qualidade dos testes)
+leram o diff. Nenhum achado grave. Corrigido, cada um com um teste que falha quando o fix é
+revertido:
+
+- Relançar no mesmo chat podia enviar duas vezes uma mensagem já confirmada.
+- O encerramento esperava o backoff de reinício (até 5 s).
+- Mensagem enviada com o Claude Code morto deixava o chat "ocupado" e o Ctrl+C não saía.
+- Um pedido de permissão de um processo que caiu continuava capturando teclas após o reinício.
+- Uma tecla destinada ao input ("y", um dígito, Enter) podia aprovar uma ferramenta que surgiu
+  entre duas teclas: as teclas de aprovar agora esperam 400 ms; as de negar valem na hora.
+- Mostrar uma edição lia o arquivo alvo sem checagem: um FIFO travava a UI e `/dev/zero`
+  crescia a memória. Agora só arquivos regulares de até 1 MiB.
+- O journal do chat (prompts em texto puro, inclusive os locais) era legível por todos: agora
+  0600 num diretório 0700, como os outros stores privados.
+- Ctrl+Z sem job control (`tmux new 'turbid run'`) travava o chat: a espera pelo SIGCONT tem
+  limite.
+- Testes que faltavam: rota de cada launch do chat, igualdade do dry-run com `--claude-ui`,
+  valores e reset do backoff, saída do estado morto, AttachFailed, paste, janela de saída,
+  leitura do NO_COLOR.
+
+Adiado: handler de SIGTSTP externo e teste PTY do Ctrl+Z (Task 10), cursor por grapheme para
+sequências de emoji (C3), teste automático do encerramento.

@@ -57,3 +57,26 @@ model was blank until the first turn (now the `default` model from `initialize`)
 - A real model turn on Anthropic (the sandbox has no login) and on a local backend; the mock API
   stands in for both.
 - Clipboard images and Ctrl+Z are later phases (C3).
+
+## Phase gate (C0+C1)
+
+Four review lenses (correctness, security and privacy, cross-platform, test quality) read the
+diff. No high findings. Fixed, each with a test that fails when the fix is reverted:
+
+- A relaunch into the same chat could send an already-echoed message twice.
+- Shutdown waited out the restart backoff (up to 5 s).
+- A message sent while Claude Code was dead left the chat "busy", so Ctrl+C could not quit.
+- A permission prompt from a crashed child kept taking keys after the restart.
+- A keystroke meant for the input ("y", a digit, Enter) could allow a tool that appeared between
+  two keystrokes: allow keys now wait 400 ms after a prompt appears; deny keys work at once.
+- Showing an edit read the target file with no checks: a FIFO froze the UI, `/dev/zero` grew
+  memory. Only regular files up to 1 MiB are read now.
+- The chat journal (prompts in plain text, local-only ones too) was world-readable: now 0600 in
+  a 0700 directory, like the other private stores.
+- Ctrl+Z without job control (`tmux new 'turbid run'`) froze the chat: the wait for SIGCONT is
+  bounded.
+- Missing tests: route mapping of a chat launch, `--claude-ui` dry-run equality, backoff values
+  and reset, leaving the dead state, AttachFailed, paste, quit window, NO_COLOR parsing.
+
+Deferred: external SIGTSTP handler and the Ctrl+Z PTY test (Task 10), grapheme-cluster cursor
+movement for emoji sequences (C3), an automated teardown test.
