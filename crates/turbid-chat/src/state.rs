@@ -28,6 +28,9 @@ const QUIET_TYPES: &[&str] = &[
 
 /// How long a first Ctrl+C waits for the second one that quits.
 const QUIT_WINDOW_MS: u64 = 2000;
+/// How long a permission prompt ignores the keys that allow, so a keystroke meant for the
+/// input ("y", a digit, Enter) cannot approve a tool that appeared between two keystrokes.
+pub const PROMPT_ARM_MS: u64 = 400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineState {
@@ -64,6 +67,8 @@ pub struct Prompt {
     pub request_id: String,
     pub ask: CanUseTool,
     pub choice: usize,
+    /// `now_ms` when the prompt appeared; allow keys work [`PROMPT_ARM_MS`] later.
+    pub shown_ms: u64,
 }
 
 impl Prompt {
@@ -212,6 +217,7 @@ impl ChatState {
     pub fn animating(&self) -> bool {
         self.busy
             || self.quit_armed.is_some()
+            || !self.prompts.is_empty()
             || matches!(
                 self.status.engine,
                 EngineState::Preparing | EngineState::Booting | EngineState::Restarting { .. }
@@ -230,7 +236,16 @@ impl ChatState {
             queued: !self.attached,
         });
         self.scroll = 0;
-        if self.attached {
+        if self.attached && matches!(self.status.engine, EngineState::Dead(_)) {
+            // Nothing runs: the engine keeps it for the next start of this chat. Not busy, so
+            // Ctrl+C still quits.
+            effects.push(Effect::Send(o));
+            self.transcript.notice(
+                "Claude Code is not running; the message is kept and sent when it starts again."
+                    .to_owned(),
+                Level::Warn,
+            );
+        } else if self.attached {
             self.busy = true;
             self.busy_since_ms = self.now_ms;
             effects.push(Effect::Send(o));
@@ -435,6 +450,12 @@ fn prompt_key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         return;
     };
     let n = p.choices().len();
+    let armed = s.now_ms.saturating_sub(p.shown_ms) >= PROMPT_ARM_MS;
+    let allows = matches!(k.code, KeyCode::Enter | KeyCode::Char('y'))
+        || matches!(k.code, KeyCode::Char(c) if c.is_ascii_digit());
+    if allows && !armed {
+        return;
+    }
     match k.code {
         KeyCode::Up | KeyCode::Left | KeyCode::BackTab => p.choice = (p.choice + n - 1) % n,
         KeyCode::Down | KeyCode::Right | KeyCode::Tab => p.choice = (p.choice + 1) % n,
@@ -564,6 +585,7 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
         }
         EngineEvent::Restarting { attempt, .. } => {
             s.busy = false;
+            drop_prompts(s);
             s.status.engine = EngineState::Restarting { attempt };
             s.transcript.notice(
                 format!("Claude Code stopped unexpectedly; restarting it (attempt {attempt} of 3). Unanswered messages will be sent again."),
@@ -572,6 +594,7 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
         }
         EngineEvent::Dead { stderr_tail } => {
             s.busy = false;
+            drop_prompts(s);
             let tail: Vec<&str> = stderr_tail
                 .lines()
                 .rev()
@@ -593,6 +616,13 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
             );
         }
         EngineEvent::Exited => s.status.engine = EngineState::Stopped,
+    }
+}
+
+/// Prompts from a child that died can no longer be answered: drop them so they stop taking keys.
+fn drop_prompts(s: &mut ChatState) {
+    for p in std::mem::take(&mut s.prompts) {
+        set_tool_status(s, &p, ToolStatus::Failed);
     }
 }
 
@@ -682,6 +712,7 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
                     request_id: req.request_id,
                     ask,
                     choice: 0,
+                    shown_ms: s.now_ms,
                 });
             }
         }

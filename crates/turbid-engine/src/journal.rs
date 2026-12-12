@@ -31,8 +31,31 @@ fn now_ms() -> i64 {
 
 impl Journal {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        // The journal holds prompts in plain text, local-only ones too: owner-only, like the
+        // other private stores. SQLite creates -wal and -shm with the database file's mode.
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+            && !dir.exists()
+        {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        drop(file);
+        for side in ["-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(side);
+            if std::path::Path::new(&p).exists() {
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+            }
         }
         Self::init(Connection::open(path)?)
     }
@@ -149,5 +172,37 @@ impl Journal {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_journal_is_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("share").join("turbid");
+        let db = dir.join("chat.db");
+        let j = Journal::open(&db).unwrap();
+        j.append("c", "u1", &serde_json::json!({}), "private prompt")
+            .unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        for p in ["chat.db", "chat.db-wal", "chat.db-shm"] {
+            let p = dir.join(p);
+            assert!(p.exists(), "{}", p.display());
+            assert_eq!(mode(&p), 0o600, "{}", p.display());
+        }
+        drop(j);
+        // An existing world-readable journal is tightened on open.
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _j = Journal::open(&db).unwrap();
+        assert_eq!(mode(&db), 0o600);
     }
 }

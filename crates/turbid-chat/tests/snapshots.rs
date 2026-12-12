@@ -108,6 +108,8 @@ fn asking(theme: ChatTheme) -> ChatState {
 /// The recorded Write turn, finished.
 fn finished(theme: ChatTheme) -> ChatState {
     let mut s = asking(theme);
+    let t = s.now_ms + turbid_chat::state::PROMPT_ARM_MS;
+    update(&mut s, Msg::Tick(t));
     update(
         &mut s,
         Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),

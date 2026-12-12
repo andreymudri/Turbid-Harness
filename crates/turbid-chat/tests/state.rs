@@ -4,7 +4,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
-use turbid_chat::state::{ChatState, Effect, EngineState, Msg, update};
+use turbid_chat::state::{ChatState, Effect, EngineState, Msg, PROMPT_ARM_MS, update};
 use turbid_chat::transcript::{Kind, ToolStatus};
 use turbid_engine::EngineEvent;
 use turbid_engine::protocol::{ControlOut, Inbound, InitInfo, PermissionAnswer};
@@ -49,6 +49,12 @@ fn typed(s: &mut ChatState, text: &str) {
 
 fn line(v: Value) -> Msg {
     Msg::Engine(EngineEvent::Line(Box::new(Inbound::from_value(v))))
+}
+
+/// Let the arming delay of a permission prompt pass.
+fn arm(s: &mut ChatState) {
+    let t = s.now_ms + PROMPT_ARM_MS;
+    update(s, Msg::Tick(t));
 }
 
 fn ready() -> ChatState {
@@ -106,6 +112,7 @@ fn a_recorded_turn_builds_the_transcript_and_asks_for_permission() {
             let p = s.prompts.front().unwrap();
             assert_eq!(p.ask.tool_name, "Write");
             assert_eq!(p.choices().len(), 3, "allow, allow and remember, deny");
+            arm(&mut s);
             let fx = update(&mut s, key(KeyCode::Enter));
             match &fx[..] {
                 [
@@ -158,6 +165,7 @@ fn remember_and_deny_answers() {
         s.prompts[0].choices()[1],
         "Yes, and don't ask again for Bash(ls)"
     );
+    arm(&mut s);
     let fx = update(&mut s, key(KeyCode::Char('2')));
     match &fx[..] {
         [
@@ -303,4 +311,121 @@ fn subagent_messages_nest_under_their_task() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+fn bash_ask(id: &str) -> Msg {
+    line(
+        json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf build"}, "tool_use_id": "t1"}}),
+    )
+}
+
+#[test]
+fn keys_meant_for_the_input_never_allow_a_prompt_that_just_appeared() {
+    let mut s = ready();
+    update(&mut s, Msg::Tick(10_000));
+    typed(&mut s, "is this ok? ");
+    update(&mut s, bash_ask("r1"));
+    for k in [KeyCode::Char('y'), KeyCode::Char('1'), KeyCode::Enter] {
+        assert!(update(&mut s, key(k)).is_empty(), "{k:?} allowed at once");
+    }
+    assert_eq!(s.prompts.len(), 1);
+    update(&mut s, Msg::Tick(10_000 + PROMPT_ARM_MS));
+    let fx = update(&mut s, key(KeyCode::Char('y')));
+    assert!(
+        matches!(
+            &fx[..],
+            [Effect::Permission {
+                answer: PermissionAnswer::Allow { .. },
+                ..
+            }]
+        ),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn deny_works_at_once() {
+    let mut s = ready();
+    update(&mut s, bash_ask("r1"));
+    let fx = update(&mut s, key(KeyCode::Esc));
+    assert!(
+        matches!(
+            &fx[..],
+            [Effect::Permission {
+                answer: PermissionAnswer::Deny { .. },
+                ..
+            }]
+        ),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn a_restart_drops_prompts_from_the_child_that_died() {
+    let mut s = ready();
+    update(&mut s, bash_ask("r1"));
+    update(
+        &mut s,
+        Msg::Engine(EngineEvent::Restarting {
+            attempt: 1,
+            wait: std::time::Duration::from_millis(200),
+            stderr_tail: String::new(),
+        }),
+    );
+    assert!(s.prompts.is_empty());
+    typed(&mut s, "hello");
+    assert_eq!(s.input.text(), "hello");
+}
+
+#[test]
+fn a_message_to_a_dead_engine_is_kept_and_ctrl_c_still_quits() {
+    let mut s = ready();
+    update(
+        &mut s,
+        Msg::Engine(EngineEvent::Dead {
+            stderr_tail: "boom".into(),
+        }),
+    );
+    typed(&mut s, "hi");
+    let fx = update(&mut s, key(KeyCode::Enter));
+    assert!(
+        matches!(&fx[..], [Effect::Send(_)]),
+        "kept by the engine: {fx:?}"
+    );
+    assert!(!s.busy);
+    update(&mut s, ctrl('c'));
+    let fx = update(&mut s, ctrl('c'));
+    assert!(fx.contains(&Effect::Quit), "{fx:?}");
+}
+
+#[test]
+fn a_failed_attach_kills_the_engine_state_with_a_notice() {
+    let mut s = ChatState::new(ChatTheme::plain(), "…");
+    update(&mut s, Msg::AttachFailed("pin is not trusted".into()));
+    assert!(matches!(s.status.engine, EngineState::Dead(_)));
+    assert!(s.transcript.blocks.iter().any(|b| matches!(
+        &b.kind,
+        Kind::Notice { text, .. } if text.contains("not trusted")
+    )));
+}
+
+#[test]
+fn paste_goes_to_the_input_but_not_while_a_prompt_is_open() {
+    let mut s = ready();
+    update(&mut s, Msg::Paste("pasted".into()));
+    assert_eq!(s.input.text(), "pasted");
+    update(&mut s, bash_ask("r1"));
+    update(&mut s, Msg::Paste("y\n".into()));
+    assert_eq!(s.input.text(), "pasted");
+    assert_eq!(s.prompts.len(), 1);
+}
+
+#[test]
+fn the_quit_window_expires() {
+    let mut s = ready();
+    update(&mut s, Msg::Tick(1_000));
+    update(&mut s, ctrl('c'));
+    assert!(s.quit_armed());
+    update(&mut s, Msg::Tick(1_000 + 2_001));
+    assert!(!s.quit_armed());
 }

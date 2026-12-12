@@ -24,13 +24,28 @@ fn route(r: &RouteChoice) -> Route {
     }
 }
 
+/// What a chat launch request prepares: the route the chat asked for, nothing else.
+pub async fn prepared(
+    ctx: &RunContext,
+    args: &RunArgs,
+    req: &RelaunchRequest,
+    dry_run: bool,
+) -> anyhow::Result<Prepared> {
+    prepare(ctx, args, &route(&req.route), dry_run).await
+}
+
+/// `NO_COLOR` set to anything but the empty string turns colour off (no-color.org).
+pub fn no_color(var: Option<std::ffi::OsString>) -> bool {
+    var.is_some_and(|v| !v.is_empty())
+}
+
 /// The launch for one route, as the chat's engine wants it.
 pub async fn launch(
     ctx: &RunContext,
     args: &RunArgs,
     req: &RelaunchRequest,
 ) -> anyhow::Result<Launched> {
-    let p: Prepared = prepare(ctx, args, &route(&req.route), false).await?;
+    let p = prepared(ctx, args, req, false).await?;
     let spec = p.launch_spec(&ctx.cwd);
     let Prepared { notes, guard, .. } = p;
     Ok(Launched {
@@ -56,7 +71,7 @@ pub fn resume_arg(args: &[String]) -> Option<String> {
 
 pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
     let journal = ctx.paths.data_dir.join("chat.db");
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let no_color = no_color(std::env::var_os("NO_COLOR"));
     let resume = resume_arg(&args.claude_args);
     let shared = Arc::new((ctx, args));
     let launcher: Launcher = Arc::new(move |req: RelaunchRequest| {

@@ -1939,6 +1939,58 @@ mod chat_launch_tests {
     }
 
     #[tokio::test]
+    async fn each_chat_route_request_prepares_that_route() {
+        use turbid_chat::{RelaunchRequest, RouteChoice};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let c = ctx(dir.path(), |c| {
+            c.mode = Mode::Pin;
+            c.pin = Some(Target {
+                kind: TargetKind::Local,
+                name: "qwen".into(),
+            });
+            c.backends.insert(
+                "qwen".into(),
+                turbid_core::config::BackendConfig {
+                    kind: turbid_core::config::BackendKind::Ollama,
+                    url: "http://127.0.0.1:9".into(),
+                    model: None,
+                    context: Some(8192),
+                    slots: 1,
+                    enabled: true,
+                    api_key_env: None,
+                },
+            );
+        });
+        let a = args(None, false);
+        for (choice, want) in [
+            (RouteChoice::Default, "local:qwen"),
+            (RouteChoice::Claude, "claude"),
+            (RouteChoice::Local("qwen".into()), "local:qwen"),
+        ] {
+            let req = RelaunchRequest {
+                route: choice.clone(),
+                resume: None,
+            };
+            let p = crate::chat::prepared(&c, &a, &req, true)
+                .await
+                .expect("prepared");
+            assert_eq!(p.route_name(), want, "{choice:?}");
+        }
+        let req = RelaunchRequest {
+            route: RouteChoice::Local("nope".into()),
+            resume: None,
+        };
+        assert!(crate::chat::prepared(&c, &a, &req, true).await.is_err());
+    }
+
+    #[test]
+    fn no_color_is_any_non_empty_value() {
+        assert!(!crate::chat::no_color(None));
+        assert!(!crate::chat::no_color(Some("".into())));
+        assert!(crate::chat::no_color(Some("1".into())));
+    }
+
+    #[tokio::test]
     async fn an_ignored_untrusted_pin_still_refuses_in_the_chat() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut c = ctx(dir.path(), |c| c.mode = Mode::Pin);

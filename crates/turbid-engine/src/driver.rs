@@ -199,6 +199,8 @@ struct Engine {
     pending: HashMap<String, oneshot::Sender<Result<Value, String>>>,
     backoff: Backoff,
     next_id: u64,
+    /// Shutdown arrived while waiting to restart.
+    stopping: bool,
 }
 
 impl Engine {
@@ -212,6 +214,7 @@ impl Engine {
             pending: HashMap::new(),
             backoff: Backoff::default(),
             next_id: 0,
+            stopping: false,
         }
     }
 
@@ -268,6 +271,13 @@ impl Engine {
                     }
                     Some(Cmd::Relaunch { spec, resume, chat }) => {
                         stop(c).await;
+                        // Lines the old child wrote before it stopped still count: an echo
+                        // among them acks a message, so the next child does not get it again.
+                        while let Ok(Some(line)) =
+                            tokio::time::timeout(EXIT_GRACE, c.lines.recv()).await
+                        {
+                            self.on_line(c, &line).await;
+                        }
                         self.fail_pending("Claude Code was relaunched");
                         self.switch(*spec, resume, chat);
                         child = self.spawn_or_dead().await;
@@ -281,7 +291,10 @@ impl Engine {
                         let _ = tokio::time::timeout(EXIT_GRACE, c.proc.wait()).await;
                         let _ = c.proc.kill().await;
                         self.fail_pending("Claude Code exited");
-                        child = self.restart(tail).await;
+                        child = self.restart(tail, &mut cmds).await;
+                        if self.stopping {
+                            break;
+                        }
                     }
                 },
             }
@@ -306,7 +319,13 @@ impl Engine {
         }
     }
 
-    async fn restart(&mut self, stderr_tail: String) -> Option<Child> {
+    /// Restart after a crash, with backoff. Commands are still served while waiting, so a
+    /// shutdown or relaunch never waits out the backoff.
+    async fn restart(
+        &mut self,
+        stderr_tail: String,
+        cmds: &mut mpsc::UnboundedReceiver<Cmd>,
+    ) -> Option<Child> {
         loop {
             let Some(wait) = self.backoff.next_wait() else {
                 self.emit(EngineEvent::Dead { stderr_tail });
@@ -317,7 +336,31 @@ impl Engine {
                 wait,
                 stderr_tail: stderr_tail.clone(),
             });
-            tokio::time::sleep(wait).await;
+            let sleep = tokio::time::sleep(wait);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    () = &mut sleep => break,
+                    cmd = cmds.recv() => match cmd {
+                        None | Some(Cmd::Shutdown) => {
+                            self.stopping = true;
+                            return None;
+                        }
+                        Some(Cmd::Relaunch { spec, resume, chat }) => {
+                            self.switch(*spec, resume, chat);
+                            return self.spawn_or_dead().await;
+                        }
+                        Some(Cmd::Request { reply, .. }) => {
+                            let _ = reply.send(Err("Claude Code is restarting".to_owned()));
+                        }
+                        Some(Cmd::User { uuid, body, text }) => {
+                            // Journaled: the restarted child gets it with the other unacked.
+                            let _ = self.journal.append(&self.chat, &uuid, &body, &text);
+                        }
+                        Some(Cmd::Permission { .. }) => {}
+                    },
+                }
+            }
             match self.spawn().await {
                 Ok(c) => return Some(c),
                 Err(e) => tracing::warn!("restart failed: {e:#}"),

@@ -25,12 +25,46 @@ pub struct Change {
     pub first_line: Option<usize>,
 }
 
+/// The largest file read to show what an edit replaces.
+pub const MAX_READ: u64 = 1024 * 1024;
+
+/// The file an edit targets, as it is now: `Ok(None)` when it does not exist. The path comes
+/// from the model, so only a regular file up to [`MAX_READ`] bytes is read: a FIFO would block
+/// the UI forever and `/dev/zero` would never end. `stat` does not open the file, so checking
+/// first never blocks.
+pub fn read_current(path: &str) -> Result<Option<String>, String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read the current file: {e}")),
+    };
+    if !meta.is_file() {
+        return Err("not a regular file; its current content is not shown".to_owned());
+    }
+    if meta.len() > MAX_READ {
+        return Err(format!(
+            "current file is {} bytes; too large to show",
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(
+            std::fs::File::open(path).map_err(|e| format!("cannot read the current file: {e}"))?,
+            MAX_READ,
+        ),
+        &mut buf,
+    )
+    .map_err(|e| format!("cannot read the current file: {e}"))?;
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 impl Change {
     /// The change a tool call proposes, if it is a file edit.
     pub fn from_tool(name: &str, input: &Value) -> Option<Self> {
         let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
         let path = s(input, "file_path").or_else(|| s(input, "path"))?;
-        let current = || std::fs::read_to_string(&path).ok();
+        let current = || read_current(&path).ok().flatten();
         let (hunks, first_line) = match name {
             "Edit" => {
                 let old = s(input, "old_string")?;
@@ -51,7 +85,11 @@ impl Change {
             }
             "Write" => {
                 let new = s(input, "content")?;
-                (vec![(current().unwrap_or_default(), new)], Some(1))
+                let old = match read_current(&path) {
+                    Ok(f) => f.unwrap_or_default(),
+                    Err(why) => format!("({why})\n"),
+                };
+                (vec![(old, new)], Some(1))
             }
             _ => return None,
         };
@@ -357,6 +395,49 @@ fn word_pieces(old: &str, new: &str, theme: &ChatTheme) -> (Vec<Piece>, Vec<Piec
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_small_regular_files_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = fifo.to_string_lossy().into_owned();
+        // On a thread: if it opened the FIFO it would block forever.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Change::from_tool(
+                "Write",
+                &json!({"file_path": path, "content": "x"}),
+            ));
+        });
+        let c = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO blocked the read")
+            .unwrap();
+        assert!(c.hunks[0].0.contains("not a regular file"), "{:?}", c.hunks);
+        let dev =
+            Change::from_tool("Write", &json!({"file_path": "/dev/zero", "content": "x"})).unwrap();
+        assert!(dev.hunks[0].0.contains("not a regular file"));
+        let big = dir.path().join("big");
+        std::fs::write(&big, vec![b'a'; usize::try_from(MAX_READ).unwrap() + 1]).unwrap();
+        let c = Change::from_tool(
+            "Write",
+            &json!({"file_path": big.to_string_lossy(), "content": "x"}),
+        )
+        .unwrap();
+        assert!(
+            c.hunks[0].0.contains("too large"),
+            "{:?}",
+            &c.hunks[0].0[..40.min(c.hunks[0].0.len())]
+        );
+        assert_eq!(read_current("/nonexistent/turbid-test/x"), Ok(None));
+    }
 
     fn plain(lines: &[Line<'_>]) -> Vec<String> {
         lines

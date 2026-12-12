@@ -294,7 +294,14 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     let _ = std::process::Command::new("kill")
                         .args(["-TSTP", &std::process::id().to_string()])
                         .status();
-                    let _ = cont_sig.recv().await;
+                    // Without job control (an orphaned process group: `tmux new 'turbid run'`,
+                    // `kitty turbid run`) the kernel discards SIGTSTP and no SIGCONT ever comes;
+                    // never wait for it forever. A real stop resumes with SIGCONT pending.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(300),
+                        cont_sig.recv(),
+                    )
+                    .await;
                     enter()?;
                     term.terminal.clear()?;
                     dirty = true;

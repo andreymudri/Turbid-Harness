@@ -336,6 +336,125 @@ async fn gives_up_after_three_failed_restarts() {
 }
 
 #[tokio::test]
+async fn restarts_wait_200ms_then_1s_then_5s() {
+    let fake = Fake::new(&[json!({"die": 2})]);
+    let (_h, mut rx) = fake.start("chat-w");
+    let mut waits = Vec::new();
+    until(&mut rx, |e| match e {
+        EngineEvent::Restarting { wait, .. } => {
+            waits.push(*wait);
+            None
+        }
+        EngineEvent::Dead { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        waits,
+        [
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+            Duration::from_secs(5)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_out_the_backoff() {
+    let fake = Fake::new(&[json!({"die": 2})]);
+    let (h, mut rx) = fake.start("chat-s");
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Restarting { attempt: 3, .. }).then_some(())
+    })
+    .await;
+    let t = std::time::Instant::now();
+    h.shutdown();
+    until(&mut rx, |e| matches!(e, EngineEvent::Exited).then_some(())).await;
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn a_finished_turn_resets_the_restart_count() {
+    // Every run answers one message, then dies once: four crashes, none in a row.
+    let mut steps = vec![
+        json!({"expect": "user"}),
+        json!({"echo_last": true}),
+        result_line(),
+    ];
+    for k in 1..=4 {
+        steps.push(json!({"die_once": {"code": 9, "key": format!("r{k}")}}));
+    }
+    let fake = Fake::new(&steps);
+    let (h, mut rx) = fake.start("chat-r");
+    for i in 0..5 {
+        h.send_user(vec![out::text(&format!("m{i}"))], &format!("m{i}"));
+        until(&mut rx, |e| match e {
+            EngineEvent::Line(l) if matches!(l.as_ref(), Inbound::Result(_)) => Some(()),
+            EngineEvent::Dead { .. } => panic!("gave up after crashes separated by turns"),
+            _ => None,
+        })
+        .await;
+    }
+    h.shutdown();
+    until(&mut rx, |e| matches!(e, EngineEvent::Exited).then_some(())).await;
+    assert_eq!(fake.argvs().len(), 5);
+}
+
+#[tokio::test]
+async fn a_dead_engine_comes_back_on_relaunch_with_what_was_kept() {
+    let fake = Fake::new(&[json!({"die": 2})]);
+    let (h, mut rx) = fake.start("chat-x");
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Dead { .. }).then_some(())
+    })
+    .await;
+    let kept = h.send_user(vec![out::text("kept")], "kept");
+    write_scenario(
+        &fake.path("scenario.jsonl"),
+        &[json!({"expect": "user", "echo": true}), result_line()],
+    );
+    h.relaunch(fake.spec(&["--model", "m"]), None, "chat-x");
+    until(&mut rx, |e| match e {
+        EngineEvent::Line(l) if matches!(l.as_ref(), Inbound::Result(_)) => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(fake.echoed(), vec![kept]);
+    h.shutdown();
+    until(&mut rx, |e| matches!(e, EngineEvent::Exited).then_some(())).await;
+}
+
+#[tokio::test]
+async fn relaunch_into_the_same_chat_sends_nothing_twice() {
+    // The child takes and echoes the message; the relaunch comes before the echo is read.
+    let fake = Fake::new(&[json!({"expect": "user", "echo": true})]);
+    let (h, mut rx) = fake.start("c");
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Ready(_)).then_some(())
+    })
+    .await;
+    let uuid = h.send_user(vec![out::text("once")], "once");
+    h.relaunch(
+        fake.spec(&["--model", "m"]),
+        Some("fake-session-1".into()),
+        "c",
+    );
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Spawned { resumed: Some(_) }).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    h.shutdown();
+    until(&mut rx, |e| matches!(e, EngineEvent::Exited).then_some(())).await;
+    let sent = fake
+        .stdin_lines()
+        .iter()
+        .filter(|v| v["uuid"] == uuid.as_str())
+        .count();
+    assert_eq!(sent, 1, "message written {sent} times");
+}
+
+#[tokio::test]
 async fn relaunch_into_a_new_chat_carries_nothing() {
     // The first child takes the message and never echoes it: it is pending in chat "local".
     let fake = Fake::new(&[json!({"expect": "user"}), json!({"sleep_ms": 60000})]);
