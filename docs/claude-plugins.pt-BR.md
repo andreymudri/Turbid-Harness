@@ -66,6 +66,18 @@ O nome pode ser o nome do plugin, o nome da entrada no marketplace ou o id compl
 (`fleetmates@synced`). No `.turbid.toml` de um repo a tabela precisa de `turbid trust`, porque
 `local_mcp` inicia programas.
 
+Quando dois plugins respondem pelo mesmo nome (o mesmo plugin vindo de dois marketplaces, por
+exemplo), os comandos `turbid plugins` gravam o id completo, e um nome compartilhado em
+`local_mcp` não inicia os servidores de nenhum dos dois. Os comandos gravam a sua config de
+usuário; quando um `.turbid.toml` confiável define a mesma lista, ele vence, e o comando avisa
+e sai com 1.
+
+Um plugin sincronizado que você desligou nas suas configurações do Claude Code continua
+desligado no Turbid mesmo que o `.claude/settings*.json` de um projeto o ligue: o Turbid
+carrega plugins sincronizados por conta própria com `--plugin-dir`, passando por cima dessa
+chave. O Turbid só lê arquivos de plugin que sejam arquivos comuns dentro da pasta do plugin,
+symlinks incluídos.
+
 ## O custo em contexto
 
 O Claude Code põe uma linha por skill, comando e agent (`- plugin:nome: descrição`) em toda
