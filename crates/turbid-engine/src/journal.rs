@@ -1,0 +1,153 @@
+//! The write-ahead journal of user messages.
+//!
+//! Every message is written here before it goes to Claude Code and marked when Claude Code
+//! echoes it back (`--replay-user-messages` keeps the host's `uuid`). After a crash the driver
+//! re-sends, in order, what was never echoed. The journal also keeps every prompt for history
+//! search and remembers which route each chat ran on.
+
+use rusqlite::{Connection, OptionalExtension as _, params};
+use serde_json::Value;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Journal {
+    db: Connection,
+}
+
+/// A prompt from history: its text and when it was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub chat: String,
+    pub text: String,
+    pub sent_ms: i64,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+impl Journal {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn in_memory() -> anyhow::Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(db: Connection) -> anyhow::Result<Self> {
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS messages (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 uuid TEXT NOT NULL UNIQUE,
+                 chat TEXT NOT NULL,
+                 body TEXT NOT NULL,
+                 text TEXT NOT NULL,
+                 acked INTEGER NOT NULL DEFAULT 0,
+                 dropped INTEGER NOT NULL DEFAULT 0,
+                 sent_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat, acked);
+             CREATE TABLE IF NOT EXISTS chats (
+                 chat TEXT PRIMARY KEY,
+                 claude_session TEXT,
+                 route TEXT NOT NULL,
+                 updated_ms INTEGER NOT NULL
+             );",
+        )?;
+        Ok(Self { db })
+    }
+
+    /// Record a message before it is sent. `text` is what history search shows.
+    pub fn append(&self, chat: &str, uuid: &str, body: &Value, text: &str) -> anyhow::Result<()> {
+        self.db.execute(
+            "INSERT INTO messages (uuid, chat, body, text, sent_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![uuid, chat, body.to_string(), text, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Claude Code echoed this message: it will never be re-sent.
+    pub fn ack(&self, uuid: &str) -> anyhow::Result<bool> {
+        Ok(self.db.execute(
+            "UPDATE messages SET acked = 1 WHERE uuid = ?1",
+            params![uuid],
+        )? > 0)
+    }
+
+    /// Messages of `chat` sent but never echoed, oldest first.
+    pub fn unacked(&self, chat: &str) -> anyhow::Result<Vec<(String, Value)>> {
+        let mut st = self.db.prepare(
+            "SELECT uuid, body FROM messages WHERE chat = ?1 AND acked = 0 AND dropped = 0 ORDER BY seq",
+        )?;
+        let rows = st.query_map(params![chat], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (uuid, body) = row?;
+            out.push((uuid, serde_json::from_str(&body)?));
+        }
+        Ok(out)
+    }
+
+    /// Never re-send anything still pending in `chat` (a route switch that must not carry it).
+    pub fn drop_pending(&self, chat: &str) -> anyhow::Result<usize> {
+        Ok(self.db.execute(
+            "UPDATE messages SET dropped = 1 WHERE chat = ?1 AND acked = 0",
+            params![chat],
+        )?)
+    }
+
+    /// Prompts across all chats, newest first.
+    pub fn prompts(&self, limit: usize) -> anyhow::Result<Vec<Prompt>> {
+        let mut st = self.db.prepare(
+            "SELECT chat, text, sent_ms FROM messages WHERE text != '' ORDER BY seq DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+            Ok(Prompt {
+                chat: r.get(0)?,
+                text: r.get(1)?,
+                sent_ms: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Remember the Claude Code session and route of a chat.
+    pub fn set_chat(
+        &self,
+        chat: &str,
+        claude_session: Option<&str>,
+        route: &str,
+    ) -> anyhow::Result<()> {
+        self.db.execute(
+            "INSERT INTO chats (chat, claude_session, route, updated_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(chat) DO UPDATE SET
+                 claude_session = COALESCE(excluded.claude_session, chats.claude_session),
+                 route = excluded.route, updated_ms = excluded.updated_ms",
+            params![chat, claude_session, route, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// The route Turbid last used for a Claude Code session.
+    pub fn route_of_session(&self, claude_session: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT route FROM chats WHERE claude_session = ?1 ORDER BY updated_ms DESC LIMIT 1",
+                params![claude_session],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+}
