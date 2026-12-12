@@ -306,12 +306,12 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T9
 
-- [ ] **Step 1:** PTY tests (portable-pty, release build): first frame < 50 ms p95 of 20; key →
+- [x] **Step 1:** PTY tests (portable-pty, release build): first frame < 50 ms p95 of 20; key →
   frame < 16 ms p99 under a 5,000 tok/s scenario; 10,000-message scroll frame < 16 ms; RSS
   < 60 MB. Terminal restored after SIGTERM, SIGHUP and a forced panic; after SIGTSTP the
   terminal is cooked, and after SIGCONT the chat redraws. The first-frame test uses a route whose
   preparation is slowed to 2 s, proving it is off the first-frame path.
-- [ ] **Step 2:** Theme lint: no `Color::` literal outside `turbid-tui/src/theme.rs`.
-- [ ] **Step 3:** CI job `chat-gates` (release) runs them; doctor checks `claude --version`
+- [x] **Step 2:** Theme lint: no `Color::` literal outside `turbid-tui/src/theme.rs`.
+- [x] **Step 3:** CI job `chat-gates` (release) runs them; doctor checks `claude --version`
   against the tested range `>=2.1.346,<2.2`.
-- [ ] **Step 4:** Docs EN + PT-BR, validation report C3.
+- [x] **Step 4:** Docs EN + PT-BR, validation report C3.
