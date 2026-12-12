@@ -164,6 +164,10 @@ pub enum Msg {
     Sessions(Vec<SessionInfo>),
     /// The messages of a resumed session, to show again.
     History(Vec<HistoryItem>),
+    /// The project's files, for `@`.
+    Files(Vec<String>),
+    /// The clipboard's image as a block, or why there is none.
+    ClipboardImage(Result<Value, String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -188,6 +192,10 @@ pub enum Effect {
     LoadHistory(std::path::PathBuf),
     /// Open the management screens (F2).
     Manage,
+    /// List the project's files for `@` (answered with [`Msg::Files`]).
+    LoadFiles,
+    /// Read an image from the clipboard (answered with [`Msg::ClipboardImage`]).
+    ReadClipboard,
 }
 
 pub struct ChatState {
@@ -228,6 +236,16 @@ pub struct ChatState {
     pub pending_route: Option<String>,
     /// A route has attached at least once, so an engine is running.
     ever_attached: bool,
+    /// The project's files for `@`, once listed.
+    pub files: Option<Vec<String>>,
+    pub mention_sel: usize,
+    mention_dismissed: bool,
+    /// Image blocks attached to the message being typed; `[image N]` in the text is the Nth.
+    pub images: Vec<Value>,
+    /// An open transcript search (Ctrl+F).
+    pub search: Option<crate::search::Search>,
+    /// A block to bring into view at the next draw.
+    pub scroll_to: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,7 +320,25 @@ impl ChatState {
             esc_armed: false,
             pending_route: None,
             ever_attached: false,
+            files: None,
+            mention_sel: 0,
+            mention_dismissed: false,
+            images: Vec::new(),
+            search: None,
+            scroll_to: None,
         }
+    }
+
+    /// The `@` menu when the word at the cursor starts with `@`: where the word starts and the
+    /// matching files.
+    pub fn mentions(&self) -> Option<(usize, Vec<usize>)> {
+        if self.mention_dismissed || self.picker.is_some() || !self.prompts.is_empty() {
+            return None;
+        }
+        let (start, tok) = self.input.token_at_cursor('@')?;
+        let files = self.files.as_ref()?;
+        let q = tok.trim_start_matches('@').trim_start_matches('"');
+        Some((start, crate::mentions::matches(files, q)))
     }
 
     /// The route the conversation is on, or is about to be on.
@@ -387,10 +423,14 @@ impl ChatState {
         } else {
             text
         };
-        let o = Outgoing {
-            content: vec![out::text(&text)],
-            text,
-        };
+        let mut content = vec![out::text(&text)];
+        // Each `[image N]` still in the text sends the Nth attached image.
+        for (i, block) in std::mem::take(&mut self.images).into_iter().enumerate() {
+            if text.contains(&format!("[image {}]", i + 1)) {
+                content.push(block);
+            }
+        }
+        let o = Outgoing { content, text };
         self.send(o, effects);
     }
 }
@@ -409,8 +449,14 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         Msg::Resize(w, h) => s.size = (w, h),
         Msg::Scroll(d) => scroll(s, d),
         Msg::Paste(text) => {
-            if s.prompts.is_empty() {
-                s.input.insert(&text);
+            if s.prompts.is_empty() && s.picker.is_none() {
+                match crate::images::pasted_path(&text).map(|p| crate::images::load(&p)) {
+                    Some(Ok(block)) => attach_image(s, block),
+                    Some(Err(e)) => s
+                        .transcript
+                        .notice(format!("Image not attached: {e}"), Level::Warn),
+                    None => s.input.insert(&text),
+                }
             }
         }
         Msg::Key(k) => key(s, k, &mut fx),
@@ -458,6 +504,9 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::Sessions(list) => open_sessions(s, list),
+        Msg::Files(f) => s.files = Some(f),
+        Msg::ClipboardImage(Ok(block)) => attach_image(s, block),
+        Msg::ClipboardImage(Err(e)) => s.transcript.notice(e, Level::Warn),
         Msg::History(items) => {
             let n = items.len();
             for it in items {
@@ -558,9 +607,55 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         picker_key(s, k, fx);
         return;
     }
+    if s.search.is_some() {
+        search_key(s, k);
+        return;
+    }
     if k.code == KeyCode::Char('t') && ctrl {
         cycle_route(s, fx);
         return;
+    }
+    if k.code == KeyCode::Char('r') && ctrl {
+        open_history(s);
+        return;
+    }
+    if k.code == KeyCode::Char('f') && ctrl {
+        s.search = Some(crate::search::Search::default());
+        return;
+    }
+    if k.code == KeyCode::Char('v') && ctrl {
+        fx.push(Effect::ReadClipboard);
+        return;
+    }
+    if let Some((start, matches)) = s.mentions() {
+        let n = matches.len();
+        match k.code {
+            KeyCode::Up if n > 0 => {
+                s.mention_sel = (s.mention_sel + n - 1) % n;
+                return;
+            }
+            KeyCode::Down if n > 0 => {
+                s.mention_sel = (s.mention_sel + 1) % n;
+                return;
+            }
+            KeyCode::Esc => {
+                s.mention_dismissed = true;
+                return;
+            }
+            KeyCode::Tab | KeyCode::Enter if n > 0 && !shift && !alt => {
+                let path = s
+                    .files
+                    .as_ref()
+                    .and_then(|f| f.get(matches[s.mention_sel.min(n - 1)]))
+                    .cloned()
+                    .unwrap_or_default();
+                s.input
+                    .replace_token(start, &crate::mentions::mention(&path));
+                s.mention_sel = 0;
+                return;
+            }
+            _ => {}
+        }
     }
     if let Some((entries, matches)) = s.menu() {
         let n = matches.len();
@@ -646,12 +741,25 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
     if s.input.text() != before {
         s.menu_dismissed = false;
         s.menu_sel = 0;
+        s.mention_dismissed = false;
+        s.mention_sel = 0;
+        if s.files.is_none() && s.input.token_at_cursor('@').is_some() {
+            // Listed once, the first time an @ is typed.
+            s.files = Some(Vec::new());
+            fx.push(Effect::LoadFiles);
+        }
+        // An image chip deleted from the text drops its image.
+        let text = s.input.text().to_owned();
+        if !s.images.is_empty() && !text.contains("[image ") {
+            s.images.clear();
+        }
     }
 }
 
 const HELP: &str = "Keys: Enter send · Shift+Enter or Ctrl+J or \\ newline · Esc interrupt · \
 Ctrl+C clear, interrupt, then twice to quit · Ctrl+D quit · Ctrl+O details · Shift+Tab permission \
-mode · Ctrl+T switch route · PgUp/PgDn scroll · Ctrl+Z suspend.\n\
+mode · Ctrl+T switch route · PgUp/PgDn scroll · Ctrl+Z suspend · @ attach a file · Ctrl+V paste \
+an image · Ctrl+R earlier prompts · Ctrl+F find in the conversation.\n\
 Commands: /model, /permissions, /resume, /route claude|local[:backend], /clear, /help; any other \
 /command goes to Claude Code (built-ins, your commands, plugin skills).\n\
 Privacy: switching from a local route to Claude starts a fresh session; nothing from the local \
@@ -1023,9 +1131,88 @@ fn picker_key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
                 },
                 PickKind::Session => resume_session(s, &item.value, fx),
                 PickKind::Rewind => rewind(s, &item.value, fx),
+                PickKind::History => {
+                    s.input.clear();
+                    s.input.insert(&item.value);
+                }
             }
         }
         _ => {}
+    }
+}
+
+fn attach_image(s: &mut ChatState, block: Value) {
+    s.images.push(block);
+    let chip = format!("[image {}] ", s.images.len());
+    s.input.insert(&chip);
+}
+
+/// Ctrl+R: every earlier prompt (all sessions, newest first) to put back in the input.
+fn open_history(s: &mut ChatState) {
+    let mut seen = std::collections::HashSet::new();
+    let items: Vec<PickItem> = s
+        .input
+        .history()
+        .iter()
+        .rev()
+        .filter(|h| seen.insert((*h).clone()))
+        .map(|h| PickItem {
+            label: crate::text::truncate(&h.replace('\n', " ⏎ "), 100),
+            detail: String::new(),
+            value: h.clone(),
+            disabled: false,
+        })
+        .collect();
+    if items.is_empty() {
+        s.transcript.notice("No earlier prompts", Level::Info);
+        return;
+    }
+    s.picker = Some(Picker::new(PickKind::History, "Search prompts", items));
+}
+
+/// Keys while the transcript search is open: type to search, Enter or n for the next older
+/// hit, N for the next newer one, Esc to close.
+fn search_key(s: &mut ChatState, k: KeyEvent) {
+    let Some(se) = s.search.as_mut() else {
+        return;
+    };
+    let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+    let mut moved = false;
+    match k.code {
+        KeyCode::Esc => {
+            s.search = None;
+            return;
+        }
+        KeyCode::Enter if shift => {
+            se.current = se.current.saturating_sub(1);
+            moved = true;
+        }
+        KeyCode::Enter => {
+            if se.current + 1 < se.hits.len() {
+                se.current += 1;
+            }
+            moved = true;
+        }
+        KeyCode::Backspace => {
+            se.query.pop();
+        }
+        KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+            se.query.push(c);
+        }
+        _ => return,
+    }
+    if !moved {
+        se.hits = crate::search::hits(&s.transcript, &se.query);
+        se.current = 0;
+    }
+    // Hits are oldest first; `current` counts from the newest.
+    if let Some(&block) = se
+        .hits
+        .len()
+        .checked_sub(se.current + 1)
+        .and_then(|i| se.hits.get(i))
+    {
+        s.scroll_to = Some(block);
     }
 }
 

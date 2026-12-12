@@ -137,6 +137,7 @@ pub enum PickKind {
     Route,
     Session,
     Rewind,
+    History,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

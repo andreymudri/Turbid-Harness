@@ -53,6 +53,10 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
         0
     };
     let tw = w - todo_w;
+    if let Some(i) = s.scroll_to.take() {
+        // A search hit: its last line at the bottom of the transcript area.
+        s.scroll = s.transcript.rows_after(i, tw, &theme, route);
+    }
     let (lines, _top) = s.transcript.visible(tw, trans_h, s.scroll, &theme, route);
     if todo_w > 0 {
         let r = Rect::new(
@@ -223,6 +227,56 @@ fn below_lines(s: &ChatState, w: usize, max: usize) -> Vec<Line<'static>> {
             ]));
         }
         return out;
+    }
+    if let Some(q) = &s.search {
+        let count = if q.query.is_empty() {
+            String::new()
+        } else if q.hits.is_empty() {
+            "  no match".to_owned()
+        } else {
+            format!("  {}/{}", q.current + 1, q.hits.len())
+        };
+        return vec![Line::from(vec![
+            Span::styled(" find ", theme.heading),
+            Span::styled(truncate(&q.query, w / 2), theme.user),
+            Span::styled(count, theme.base.dim),
+            Span::styled(
+                "  · enter older · shift+enter newer · esc close",
+                theme.base.dim,
+            ),
+        ])];
+    }
+    if let Some((_, matches)) = s.mentions() {
+        let files = s.files.as_deref().unwrap_or_default();
+        if matches.is_empty() {
+            return vec![Line::from(Span::styled(
+                "  no matching file",
+                theme.base.dim,
+            ))];
+        }
+        let sel = s.mention_sel.min(matches.len() - 1);
+        let rows = max.min(matches.len());
+        let start = sel.saturating_sub(rows.saturating_sub(1));
+        return matches
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(rows)
+            .map(|(k, &i)| {
+                let selected = k == sel;
+                Line::from(vec![
+                    Span::styled(if selected { "› " } else { "  " }, theme.user),
+                    Span::styled(
+                        truncate(&files[i], w.saturating_sub(4)),
+                        if selected {
+                            theme.user
+                        } else {
+                            theme.base.text
+                        },
+                    ),
+                ])
+            })
+            .collect();
     }
     let Some((entries, matches)) = s.menu() else {
         return Vec::new();

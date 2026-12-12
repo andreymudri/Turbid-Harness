@@ -1,0 +1,157 @@
+//! Pasted images: a pasted path to an image file, or an image on the clipboard (Ctrl+V), sent
+//! as a base64 `image` block next to the text.
+
+use base64::Engine as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Images larger than this are refused (the Messages API limit is 5 MB per image).
+pub const MAX_IMAGE: u64 = 5 * 1024 * 1024;
+
+/// The media type for an image file name, by extension.
+pub fn media_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// When pasted text is just the path of an image file (terminals paste dropped files this way,
+/// sometimes quoted or as a `file://` URL), that path.
+pub fn pasted_path(text: &str) -> Option<PathBuf> {
+    let t = text.trim();
+    if t.contains('\n') {
+        return None;
+    }
+    let t = t
+        .strip_prefix('\'')
+        .and_then(|x| x.strip_suffix('\''))
+        .or_else(|| t.strip_prefix('"').and_then(|x| x.strip_suffix('"')))
+        .unwrap_or(t);
+    let t = t.strip_prefix("file://").unwrap_or(t);
+    let t = t.replace("\\ ", " ");
+    let p = PathBuf::from(t);
+    media_type(&p)?;
+    let meta = std::fs::metadata(&p).ok()?;
+    meta.is_file().then_some(p)
+}
+
+/// The base64 `image` block for `bytes`.
+pub fn block(media_type: &str, bytes: &[u8]) -> serde_json::Value {
+    turbid_engine::protocol::out::image_base64(
+        media_type,
+        &base64::engine::general_purpose::STANDARD.encode(bytes),
+    )
+}
+
+/// Read an image file as a block, refusing anything over [`MAX_IMAGE`].
+pub fn load(path: &Path) -> Result<serde_json::Value, String> {
+    let mt = media_type(path).ok_or("not a png, jpg, gif or webp file")?;
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    if meta.len() > MAX_IMAGE {
+        return Err(format!(
+            "{} bytes; images over 5 MB are not sent",
+            meta.len()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(block(mt, &bytes))
+}
+
+/// A PNG on the clipboard, read with `wl-paste` (Wayland) or `xclip` (X11), each given two
+/// seconds. `None` when neither has one.
+pub fn clipboard_png() -> Option<Vec<u8>> {
+    let tries: [(&str, &[&str]); 2] = [
+        ("wl-paste", &["--no-newline", "--type", "image/png"]),
+        (
+            "xclip",
+            &["-selection", "clipboard", "-t", "image/png", "-o"],
+        ),
+    ];
+    tries
+        .into_iter()
+        .find_map(|(cmd, args)| png_from(cmd, args, Duration::from_secs(2)))
+}
+
+/// The PNG that `cmd` prints within `limit`, if it prints one of at most [`MAX_IMAGE`] bytes.
+pub fn png_from(cmd: &str, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
+    let mut child = std::process::Command::new(cmd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // Read while it runs: an image is bigger than the pipe buffer, so waiting for the exit
+    // first would block the child on a full pipe until the deadline.
+    let reader = child.stdout.take().map(|mut so| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = std::io::Read::read_to_end(
+                &mut std::io::Read::take(&mut so, MAX_IMAGE + 1),
+                &mut out,
+            );
+            out
+        })
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let out = reader.and_then(|r| r.join().ok()).unwrap_or_default();
+    // A PNG starts with its signature; anything else is an error message or nothing. A child
+    // cut off at the deadline left a partial image.
+    (finished && out.starts_with(b"\x89PNG\r\n\x1a\n") && out.len() as u64 <= MAX_IMAGE)
+        .then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasted_paths_are_recognised_quoted_or_as_urls() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("shot one.PNG");
+        std::fs::write(&p, b"\x89PNG\r\n\x1a\n").unwrap();
+        let s = p.to_string_lossy().into_owned();
+        assert_eq!(pasted_path(&s), Some(p.clone()));
+        assert_eq!(pasted_path(&format!("'{s}'")), Some(p.clone()));
+        assert_eq!(pasted_path(&format!("file://{s}")), Some(p.clone()));
+        assert_eq!(pasted_path(&s.replace(' ', "\\ ")), Some(p.clone()));
+        assert_eq!(pasted_path("just some text"), None);
+        assert_eq!(
+            pasted_path(&d.path().join("missing.png").to_string_lossy()),
+            None
+        );
+        let block = load(&p).unwrap();
+        assert_eq!(block["source"]["media_type"], "image/png");
+    }
+
+    #[test]
+    fn a_clipboard_image_larger_than_the_pipe_buffer_is_read_whole() {
+        // 1 MiB after the signature: far past a 64 KiB pipe.
+        let script = "printf '\\211PNG\\r\\n\\032\\n'; head -c 1048576 /dev/zero";
+        let png = png_from("sh", &["-c", script], Duration::from_secs(5)).unwrap();
+        assert_eq!(png.len(), 8 + 1_048_576);
+        assert!(png_from("sh", &["-c", "echo no image"], Duration::from_secs(5)).is_none());
+        assert!(png_from("no-such-clipboard-tool", &[], Duration::from_secs(1)).is_none());
+    }
+}

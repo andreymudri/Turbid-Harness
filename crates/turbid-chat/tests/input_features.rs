@@ -1,0 +1,229 @@
+//! `@` file mentions, pasted images, Ctrl+R prompt history and Ctrl+F transcript search.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use serde_json::{Value, json};
+use turbid_chat::state::{ChatState, Effect, Msg, update};
+use turbid_chat::view;
+use turbid_engine::EngineEvent;
+use turbid_engine::protocol::Inbound;
+use turbid_tui::theme::ChatTheme;
+
+fn key(code: KeyCode) -> Msg {
+    Msg::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn ctrl(c: char) -> Msg {
+    Msg::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+fn line(v: Value) -> Msg {
+    Msg::Engine(EngineEvent::Line(Box::new(Inbound::from_value(v))))
+}
+
+fn ready() -> ChatState {
+    let mut s = ChatState::new(ChatTheme::plain(), "claude");
+    update(
+        &mut s,
+        Msg::Attached {
+            route: "claude".into(),
+            notes: vec![],
+        },
+    );
+    update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+    s
+}
+
+fn typed(s: &mut ChatState, text: &str) -> Vec<Effect> {
+    let mut fx = Vec::new();
+    for c in text.chars() {
+        fx.extend(update(s, key(KeyCode::Char(c))));
+    }
+    fx
+}
+
+fn screen(s: &mut ChatState, w: u16, h: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| view::draw(f, s)).unwrap();
+    let b = t.backend().buffer().clone();
+    (0..h)
+        .map(|y| (0..w).map(|x| b[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn sent(fx: &[Effect]) -> &turbid_chat::state::Outgoing {
+    match fx {
+        [Effect::Send(o)] => o,
+        other => panic!("expected one send: {other:?}"),
+    }
+}
+
+#[test]
+fn the_first_at_lists_the_files_once_and_the_menu_completes_a_path() {
+    let mut s = ready();
+    let fx = typed(&mut s, "look at @");
+    assert!(fx.iter().any(|e| matches!(e, Effect::LoadFiles)), "{fx:?}");
+    update(
+        &mut s,
+        Msg::Files(vec![
+            "Cargo.toml".into(),
+            "src/main.rs".into(),
+            "docs/my notes.md".into(),
+        ]),
+    );
+    let fx = typed(&mut s, "main");
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::LoadFiles)),
+        "listed once: {fx:?}"
+    );
+    let (_, m) = s.mentions().unwrap();
+    assert_eq!(s.files.as_ref().unwrap()[m[0]], "src/main.rs");
+    assert!(screen(&mut s, 60, 12).contains("› src/main.rs"));
+    update(&mut s, key(KeyCode::Tab));
+    assert_eq!(s.input.text(), "look at @src/main.rs ");
+    // A path with a space is quoted so Claude Code reads it whole.
+    typed(&mut s, "@notes");
+    update(&mut s, key(KeyCode::Enter));
+    assert_eq!(
+        s.input.text(),
+        "look at @src/main.rs @\"docs/my notes.md\" "
+    );
+    // Enter now sends; the menu is closed.
+    let fx = update(&mut s, key(KeyCode::Enter));
+    assert_eq!(
+        sent(&fx).text,
+        "look at @src/main.rs @\"docs/my notes.md\" "
+    );
+}
+
+#[test]
+fn esc_closes_the_file_menu_until_the_text_changes() {
+    let mut s = ready();
+    typed(&mut s, "@");
+    update(&mut s, Msg::Files(vec!["a.rs".into(), "b.rs".into()]));
+    assert!(s.mentions().is_some());
+    update(&mut s, key(KeyCode::Esc));
+    assert!(s.mentions().is_none());
+    typed(&mut s, "b");
+    assert!(s.mentions().is_some());
+}
+
+#[test]
+fn a_pasted_image_path_becomes_a_chip_and_an_image_block() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("shot.png");
+    std::fs::write(&p, b"\x89PNG\r\n\x1a\nxyz").unwrap();
+    let mut s = ready();
+    typed(&mut s, "what is this ");
+    update(&mut s, Msg::Paste(p.to_string_lossy().into_owned()));
+    assert_eq!(s.input.text(), "what is this [image 1] ");
+    let fx = update(&mut s, key(KeyCode::Enter));
+    let o = sent(&fx);
+    assert_eq!(o.content.len(), 2, "{:?}", o.content);
+    assert_eq!(o.content[1]["type"], "image");
+    assert_eq!(o.content[1]["source"]["media_type"], "image/png");
+    assert!(s.images.is_empty(), "attachments go with the message");
+}
+
+#[test]
+fn deleting_the_chip_drops_the_image() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("shot.png");
+    std::fs::write(&p, b"\x89PNG\r\n\x1a\n").unwrap();
+    let mut s = ready();
+    update(&mut s, Msg::Paste(p.to_string_lossy().into_owned()));
+    for _ in 0.."[image 1] ".len() {
+        update(&mut s, key(KeyCode::Backspace));
+    }
+    typed(&mut s, "just text");
+    let fx = update(&mut s, key(KeyCode::Enter));
+    assert_eq!(sent(&fx).content.len(), 1);
+}
+
+#[test]
+fn ordinary_pasted_text_is_typed_and_a_missing_image_is_not_attached() {
+    let mut s = ready();
+    update(&mut s, Msg::Paste("/no/such/file.png".into()));
+    assert_eq!(s.input.text(), "/no/such/file.png");
+    assert!(s.images.is_empty());
+}
+
+#[test]
+fn ctrl_v_reads_the_clipboard_and_a_missing_image_is_a_warning() {
+    let mut s = ready();
+    let fx = update(&mut s, ctrl('v'));
+    assert!(matches!(&fx[..], [Effect::ReadClipboard]), "{fx:?}");
+    update(
+        &mut s,
+        Msg::ClipboardImage(Err("No image on the clipboard".into())),
+    );
+    assert!(s.images.is_empty());
+    assert!(screen(&mut s, 60, 10).contains("No image on the clipboard"));
+    update(
+        &mut s,
+        Msg::ClipboardImage(Ok(turbid_chat::images::block("image/png", b"png"))),
+    );
+    assert_eq!(s.input.text(), "[image 1] ");
+}
+
+#[test]
+fn ctrl_r_puts_an_earlier_prompt_back_in_the_input() {
+    let mut s = ready();
+    s.input
+        .set_history(vec!["fix the parser".into(), "write the docs".into()]);
+    update(&mut s, ctrl('r'));
+    let p = s.picker.as_ref().unwrap();
+    // Newest first.
+    assert_eq!(p.items[p.visible()[0]].value, "write the docs");
+    typed(&mut s, "parser");
+    update(&mut s, key(KeyCode::Enter));
+    assert!(s.picker.is_none());
+    assert_eq!(s.input.text(), "fix the parser");
+}
+
+#[test]
+fn ctrl_f_finds_text_in_the_conversation_and_steps_through_hits() {
+    let mut s = ready();
+    for (i, text) in ["the parser is broken", "unrelated", "parser fixed now"]
+        .iter()
+        .enumerate()
+    {
+        update(
+            &mut s,
+            line(
+                json!({"type": "assistant", "message": {"id": format!("m{i}"), "content": [{"type": "text", "text": text}]}}),
+            ),
+        );
+    }
+    update(&mut s, ctrl('f'));
+    let fx = typed(&mut s, "PARSER");
+    assert!(fx.is_empty(), "search keys send nothing: {fx:?}");
+    let q = s.search.as_ref().unwrap();
+    assert_eq!(q.hits.len(), 2);
+    let newest = *q.hits.last().unwrap();
+    assert_eq!(s.scroll_to, Some(newest));
+    assert!(screen(&mut s, 60, 10).contains("1/2"));
+    update(&mut s, key(KeyCode::Enter));
+    let older = s.search.as_ref().unwrap().hits[0];
+    assert_eq!(s.scroll_to, Some(older));
+    // Drawing brings the older hit into view: the transcript scrolls up.
+    let shown = screen(&mut s, 60, 6);
+    assert!(shown.contains("the parser is broken"), "{shown}");
+    assert!(s.scroll > 0);
+    update(
+        &mut s,
+        Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+    );
+    assert_eq!(s.scroll_to, Some(newest));
+    update(&mut s, key(KeyCode::Esc));
+    assert!(s.search.is_none());
+    assert_eq!(
+        s.input.text(),
+        "",
+        "typing went to the search, not the input"
+    );
+}

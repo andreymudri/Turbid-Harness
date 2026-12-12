@@ -275,14 +275,17 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T8
 
-- [ ] **Step 1:** Check `@path` expansion with the real binary (record a fixture). If expanded,
+- [x] **Step 1:** Check `@path` expansion with the real binary (record a fixture). If expanded,
   send as text; else attach a `<file path=..>` text block (cap 256 KB, refuse binaries).
-- [ ] **Step 2:** `@` picker over `ignore::WalkBuilder` + nucleo.
-- [ ] **Step 3:** Images: pasted text that is an existing png/jpg/gif/webp path, or Ctrl+V reads
+- [x] **Step 2:** `@` picker over `ignore::WalkBuilder` + nucleo.
+- [x] **Step 3:** Images: pasted text that is an existing png/jpg/gif/webp path, or Ctrl+V reads
   `wl-paste --type image/png` / `xclip -selection clipboard -t image/png -o`; base64 `image`
   block; `[image 1]` chip in the input.
-- [ ] **Step 4:** Ctrl+R prompt-history search (journal, all sessions); `/` search in transcript
+- [x] **Step 4:** Ctrl+R prompt-history search (journal, all sessions); `/` search in transcript
   mode with n/N.
+  _Done as: Claude Code expands `@path` itself (fixture `mention.jsonl`), so mentions go as
+  text. Transcript search is Ctrl+F (Enter older, Shift+Enter newer), since `/` opens the
+  command menu._
 
 ### Task 10: quality gates in CI, docs
 

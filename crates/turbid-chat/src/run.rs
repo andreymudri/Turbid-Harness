@@ -392,6 +392,27 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                         let _ = tx.send(Msg::History(crate::sessions::history(&path, 200)));
                     });
                 }
+                Effect::LoadFiles => {
+                    let tx = aux_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        // Claude Code runs in this folder and resolves `@path` against it.
+                        let files = std::env::current_dir()
+                            .map(|d| crate::mentions::files(&d))
+                            .unwrap_or_default();
+                        let _ = tx.send(Msg::Files(files));
+                    });
+                }
+                Effect::ReadClipboard => {
+                    let tx = aux_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let r = crate::images::clipboard_png()
+                            .map(|b| crate::images::block("image/png", &b))
+                            .ok_or_else(|| {
+                                "No image on the clipboard (needs wl-paste or xclip)".to_owned()
+                            });
+                        let _ = tx.send(Msg::ClipboardImage(r));
+                    });
+                }
                 Effect::Suspend => {
                     restore();
                     // Stop like any job on Ctrl+Z; `fg` sends SIGCONT and the chat comes back.
