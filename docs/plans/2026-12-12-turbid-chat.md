@@ -205,9 +205,9 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T5
 
-- [ ] **Step 1:** Menu on `/` fed by `InitInfo.commands`, fuzzy (nucleo) on name and aliases,
+- [x] **Step 1:** Menu on `/` fed by `InitInfo.commands`, fuzzy (nucleo) on name and aliases,
   argument hint inline, plugin tag from `descriptionEnding`.
-- [ ] **Step 2:** Native: `/model` (picker from `InitInfo.models`, `set_model`), `/permissions`
+- [x] **Step 2:** Native: `/model` (picker from `InitInfo.models`, `set_model`), `/permissions`
   and Shift+Tab (`set_permission_mode`), `/resume`, `/route claude|local[:backend]` (also
   Ctrl+T, which cycles Claude and the enabled local backends), `/clear` (fresh session), `/help`.
 
@@ -224,13 +224,13 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T6
 
-- [ ] **Step 1:** Session list from `~/.claude/projects/<slug>/*.jsonl` (slug = cwd with `/` and
+- [x] **Step 1:** Session list from `~/.claude/projects/<slug>/*.jsonl` (slug = cwd with `/` and
   `.` → `-`), first user line as title, last user or assistant text as last message, mtime as age;
   Turbid's route per session in the journal. Picker opened by `/resume`; Enter relaunches with
   `RelaunchRequest{route: the session's route, resume: Some(id)}` and reloads the transcript from
   the session file. A local session can only be resumed on a local route. Tests in
   `tests/sessions.rs` with a fake `~/.claude/projects` tree.
-- [ ] **Step 2:** Route switch: the CLI hands the chat a `Relauncher` closure,
+- [x] **Step 2:** Route switch: the CLI hands the chat a `Relauncher` closure,
   `Fn(RelaunchRequest{route, resume: Option<String>}) -> Future<Result<LaunchSpec>>`, that builds
   a new `LaunchPlan` (and `RunGuard`). Claude → local: restart with `--resume`. Local → Claude: restart with
   no `--resume`, clear the visible transcript into a collapsed "local session (not sent)" block
@@ -251,16 +251,16 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T7
 
-- [ ] **Step 1:** `ExitPlanMode` approval renders the plan markdown with approve / keep planning.
-- [ ] **Step 2:** `TodoWrite` inputs → todo panel (right side ≥ 120 cols, else status bar count).
-- [ ] **Step 3:** Messages with `parent_tool_use_id` nest under their `Task`/`Agent` card as a
+- [x] **Step 1:** `ExitPlanMode` approval renders the plan markdown with approve / keep planning.
+- [x] **Step 2:** `TodoWrite` inputs → todo panel (right side ≥ 120 cols, else status bar count).
+- [x] **Step 3:** Messages with `parent_tool_use_id` nest under their `Task`/`Agent` card as a
   collapsible tree with running/done state.
-- [ ] **Step 4:** F2 overlay: expose `turbid_tui::overlay(frame, area, &mut App)` and drive it
+- [x] **Step 4:** F2 overlay: expose `turbid_tui::overlay(frame, area, &mut App)` and drive it
   from the chat loop with its own daemon connection.
-- [ ] **Step 5:** Rewind: a second Esc on an empty input while idle opens a list of earlier user
+- [x] **Step 5:** Rewind: a second Esc on an empty input while idle opens a list of earlier user
   messages; choosing one sends `rewind_files` for that message id and truncates the transcript.
   Test against a `fake-claude` scenario that expects the control request.
-- [ ] **Step 6:** Validation report C2.
+- [x] **Step 6:** Validation report C2.
 
 ### Task 9: @ mentions, images, history search
 

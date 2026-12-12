@@ -509,7 +509,10 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        // F2 closes the screens when the chat opened them with F2.
+        if key.code == KeyCode::F(2)
+            || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'))
+        {
             return Action::Quit;
         }
         // The improve command stays on screen until the next key.
@@ -899,6 +902,7 @@ mod tests {
         assert_eq!(app.on_key(key(KeyCode::Char('q'))), Action::Quit);
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(app.on_key(ctrl_c), Action::Quit);
+        assert_eq!(app.on_key(key(KeyCode::F(2))), Action::Quit);
     }
 
     #[test]

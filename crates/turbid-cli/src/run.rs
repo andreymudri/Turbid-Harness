@@ -938,6 +938,9 @@ pub async fn prepare(
     let mut notes = Vec::new();
     let local = match route {
         Route::Default => run_local_target(resolved, args.local.as_deref())?,
+        Route::Claude if args.local.is_some() => anyhow::bail!(
+            "this is a local-only run (turbid run --local): Claude is not available here; start `turbid run` for Claude"
+        ),
         Route::Claude => None,
         Route::Local(name) => local_target(config, Some(name))?,
     };
@@ -1981,6 +1984,41 @@ mod chat_launch_tests {
             resume: None,
         };
         assert!(crate::chat::prepared(&c, &a, &req, true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_local_only_run_never_prepares_claude_and_lists_no_claude_route() {
+        use turbid_chat::{RelaunchRequest, RouteChoice};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let c = ctx(dir.path(), |c| {
+            c.backends.insert(
+                "qwen".into(),
+                turbid_core::config::BackendConfig {
+                    kind: turbid_core::config::BackendKind::Ollama,
+                    url: "http://127.0.0.1:9".into(),
+                    model: None,
+                    context: Some(8192),
+                    slots: 1,
+                    enabled: true,
+                    api_key_env: None,
+                },
+            );
+        });
+        let a = args(Some("qwen"), false);
+        let req = RelaunchRequest {
+            route: RouteChoice::Claude,
+            resume: None,
+        };
+        let err = crate::chat::prepared(&c, &a, &req, true)
+            .await
+            .err()
+            .expect("refused");
+        assert!(format!("{err:#}").contains("local-only"), "{err:#}");
+        assert_eq!(crate::chat::routes(&c, &a), vec!["local:qwen".to_owned()]);
+        assert_eq!(
+            crate::chat::routes(&c, &args(None, false)),
+            vec!["claude".to_owned(), "local:qwen".to_owned()]
+        );
     }
 
     #[test]
