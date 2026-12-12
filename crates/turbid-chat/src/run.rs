@@ -1,0 +1,335 @@
+//! The chat's event loop: the terminal, the engine, route preparation and signals.
+//!
+//! The first frame is drawn before anything else happens; the route (daemon, proxy, model
+//! warm-up) is prepared in the background and the engine starts when it is ready. Messages
+//! typed meanwhile are queued and sent then.
+
+use crate::state::{ChatState, Effect, Msg, update};
+use crate::view;
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
+use crossterm::{cursor, execute, terminal};
+use futures::future::BoxFuture;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use std::io::{Stdout, stdout};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
+use turbid_engine::{EngineConfig, EngineEvent, EngineHandle, Journal, LaunchSpec};
+use turbid_tui::theme::ChatTheme;
+
+/// Which route a launch is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteChoice {
+    /// What the command line and config say.
+    Default,
+    Claude,
+    Local(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelaunchRequest {
+    pub route: RouteChoice,
+    /// A Claude Code session to resume on that route.
+    pub resume: Option<String>,
+}
+
+/// What must happen when a launch is over (withdraw the proxy token, stop supervising).
+pub trait Guard: Send {
+    fn finish(self: Box<Self>) -> BoxFuture<'static, ()>;
+}
+
+/// A prepared launch.
+pub struct Launched {
+    pub spec: LaunchSpec,
+    pub notes: Vec<String>,
+    pub guard: Box<dyn Guard>,
+}
+
+/// Prepares a launch for a route; the CLI provides it.
+pub type Launcher =
+    Arc<dyn Fn(RelaunchRequest) -> BoxFuture<'static, Result<Launched, String>> + Send + Sync>;
+
+pub struct ChatOptions {
+    pub no_color: bool,
+    /// Where the message journal lives.
+    pub journal: PathBuf,
+    pub launcher: Launcher,
+    pub initial: RelaunchRequest,
+}
+
+/// Minimum time between two frames.
+const FRAME: Duration = Duration::from_millis(16);
+/// Tick while something animates.
+const TICK: Duration = Duration::from_millis(100);
+/// How long quitting waits for Claude Code to exit.
+const EXIT_WAIT: Duration = Duration::from_secs(3);
+
+/// The raw-mode, alternate-screen terminal, restored on drop and on panic.
+struct Term {
+    terminal: Terminal<CrosstermBackend<Stdout>>,
+}
+
+fn enter() -> std::io::Result<()> {
+    terminal::enable_raw_mode()?;
+    let mut out = stdout();
+    execute!(
+        out,
+        terminal::EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture,
+        // Terminals without the kitty protocol ignore this; those with it report Shift+Enter.
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+}
+
+/// Put the terminal back the way it was. Safe to call twice.
+pub fn restore() {
+    let mut out = stdout();
+    let _ = execute!(
+        out,
+        PopKeyboardEnhancementFlags,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        terminal::LeaveAlternateScreen,
+        cursor::Show
+    );
+    let _ = terminal::disable_raw_mode();
+}
+
+impl Term {
+    fn new() -> anyhow::Result<Self> {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore();
+            previous(info);
+        }));
+        enter()?;
+        Ok(Self {
+            terminal: Terminal::new(CrosstermBackend::new(stdout()))?,
+        })
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        restore();
+    }
+}
+
+enum Input {
+    Term(Event),
+    Closed,
+}
+
+fn spawn_reader() -> mpsc::UnboundedReceiver<Input> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        loop {
+            match event::read() {
+                Ok(e) => {
+                    if tx.send(Input::Term(e)).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send(Input::Closed);
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn to_msg(e: Event) -> Option<Msg> {
+    match e {
+        Event::Key(k) => Some(Msg::Key(k)),
+        Event::Paste(p) => Some(Msg::Paste(p)),
+        Event::Resize(w, h) => Some(Msg::Resize(w, h)),
+        Event::Mouse(m) => match m.kind {
+            MouseEventKind::ScrollUp => Some(Msg::Scroll(3)),
+            MouseEventKind::ScrollDown => Some(Msg::Scroll(-3)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+struct Engine {
+    handle: EngineHandle,
+    events: mpsc::UnboundedReceiver<EngineEvent>,
+}
+
+async fn next_engine(e: &mut Option<Engine>) -> Option<EngineEvent> {
+    match e {
+        Some(e) => e.events.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Run the chat until the user quits.
+pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let now = move || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut term = Term::new()?;
+    let size = term.terminal.size()?;
+    let mut state = ChatState::new(ChatTheme::pick(opts.no_color), "…");
+    update(&mut state, Msg::Resize(size.width, size.height));
+    if let Ok(j) = Journal::open(&opts.journal)
+        && let Ok(prompts) = j.prompts(500)
+    {
+        state
+            .input
+            .set_history(prompts.into_iter().rev().map(|p| p.text).collect());
+    }
+    term.terminal.draw(|f| view::draw(f, &mut state))?;
+    let mut last_draw = Instant::now();
+
+    let (prep_tx, mut prep_rx) =
+        mpsc::unbounded_channel::<(Option<String>, Result<Launched, String>)>();
+    let launch =
+        |req: RelaunchRequest,
+         tx: mpsc::UnboundedSender<(Option<String>, Result<Launched, String>)>| {
+            let fut = (opts.launcher)(req.clone());
+            tokio::spawn(async move {
+                let r = fut.await;
+                let _ = tx.send((req.resume, r));
+            });
+        };
+    launch(opts.initial.clone(), prep_tx.clone());
+
+    let mut keys = spawn_reader();
+    let mut engine: Option<Engine> = None;
+    let mut guards: Vec<Box<dyn Guard>> = Vec::new();
+    let chat_id = uuid::Uuid::new_v4().to_string();
+    let mut term_sig = signal(SignalKind::terminate())?;
+    let mut hup_sig = signal(SignalKind::hangup())?;
+    let mut cont_sig = signal(SignalKind::from_raw(18))?; // SIGCONT on Linux
+    let mut dirty = false;
+    let mut quit = false;
+
+    while !quit {
+        let wait = if dirty {
+            FRAME.saturating_sub(last_draw.elapsed())
+        } else if state.animating() {
+            TICK
+        } else {
+            Duration::from_secs(3600)
+        };
+        let mut effects = Vec::new();
+        tokio::select! {
+            k = keys.recv() => match k {
+                Some(Input::Term(e)) => if let Some(m) = to_msg(e) {
+                    effects = update(&mut state, m);
+                    dirty = true;
+                },
+                Some(Input::Closed) | None => quit = true,
+            },
+            p = prep_rx.recv() => if let Some((resume, r)) = p {
+                match r {
+                    Ok(l) => {
+                        let route = l.spec.route.clone();
+                        match &engine {
+                            None => {
+                                let journal = Journal::open(&opts.journal).or_else(|_| Journal::in_memory())?;
+                                let (handle, events) = turbid_engine::start(EngineConfig {
+                                    spec: l.spec,
+                                    chat: chat_id.clone(),
+                                    journal,
+                                    resume,
+                                });
+                                engine = Some(Engine { handle, events });
+                            }
+                            Some(e) => e.handle.relaunch(l.spec, resume, &chat_id),
+                        }
+                        guards.push(l.guard);
+                        effects = update(&mut state, Msg::Attached { route, notes: l.notes });
+                    }
+                    Err(e) => effects = update(&mut state, Msg::AttachFailed(e)),
+                }
+                dirty = true;
+            },
+            ev = next_engine(&mut engine) => {
+                match ev {
+                    Some(e) => effects = update(&mut state, Msg::Engine(e)),
+                    None => engine = None,
+                }
+                dirty = true;
+            },
+            _ = term_sig.recv() => quit = true,
+            _ = hup_sig.recv() => quit = true,
+            () = tokio::time::sleep(wait) => {
+                update(&mut state, Msg::Tick(now()));
+                dirty = dirty || state.animating();
+            },
+        }
+        for fx in effects {
+            match fx {
+                Effect::Send(o) => {
+                    if let Some(e) = &engine {
+                        e.handle.send_user(o.content, &o.text);
+                    }
+                }
+                Effect::Permission { request_id, answer } => {
+                    if let Some(e) = &engine {
+                        e.handle.answer_permission(&request_id, answer);
+                    }
+                }
+                Effect::Control(c) => {
+                    if let Some(e) = &engine {
+                        drop(e.handle.request(c));
+                    }
+                }
+                Effect::Quit => quit = true,
+                Effect::Suspend => {
+                    restore();
+                    // Stop like any job on Ctrl+Z; `fg` sends SIGCONT and the chat comes back.
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TSTP", &std::process::id().to_string()])
+                        .status();
+                    // Without job control (an orphaned process group: `tmux new 'turbid run'`,
+                    // `kitty turbid run`) the kernel discards SIGTSTP and no SIGCONT ever comes;
+                    // never wait for it forever. A real stop resumes with SIGCONT pending.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(300),
+                        cont_sig.recv(),
+                    )
+                    .await;
+                    enter()?;
+                    term.terminal.clear()?;
+                    dirty = true;
+                }
+            }
+        }
+        if dirty && last_draw.elapsed() >= FRAME {
+            state.now_ms = now();
+            term.terminal.draw(|f| view::draw(f, &mut state))?;
+            last_draw = Instant::now();
+            dirty = false;
+        }
+    }
+
+    if let Some(mut e) = engine {
+        e.handle.shutdown();
+        let _ = tokio::time::timeout(EXIT_WAIT, async {
+            while let Some(ev) = e.events.recv().await {
+                if matches!(ev, EngineEvent::Exited) {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+    for g in guards {
+        g.finish().await;
+    }
+    drop(term);
+    Ok(())
+}

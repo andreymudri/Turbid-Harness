@@ -697,6 +697,20 @@ fn run_dry_run_prints_argv_and_files() {
 }
 
 #[test]
+fn run_claude_ui_dry_run_matches_run() {
+    let env = Env::new();
+    env.quiet_config();
+    env.script("claude", "exit 0");
+    let plain = env.run(&["run", "--dry-run", "--", "--version"]).ok();
+    let ui = env
+        .run(&["run", "--claude-ui", "--dry-run", "--", "--version"])
+        .ok();
+    assert_eq!(plain, ui);
+    // Off a terminal the chat steps aside, so neither names the headless flags.
+    assert!(!plain.contains("turbid chat:"), "{plain}");
+}
+
+#[test]
 fn run_dry_run_skips_the_skill_without_local_agents() {
     let env = Env::new();
     env.write_user_config("[features]\nlocal_agents = false\nvault = false\n");

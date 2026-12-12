@@ -17,6 +17,8 @@ turbid-daemon = { path = "crates/turbid-daemon" }
 turbid-agents = { path = "crates/turbid-agents" }
 turbid-mcp = { path = "crates/turbid-mcp" }
 turbid-tui = { path = "crates/turbid-tui" }
+turbid-engine = { path = "crates/turbid-engine" }
+turbid-chat = { path = "crates/turbid-chat" }
 
 anyhow = "1.0.105"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"] }
@@ -25,6 +27,12 @@ listenfd = "1.0.2"
 regex = "1.13.2"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 which = "8.0.7"
+base64 = "0.22"
+nucleo-matcher = "0.3"
+pulldown-cmark = { version = "0.13", default-features = false }
+similar = "2"
+unicode-width = "0.2"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 async-trait = "0.1"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -49,6 +57,8 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 insta = "1.49.0"
+proptest = "1"
+portable-pty = "0.9"
 tempfile = "3"
 wiremock = "0.6.5"
 

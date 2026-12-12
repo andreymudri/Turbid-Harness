@@ -1,0 +1,16 @@
+---
+source: crates/turbid-chat/tests/snapshots.rs
+expression: text(&b)
+---
+
+
+
+
+
+
+> hi
+
+● Hello, wor
+────────────────────────────────────────────────────────────
+> Esc to interrupt · type the next message
+ claude  · ✽ working… 1s                    esc to interrupt
