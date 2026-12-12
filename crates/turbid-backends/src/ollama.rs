@@ -46,7 +46,12 @@ impl OllamaBackend {
     }
 
     /// POST `/api/generate` with an empty prompt: loads the model, or unloads it with
-    /// `keep_alive: 0`.
+    /// `keep_alive: 0`. It never sends `options.num_ctx`: Ollama reloads a model whose
+    /// options differ from the next request's, and `/v1/messages` carries none, so a
+    /// `num_ctx` set here is dropped by the first Messages request (8192 fell to 4096 in CI).
+    /// The model is loaded at the window the server itself serves (the Modelfile's
+    /// `PARAMETER num_ctx`, else `OLLAMA_CONTEXT_LENGTH`, else Ollama's default), the same
+    /// window every later request gets.
     async fn generate(&self, keep_alive: Option<Value>) -> Result<(), BackendError> {
         let model = self.model.as_deref().ok_or_else(|| {
             BackendError::Invalid(format!(
@@ -57,9 +62,6 @@ impl OllamaBackend {
         let mut body = json!({"model": model, "prompt": "", "stream": false});
         if let Some(k) = keep_alive {
             body["keep_alive"] = k;
-        }
-        if let Some(ctx) = self.context {
-            body["options"] = json!({"num_ctx": ctx});
         }
         let url = self.endpoint("/api/generate");
         let resp = send(self.http.post(&url).json(&body), &self.name, &url).await?;
@@ -80,9 +82,18 @@ fn thinking_off_unless_asked(mut body: Value) -> Value {
     body
 }
 
+/// Whether `model` runs on Ollama's cloud rather than the local runner: its tag is `cloud`
+/// or ends in `-cloud` (`gpt-oss:cloud`, `qwen3-coder:480b-cloud`). Its window is never in
+/// `/api/ps`.
+pub fn is_cloud(model: &str) -> bool {
+    let base = model.rsplit('/').next().unwrap_or(model);
+    base.rsplit_once(':')
+        .is_some_and(|(_, tag)| tag == "cloud" || tag.ends_with("-cloud"))
+}
+
 /// `name` with Ollama's implied `:latest` tag added when it has no tag (a `:` after the
 /// last `/`, so a registry port is not mistaken for a tag).
-fn with_tag(name: &str) -> String {
+pub fn with_tag(name: &str) -> String {
     let base = name.rsplit('/').next().unwrap_or(name);
     if base.contains(':') {
         name.to_owned()
@@ -193,7 +204,7 @@ impl Backend for OllamaBackend {
         let Some(model) = self.model.as_deref() else {
             return Ok(None);
         };
-        if model.ends_with(":cloud") {
+        if is_cloud(model) {
             return Ok(None);
         }
         let want = with_tag(model);
@@ -455,7 +466,16 @@ mod tests {
             .and(path("/api/generate"))
             .and(body_json(json!({
                 "model": "qwen3:8b", "prompt": "", "stream": false,
-                "keep_alive": "300s", "options": {"num_ctx": 8192}
+                "keep_alive": "300s"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .and(body_json(json!({
+                "model": "qwen3:8b", "prompt": "", "stream": false
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
             .expect(1)
@@ -465,17 +485,7 @@ mod tests {
             .and(path("/api/generate"))
             .and(body_json(json!({
                 "model": "qwen3:8b", "prompt": "", "stream": false,
-                "options": {"num_ctx": 8192}
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/generate"))
-            .and(body_json(json!({
-                "model": "qwen3:8b", "prompt": "", "stream": false,
-                "keep_alive": 0, "options": {"num_ctx": 8192}
+                "keep_alive": 0
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"done": true})))
             .expect(1)
@@ -753,6 +763,16 @@ mod tests {
                 .unwrap(),
             Some(2048)
         );
+    }
+
+    #[test]
+    fn cloud_models_are_told_apart_by_their_tag() {
+        assert!(is_cloud("gpt-oss:cloud"));
+        assert!(is_cloud("qwen3-coder:480b-cloud"));
+        assert!(!is_cloud("qwen3:8b"));
+        assert!(!is_cloud("cloudy"));
+        assert!(!is_cloud("richardyoung/qwen3-8b-abliterated:Q4_K_M"));
+        assert!(!is_cloud("host:5000/cloud"));
     }
 
     #[tokio::test]

@@ -47,8 +47,9 @@ pub struct DoctorArgs {
 enum Fix {
     /// Write a starter config with `turbid init`.
     WriteConfig,
-    /// Record the served context in the backend's user config.
-    SetContext { backend: String, context: u32 },
+    /// Remove the backend's `context` from the user config, so Turbid follows what the
+    /// server serves instead of capping it lower.
+    FollowServed { backend: String, served: u32 },
     /// Trust the repo file, after showing it.
     Trust(PathBuf),
     /// Install the systemd user units.
@@ -59,8 +60,8 @@ impl Fix {
     fn describe(&self, user_config: &Path) -> String {
         match self {
             Fix::WriteConfig => "write a starter config with `turbid init`".to_owned(),
-            Fix::SetContext { backend, context } => format!(
-                "set backends.{backend}.context = {context} in {}",
+            Fix::FollowServed { backend, served } => format!(
+                "remove backends.{backend}.context from {}, so Turbid follows the {served} tokens the server serves",
                 user_config.display()
             ),
             Fix::Trust(file) => format!("trust {} after showing it", file.display()),
@@ -161,7 +162,7 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
     }
     let status = check_daemon(&mut report, &paths).await;
     let local = match &resolved {
-        Some(r) => check_local_only(&mut report, r, args.local.as_deref()),
+        Some(r) => check_local_only(&mut report, r, args.local.as_deref()).await,
         None => false,
     };
     if let Some(resolved) = &resolved
@@ -281,8 +282,10 @@ async fn check_backends(report: &mut Report, resolved: &Resolved) {
             report.add(Finding::ok(format!("backend {name}: disabled")));
             continue;
         }
+        // The context fix edits the user file, so it applies only when that file is where
+        // `context` comes from (a trusted repo file can set it too).
         let in_user_file =
-            resolved.provenance.get(&format!("backends.{name}.kind")) == Some(&Layer::User);
+            resolved.provenance.get(&format!("backends.{name}.context")) == Some(&Layer::User);
         check_backend(
             report,
             http.as_ref(),
@@ -388,7 +391,12 @@ async fn check_backend(
                 available.join(", ")
             )),
         ),
-        Some(model) => match models.iter().find(|m| &m.name == model) {
+        Some(model) => match models.iter().find(|m| {
+            &m.name == model
+                || (cfg.kind == BackendKind::Ollama
+                    && turbid_backends::ollama::with_tag(&m.name)
+                        == turbid_backends::ollama::with_tag(model))
+        }) {
             Some(m) => report.add(Finding::ok(format!(
                 "backend {name}: model {model} is available{}",
                 if m.loaded { " and loaded" } else { "" }
@@ -410,12 +418,14 @@ async fn check_backend(
         },
     }
 
+    // The probe goes first: a real request is what makes Ollama settle on the window it
+    // serves, so `/api/ps` read after it is what every later request gets.
+    if served_probe && matches!(cfg.kind, BackendKind::Ollama | BackendKind::LlamaCpp) {
+        check_served_context(report, backend.as_ref(), name, cfg).await;
+    }
     if cfg.kind == BackendKind::Ollama {
         check_ollama_context(report, http, name, cfg, url, in_user_file).await;
         check_ollama_parallel(report, name, cfg);
-    }
-    if served_probe && matches!(cfg.kind, BackendKind::Ollama | BackendKind::LlamaCpp) {
-        check_served_context(report, backend.as_ref(), name, cfg).await;
     }
 }
 
@@ -466,7 +476,7 @@ async fn check_served_context(
         Some(context) if served < context => {
             let fix = if cfg.kind == BackendKind::Ollama {
                 format!(
-                    "restart Ollama with `OLLAMA_CONTEXT_LENGTH={context} ollama serve`; a num_ctx set when the model is loaded is not guaranteed to survive requests through the Anthropic-compatible endpoint"
+                    "restart Ollama with `OLLAMA_CONTEXT_LENGTH={context} ollama serve`, or put `PARAMETER num_ctx {context}` in the model's Modelfile and `ollama create` it (the Modelfile wins); a num_ctx sent only when the model is loaded does not survive requests through the Anthropic-compatible endpoint"
                 )
             } else {
                 format!(
@@ -482,8 +492,19 @@ async fn check_served_context(
                 .hint(fix),
             );
         }
-        _ => report.add(Finding::ok(format!(
+        Some(context) if served > context => report.add(
+            Finding::warn(format!(
+                "backend {name}: served context: {served} tokens, but backends.{name}.context = {context} caps Turbid at {context}"
+            ))
+            .hint(format!(
+                "remove backends.{name}.context to follow what the server serves, or raise it to {served}"
+            )),
+        ),
+        Some(_) => report.add(Finding::ok(format!(
             "backend {name}: served context: {served} tokens"
+        ))),
+        None => report.add(Finding::ok(format!(
+            "backend {name}: served context: {served} tokens (backends.{name}.context is unset, so Turbid follows it)"
         ))),
     }
 }
@@ -497,45 +518,57 @@ async fn check_ollama_context(
     in_user_file: bool,
 ) {
     let served = match (http, &cfg.model) {
-        (Some(http), Some(model)) => init::ollama_loaded(http, url)
-            .await
-            .into_iter()
-            .find(|(n, _)| n == model)
-            .and_then(|(_, c)| c),
+        (Some(http), Some(model)) => {
+            let want = turbid_backends::ollama::with_tag(model);
+            init::ollama_loaded(http, url)
+                .await
+                .into_iter()
+                .find(|(n, _)| turbid_backends::ollama::with_tag(n) == want)
+                .and_then(|(_, c)| c)
+        }
         _ => None,
     };
-    let fix = served
-        .filter(|s| in_user_file && cfg.context != Some(*s))
-        .map(|context| Fix::SetContext {
+    let show = match (http, &cfg.model) {
+        (Some(http), Some(model)) => init::ollama_show(http, url, model).await,
+        _ => None,
+    };
+    // A context below what the server serves caps Turbid, so removing it lets Turbid follow
+    // the server. One above is left alone: Turbid already uses the smaller value, and
+    // lowering a cap the user chose to a window the server serves for now would keep Turbid
+    // low after the server grows.
+    let fix = match (served, cfg.context) {
+        (Some(s), Some(c)) if in_user_file && s > c => Some(Fix::FollowServed {
             backend: name.to_owned(),
-            context,
-        });
+            served: s,
+        }),
+        _ => None,
+    };
     match served.or(cfg.context) {
         Some(ctx) if ctx < MIN_CONTEXT => {
             let f = Finding::warn(format!(
-                "backend {name}: serves {ctx} tokens; Ollama defaults to 4k context below 24 GiB VRAM; set OLLAMA_CONTEXT_LENGTH or `context`"
+                "backend {name}: serves {ctx} tokens; Ollama defaults to 4k context below 24 GiB VRAM; set OLLAMA_CONTEXT_LENGTH or the Modelfile's num_ctx"
             ));
             report.add(match fix {
                 Some(fix) => f.fix(fix),
                 None => f.hint(format!(
-                    "restart Ollama with OLLAMA_CONTEXT_LENGTH={MIN_CONTEXT} or more, then set backends.{name}.context to match"
+                    "restart Ollama with OLLAMA_CONTEXT_LENGTH={MIN_CONTEXT} or more (or set PARAMETER num_ctx in the Modelfile), and leave backends.{name}.context unset to follow it"
                 )),
             });
         }
         Some(ctx) => {
-            let f = Finding::ok(format!("backend {name}: context {ctx} tokens"));
-            report.add(match fix {
-                Some(fix) => Finding {
+            let source = served.map(|s| ollama_context_source(s, show)).unwrap_or_default();
+            let f = Finding::ok(format!("backend {name}: context {ctx} tokens{source}"));
+            report.add(match (fix, cfg.context) {
+                (Some(fix), configured) => Finding {
                     mark: Mark::Warn,
                     text: format!(
-                        "backend {name}: serves {ctx} tokens but backends.{name}.context says {}",
-                        cfg.context
-                            .map_or_else(|| "nothing".to_owned(), |c| c.to_string())
+                        "backend {name}: serves {ctx} tokens{source} but backends.{name}.context says {}",
+                        configured.map_or_else(|| "nothing".to_owned(), |c| c.to_string())
                     ),
                     ..f
                 }
                 .fix(fix),
-                None => f,
+                (None, _) => f,
             });
         }
         None => report.add(
@@ -543,9 +576,40 @@ async fn check_ollama_context(
                 "backend {name}: served context is unknown until the model is loaded"
             ))
             .hint(format!(
-                "load the model (or set backends.{name}.context) and run `turbid doctor` again"
+                "load the model (`turbid run --local` does it) and run `turbid doctor` again, or set backends.{name}.context"
             )),
         ),
+    }
+    if let (Some(trained), Some(context)) = (show.and_then(|s| s.trained), cfg.context)
+        && context > trained
+    {
+        report.add(
+            Finding::warn(format!(
+                "backend {name}: backends.{name}.context = {context} is more than the {trained} tokens {} was trained for; Ollama serves at most {trained}",
+                cfg.model.as_deref().unwrap_or("the model")
+            ))
+            .hint(format!(
+                "remove backends.{name}.context to follow the server, or set it to {trained} or less"
+            )),
+        );
+    }
+}
+
+/// Where Ollama's served window comes from, as a short parenthesis for a doctor line.
+fn ollama_context_source(served: u32, show: Option<init::OllamaContext>) -> String {
+    let Some(show) = show else {
+        return String::new();
+    };
+    match show.modelfile {
+        Some(m) if m == served => " (from the Modelfile's num_ctx)".to_owned(),
+        Some(m) => format!(" (the Modelfile asks num_ctx {m})"),
+        None if show.trained == Some(served) => {
+            " (OLLAMA_CONTEXT_LENGTH or Ollama's default, capped at the model's trained context)"
+                .to_owned()
+        }
+        None => {
+            " (OLLAMA_CONTEXT_LENGTH or Ollama's default; no num_ctx in the Modelfile)".to_owned()
+        }
     }
 }
 
@@ -905,7 +969,7 @@ const LOCAL_ONLY_MIN_CONTEXT: u32 = 24_576;
 
 /// The local-only run `turbid run --local` (or a local `mode = "pin"`) would make: its
 /// backend and context. Returns whether one applies.
-fn check_local_only(
+async fn check_local_only(
     report: &mut Report,
     resolved: &turbid_core::config::Resolved,
     local: Option<&str>,
@@ -924,22 +988,43 @@ fn check_local_only(
         "local-only: `turbid run{}` sends every request to {target} and nothing to Anthropic (no API key needed)",
         if local.is_some() { " --local" } else { "" }
     )));
-    match config.backends.get(&target.name).and_then(|b| b.context) {
+    let cfg = config.backends.get(&target.name);
+    let configured = cfg.and_then(|b| b.context);
+    let served = match cfg {
+        Some(b) if config.features.served_context => {
+            match turbid_backends::backend::from_config(&target.name, b) {
+                Ok(backend) => {
+                    match tokio::time::timeout(BACKEND_TIMEOUT, backend.served_context()).await {
+                        Ok(Ok(s)) => s,
+                        _ => None,
+                    }
+                }
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    };
+    let followed = if configured.is_none() && served.is_some() {
+        " (followed from the server)"
+    } else {
+        ""
+    };
+    match turbid_daemon::served_ctx::effective_limit(configured, served) {
         Some(c) if c >= LOCAL_ONLY_MIN_CONTEXT => report.add(Finding::ok(format!(
-            "local-only: {target} has {c} tokens of context"
+            "local-only: {target} has {c} tokens of context{followed}"
         ))),
         Some(c) => report.add(
             Finding::warn(format!(
-                "local-only: {target} has {c} tokens of context; Claude Code's first request alone is about 15-20k, so requests will fail with \"prompt is too long\""
+                "local-only: {target} has {c} tokens of context{followed}; Claude Code's first request alone is about 15-20k, so requests will fail with \"prompt is too long\""
             ))
-            .hint("serve a larger window: for Ollama, OLLAMA_CONTEXT_LENGTH=32768 with OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0, then set backends.<name>.context"),
+            .hint("serve a larger window: for Ollama, OLLAMA_CONTEXT_LENGTH=<tokens> (or PARAMETER num_ctx in the Modelfile) with OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0, as large as fits in VRAM, and leave backends.<name>.context unset to follow it"),
         ),
         None => report.add(
             Finding::warn(format!(
-                "local-only: backends.{}.context is not set, so Claude Code cannot compact in time",
+                "local-only: the context of {target} is unknown (backends.{}.context is unset and the server reports none yet)",
                 target.name
             ))
-            .hint("set it to the window the server really serves (`turbid doctor --fix` reads it from Ollama)"),
+            .hint("`turbid run --local` loads the model and reads it before starting; or set backends.<name>.context"),
         ),
     }
     true
@@ -1136,12 +1221,12 @@ async fn apply(fix: &Fix, user_config: &Path) -> anyhow::Result<String> {
             .await?;
             Ok("starter config written".to_owned())
         }
-        Fix::SetContext { backend, context } => {
+        Fix::FollowServed { backend, .. } => {
             let mut doc = commands::read_document(user_config)?;
-            set_backend_context(&mut doc, backend, *context, user_config)?;
+            remove_backend_context(&mut doc, backend, user_config)?;
             commands::write_atomic(user_config, &doc.to_string())?;
             Ok(format!(
-                "set backends.{backend}.context = {context} in {}",
+                "removed backends.{backend}.context from {}; Turbid now follows the server",
                 user_config.display()
             ))
         }
@@ -1160,29 +1245,29 @@ async fn apply(fix: &Fix, user_config: &Path) -> anyhow::Result<String> {
     }
 }
 
-fn set_backend_context(
+/// Removes `context` from `[backends.<backend>]`, keeping every other line and comment.
+fn remove_backend_context(
     doc: &mut toml_edit::DocumentMut,
     backend: &str,
-    context: u32,
     path: &Path,
 ) -> anyhow::Result<()> {
-    let exists = doc
-        .get("backends")
-        .and_then(|b| b.get(backend))
-        .is_some_and(toml_edit::Item::is_table_like);
-    if !exists {
+    let Some(table) = doc
+        .get_mut("backends")
+        .and_then(|b| b.get_mut(backend))
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
         anyhow::bail!(
-            "{} has no [backends.{backend}] table; set its context by hand",
+            "{} has no [backends.{backend}] table; remove its context by hand",
+            path.display()
+        );
+    };
+    if table.remove("context").is_none() {
+        anyhow::bail!(
+            "{} sets no backends.{backend}.context; it comes from another config layer (see `turbid config explain`)",
             path.display()
         );
     }
-    commands::set_in_document(
-        doc,
-        &["backends", backend],
-        "context",
-        i64::from(context).into(),
-        path,
-    )
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1190,16 +1275,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn context_fix_edits_only_an_existing_backend() {
-        let mut doc: toml_edit::DocumentMut = "# top\n[backends.qwen] # here\nkind = \"ollama\"\n"
-            .parse()
-            .unwrap();
-        set_backend_context(&mut doc, "qwen", 8192, Path::new("c")).unwrap();
+    fn follow_fix_removes_only_the_context_line() {
+        let mut doc: toml_edit::DocumentMut =
+            "# top\n[backends.qwen] # here\nkind = \"ollama\"\ncontext = 32768\nslots = 1\n"
+                .parse()
+                .unwrap();
+        remove_backend_context(&mut doc, "qwen", Path::new("c")).unwrap();
         assert_eq!(
             doc.to_string(),
-            "# top\n[backends.qwen] # here\nkind = \"ollama\"\ncontext = 8192\n"
+            "# top\n[backends.qwen] # here\nkind = \"ollama\"\nslots = 1\n"
         );
-        assert!(set_backend_context(&mut doc, "other", 1, Path::new("c")).is_err());
+        assert!(remove_backend_context(&mut doc, "other", Path::new("c")).is_err());
+        // Nothing to remove is an error, not a silent success.
+        assert!(remove_backend_context(&mut doc, "qwen", Path::new("c")).is_err());
     }
 
     use serde_json::json;
@@ -1332,6 +1420,139 @@ mod tests {
         assert!(got[0].1.contains("1-token request"), "{got:?}");
         assert_eq!(got[1].0, Mark::Ok);
         assert!(got[1].1.contains("served context: 32768"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn serving_more_than_configured_says_the_config_caps_it() {
+        let server = MockServer::start().await;
+        probe_mock(&server, 2).await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+                {"name": "qwen3:8b", "context_length": 40960}
+            ]})))
+            .mount(&server)
+            .await;
+        let cfg = backend_cfg(BackendKind::Ollama, &server.uri(), "qwen3:8b", 32768, 1);
+        let backend = turbid_backends::backend::from_config("qwen", &cfg).unwrap();
+        let mut r = report();
+        check_served_context(&mut r, backend.as_ref(), "qwen", &cfg).await;
+        let got = texts(&r);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, Mark::Warn);
+        assert!(got[0].1.contains("caps Turbid at 32768"), "{got:?}");
+        assert!(
+            got[0]
+                .2
+                .as_deref()
+                .unwrap()
+                .contains("remove backends.qwen.context"),
+            "{got:?}"
+        );
+        // Unset: the served window is followed.
+        let cfg = BackendConfig {
+            context: None,
+            ..cfg
+        };
+        let mut r = report();
+        check_served_context(&mut r, backend.as_ref(), "qwen", &cfg).await;
+        let got = texts(&r);
+        assert_eq!(got[0].0, Mark::Ok, "{got:?}");
+        assert!(got[0].1.contains("Turbid follows it"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn ollama_context_names_its_source_and_the_trained_cap() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+                {"name": "qwen3:8b", "context_length": 40960}
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .and(body_partial_json(json!({"model": "qwen3:8b"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "parameters": "num_ctx 40960",
+                "model_info": {"qwen3.context_length": 40960}
+            })))
+            .mount(&server)
+            .await;
+        let http = Http::new().unwrap();
+        let mut cfg = backend_cfg(BackendKind::Ollama, &server.uri(), "qwen3:8b", 1, 1);
+        cfg.context = None;
+        let mut r = report();
+        check_ollama_context(&mut r, Some(&http), "qwen", &cfg, &server.uri(), true).await;
+        let got = texts(&r);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, Mark::Ok);
+        assert_eq!(
+            got[0].1,
+            "backend qwen: context 40960 tokens (from the Modelfile's num_ctx)"
+        );
+        assert!(r.findings[0].fix.is_none());
+        // A context above the trained window is flagged: Ollama never serves more.
+        cfg.context = Some(65536);
+        let mut r = report();
+        check_ollama_context(&mut r, Some(&http), "qwen", &cfg, &server.uri(), true).await;
+        let got = texts(&r);
+        assert!(
+            got.iter()
+                .any(|(m, t, _)| *m == Mark::Warn && t.contains("trained for")),
+            "{got:?}"
+        );
+        // A cap above the served window is never lowered by a fix: Turbid already uses the
+        // smaller value.
+        assert!(r.findings.iter().all(|f| f.fix.is_none()));
+        // An untagged model name matches the `:latest` Ollama lists, and a cap below the
+        // served window gets the fix that removes it.
+        cfg.model = Some("qwen3".into());
+        cfg.context = Some(32768);
+        let server2 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+                {"name": "qwen3:latest", "context_length": 40960}
+            ]})))
+            .mount(&server2)
+            .await;
+        let mut r = report();
+        check_ollama_context(&mut r, Some(&http), "qwen", &cfg, &server2.uri(), true).await;
+        assert_eq!(
+            r.findings[0].fix,
+            Some(Fix::FollowServed {
+                backend: "qwen".into(),
+                served: 40960
+            })
+        );
+        // The same cap set by another layer (a repo file) gets no fix the user file can't apply.
+        let mut r = report();
+        check_ollama_context(&mut r, Some(&http), "qwen", &cfg, &server2.uri(), false).await;
+        assert!(r.findings[0].fix.is_none());
+    }
+
+    #[test]
+    fn the_source_of_ollamas_window_is_worded_for_each_setup() {
+        let show = |modelfile, trained| Some(init::OllamaContext { modelfile, trained });
+        assert_eq!(ollama_context_source(40960, None), "");
+        assert_eq!(
+            ollama_context_source(40960, show(Some(40960), Some(40960))),
+            " (from the Modelfile's num_ctx)"
+        );
+        assert_eq!(
+            ollama_context_source(40960, show(Some(65536), Some(40960))),
+            " (the Modelfile asks num_ctx 65536)"
+        );
+        assert!(
+            ollama_context_source(40960, show(None, Some(40960)))
+                .contains("capped at the model's trained context")
+        );
+        assert!(
+            ollama_context_source(32768, show(None, Some(40960)))
+                .contains("OLLAMA_CONTEXT_LENGTH or Ollama's default")
+        );
     }
 
     #[tokio::test]

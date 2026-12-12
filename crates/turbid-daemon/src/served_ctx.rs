@@ -157,6 +157,9 @@ mod tests {
         assert_eq!(effective_limit(None, Some(4096)), Some(4096));
         assert_eq!(effective_limit(Some(8192), Some(4096)), Some(4096));
         assert_eq!(effective_limit(Some(4096), Some(8192)), Some(4096));
+        // An unset context follows the whole served window; a matching one keeps it.
+        assert_eq!(effective_limit(None, Some(40960)), Some(40960));
+        assert_eq!(effective_limit(Some(40960), Some(40960)), Some(40960));
     }
 
     #[test]

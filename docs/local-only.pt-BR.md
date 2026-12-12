@@ -61,13 +61,17 @@ O Claude Code é iniciado enxuto:
   servidores são carregados;
 - as ferramentas `WebFetch` e `WebSearch` ficam desligadas;
 - sem a skill de delegação;
-- `CLAUDE_CODE_MAX_CONTEXT_TOKENS` recebe o `context` do backend, para o Claude Code compactar
-  antes de a janela encher. Com `features.served_context` ligado (o padrão), o `turbid run`
-  antes pergunta ao servidor quanto ele serve de verdade (o Ollama só sabe enquanto o modelo
-  está carregado; a espera é de no máximo 2 s) e usa esse valor quando ele é menor, mostrando uma
-  linha como
-  `turbid: qwen serves 4096 tokens of context, less than the configured 16384; see turbid doctor`.
-  Quando o servidor não informa, vale o `context` configurado.
+- `CLAUDE_CODE_MAX_CONTEXT_TOKENS` recebe a janela que o backend serve, para o Claude Code
+  compactar antes de ela encher. Com `features.served_context` ligado (o padrão), o `turbid run`
+  antes pergunta ao servidor quanto ele serve de verdade (a espera é de no máximo 2 s). Com o
+  `context` do backend sem valor, essa janela servida é o limite, seja qual for o tamanho; quando
+  um modelo do Ollama ainda não está carregado, o `turbid run` carrega antes (até 120 s, sem
+  mandar `num_ctx`) para conseguir ler. Com `context` definido, vale o menor dos dois, e uma
+  linha avisa quando eles diferem, como
+  `turbid: qwen serves 4096 tokens of context, less than the configured 16384; see turbid doctor`
+  ou `turbid: qwen serves 40960 tokens of context, but backends.qwen.context = 32768 caps this
+  run at 32768; remove it to follow the server (turbid doctor --fix)`. Quando o servidor não
+  informa, vale o `context` configurado.
 
 ## Comandos destrutivos são bloqueados
 
@@ -122,13 +126,31 @@ verdade quando ele é menor e o Turbid já leu esse valor (veja
 [reliability.pt-BR.md](reliability.pt-BR.md#contexto-servido-e-truncamento)), e responde
 `prompt is too long` antes de chamar o backend. Rode `turbid doctor --local` para conferir.
 
-Para o Ollama em 8 GB, sirva uma janela maior usando menos memória:
+Para o Ollama em 8 GB, sirva uma janela maior usando menos memória. A janela é definida no
+servidor, de um de dois jeitos; use quantos tokens couberem na VRAM (32768 é um começo seguro em
+8 GB):
 
 ```sh
+# 1. Para todo modelo que o servidor roda (no systemd: no Environment= do serviço)
 OLLAMA_CONTEXT_LENGTH=32768 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve
+
+# 2. Para um modelo só, no Modelfile dele (vence o OLLAMA_CONTEXT_LENGTH)
+printf 'FROM richardyoung/qwen3-8b-abliterated:Q4_K_M\nPARAMETER num_ctx 40960\n' > Modelfile
+ollama create qwen3-8b-40k -f Modelfile   # depois defina backends.<nome>.model = "qwen3-8b-40k"
 ```
 
-Depois defina `context = 32768` para esse backend. Se um modelo 8B escrever HTML, código ou
+Depois deixe o `context` desse backend sem valor: o Turbid lê a janela do Ollama e acompanha,
+então aumentar no servidor basta, sem número nenhum para manter em sincronia na config. Defina
+`context` só para limitar o Turbid abaixo do servidor. O Ollama não serve mais do que o modelo
+foi treinado (40960 tokens no Qwen3 8B), peça o que pedir em qualquer um dos dois; o
+`turbid doctor` diz de onde vem a janela e avisa quando o `context` passa disso.
+
+O Turbid nunca manda `num_ctx` por conta própria: o Ollama recarrega um modelo cujas opções
+diferem das da próxima requisição, e as requisições pelo endpoint compatível com a Anthropic não
+levam nenhuma, então um `num_ctx` mandado ao carregar voltaria à janela do servidor no turno
+seguinte.
+
+Se um modelo 8B escrever HTML, código ou
 tabelas repetitivas que disparem o guard de loop, aumente `escalation.loop_repeats`, ou defina
 `escalation.loop_window = 0` para desligar a checagem de loop no texto.
 

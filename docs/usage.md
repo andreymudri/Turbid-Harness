@@ -62,13 +62,17 @@ turbid doctor
 - the config parses and `turbid config check` finds no problems;
 - whether a repo `.turbid.toml` applies, and whether it needs `turbid trust`;
 - each enabled backend: healthy, model present, served context of at least 16384 tokens (Ollama
-  serves 4k by default below 24 GiB of VRAM; set `OLLAMA_CONTEXT_LENGTH` or the backend's
-  `context`), and `OLLAMA_NUM_PARALLEL` against `slots`;
+  serves 4k by default below 24 GiB of VRAM; set `OLLAMA_CONTEXT_LENGTH` or the Modelfile's
+  `num_ctx`), where an Ollama window comes from (the Modelfile's `num_ctx`, or
+  `OLLAMA_CONTEXT_LENGTH` and Ollama's default), a `context` above what the model was trained
+  for, and `OLLAMA_NUM_PARALLEL` against `slots`;
 - with `features.served_context` on, for each Ollama and llama.cpp backend, the context it
   really serves: `doctor` sends it a real 1-token request (which loads the model if needed, so
   it can take up to 60 s), then reads the served context, because a model loaded by an earlier
   request can serve less than the config says. Below the backend's `context` it warns, and the
-  `fix:` line under the warning is the change to make on the server (see the example below);
+  `fix:` line under the warning is the change to make on the server (see the example below).
+  Above it, it warns that `context` caps Turbid lower than the server, and `--fix` removes
+  `context` from your user file so Turbid follows the server;
 - the GPU, and any other process holding it;
 - `claude` on `PATH` and its version;
 - an `ANTHROPIC_BASE_URL` in `~/.claude/settings.json`, which conflicts with subscription mode;
@@ -85,21 +89,31 @@ For an Ollama backend configured with `context = 16384` whose server serves 4096
 two context checks print (here without a terminal):
 
 ```
-warn backend qwen: serves 4096 tokens; Ollama defaults to 4k context below 24 GiB VRAM; set OLLAMA_CONTEXT_LENGTH or `context`
-     fix: set backends.qwen.context = 4096 in ~/.config/turbid/config.toml (`turbid doctor --fix`)
 warn backend qwen: served context: 4096 tokens, less than backends.qwen.context = 16384; longer prompts are cut
-     fix: restart Ollama with `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`; a num_ctx set when the model is loaded is not guaranteed to survive requests through the Anthropic-compatible endpoint
+     fix: restart Ollama with `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`, or put `PARAMETER num_ctx 16384` in the model's Modelfile and `ollama create` it (the Modelfile wins); a num_ctx sent only when the model is loaded does not survive requests through the Anthropic-compatible endpoint
+warn backend qwen: serves 4096 tokens; Ollama defaults to 4k context below 24 GiB VRAM; set OLLAMA_CONTEXT_LENGTH or the Modelfile's num_ctx
+     fix: restart Ollama with OLLAMA_CONTEXT_LENGTH=16384 or more (or set PARAMETER num_ctx in the Modelfile), and leave backends.qwen.context unset to follow it
 ```
 
-`--fix` can only lower `context` to what the server serves. To get the larger window, make the
-change on the server, as the second `fix:` line says (for llama.cpp it is
-`llama-server -c <context × slots>`), then run `doctor` again. Why a short window matters is in
+And for one whose server was raised to 40960 tokens while the config still says 32768:
+
+```
+warn backend qwen: served context: 40960 tokens, but backends.qwen.context = 32768 caps Turbid at 32768
+     fix: remove backends.qwen.context to follow what the server serves, or raise it to 40960
+warn backend qwen: serves 40960 tokens (from the Modelfile's num_ctx) but backends.qwen.context says 32768
+     fix: remove backends.qwen.context from ~/.config/turbid/config.toml, so Turbid follows the 40960 tokens the server serves (`turbid doctor --fix`)
+```
+
+`--fix` never lowers `context`: Turbid already uses the smaller of it and the served window. It
+removes `context` from your user file when the server serves more (not when a repo file sets
+it). To get a larger window, make the change on the server, as the first `fix:` line says (for
+llama.cpp it is `llama-server -c <context × slots>`), then run `doctor` again. Why a short window matters is in
 [reliability.md](reliability.md#served-context-and-truncation).
 
 It exits with code 1 when any line is a failure. Every warning or failure with a safe fix prints
 it on a `fix:` line under it. `turbid doctor --fix` offers those fixes one by one with a y/N
 prompt, and `turbid doctor --fix --yes` applies them all. The safe fixes are: writing a starter
-config, recording the served context in the backend's config, trusting a repo file (after
+config, removing a backend `context` that caps a larger served window, trusting a repo file (after
 showing its content), and installing the systemd units. `doctor` never edits
 `~/.claude/settings.json`; for that conflict it prints the exact line to remove.
 
@@ -395,8 +409,8 @@ Start with `turbid doctor`: it covers most problems and prints the fix for each 
 
 - **`init` finds no server.** Start Ollama or llama.cpp, or pass `--detect-url http://host:port`.
 - **Answers are cut short or the agent loses track.** The served context is too small. `doctor`
-  warns below 16384 tokens; raise `OLLAMA_CONTEXT_LENGTH` (Ollama) or the server's context, then
-  set the backend's `context`.
+  warns below 16384 tokens; raise `OLLAMA_CONTEXT_LENGTH` or the Modelfile's `num_ctx` (Ollama)
+  or the server's context, and leave the backend's `context` unset so Turbid follows it.
 - **Claude Code talks to the wrong endpoint.** Remove `ANTHROPIC_BASE_URL` from
   `~/.claude/settings.json`; `doctor` prints the exact line.
 - **`claude` not found.** Install Claude Code or set `TURBID_CLAUDE_BIN` to its path.
