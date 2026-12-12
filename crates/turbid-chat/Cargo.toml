@@ -29,6 +29,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+portable-pty.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -73,12 +73,15 @@ Studio) with a model available, and Claude Code logged in with your subscription
 cargo install --path crates/turbid-cli   # builds the `turbid` binary
 turbid init                               # detects your server, writes ~/.config/turbid/config.toml
 turbid doctor                             # checks backends, context, GPU, Claude Code, daemon
-turbid run                                # starts Claude Code with turbid's tools wired in
+turbid run                                # opens Turbid's chat over Claude Code, tools wired in
 turbid                                    # opens the dashboard (TUI)
 ```
 
-Use `turbid run` wherever you would type `claude`; arguments after `--` go to `claude`
-unchanged, as in `turbid run -- --resume <session-id>`. With an Anthropic API key exported,
+Use `turbid run` wherever you would type `claude`. It opens Turbid's own chat, a terminal
+interface that drives Claude Code headless with your login, plugins and tools, and switches the
+conversation between Claude and your local models: see [docs/chat.md](docs/chat.md).
+`turbid run --claude-ui` opens Claude Code's own interface instead. Arguments after `--` go to
+`claude` unchanged, as in `turbid run -- --resume <session-id>`. With an Anthropic API key exported,
 `turbid run --api-key` starts it in API-key mode; the guide is
 [docs/api-key-mode.md](docs/api-key-mode.md). For work only your local model should see,
 `turbid run --local` (or `turbid init --local` for a directory) sends every request to it and

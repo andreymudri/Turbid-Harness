@@ -1,0 +1,91 @@
+//! The chat over `fake-claude`, for the PTY tests (`tests/pty.rs`, `tests/perf.rs`). Not
+//! installed and not for users: `turbid run` is the real entry point.
+//!
+//! Environment:
+//! - `HARNESS_FAKE_CLAUDE`: the `fake-claude` binary.
+//! - `HARNESS_DIR`: a scratch directory (journal, fake-claude log and state).
+//! - `HARNESS_SCENARIO`: the fake-claude scenario (JSONL).
+//! - `HARNESS_PREP_MS`: how long preparing the route takes (default 0).
+//! - `HARNESS_PANIC_MS`: panic this long after start, to test that the terminal comes back.
+
+use futures::future::BoxFuture;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use turbid_chat::{ChatOptions, Guard, Launched, Launcher, RelaunchRequest, RouteChoice};
+use turbid_engine::LaunchSpec;
+
+struct NoGuard;
+
+impl Guard for NoGuard {
+    fn finish(self: Box<Self>) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn ms(name: &str) -> Option<Duration> {
+    var(name)
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let dir = PathBuf::from(var("HARNESS_DIR").ok_or_else(|| anyhow::anyhow!("HARNESS_DIR"))?);
+    let fake = PathBuf::from(
+        var("HARNESS_FAKE_CLAUDE").ok_or_else(|| anyhow::anyhow!("HARNESS_FAKE_CLAUDE"))?,
+    );
+    let scenario = var("HARNESS_SCENARIO").unwrap_or_default();
+    let prep = ms("HARNESS_PREP_MS").unwrap_or_default();
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state)?;
+    let spec = LaunchSpec {
+        program: fake,
+        args: vec!["--model".into(), "m".into()],
+        env: vec![
+            ("FAKE_CLAUDE_SCENARIO".into(), scenario.into()),
+            ("FAKE_CLAUDE_LOG".into(), dir.join("log.jsonl").into()),
+            ("FAKE_CLAUDE_STATE".into(), state.into()),
+        ],
+        env_remove: vec![],
+        cwd: Some(dir.clone()),
+        route: "claude".into(),
+    };
+    let launcher: Launcher = Arc::new(move |_req: RelaunchRequest| {
+        let spec = spec.clone();
+        Box::pin(async move {
+            tokio::time::sleep(prep).await;
+            Ok(Launched {
+                spec,
+                notes: vec![],
+                guard: Box::new(NoGuard),
+            })
+        })
+    });
+    let opts = ChatOptions {
+        no_color: false,
+        journal: dir.join("chat.db"),
+        launcher,
+        initial: RelaunchRequest {
+            route: RouteChoice::Default,
+            resume: None,
+        },
+        routes: vec!["claude".into()],
+        local_only: false,
+        sessions_dir: PathBuf::new(),
+        socket: dir.join("no-daemon.sock"),
+    };
+    match ms("HARNESS_PANIC_MS") {
+        Some(after) => {
+            tokio::select! {
+                r = turbid_chat::run(opts) => r,
+                () = tokio::time::sleep(after) => panic!("forced panic for the restore test"),
+            }
+        }
+        None => turbid_chat::run(opts).await,
+    }
+}

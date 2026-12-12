@@ -166,6 +166,8 @@ pub enum Msg {
     History(Vec<HistoryItem>),
     /// The project's files, for `@`.
     Files(Vec<String>),
+    /// A warning from the event loop itself.
+    Notice(String),
     /// The clipboard's image as a block, or why there is none.
     ClipboardImage(Result<Value, String>),
 }
@@ -507,6 +509,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         Msg::Files(f) => s.files = Some(f),
         Msg::ClipboardImage(Ok(block)) => attach_image(s, block),
         Msg::ClipboardImage(Err(e)) => s.transcript.notice(e, Level::Warn),
+        Msg::Notice(t) => s.transcript.notice(t, Level::Warn),
         Msg::History(items) => {
             let n = items.len();
             for it in items {

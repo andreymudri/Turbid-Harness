@@ -1,0 +1,262 @@
+//! The chat in a real pseudo-terminal: `turbid-chat-harness` over `fake-claude`.
+//!
+//! These tests need `fake-claude` next to the harness binary. The `chat-gates` CI job builds
+//! both: `cargo build --release -p turbid-engine -p turbid-chat --bins`.
+
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
+use serde_json::Value;
+use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+pub const ENTER_ALT: &[u8] = b"\x1b[?1049h";
+pub const LEAVE_ALT: &[u8] = b"\x1b[?1049l";
+pub const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+
+pub fn harness() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_turbid-chat-harness"))
+}
+
+pub fn fake_claude() -> PathBuf {
+    let p = harness().with_file_name("fake-claude");
+    assert!(
+        p.exists(),
+        "{} is missing: build it with `cargo build [--release] -p turbid-engine --bin fake-claude`",
+        p.display()
+    );
+    p
+}
+
+pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+pub fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).rposition(|w| w == needle)
+}
+
+pub struct Pty {
+    pub dir: tempfile::TempDir,
+    pub child: Box<dyn Child + Send + Sync>,
+    master: Box<dyn MasterPty + Send>,
+    slave: Box<dyn SlavePty + Send>,
+    writer: Box<dyn std::io::Write + Send>,
+    rx: mpsc::Receiver<(Instant, Vec<u8>)>,
+    /// Everything read so far.
+    pub out: Vec<u8>,
+    pub started: Instant,
+}
+
+pub struct Opts<'a> {
+    pub scenario: Vec<Value>,
+    pub env: Vec<(&'a str, String)>,
+    /// Run this program instead of the harness (the harness variables are still set).
+    pub program: Option<&'a str>,
+    pub args: Vec<&'a str>,
+    pub size: (u16, u16),
+}
+
+impl Default for Opts<'_> {
+    fn default() -> Self {
+        Self {
+            scenario: Vec::new(),
+            env: Vec::new(),
+            program: None,
+            args: Vec::new(),
+            size: (100, 30),
+        }
+    }
+}
+
+impl Pty {
+    pub fn spawn(o: Opts<'_>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = dir.path().join("scenario.jsonl");
+        let body: String = o.scenario.iter().map(|v| format!("{v}\n")).collect();
+        std::fs::write(&scenario, body).unwrap();
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                cols: o.size.0,
+                rows: o.size.1,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let program = o
+            .program
+            .map_or_else(|| harness().display().to_string(), ToOwned::to_owned);
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(&o.args);
+        cmd.cwd(dir.path());
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("HARNESS_DIR", dir.path());
+        cmd.env("HARNESS_FAKE_CLAUDE", fake_claude());
+        cmd.env("HARNESS_SCENARIO", &scenario);
+        for (k, v) in &o.env {
+            cmd.env(k, v);
+        }
+        let started = Instant::now();
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 65536];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            dir,
+            child,
+            master: pair.master,
+            slave: pair.slave,
+            writer,
+            rx,
+            out: Vec::new(),
+            started,
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.process_id().unwrap()
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) -> Instant {
+        let at = Instant::now();
+        self.writer.write_all(bytes).unwrap();
+        self.writer.flush().unwrap();
+        at
+    }
+
+    /// Read until `done(output, new bytes)` holds; the arrival time of the chunk that made it
+    /// hold. Panics after `limit`.
+    pub fn until(
+        &mut self,
+        limit: Duration,
+        what: &str,
+        mut done: impl FnMut(&[u8], usize) -> bool,
+    ) -> Instant {
+        let from = self.out.len();
+        if done(&self.out, from) {
+            return Instant::now();
+        }
+        let deadline = Instant::now() + limit;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok((at, chunk)) => {
+                    self.out.extend_from_slice(&chunk);
+                    if done(&self.out, from) {
+                        return at;
+                    }
+                }
+                Err(_) => panic!(
+                    "timed out waiting for {what}; last output:\n{}",
+                    String::from_utf8_lossy(&self.out[self.out.len().saturating_sub(3000)..])
+                ),
+            }
+        }
+    }
+
+    /// Wait until `needle` shows up in output that arrives from now on.
+    pub fn wait_new(&mut self, needle: &[u8], limit: Duration) -> Instant {
+        let what = String::from_utf8_lossy(needle).into_owned();
+        self.until(limit, &what, |out, from| {
+            find(&out[from..], needle).is_some()
+        })
+    }
+
+    /// Wait until `needle` is anywhere in the output.
+    pub fn wait(&mut self, needle: &[u8], limit: Duration) -> Instant {
+        let what = String::from_utf8_lossy(needle).into_owned();
+        self.until(limit, &what, |out, _| find(out, needle).is_some())
+    }
+
+    /// Read whatever arrives within `d`.
+    pub fn drain(&mut self, d: Duration) {
+        let deadline = Instant::now() + d;
+        while let Ok((_, chunk)) = self
+            .rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            self.out.extend_from_slice(&chunk);
+        }
+    }
+
+    /// Wait for the process to exit, reading its last output.
+    pub fn wait_exit(&mut self, limit: Duration) -> portable_pty::ExitStatus {
+        let deadline = Instant::now() + limit;
+        loop {
+            self.drain(Duration::from_millis(20));
+            if let Some(st) = self.child.try_wait().unwrap() {
+                self.drain(Duration::from_millis(100));
+                return st;
+            }
+            assert!(Instant::now() < deadline, "the chat did not exit");
+        }
+    }
+
+    /// The terminal's line discipline as `stty -a` on the same terminal reports it.
+    pub fn stty(&self) -> String {
+        let out = std::process::Command::new("stty")
+            .args(["-a", "-F"])
+            .arg(self.master.tty_name().expect("tty name"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    pub fn signal(&self, sig: &str) {
+        let st = std::process::Command::new("kill")
+            .args([format!("-{sig}"), self.pid().to_string()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    pub fn slave(&self) -> &dyn SlavePty {
+        &*self.slave
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+/// Whether `stty -a` output shows a cooked terminal: canonical input and echo on.
+pub fn cooked(stty: &str) -> bool {
+    let words: Vec<&str> = stty.split([' ', ';', '\n']).collect();
+    words.contains(&"icanon") && words.contains(&"echo")
+}
+
+/// The `p`th percentile (0–100) of `xs`.
+pub fn percentile(xs: &mut [Duration], p: f64) -> Duration {
+    xs.sort();
+    let i = ((p / 100.0) * (xs.len() as f64 - 1.0)).ceil() as usize;
+    xs[i.min(xs.len() - 1)]
+}
+
+/// Resident memory of `pid`, in bytes.
+pub fn rss(pid: u32) -> u64 {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let kb: u64 = s
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse().ok())
+        .unwrap();
+    kb * 1024
+}

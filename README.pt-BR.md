@@ -77,12 +77,15 @@ vLLM, SGLang ou LM Studio) com um modelo disponível e o Claude Code logado com 
 cargo install --path crates/turbid-cli   # compila o binário `turbid`
 turbid init                               # detecta o servidor e cria ~/.config/turbid/config.toml
 turbid doctor                             # verifica backends, contexto, GPU, Claude Code e daemon
-turbid run                                # abre o Claude Code já ligado às ferramentas do turbid
+turbid run                                # abre o chat do Turbid sobre o Claude Code, com as ferramentas
 turbid                                    # abre o painel (TUI)
 ```
 
-Use `turbid run` onde você digitaria `claude`; os argumentos depois de `--` vão para o `claude`
-sem mudança, como em `turbid run -- --resume <id-da-sessão>`. Com uma API key da Anthropic
+Use `turbid run` onde você digitaria `claude`. Ele abre o chat próprio do Turbid, uma interface
+de terminal que controla o Claude Code em modo headless com o seu login, plugins e ferramentas, e
+leva a conversa entre o Claude e os seus modelos locais: veja [docs/chat.pt-BR.md](docs/chat.pt-BR.md).
+`turbid run --claude-ui` abre a interface do próprio Claude Code. Os argumentos depois de `--` vão
+para o `claude` sem mudança, como em `turbid run -- --resume <id-da-sessão>`. Com uma API key da Anthropic
 exportada, o `turbid run --api-key` abre o Claude Code no modo API key; o guia está em
 [docs/api-key-mode.pt-BR.md](docs/api-key-mode.pt-BR.md). Para trabalho que só o seu modelo
 local deve ver, o `turbid run --local` (ou `turbid init --local` para uma pasta) manda toda
