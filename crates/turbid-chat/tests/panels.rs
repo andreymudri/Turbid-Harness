@@ -1,0 +1,197 @@
+//! Plan approval, the todo list, F2 and rewind.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use serde_json::{Value, json};
+use turbid_chat::commands::PickKind;
+use turbid_chat::state::{ChatState, Effect, Msg, PROMPT_ARM_MS, update};
+use turbid_chat::view;
+use turbid_engine::EngineEvent;
+use turbid_engine::protocol::{ControlOut, Inbound, PermissionAnswer};
+use turbid_tui::theme::ChatTheme;
+
+fn key(code: KeyCode) -> Msg {
+    Msg::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn line(v: Value) -> Msg {
+    Msg::Engine(EngineEvent::Line(Box::new(Inbound::from_value(v))))
+}
+
+fn ready() -> ChatState {
+    let mut s = ChatState::new(ChatTheme::plain(), "claude");
+    update(
+        &mut s,
+        Msg::Attached {
+            route: "claude".into(),
+            notes: vec![],
+        },
+    );
+    update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+    s
+}
+
+fn plan_ask(s: &mut ChatState) {
+    update(
+        s,
+        line(
+            json!({"type": "control_request", "request_id": "p1", "request": {"subtype": "can_use_tool", "tool_name": "ExitPlanMode", "input": {"plan": "# Plan\n\n1. do it"}, "tool_use_id": "t1"}}),
+        ),
+    );
+    let t = s.now_ms + PROMPT_ARM_MS;
+    update(s, Msg::Tick(t));
+}
+
+fn screen(s: &mut ChatState, w: u16, h: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| view::draw(f, s)).unwrap();
+    let b = t.backend().buffer().clone();
+    (0..h)
+        .map(|y| (0..w).map(|x| b[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn approving_a_plan_sets_the_edit_mode() {
+    let mut s = ready();
+    s.status.permission_mode = "plan".into();
+    plan_ask(&mut s);
+    assert_eq!(s.prompts[0].choices()[0], "Yes, and auto-accept edits");
+    let text = screen(&mut s, 80, 24);
+    assert!(text.contains("Ready to code?"), "{text}");
+    assert!(text.contains("1. do it"), "{text}");
+    let fx = update(&mut s, key(KeyCode::Enter));
+    assert!(matches!(
+        &fx[0],
+        Effect::Permission {
+            answer: PermissionAnswer::Allow { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        fx[1],
+        Effect::Control(ControlOut::SetPermissionMode {
+            mode: "acceptEdits".into()
+        })
+    );
+    assert_eq!(s.status.permission_mode, "acceptEdits");
+
+    plan_ask(&mut s);
+    let fx = update(&mut s, key(KeyCode::Char('2')));
+    assert_eq!(
+        fx[1],
+        Effect::Control(ControlOut::SetPermissionMode {
+            mode: "default".into()
+        })
+    );
+}
+
+#[test]
+fn keep_planning_denies_without_leaving_plan_mode() {
+    let mut s = ready();
+    s.status.permission_mode = "plan".into();
+    plan_ask(&mut s);
+    let fx = update(&mut s, key(KeyCode::Esc));
+    match &fx[..] {
+        [
+            Effect::Permission {
+                answer: PermissionAnswer::Deny { message, interrupt },
+                ..
+            },
+        ] => {
+            assert!(message.contains("keep planning"));
+            assert!(interrupt);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(s.status.permission_mode, "plan");
+}
+
+fn todos(s: &mut ChatState) {
+    update(
+        s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "t9", "name": "TodoWrite", "input": {"todos": [
+                {"content": "Read the code", "status": "completed", "activeForm": "Reading the code"},
+                {"content": "Write the fix", "status": "in_progress", "activeForm": "Writing the fix"},
+                {"content": "Run the tests", "status": "pending", "activeForm": "Running the tests"}
+            ]}}]}}),
+        ),
+    );
+}
+
+#[test]
+fn todos_show_beside_the_transcript_when_wide_and_as_a_count_when_narrow() {
+    let mut s = ready();
+    todos(&mut s);
+    assert_eq!(s.todos.len(), 3);
+    let wide = screen(&mut s, 120, 30);
+    assert!(wide.contains("Todos 1/3"), "{wide}");
+    assert!(wide.contains("◐ Writing the fix"), "{wide}");
+    assert!(wide.contains("☐ Run the tests"), "{wide}");
+    let narrow = screen(&mut s, 80, 24);
+    assert!(!narrow.contains("Todos 1/3"), "{narrow}");
+    assert!(narrow.contains("☐ 2 todos"), "{narrow}");
+}
+
+#[test]
+fn subagent_todos_do_not_replace_the_main_list() {
+    let mut s = ready();
+    todos(&mut s);
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "parent_tool_use_id": "task1", "message": {"id": "m2", "content": [{"type": "tool_use", "id": "t10", "name": "TodoWrite", "input": {"todos": []}}]}}),
+        ),
+    );
+    assert_eq!(s.todos.len(), 3);
+}
+
+#[test]
+fn f2_opens_the_management_screens() {
+    let mut s = ready();
+    assert_eq!(update(&mut s, key(KeyCode::F(2))), vec![Effect::Manage]);
+}
+
+#[test]
+fn double_esc_rewinds_the_files_to_before_a_message() {
+    let mut s = ready();
+    for (i, text) in ["first", "second"].iter().enumerate() {
+        for c in text.chars() {
+            update(&mut s, key(KeyCode::Char(c)));
+        }
+        update(&mut s, key(KeyCode::Enter));
+        update(
+            &mut s,
+            line(
+                json!({"type": "user", "isReplay": true, "uuid": format!("u{i}"), "message": {"role": "user", "content": text}}),
+            ),
+        );
+        update(
+            &mut s,
+            line(json!({"type": "result", "subtype": "success", "is_error": false})),
+        );
+    }
+    // One Esc arms; another key disarms.
+    update(&mut s, key(KeyCode::Esc));
+    update(&mut s, key(KeyCode::Char('x')));
+    update(&mut s, key(KeyCode::Backspace));
+    update(&mut s, key(KeyCode::Esc));
+    assert!(s.picker.is_none());
+    update(&mut s, key(KeyCode::Esc));
+    let p = s.picker.as_ref().expect("rewind list");
+    assert_eq!(p.kind, PickKind::Rewind);
+    assert_eq!(p.current().unwrap().label, "second", "newest first");
+    update(&mut s, key(KeyCode::Down));
+    let fx = update(&mut s, key(KeyCode::Enter));
+    assert_eq!(
+        fx,
+        vec![Effect::Control(ControlOut::RewindFiles {
+            user_message_id: "u0".into()
+        })]
+    );
+}

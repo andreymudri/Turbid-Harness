@@ -68,6 +68,8 @@ pub struct ChatOptions {
     pub local_only: bool,
     /// Where Claude Code keeps this folder's sessions (`~/.claude/projects/<slug>`).
     pub sessions_dir: PathBuf,
+    /// The daemon's control socket, for the F2 management screens.
+    pub socket: PathBuf,
 }
 
 /// Minimum time between two frames.
@@ -120,6 +122,17 @@ impl Term {
         Ok(Self {
             terminal: Terminal::new(CrosstermBackend::new(stdout()))?,
         })
+    }
+}
+
+impl Term {
+    /// Forget what is on screen and clear it, so the next draw paints every cell. Not
+    /// `Terminal::clear`: that asks the terminal for the cursor position, and the key reader
+    /// thread would swallow the answer (the query times out).
+    fn redraw_all(&mut self) -> anyhow::Result<()> {
+        execute!(stdout(), terminal::Clear(terminal::ClearType::All))?;
+        self.terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        Ok(())
     }
 }
 
@@ -319,6 +332,32 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     }
                 }
                 Effect::Quit => quit = true,
+                Effect::Manage => {
+                    // The management screens take the terminal and the keys until closed.
+                    let (btx, mut brx) = mpsc::channel(64);
+                    let topts = turbid_tui::TuiOptions {
+                        socket: opts.socket.clone(),
+                        compact: None,
+                        no_color: opts.no_color,
+                    };
+                    let forward = async {
+                        while let Some(Input::Term(e)) = keys.recv().await {
+                            if btx.send(e).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        r = turbid_tui::embedded(&topts, &mut brx) => {
+                            if let Err(e) = r {
+                                tracing::warn!("management screens: {e:#}");
+                            }
+                        }
+                        () = forward => quit = true,
+                    }
+                    term.redraw_all()?;
+                    dirty = true;
+                }
                 Effect::Relaunch { request, new_chat } => {
                     if new_chat {
                         chat_id = uuid::Uuid::new_v4().to_string();
@@ -361,7 +400,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     )
                     .await;
                     enter()?;
-                    term.terminal.clear()?;
+                    term.redraw_all()?;
                     dirty = true;
                 }
             }

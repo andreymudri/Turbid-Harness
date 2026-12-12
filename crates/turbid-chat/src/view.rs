@@ -47,7 +47,22 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
 
     let route = route_style(s);
     let theme = s.theme;
-    let (lines, _top) = s.transcript.visible(w, trans_h, s.scroll, &theme, route);
+    let todo_w = if w >= 120 && s.todos.iter().any(|t| t.status != "completed") {
+        40
+    } else {
+        0
+    };
+    let tw = w - todo_w;
+    let (lines, _top) = s.transcript.visible(tw, trans_h, s.scroll, &theme, route);
+    if todo_w > 0 {
+        let r = Rect::new(
+            area.x + u16::try_from(tw).unwrap_or(0),
+            area.y,
+            u16::try_from(todo_w).unwrap_or(0),
+            u16::try_from(trans_h).unwrap_or(0),
+        );
+        f.render_widget(Paragraph::new(todo_lines(s, todo_w, trans_h)), r);
+    }
     // Keep the scroll position inside the conversation.
     if lines.len() < trans_h && s.scroll > 0 {
         s.scroll = s.scroll.saturating_sub(trans_h - lines.len());
@@ -57,7 +72,7 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
     let trans_rect = Rect::new(
         area.x,
         area.y + y,
-        area.width,
+        u16::try_from(tw).unwrap_or(area.width),
         u16::try_from(lines.len()).unwrap_or(0),
     );
     f.render_widget(Paragraph::new(lines), trans_rect);
@@ -122,6 +137,41 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
 
     let bar = Rect::new(area.x, area.y + y, area.width, 1);
     f.render_widget(Paragraph::new(status_line(s, w)), bar);
+}
+
+/// The todo list beside the transcript: a rule on the left, one line per todo.
+fn todo_lines(s: &ChatState, w: usize, h: usize) -> Vec<Line<'static>> {
+    let t = &s.theme;
+    let done = s.todos.iter().filter(|x| x.status == "completed").count();
+    let mut out = vec![Line::from(vec![
+        Span::styled("│ ", t.base.border),
+        Span::styled(format!("Todos {done}/{}", s.todos.len()), t.heading),
+    ])];
+    for todo in &s.todos {
+        let (mark, style, text) = match todo.status.as_str() {
+            "completed" => ("☑ ", t.base.dim, &todo.content),
+            "in_progress" => (
+                "◐ ",
+                t.user,
+                if todo.active_form.is_empty() {
+                    &todo.content
+                } else {
+                    &todo.active_form
+                },
+            ),
+            _ => ("☐ ", t.base.text, &todo.content),
+        };
+        out.push(Line::from(vec![
+            Span::styled("│ ", t.base.border),
+            Span::styled(mark, style),
+            Span::styled(truncate(text, w.saturating_sub(5)), style),
+        ]));
+    }
+    while out.len() < h {
+        out.push(Line::from(Span::styled("│", t.base.border)));
+    }
+    out.truncate(h);
+    out
 }
 
 /// What opens under the input: a picker, or the `/` menu.
@@ -247,7 +297,9 @@ fn prompt_lines(s: &ChatState, p: &Prompt, w: usize, max_h: usize) -> Vec<Line<'
         .unwrap_or_else(|| p.ask.tool_name.clone());
     let title = format!(
         "─ {} ",
-        if Change::from_tool(&p.ask.tool_name, &p.ask.input).is_some() {
+        if p.is_plan() {
+            "Ready to code?"
+        } else if Change::from_tool(&p.ask.tool_name, &p.ask.input).is_some() {
             "Edit file"
         } else {
             "Permission"
@@ -258,18 +310,25 @@ fn prompt_lines(s: &ChatState, p: &Prompt, w: usize, max_h: usize) -> Vec<Line<'
         Span::styled("─".repeat(w.saturating_sub(width(&title))), t.base.warn),
     ])];
     let arg = tool_arg(&p.ask.tool_name, &p.ask.input);
-    out.push(Line::from(vec![
-        Span::styled(" Claude wants to use ", t.base.text),
-        Span::styled(name, t.base.bright),
-        Span::styled(
-            if arg.is_empty() {
-                String::new()
-            } else {
-                format!("({})", truncate(&arg, w.saturating_sub(30)))
-            },
+    if p.is_plan() {
+        out.push(Line::from(Span::styled(
+            " Here is Claude's plan:",
             t.base.text,
-        ),
-    ]));
+        )));
+    } else {
+        out.push(Line::from(vec![
+            Span::styled(" Claude wants to use ", t.base.text),
+            Span::styled(name, t.base.bright),
+            Span::styled(
+                if arg.is_empty() {
+                    String::new()
+                } else {
+                    format!("({})", truncate(&arg, w.saturating_sub(30)))
+                },
+                t.base.text,
+            ),
+        ]));
+    }
     if let Some(d) = &p.ask.description
         && !d.is_empty()
         && *d != arg
@@ -415,6 +474,13 @@ fn status_line(s: &ChatState, w: usize) -> Line<'static> {
         left.push(Span::styled(text, st));
     }
     let mut right = String::new();
+    let open = s.todos.iter().filter(|x| x.status != "completed").count();
+    if open > 0 && w < 120 {
+        right.push_str(&format!(
+            "☐ {open} todo{} ",
+            if open == 1 { "" } else { "s" }
+        ));
+    }
     if s.status.input_tokens > 0 || s.status.output_tokens > 0 {
         right.push_str(&format!(
             "↑{} ↓{}",

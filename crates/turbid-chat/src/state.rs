@@ -12,7 +12,8 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use turbid_engine::EngineEvent;
 use turbid_engine::protocol::{
-    CanUseTool, ControlIn, ControlOut, Inbound, InitInfo, PERMISSION_MODES, PermissionAnswer, out,
+    CanUseTool, ContentBlock, ControlIn, ControlOut, Inbound, InitInfo, PERMISSION_MODES,
+    PermissionAnswer, out,
 };
 use turbid_tui::theme::ChatTheme;
 
@@ -75,9 +76,21 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    /// Claude asks to leave plan mode with a plan.
+    pub fn is_plan(&self) -> bool {
+        self.ask.tool_name == "ExitPlanMode"
+    }
+
     /// The choices offered: allow once, allow and remember (when Claude Code proposed rules),
     /// and deny.
     pub fn choices(&self) -> Vec<String> {
+        if self.is_plan() {
+            return vec![
+                "Yes, and auto-accept edits".to_owned(),
+                "Yes, and manually approve edits".to_owned(),
+                "No, keep planning (esc)".to_owned(),
+            ];
+        }
         let mut c = vec!["Yes".to_owned()];
         if !self.ask.permission_suggestions.is_empty() {
             c.push(format!(
@@ -173,6 +186,8 @@ pub enum Effect {
     LoadSessions,
     /// Read a resumed session's messages (answered with [`Msg::History`]).
     LoadHistory(std::path::PathBuf),
+    /// Open the management screens (F2).
+    Manage,
 }
 
 pub struct ChatState {
@@ -205,6 +220,43 @@ pub struct ChatState {
     pub local_only: bool,
     /// The sessions last listed for `/resume`.
     sessions: Vec<SessionInfo>,
+    /// Claude's todo list, as its last `TodoWrite` left it.
+    pub todos: Vec<Todo>,
+    /// Esc was pressed on an empty, idle input; a second Esc opens the rewind list.
+    esc_armed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Todo {
+    pub content: String,
+    /// `pending`, `in_progress` or `completed`.
+    pub status: String,
+    pub active_form: String,
+}
+
+impl Todo {
+    /// The `todos` of a `TodoWrite` input.
+    pub fn list(input: &Value) -> Vec<Self> {
+        let get = |t: &Value, k: &str| {
+            t.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        input
+            .get("todos")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|t| Self {
+                        content: get(t, "content"),
+                        status: get(t, "status"),
+                        active_form: get(t, "activeForm"),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 impl ChatState {
@@ -242,6 +294,8 @@ impl ChatState {
             routes: vec!["claude".to_owned()],
             local_only: false,
             sessions: Vec::new(),
+            todos: Vec::new(),
+            esc_armed: false,
         }
     }
 
@@ -436,6 +490,10 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
             s.transcript.toggle_detail();
             return;
         }
+        KeyCode::F(2) => {
+            fx.push(Effect::Manage);
+            return;
+        }
         KeyCode::PageUp => {
             scroll(s, i32::from(s.size.1 / 2).max(1));
             return;
@@ -498,6 +556,9 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         }
     }
     let before = s.input.text().to_owned();
+    if k.code != KeyCode::Esc {
+        s.esc_armed = false;
+    }
 
     match k.code {
         KeyCode::Enter if shift || alt => s.input.insert("\n"),
@@ -513,6 +574,11 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         KeyCode::Esc => {
             if s.busy {
                 interrupt(s, fx);
+            } else if s.input.is_empty() && s.esc_armed {
+                open_rewind(s);
+            } else if s.input.is_empty() {
+                s.esc_armed = true;
+                return;
             }
         }
         KeyCode::BackTab => cycle_mode(s, fx),
@@ -901,14 +967,42 @@ fn picker_key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
     }
 }
 
+/// Double Esc: the earlier messages, newest first, to rewind the files to.
+fn open_rewind(s: &mut ChatState) {
+    let items: Vec<PickItem> = s
+        .transcript
+        .user_messages()
+        .into_iter()
+        .rev()
+        .map(|(uuid, text)| PickItem {
+            label: crate::text::truncate(text.lines().next().unwrap_or_default(), 70),
+            detail: String::new(),
+            value: uuid,
+            disabled: false,
+        })
+        .collect();
+    if items.is_empty() {
+        s.transcript.notice("Nothing to rewind to yet", Level::Info);
+        return;
+    }
+    s.picker = Some(Picker::new(
+        PickKind::Rewind,
+        "Rewind files to before",
+        items,
+    ));
+}
+
 /// Rewind the files to before an earlier user message and drop the turns after it.
 fn rewind(s: &mut ChatState, uuid: &str, fx: &mut Vec<Effect>) {
     fx.push(Effect::Control(ControlOut::RewindFiles {
         user_message_id: uuid.to_owned(),
     }));
-    s.transcript.truncate_at_user(uuid);
-    s.transcript
-        .notice("Files rewound to before that message", Level::Info);
+    // Only the files go back: Claude Code still has the conversation after that message, so
+    // the transcript stays as it is.
+    s.transcript.notice(
+        "Files rewound to before that message. Claude still remembers what came after it; /clear for a fresh start.",
+        Level::Info,
+    );
 }
 
 fn interrupt(s: &mut ChatState, fx: &mut Vec<Effect>) {
@@ -962,7 +1056,13 @@ fn prompt_key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
             p.choice = 0;
             confirm(s, fx);
         }
-        KeyCode::Char('n') | KeyCode::Esc => answer(s, false, fx),
+        KeyCode::Char('n') | KeyCode::Esc => {
+            if s.prompts.front().is_some_and(Prompt::is_plan) {
+                keep_planning(s, fx);
+            } else {
+                answer(s, false, fx);
+            }
+        }
         KeyCode::Enter => confirm(s, fx),
         _ => {}
     }
@@ -973,11 +1073,42 @@ fn confirm(s: &mut ChatState, fx: &mut Vec<Effect>) {
         return;
     };
     let last = p.choices().len() - 1;
+    if p.is_plan() {
+        let mode = match p.choice {
+            0 => "acceptEdits",
+            1 => "default",
+            _ => {
+                keep_planning(s, fx);
+                return;
+            }
+        };
+        answer(s, true, fx);
+        s.status.permission_mode = mode.to_owned();
+        fx.push(Effect::Control(ControlOut::SetPermissionMode {
+            mode: mode.to_owned(),
+        }));
+        return;
+    }
     match p.choice {
         0 => answer(s, true, fx),
         c if c == last => answer(s, false, fx),
         _ => remember(s, fx),
     }
+}
+
+/// Reject the plan: Claude stays in plan mode and waits for what to change.
+fn keep_planning(s: &mut ChatState, fx: &mut Vec<Effect>) {
+    let Some(p) = s.prompts.pop_front() else {
+        return;
+    };
+    set_tool_status(s, &p, ToolStatus::Denied);
+    fx.push(Effect::Permission {
+        request_id: p.request_id,
+        answer: PermissionAnswer::Deny {
+            message: "The user wants to keep planning. Stay in plan mode and wait for their feedback on the plan.".to_owned(),
+            interrupt: true,
+        },
+    });
 }
 
 fn remember(s: &mut ChatState, fx: &mut Vec<Effect>) {
@@ -1158,6 +1289,15 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
             .transcript
             .on_stream(ev.parent_tool_use_id.as_deref(), &ev.event),
         Inbound::Assistant(a) => {
+            if a.parent_tool_use_id.is_none() {
+                for b in &a.message.content {
+                    if let ContentBlock::ToolUse { name, input, .. } = b
+                        && name == "TodoWrite"
+                    {
+                        s.todos = Todo::list(input);
+                    }
+                }
+            }
             if let Some(m) = &a.message.model
                 && a.parent_tool_use_id.is_none()
                 && m != "<synthetic>"

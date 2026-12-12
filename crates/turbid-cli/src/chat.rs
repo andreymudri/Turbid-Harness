@@ -101,6 +101,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
     let claude_dir =
         turbid_chat::sessions::claude_dir(&home, std::env::var_os("CLAUDE_CONFIG_DIR").as_deref());
     let sessions_dir = turbid_chat::sessions::project_dir(&claude_dir, &ctx.cwd);
+    let socket = ctx.paths.control_socket();
     let shared = Arc::new((ctx, args));
     let launcher: Launcher = Arc::new(move |req: RelaunchRequest| {
         let shared = Arc::clone(&shared);
@@ -121,6 +122,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         routes,
         local_only,
         sessions_dir,
+        socket,
     })
     .await?;
     Ok(ExitCode::SUCCESS)

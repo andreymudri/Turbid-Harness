@@ -49,6 +49,33 @@ const CLIENT_NAME: &str = "turbid-tui";
 
 /// Run until the user quits. Shows onboarding when no daemon answers on `socket`.
 pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
+    let mut app = new_app(&opts).await;
+    let mut session = TerminalSession::enter()?;
+    let mut input = spawn_input_reader();
+    let result = event_loop(&mut session.terminal, &mut app, &opts, &mut input).await;
+    drop(session);
+    result
+}
+
+/// The management screens inside another full-screen program (the chat's F2): drawn on its
+/// terminal, fed its key events, until the user quits them (q, Ctrl+C or F2). The terminal is
+/// left as it was found: raw mode and the alternate screen stay on.
+pub async fn embedded(
+    opts: &TuiOptions,
+    input: &mut mpsc::Receiver<TermEvent>,
+) -> anyhow::Result<()> {
+    let mut app = new_app(opts).await;
+    // A fresh terminal on a cleared screen. Not `Terminal::clear`: it asks the terminal for the
+    // cursor position, and the host's key reader would swallow the answer.
+    crossterm::execute!(
+        std::io::stdout(),
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+    )?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    event_loop(&mut terminal, &mut app, opts, input).await
+}
+
+async fn new_app(opts: &TuiOptions) -> App {
     let mut app = App::new(opts.no_color);
     app.socket = opts.socket.display().to_string();
     app.utc_offset_s = local_utc_offset().await;
@@ -58,11 +85,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
     app.set_day_start(day_start_ms(now_ms(), app.utc_offset_s));
     app.now_ms = now_ms();
     load_plugins(&mut app);
-
-    let mut session = TerminalSession::enter()?;
-    let result = event_loop(&mut session.terminal, &mut app, &opts).await;
-    drop(session);
-    result
+    app
 }
 
 /// Whether the compact layout applies at this terminal size, unless forced.
@@ -93,8 +116,8 @@ async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
     opts: &TuiOptions,
+    input: &mut mpsc::Receiver<TermEvent>,
 ) -> anyhow::Result<()> {
-    let mut input = spawn_input_reader();
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut tick = tokio::time::interval(TICK);

@@ -154,17 +154,6 @@ impl Transcript {
             .collect()
     }
 
-    /// Drop the user message `uuid` and everything after it.
-    pub fn truncate_at_user(&mut self, uuid: &str) {
-        let Some(&(at, _)) = self.user_ids.iter().find(|(_, u)| u == uuid) else {
-            return;
-        };
-        self.blocks.truncate(at);
-        self.user_ids.retain(|(i, _)| *i < at);
-        self.tools.retain(|_, a| a.0 < at);
-        self.live.retain(|_, a| a.0 < at);
-    }
-
     pub fn clear(&mut self) {
         *self = Self {
             detail: self.detail,

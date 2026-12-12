@@ -251,16 +251,16 @@ Andrey uses `turbid run` every day without falling back to `--claude-ui`.
 
 **Depends:** T7
 
-- [ ] **Step 1:** `ExitPlanMode` approval renders the plan markdown with approve / keep planning.
-- [ ] **Step 2:** `TodoWrite` inputs → todo panel (right side ≥ 120 cols, else status bar count).
-- [ ] **Step 3:** Messages with `parent_tool_use_id` nest under their `Task`/`Agent` card as a
+- [x] **Step 1:** `ExitPlanMode` approval renders the plan markdown with approve / keep planning.
+- [x] **Step 2:** `TodoWrite` inputs → todo panel (right side ≥ 120 cols, else status bar count).
+- [x] **Step 3:** Messages with `parent_tool_use_id` nest under their `Task`/`Agent` card as a
   collapsible tree with running/done state.
-- [ ] **Step 4:** F2 overlay: expose `turbid_tui::overlay(frame, area, &mut App)` and drive it
+- [x] **Step 4:** F2 overlay: expose `turbid_tui::overlay(frame, area, &mut App)` and drive it
   from the chat loop with its own daemon connection.
-- [ ] **Step 5:** Rewind: a second Esc on an empty input while idle opens a list of earlier user
+- [x] **Step 5:** Rewind: a second Esc on an empty input while idle opens a list of earlier user
   messages; choosing one sends `rewind_files` for that message id and truncates the transcript.
   Test against a `fake-claude` scenario that expects the control request.
-- [ ] **Step 6:** Validation report C2.
+- [x] **Step 6:** Validation report C2.
 
 ### Task 9: @ mentions, images, history search
 
