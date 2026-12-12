@@ -34,6 +34,26 @@ pub async fn prepared(
     prepare(ctx, args, &route(&req.route), dry_run).await
 }
 
+/// The routes the chat can switch between: Claude (never in a local-only run) and every
+/// enabled local backend, sorted.
+pub fn routes(ctx: &RunContext, args: &RunArgs) -> Vec<String> {
+    let mut out = Vec::new();
+    if args.local.is_none() {
+        out.push("claude".to_owned());
+    }
+    let mut locals: Vec<String> = ctx
+        .resolved
+        .config
+        .backends
+        .iter()
+        .filter(|(_, b)| b.enabled)
+        .map(|(n, _)| format!("local:{n}"))
+        .collect();
+    locals.sort();
+    out.extend(locals);
+    out
+}
+
 /// `NO_COLOR` set to anything but the empty string turns colour off (no-color.org).
 pub fn no_color(var: Option<std::ffi::OsString>) -> bool {
     var.is_some_and(|v| !v.is_empty())
@@ -73,6 +93,23 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
     let journal = ctx.paths.data_dir.join("chat.db");
     let no_color = no_color(std::env::var_os("NO_COLOR"));
     let resume = resume_arg(&args.claude_args);
+    let routes = routes(&ctx, &args);
+    let local_only = args.local.is_some();
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
+    // With neither, there is no knowing where Claude Code keeps sessions: list none rather
+    // than a relative `.claude` in the project.
+    let sessions_dir = match (&home, &config_dir) {
+        (None, None) => std::path::PathBuf::new(),
+        _ => turbid_chat::sessions::project_dir(
+            &turbid_chat::sessions::claude_dir(
+                std::path::Path::new(home.as_deref().unwrap_or_default()),
+                config_dir.as_deref(),
+            ),
+            &ctx.cwd,
+        ),
+    };
+    let socket = ctx.paths.control_socket();
     let shared = Arc::new((ctx, args));
     let launcher: Launcher = Arc::new(move |req: RelaunchRequest| {
         let shared = Arc::clone(&shared);
@@ -90,6 +127,10 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
             route: RouteChoice::Default,
             resume,
         },
+        routes,
+        local_only,
+        sessions_dir,
+        socket,
     })
     .await?;
     Ok(ExitCode::SUCCESS)

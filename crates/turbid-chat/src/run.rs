@@ -62,6 +62,14 @@ pub struct ChatOptions {
     pub journal: PathBuf,
     pub launcher: Launcher,
     pub initial: RelaunchRequest,
+    /// Routes `/route` and Ctrl+T offer: `claude` and `local:<backend>` per enabled backend.
+    pub routes: Vec<String>,
+    /// `turbid run --local`: Claude is never offered.
+    pub local_only: bool,
+    /// Where Claude Code keeps this folder's sessions (`~/.claude/projects/<slug>`).
+    pub sessions_dir: PathBuf,
+    /// The daemon's control socket, for the F2 management screens.
+    pub socket: PathBuf,
 }
 
 /// Minimum time between two frames.
@@ -114,6 +122,17 @@ impl Term {
         Ok(Self {
             terminal: Terminal::new(CrosstermBackend::new(stdout()))?,
         })
+    }
+}
+
+impl Term {
+    /// Forget what is on screen and clear it, so the next draw paints every cell. Not
+    /// `Terminal::clear`: that asks the terminal for the cursor position, and the key reader
+    /// thread would swallow the answer (the query times out).
+    fn redraw_all(&mut self) -> anyhow::Result<()> {
+        execute!(stdout(), terminal::Clear(terminal::ClearType::All))?;
+        self.terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        Ok(())
     }
 }
 
@@ -174,6 +193,20 @@ async fn next_engine(e: &mut Option<Engine>) -> Option<EngineEvent> {
     }
 }
 
+/// A new launch: a later generation, and with `new_chat` a new chat id, so the engine drops
+/// whatever the old chat still had pending (the local → Claude rule depends on it).
+pub fn next_launch(chat_id: &mut String, generation: &mut u64, new_chat: bool) {
+    if new_chat {
+        *chat_id = uuid::Uuid::new_v4().to_string();
+    }
+    *generation += 1;
+}
+
+/// A prepared launch from an earlier generation lost to a later switch and is not used.
+pub fn superseded(launch_generation: u64, current: u64) -> bool {
+    launch_generation != current
+}
+
 /// Run the chat until the user quits.
 pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let started = Instant::now();
@@ -181,6 +214,8 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut term = Term::new()?;
     let size = term.terminal.size()?;
     let mut state = ChatState::new(ChatTheme::pick(opts.no_color), "…");
+    state.routes = opts.routes.clone();
+    state.local_only = opts.local_only;
     update(&mut state, Msg::Resize(size.width, size.height));
     if let Ok(j) = Journal::open(&opts.journal)
         && let Ok(prompts) = j.prompts(500)
@@ -192,23 +227,31 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     term.terminal.draw(|f| view::draw(f, &mut state))?;
     let mut last_draw = Instant::now();
 
-    let (prep_tx, mut prep_rx) =
-        mpsc::unbounded_channel::<(Option<String>, Result<Launched, String>)>();
+    // A prepared launch: generation, chat id, session to resume, result.
+    type Prep = (u64, String, Option<String>, Result<Launched, String>);
+    let (prep_tx, mut prep_rx) = mpsc::unbounded_channel::<Prep>();
     let launch =
-        |req: RelaunchRequest,
-         tx: mpsc::UnboundedSender<(Option<String>, Result<Launched, String>)>| {
+        |generation: u64, chat: String, req: RelaunchRequest, tx: mpsc::UnboundedSender<Prep>| {
             let fut = (opts.launcher)(req.clone());
             tokio::spawn(async move {
                 let r = fut.await;
-                let _ = tx.send((req.resume, r));
+                let _ = tx.send((generation, chat, req.resume, r));
             });
         };
-    launch(opts.initial.clone(), prep_tx.clone());
+    let mut chat_id = uuid::Uuid::new_v4().to_string();
+    let mut generation: u64 = 0;
+    launch(
+        generation,
+        chat_id.clone(),
+        opts.initial.clone(),
+        prep_tx.clone(),
+    );
+    // Answers to effects done off the loop (session list, history).
+    let (aux_tx, mut aux_rx) = mpsc::unbounded_channel::<Msg>();
 
     let mut keys = spawn_reader();
     let mut engine: Option<Engine> = None;
     let mut guards: Vec<Box<dyn Guard>> = Vec::new();
-    let chat_id = uuid::Uuid::new_v4().to_string();
     let mut term_sig = signal(SignalKind::terminate())?;
     let mut hup_sig = signal(SignalKind::hangup())?;
     let mut cont_sig = signal(SignalKind::from_raw(18))?; // SIGCONT on Linux
@@ -232,22 +275,37 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                 },
                 Some(Input::Closed) | None => quit = true,
             },
-            p = prep_rx.recv() => if let Some((resume, r)) = p {
+            m = aux_rx.recv() => if let Some(m) = m {
+                effects = update(&mut state, m);
+                dirty = true;
+            },
+            p = prep_rx.recv() => if let Some((g, chat, resume, r)) = p {
+                if superseded(g, generation) {
+                    // A later switch superseded this launch.
+                    if let Ok(l) = r {
+                        l.guard.finish().await;
+                    }
+                    continue;
+                }
                 match r {
                     Ok(l) => {
+                        // The previous launch's token and supervision end with it.
+                        for old in guards.drain(..) {
+                            tokio::spawn(old.finish());
+                        }
                         let route = l.spec.route.clone();
                         match &engine {
                             None => {
                                 let journal = Journal::open(&opts.journal).or_else(|_| Journal::in_memory())?;
                                 let (handle, events) = turbid_engine::start(EngineConfig {
                                     spec: l.spec,
-                                    chat: chat_id.clone(),
+                                    chat: chat.clone(),
                                     journal,
                                     resume,
                                 });
                                 engine = Some(Engine { handle, events });
                             }
-                            Some(e) => e.handle.relaunch(l.spec, resume, &chat_id),
+                            Some(e) => e.handle.relaunch(l.spec, resume, &chat),
                         }
                         guards.push(l.guard);
                         effects = update(&mut state, Msg::Attached { route, notes: l.notes });
@@ -288,6 +346,52 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     }
                 }
                 Effect::Quit => quit = true,
+                Effect::Manage => {
+                    // The management screens take the terminal and the keys until closed.
+                    let (btx, mut brx) = mpsc::channel(64);
+                    let topts = turbid_tui::TuiOptions {
+                        socket: opts.socket.clone(),
+                        compact: None,
+                        no_color: opts.no_color,
+                    };
+                    let forward = async {
+                        while let Some(Input::Term(e)) = keys.recv().await {
+                            if btx.send(e).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        r = turbid_tui::embedded(&topts, &mut brx) => {
+                            if let Err(e) = r {
+                                tracing::warn!("management screens: {e:#}");
+                            }
+                        }
+                        () = forward => quit = true,
+                    }
+                    term.redraw_all()?;
+                    dirty = true;
+                }
+                Effect::Relaunch { request, new_chat } => {
+                    next_launch(&mut chat_id, &mut generation, new_chat);
+                    launch(generation, chat_id.clone(), request, prep_tx.clone());
+                }
+                Effect::LoadSessions => {
+                    let dir = opts.sessions_dir.clone();
+                    let journal = opts.journal.clone();
+                    let tx = aux_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = tx.send(Msg::Sessions(crate::sessions::list_with_journal(
+                            &dir, &journal,
+                        )));
+                    });
+                }
+                Effect::LoadHistory(path) => {
+                    let tx = aux_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = tx.send(Msg::History(crate::sessions::history(&path, 200)));
+                    });
+                }
                 Effect::Suspend => {
                     restore();
                     // Stop like any job on Ctrl+Z; `fg` sends SIGCONT and the chat comes back.
@@ -303,7 +407,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     )
                     .await;
                     enter()?;
-                    term.terminal.clear()?;
+                    term.redraw_all()?;
                     dirty = true;
                 }
             }
@@ -332,4 +436,22 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     }
     drop(term);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_chat_gets_a_new_id_and_every_launch_a_new_generation() {
+        let mut id = "old".to_owned();
+        let mut g = 0;
+        next_launch(&mut id, &mut g, false);
+        assert_eq!((id.as_str(), g), ("old", 1));
+        next_launch(&mut id, &mut g, true);
+        assert_ne!(id, "old");
+        assert_eq!(g, 2);
+        assert!(superseded(1, g));
+        assert!(!superseded(2, g));
+    }
 }
