@@ -697,8 +697,13 @@ pub fn plugin_lines(
                 }
                 _ => String::new(),
             };
+            let lift = if config.claude_plugins.listing_chars.is_some() {
+                "removing claude_plugins.listing_chars lifts the cap"
+            } else {
+                "claude_plugins.skill_listing = \"full\" lifts the cap"
+            };
             lines.push(format!(
-                "turbid: the skill listing is capped at {cap} characters{share}, so skills past it show by name only; claude_plugins.skill_listing = \"full\" lifts the cap"
+                "turbid: the skill listing is capped at {cap} characters{share}, so skills past it show by name only; {lift}"
             ));
         }
         if !plan.hooks_inject.is_empty() {

@@ -628,7 +628,7 @@ impl App {
         let action = Action::SetPlugin {
             list,
             name: p.id(),
-            present: !list.contains(&self.plugin_config, p),
+            present: !list.contains(&self.plugin_config, p, &self.plugins),
         };
         self.error = None;
         action
@@ -1310,12 +1310,23 @@ mod tests {
         app.on_key(key(KeyCode::Up));
         assert_eq!(app.on_key(key(KeyCode::Char('m'))), Action::None);
         assert_eq!(app.error.as_deref(), Some("a has no MCP server"));
+        // The next toggle that does something clears the message.
+        assert_ne!(app.on_key(key(KeyCode::Char('l'))), Action::None);
+        assert_eq!(app.error, None);
         // A reload keeps the cursor on the same plugin even when the order changes.
         app.on_key(key(KeyCode::Down));
         let mut swapped = inv;
         swapped.plugins.reverse();
-        app.set_plugins(swapped, config);
+        app.set_plugins(swapped.clone(), config.clone());
         assert_eq!(app.selected_plugin().unwrap().name, "b");
+        // A shorter list after a reload keeps the cursor on a row that exists.
+        app.on_key(key(KeyCode::Down));
+        swapped.plugins.truncate(1);
+        swapped.plugins[0].key_name = "c".into();
+        swapped.plugins[0].name = "c".into();
+        app.set_plugins(swapped, config);
+        assert_eq!(app.plugin_selected, 0);
+        assert_eq!(app.selected_plugin().unwrap().name, "c");
     }
 
     #[test]

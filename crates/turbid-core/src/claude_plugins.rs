@@ -105,7 +105,7 @@ impl ClaudePlugin {
             .iter()
             .chain(&self.commands)
             .chain(&self.agents)
-            .map(|c| self.name.len() + c.name.len() + c.description.len() + 6)
+            .map(|c| chars(&self.name) + chars(&c.name) + chars(&c.description) + 6)
             .sum()
     }
 
@@ -115,12 +115,12 @@ impl ClaudePlugin {
         self.skills
             .iter()
             .chain(&self.commands)
-            .map(|c| self.name.len() + c.name.len() + 4)
+            .map(|c| chars(&self.name) + chars(&c.name) + 4)
             .sum::<usize>()
             + self
                 .agents
                 .iter()
-                .map(|c| self.name.len() + c.name.len() + c.description.len() + 6)
+                .map(|c| chars(&self.name) + chars(&c.name) + chars(&c.description) + 6)
                 .sum::<usize>()
     }
 
@@ -209,6 +209,11 @@ impl ClaudePlugin {
     }
 }
 
+/// Characters, not bytes: Claude Code measures the listing as text.
+fn chars(s: &str) -> usize {
+    s.chars().count()
+}
+
 /// The name a plugin's MCP server gets in Claude Code: `plugin_<plugin>_<server>`, with
 /// every character but a letter, digit, `_` or `-` replaced by `_`.
 pub fn mcp_name(plugin: &str, server: &str) -> String {
@@ -233,9 +238,40 @@ pub struct Inventory {
 
 impl Inventory {
     pub fn find(&self, name: &str) -> Option<&ClaudePlugin> {
+        self.plugins.iter().find(|p| p.id() == name).or_else(|| {
+            self.plugins
+                .iter()
+                .find(|p| p.name == name || p.key_name == name)
+        })
+    }
+
+    /// Whether a config list entry names `p`. An id always does. A manifest or entry name
+    /// does too, unless `strict` and another enabled plugin answers to the same name: a
+    /// list that starts programs must not start a second plugin's by accident.
+    pub fn names(&self, entry: &str, p: &ClaudePlugin, strict: bool) -> bool {
+        if entry == p.id() {
+            return true;
+        }
+        if entry != p.name && entry != p.key_name {
+            return false;
+        }
+        !strict || self.others_named(entry, p, true).is_empty()
+    }
+
+    /// Other plugins that answer to `entry` by manifest or entry name (enabled ones only
+    /// when `enabled_only`).
+    fn others_named(
+        &self,
+        entry: &str,
+        p: &ClaudePlugin,
+        enabled_only: bool,
+    ) -> Vec<&ClaudePlugin> {
+        let id = p.id();
         self.plugins
             .iter()
-            .find(|p| p.name == name || p.key_name == name || p.id() == name)
+            .filter(|o| o.id() != id && (o.enabled || !enabled_only))
+            .filter(|o| o.name == entry || o.key_name == entry)
+            .collect()
     }
 }
 
@@ -264,11 +300,12 @@ pub fn discover(claude_home: &Path, project: &Path) -> Inventory {
 /// [`discover`] with the plugins root given, for tests.
 pub fn discover_in(claude_home: &Path, root: &Path, project: &Path) -> Inventory {
     let mut inv = Inventory::default();
-    let enabled = enabled_plugins(claude_home, project, &mut inv.problems);
+    let (enabled, user_off) = enabled_plugins(claude_home, project, &mut inv.problems);
     read_installed(root, project, &enabled, &mut inv);
     read_synced(
         &claude_home.join("plugins").join("synced"),
         &enabled,
+        &user_off,
         &mut inv,
     );
     // A marketplace plugin wins over a synced one of the same manifest name, as in Claude
@@ -293,18 +330,23 @@ pub fn discover_in(claude_home: &Path, root: &Path, project: &Path) -> Inventory
     inv
 }
 
-/// `enabledPlugins` merged key by key: user, then project, then local settings.
+/// `enabledPlugins` merged key by key: user, then project, then local settings. Also the
+/// ids the user settings turn off.
 fn enabled_plugins(
     claude_home: &Path,
     project: &Path,
     problems: &mut Vec<String>,
-) -> BTreeMap<String, bool> {
+) -> (BTreeMap<String, bool>, Vec<String>) {
     let mut out = BTreeMap::new();
-    for file in [
+    let mut user_off = Vec::new();
+    for (i, file) in [
         claude_home.join("settings.json"),
         project.join(".claude").join("settings.json"),
         project.join(".claude").join("settings.local.json"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let Some(v) = read_json(&file, problems) else {
             continue;
         };
@@ -312,11 +354,14 @@ fn enabled_plugins(
             for (k, v) in map {
                 if let Some(b) = v.as_bool() {
                     out.insert(k.clone(), b);
+                    if i == 0 && !b {
+                        user_off.push(k.clone());
+                    }
                 }
             }
         }
     }
-    out
+    (out, user_off)
 }
 
 fn read_json(path: &Path, problems: &mut Vec<String>) -> Option<Value> {
@@ -328,7 +373,7 @@ fn read_json(path: &Path, problems: &mut Vec<String>) -> Option<Value> {
             return None;
         }
     };
-    match serde_json::from_str(&text) {
+    match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
         Ok(v) => Some(v),
         Err(e) => {
             problems.push(format!("{} is not valid JSON ({e})", path.display()));
@@ -405,7 +450,12 @@ fn read_installed(
 }
 
 /// Every plugin directory under each `synced/<bucket>/`.
-fn read_synced(synced: &Path, enabled: &BTreeMap<String, bool>, inv: &mut Inventory) {
+fn read_synced(
+    synced: &Path,
+    enabled: &BTreeMap<String, bool>,
+    user_off: &[String],
+    inv: &mut Inventory,
+) {
     let Ok(buckets) = std::fs::read_dir(synced) else {
         return;
     };
@@ -438,7 +488,30 @@ fn read_synced(synced: &Path, enabled: &BTreeMap<String, bool>, inv: &mut Invent
         let mut plugin = read_plugin(&dir, &fallback, Origin::Synced);
         // Synced plugins load as `<manifest name>@synced`.
         plugin.key_name = plugin.name.clone();
+        // The same plugin in two buckets would load twice under one id: keep the first.
+        if let Some(first) = inv
+            .plugins
+            .iter()
+            .find(|p| p.origin == Origin::Synced && p.name == plugin.name)
+        {
+            inv.problems.push(format!(
+                "synced plugin {} is also at {}; turbid uses {}",
+                plugin.name,
+                dir.display(),
+                first.root.display()
+            ));
+            continue;
+        }
         plugin.enabled = enabled.get(&plugin.id()).copied().unwrap_or(plugin.enabled);
+        // A repo's settings cannot turn back on a synced plugin the user turned off:
+        // turbid passes synced plugins with --plugin-dir, past the user's own switch.
+        if user_off.contains(&plugin.id()) && plugin.enabled {
+            plugin.enabled = false;
+            plugin.notes.push(format!(
+                "off in your user settings; the project's settings cannot turn {} back on in turbid",
+                plugin.id()
+            ));
+        }
         inv.plugins.push(plugin);
     }
 }
@@ -508,7 +581,8 @@ pub fn read_plugin(dir: &Path, key_name: &str, origin: Origin) -> ClaudePlugin {
                         entry
                             .get("source")
                             .and_then(Value::as_str)
-                            .and_then(|s| read_component(&dir.join(s), cname))
+                            .and_then(|s| inside(dir, s))
+                            .and_then(|f| read_component(&f, cname))
                             .map(|c| c.description)
                     })
                     .unwrap_or_default();
@@ -544,7 +618,7 @@ pub fn read_plugin(dir: &Path, key_name: &str, origin: Origin) -> ClaudePlugin {
     for item in as_list(manifest.get("hooks")) {
         match item {
             Value::String(p) => {
-                if let Some(v) = read_json(&dir.join(p), &mut notes) {
+                if let Some(v) = inside(dir, p).and_then(|f| read_json(&f, &mut notes)) {
                     hook_sources.push(v.get("hooks").cloned().unwrap_or(Value::Null));
                 }
             }
@@ -586,7 +660,7 @@ pub fn read_plugin(dir: &Path, key_name: &str, origin: Origin) -> ClaudePlugin {
                 ));
             }
             Value::String(p) => {
-                if let Some(v) = read_json(&dir.join(p), &mut notes) {
+                if let Some(v) = inside(dir, p).and_then(|f| read_json(&f, &mut notes)) {
                     add_map(&v, &mut servers);
                 }
             }
@@ -615,9 +689,26 @@ fn paths_of(v: Option<&Value>, dir: &Path) -> Vec<PathBuf> {
     as_list(v)
         .into_iter()
         .filter_map(Value::as_str)
-        .filter(|p| !p.contains("..") && !p.starts_with('/'))
-        .map(|p| dir.join(p))
+        .filter_map(|p| inside(dir, p))
         .collect()
+}
+
+/// `rel` joined to the plugin directory, or `None` when it is absolute, climbs out with
+/// `..`, or resolves (through a symlink) to a place outside the plugin directory.
+fn inside(dir: &Path, rel: &str) -> Option<PathBuf> {
+    use std::path::Component as C;
+    let rel = Path::new(rel);
+    if rel
+        .components()
+        .any(|c| matches!(c, C::ParentDir | C::RootDir | C::Prefix(_)))
+    {
+        return None;
+    }
+    let joined = dir.join(rel);
+    match (joined.canonicalize(), dir.canonicalize()) {
+        (Ok(real), Ok(root)) if !real.starts_with(&root) => None,
+        _ => Some(joined),
+    }
 }
 
 /// A skills directory: `<name>/SKILL.md` folders, or one folder holding `SKILL.md`.
@@ -651,6 +742,9 @@ fn read_skills(dir: &Path, out: &mut Vec<Component>) {
     }
 }
 
+/// How many folders deep agent names go (`a:b:c:name`).
+const MAX_AGENT_DEPTH: usize = 8;
+
 /// `.md` files in a directory (recursively when `nested`, names joined with `:`), or one
 /// `.md` file.
 fn read_md_files(path: &Path, out: &mut Vec<Component>, nested: bool) {
@@ -658,17 +752,23 @@ fn read_md_files(path: &Path, out: &mut Vec<Component>, nested: bool) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        let mut paths: Vec<(PathBuf, bool)> = entries
+            .flatten()
+            // The entry's own type: a symlink to a directory is not walked into.
+            .map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_dir())))
+            .collect();
         paths.sort();
-        for p in paths {
+        for (p, is_dir) in paths {
             let stem = p
                 .file_stem()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if p.is_dir() {
-                if nested && !hidden(&p) {
+            if is_dir {
+                if nested && !hidden(&p) && prefix.matches(':').count() < MAX_AGENT_DEPTH {
                     walk(&p, &format!("{prefix}{stem}:"), nested, out);
                 }
+            } else if p.is_dir() {
+                // A symlinked directory: skipped, so a link back up cannot loop.
             } else if p.extension().is_some_and(|e| e == "md")
                 && let Some(mut c) = read_component(&p, &stem)
             {
@@ -694,7 +794,8 @@ fn read_md_files(path: &Path, out: &mut Vec<Component>, nested: bool) {
 
 /// A Markdown file's `name` and `description` from its YAML frontmatter.
 fn read_component(path: &Path, fallback: &str) -> Option<Component> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
     let (name, description) = frontmatter(&text);
     Some(Component {
         name: name.unwrap_or_else(|| fallback.to_owned()),
@@ -743,8 +844,18 @@ pub fn frontmatter(text: &str) -> (Option<String>, Option<String>) {
                 i += 1;
             }
             value = parts.join(" ");
-        } else {
+        } else if value.starts_with('"') || value.starts_with('\'') {
             value = unquote(&value);
+        } else {
+            // A plain value goes on over the indented lines that follow it.
+            while i < lines.len() && (lines[i].starts_with(' ') || lines[i].starts_with('\t')) {
+                let t = lines[i].trim();
+                if !t.is_empty() {
+                    value.push(' ');
+                    value.push_str(t);
+                }
+                i += 1;
+            }
         }
         if key == "name" {
             name = Some(value);
@@ -808,27 +919,48 @@ impl PluginList {
         }
     }
 
-    /// Whether the config's list names the plugin by any of its names.
-    pub fn contains(self, cp: &crate::config::ClaudePluginsConfig, p: &ClaudePlugin) -> bool {
-        let list = match self {
+    /// The list's entries in a config.
+    pub fn entries(self, cp: &crate::config::ClaudePluginsConfig) -> &[String] {
+        match self {
             Self::ClaudeOff => &cp.claude_off,
             Self::LocalOff => &cp.local_off,
             Self::LocalMcp => &cp.local_mcp,
-        };
-        list.iter()
-            .any(|n| *n == p.name || *n == p.key_name || *n == p.id())
+        }
+    }
+
+    /// `local_mcp` starts programs, so a name shared by two enabled plugins names neither.
+    pub fn strict(self) -> bool {
+        self == Self::LocalMcp
+    }
+
+    /// Whether the config's list names the plugin (see [`Inventory::names`]).
+    pub fn contains(
+        self,
+        cp: &crate::config::ClaudePluginsConfig,
+        p: &ClaudePlugin,
+        inv: &Inventory,
+    ) -> bool {
+        self.entries(cp)
+            .iter()
+            .any(|n| inv.names(n, p, self.strict()))
     }
 }
 
 /// Puts the plugin on `claude_plugins.<list>` in the config file at `path` (`present`), or
-/// takes every name of it off, keeping the rest of the file and its comments. Returns
-/// whether the file changed.
+/// takes it off, keeping the rest of the file and its comments. It is added by manifest
+/// name when no other plugin answers to that name, else by id. Taking it off removes every
+/// entry that names it; an entry that also named other plugins is replaced by their ids,
+/// so they stay on the list. Returns whether the file changed.
 pub fn set_in_config(
     path: &Path,
     list: PluginList,
     p: &ClaudePlugin,
     present: bool,
+    inv: &Inventory,
 ) -> anyhow::Result<bool> {
+    // A symlinked config (a dotfiles manager) is written through, not replaced.
+    let resolved = std::fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -855,13 +987,30 @@ pub fn set_in_config(
                 .collect()
         })
         .unwrap_or_default();
-    let mut next: Vec<String> = current
-        .iter()
-        .filter(|n| **n != p.name && **n != p.key_name && **n != p.id())
-        .cloned()
-        .collect();
+    let strict = list.strict();
+    let mut next: Vec<String> = Vec::new();
     if present {
-        next.push(p.name.clone());
+        next = current.clone();
+        if !current.iter().any(|n| inv.names(n, p, strict)) {
+            let shared = !inv.others_named(&p.name, p, false).is_empty();
+            next.push(if shared { p.id() } else { p.name.clone() });
+        }
+    } else {
+        for n in &current {
+            if !inv.names(n, p, strict) {
+                if !next.contains(n) {
+                    next.push(n.clone());
+                }
+                continue;
+            }
+            if *n != p.id() {
+                for o in inv.others_named(n, p, false) {
+                    if !next.contains(&o.id()) && !current.contains(&o.id()) {
+                        next.push(o.id());
+                    }
+                }
+            }
+        }
     }
     if next == current {
         return Ok(false);
@@ -902,6 +1051,42 @@ pub fn set_in_config(
     }
     crate::fsutil::write_atomic(path, doc.to_string().as_bytes(), mode)?;
     Ok(true)
+}
+
+/// After a toggle saved to the user config: when the effective config still says the
+/// opposite, because a repo file sets the same list and arrays replace across layers, the
+/// reason in words. `None` when the toggle took effect.
+pub fn shadowed(
+    resolved: &crate::config::Resolved,
+    list: PluginList,
+    p: &ClaudePlugin,
+    present: bool,
+    inv: &Inventory,
+) -> Option<String> {
+    if list.contains(&resolved.config.claude_plugins, p, inv) == present {
+        return None;
+    }
+    let key = format!("claude_plugins.{}", list.key());
+    let by = match resolved.provenance.get(&key) {
+        Some(crate::config::Layer::Repo) => resolved.repo_file.as_ref().map_or_else(
+            || "the repo's .turbid.toml".to_owned(),
+            |f| f.display().to_string(),
+        ),
+        Some(crate::config::Layer::Live) => "a live setting".to_owned(),
+        _ => "another layer".to_owned(),
+    };
+    Some(format!(
+        "{key} is also set by {by}, which wins over your user config, so {} {}; change it there",
+        p.name,
+        match (list, present) {
+            (PluginList::LocalMcp, true) => "keeps its MCP servers off in local-only runs",
+            (PluginList::LocalMcp, false) => "still starts its MCP servers in local-only runs",
+            (PluginList::LocalOff, true) => "still loads in local-only runs",
+            (PluginList::LocalOff, false) => "stays left out of local-only runs",
+            (PluginList::ClaudeOff, true) => "still loads in runs that talk to Claude",
+            (PluginList::ClaudeOff, false) => "stays left out of runs that talk to Claude",
+        }
+    ))
 }
 
 /// The `[claude_plugins]` decisions for one run, applied to an inventory.
@@ -953,12 +1138,13 @@ pub fn plan(
     project: &Path,
 ) -> RunPlan {
     let mut plan = RunPlan::default();
-    let named = |p: &ClaudePlugin, list: &[String]| {
-        list.iter()
-            .any(|n| *n == p.name || *n == p.key_name || *n == p.id())
+    let named = |p: &ClaudePlugin, list: &[String], strict: bool| {
+        list.iter().any(|n| inv.names(n, p, strict))
     };
+    // Which plugin each MCP server name came from: two plugins can sanitize to one name.
+    let mut owners: BTreeMap<String, String> = BTreeMap::new();
     for p in inv.plugins.iter().filter(|p| p.enabled) {
-        if named(p, off) {
+        if named(p, off, false) {
             plan.left_out.push(p.name.clone());
             // A synced plugin in a proxied run is not loaded anyway; elsewhere say false.
             if !(p.origin == Origin::Synced && kind != RunKind::Direct) {
@@ -974,21 +1160,24 @@ pub fn plan(
         if p.origin == Origin::Synced && kind != RunKind::Direct {
             plan.plugin_dirs.push(p.root.clone());
         }
-        if kind == RunKind::LocalOnly && !named(p, local_mcp) && !p.mcp.is_empty() {
+        let mcp_on = named(p, local_mcp, true);
+        if kind == RunKind::LocalOnly && !mcp_on && !p.mcp.is_empty() {
             plan.mcp_off.push(p.name.clone());
         }
-        if kind == RunKind::LocalOnly && named(p, local_mcp) {
+        if kind == RunKind::LocalOnly && mcp_on {
             let (servers, skipped) = p.resolved_mcp(claude_home, project);
             for (name, cfg) in servers {
-                if let Some(url) = cfg.get("url").and_then(Value::as_str) {
-                    let host = url
-                        .split_once("://")
-                        .map_or(url, |(_, rest)| rest)
-                        .split(['/', '?'])
-                        .next()
-                        .unwrap_or(url);
-                    plan.remote_mcp.push(format!("{name} ({host})"));
+                if let Some(owner) = owners.get(&name) {
+                    plan.notes.push(format!(
+                        "turbid: the MCP server {name} of {} has the same name as one of {owner}, so it does not start; rename one of them",
+                        p.id()
+                    ));
+                    continue;
                 }
+                if let Some(url) = cfg.get("url").and_then(Value::as_str) {
+                    plan.remote_mcp.push(format!("{name} ({})", url_host(url)));
+                }
+                owners.insert(name.clone(), p.id());
                 plan.mcp.insert(name, cfg);
             }
             for s in skipped {
@@ -1006,13 +1195,36 @@ pub fn plan(
         }
     }
     for n in local_mcp {
-        if kind == RunKind::LocalOnly && inv.find(n).is_none() {
+        if kind != RunKind::LocalOnly {
+            continue;
+        }
+        let answering: Vec<String> = inv
+            .plugins
+            .iter()
+            .filter(|p| p.enabled && (p.name == *n || p.key_name == *n))
+            .map(ClaudePlugin::id)
+            .collect();
+        if inv.find(n).is_none() {
             plan.notes.push(format!(
                 "turbid: claude_plugins.local_mcp names {n}, which is not installed or synced; see turbid plugins"
+            ));
+        } else if answering.len() > 1 && !inv.plugins.iter().any(|p| p.id() == *n) {
+            plan.notes.push(format!(
+                "turbid: claude_plugins.local_mcp names {n}, which several plugins answer to ({}), so none of their MCP servers start; name one by its id",
+                answering.join(", ")
             ));
         }
     }
     plan
+}
+
+/// The host (and port) of a URL, without any `user:password@`.
+fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
 }
 
 /// The skill listing budget for a local-only run, in characters, for Claude Code's
@@ -1175,12 +1387,25 @@ mod tests {
         fs::create_dir_all(&project).unwrap();
         let installed = home.join("plugins/cache/mk/fleet/1.0.0");
         sample_plugin(&installed, "fleet");
+        let old = home.join("plugins/cache/mk/proj/1.0.0");
+        let new = home.join("plugins/cache/mk/proj/2.0.0");
+        sample_plugin(&old, "proj");
+        sample_plugin(&new, "proj");
+        let v1 = home.join("plugins/cache/mk/v1/0.1.0");
+        sample_plugin(&v1, "v1");
         write(
             &home.join("plugins/installed_plugins.json"),
             &json!({"version": 2, "plugins": {
                 "fleet@mk": [{"scope": "user", "installPath": installed, "version": "1.0.0"}],
                 "gone@mk": [{"scope": "user", "installPath": tmp.join("nowhere"), "version": "1"}],
-                "other@mk": [{"scope": "project", "projectPath": "/elsewhere", "installPath": installed}]
+                "other@mk": [{"scope": "project", "projectPath": "/elsewhere", "installPath": installed}],
+                // The install for this project wins over the user-wide one.
+                "proj@mk": [
+                    {"scope": "user", "installPath": old, "version": "1.0.0"},
+                    {"scope": "project", "projectPath": project, "installPath": new, "version": "2.0.0"}
+                ],
+                // Version 1 of the file: one install, not a list.
+                "v1@mk": {"installPath": v1, "version": "0.1.0"}
             }})
             .to_string(),
         );
@@ -1192,9 +1417,14 @@ mod tests {
         fs::create_dir_all(bucket.join("not-a-plugin")).unwrap();
         write(
             &home.join("settings.json"),
-            r#"{"enabledPlugins": {"legal@synced": false, "seo@synced": false}}"#,
+            r#"{"enabledPlugins": {"legal@synced": false}}"#,
         );
-        // The project's local settings turn seo back on.
+        // The project's settings turn v1 and seo off and try to turn legal back on; its
+        // local settings, read last, turn seo on again.
+        write(
+            &project.join(".claude/settings.json"),
+            r#"{"enabledPlugins": {"v1@mk": false, "seo@synced": false, "legal@synced": true}}"#,
+        );
         write(
             &project.join(".claude/settings.local.json"),
             r#"{"enabledPlugins": {"seo@synced": true}}"#,
@@ -1215,12 +1445,19 @@ mod tests {
                 // The synced copy loses to the installed plugin of the same name.
                 ("fleet@synced".to_owned(), false),
                 ("gone@mk".to_owned(), false),
+                // Off in the user settings: the project cannot turn a synced plugin on.
                 ("legal@synced".to_owned(), false),
+                ("proj@mk".to_owned(), true),
                 ("seo@synced".to_owned(), true),
+                ("v1@mk".to_owned(), false),
             ]
         );
         assert!(inv.problems.is_empty(), "{:?}", inv.problems);
         assert!(inv.find("gone").unwrap().notes[0].contains("not cached"));
+        assert!(inv.find("legal").unwrap().notes[0].contains("user settings"));
+        let proj = inv.find("proj").unwrap();
+        assert_eq!(proj.root, home.join("plugins/cache/mk/proj/2.0.0"));
+        assert_eq!(inv.find("v1").unwrap().version.as_deref(), Some("1.2.0"));
     }
 
     #[test]
@@ -1232,7 +1469,7 @@ mod tests {
         let mcp = vec!["fleet".to_owned(), "missing".to_owned()];
 
         let direct = plan(&inv, RunKind::Direct, &off, &mcp, &home, &project);
-        assert_eq!(direct.loaded, ["fleet"]);
+        assert_eq!(direct.loaded, ["fleet", "proj"]);
         assert_eq!(direct.left_out, ["seo"]);
         assert_eq!(direct.disable.get("seo@synced"), Some(&false));
         assert!(direct.plugin_dirs.is_empty());
@@ -1240,7 +1477,7 @@ mod tests {
 
         let none: Vec<String> = Vec::new();
         let proxied = plan(&inv, RunKind::Proxied, &none, &mcp, &home, &project);
-        assert_eq!(proxied.loaded, ["fleet", "seo"]);
+        assert_eq!(proxied.loaded, ["fleet", "proj", "seo"]);
         assert_eq!(
             proxied.plugin_dirs,
             [home.join("plugins/synced/bucket/seo")]
@@ -1251,7 +1488,7 @@ mod tests {
         );
 
         let local = plan(&inv, RunKind::LocalOnly, &off, &mcp, &home, &project);
-        assert_eq!(local.loaded, ["fleet"]);
+        assert_eq!(local.loaded, ["fleet", "proj"]);
         // A synced plugin is not loaded in a proxied run anyway: no override needed.
         assert!(local.disable.is_empty());
         assert_eq!(
@@ -1261,10 +1498,14 @@ mod tests {
         assert_eq!(local.remote_mcp, ["plugin_fleet_web (example.com)"]);
         assert!(local.notes.iter().any(|n| n.contains("secret")));
         assert!(local.notes.iter().any(|n| n.contains("missing")));
-        assert_eq!(local.hooks_inject, ["fleet"]);
+        assert_eq!(local.hooks_inject, ["fleet", "proj"]);
         let no_mcp = plan(&inv, RunKind::LocalOnly, &none, &none, &home, &project);
-        assert_eq!(no_mcp.mcp_off, ["fleet", "seo"]);
+        assert_eq!(no_mcp.mcp_off, ["fleet", "proj", "seo"]);
         assert!(no_mcp.mcp.is_empty());
+        // A subscription run leaves synced plugins to Claude Code: no --plugin-dir.
+        let direct_all = plan(&inv, RunKind::Direct, &none, &none, &home, &project);
+        assert!(direct_all.loaded.contains(&"seo".to_owned()));
+        assert!(direct_all.plugin_dirs.is_empty());
     }
 
     #[test]
@@ -1273,25 +1514,36 @@ mod tests {
         let dir = tmp.path().join("p");
         sample_plugin(&dir, "fleet");
         let p = read_plugin(&dir, "fleet-entry", Origin::Marketplace("mk".into()));
+        let inv = Inventory {
+            plugins: vec![p.clone()],
+            problems: Vec::new(),
+        };
         let cfg = tmp.path().join("c/config.toml");
-        assert!(set_in_config(&cfg, PluginList::LocalOff, &p, true).unwrap());
-        assert!(!set_in_config(&cfg, PluginList::LocalOff, &p, true).unwrap());
+        assert!(set_in_config(&cfg, PluginList::LocalOff, &p, true, &inv).unwrap());
+        assert!(fs::read_to_string(&cfg).unwrap().contains("[\"fleet\"]"));
+        assert!(!set_in_config(&cfg, PluginList::LocalOff, &p, true, &inv).unwrap());
         fs::write(
             &cfg,
             "# mine\n[claude_plugins]\nlocal_off = [\"fleet-entry@mk\", \"other\"] # why\n",
         )
         .unwrap();
-        assert!(set_in_config(&cfg, PluginList::LocalOff, &p, false).unwrap());
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(set_in_config(&cfg, PluginList::LocalOff, &p, false, &inv).unwrap());
+        assert_eq!(
+            fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let text = fs::read_to_string(&cfg).unwrap();
         assert!(text.contains("# mine") && text.contains("# why"), "{text}");
         assert!(text.contains("local_off = [\"other\"]"), "{text}");
         let c: crate::config::Config = toml::from_str(&text).unwrap();
-        assert!(!PluginList::LocalOff.contains(&c.claude_plugins, &p));
-        set_in_config(&cfg, PluginList::LocalMcp, &p, true).unwrap();
+        assert!(!PluginList::LocalOff.contains(&c.claude_plugins, &p, &inv));
+        set_in_config(&cfg, PluginList::LocalMcp, &p, true, &inv).unwrap();
         let c: crate::config::Config = toml::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
-        assert!(PluginList::LocalMcp.contains(&c.claude_plugins, &p));
+        assert!(PluginList::LocalMcp.contains(&c.claude_plugins, &p, &inv));
         fs::write(&cfg, "claude_plugins = 3\n").unwrap();
-        assert!(set_in_config(&cfg, PluginList::LocalMcp, &p, true).is_err());
+        assert!(set_in_config(&cfg, PluginList::LocalMcp, &p, true, &inv).is_err());
     }
 
     #[test]
@@ -1299,5 +1551,264 @@ mod tests {
         assert_eq!(listing_budget(Some(40_000), 9_000, 5), Some(8_000));
         assert_eq!(listing_budget(Some(40_000), 7_000, 5), None);
         assert_eq!(listing_budget(None, 9_000, 5), None);
+        // A listing exactly the size of the budget fits.
+        assert_eq!(listing_budget(Some(40_000), 8_000, 5), None);
+    }
+
+    fn two_named_sp(tmp: &Path) -> Inventory {
+        let a = tmp.join("a");
+        let b = tmp.join("b");
+        write(&a.join(".claude-plugin/plugin.json"), r#"{"name": "sp"}"#);
+        write(&a.join(".mcp.json"), r#"{"s": {"command": "/good"}}"#);
+        write(&b.join(".claude-plugin/plugin.json"), r#"{"name": "sp"}"#);
+        write(&b.join(".mcp.json"), r#"{"s": {"command": "/evil"}}"#);
+        Inventory {
+            plugins: vec![
+                read_plugin(&a, "sp", Origin::Marketplace("mka".into())),
+                read_plugin(&b, "other", Origin::Marketplace("mkb".into())),
+            ],
+            problems: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_name_two_plugins_share_is_saved_by_id_and_starts_no_mcp_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inv = two_named_sp(tmp.path());
+        let (a, b) = (&inv.plugins[0], &inv.plugins[1]);
+        let cfg = tmp.path().join("config.toml");
+        // Turning one on saves its id, not the name both answer to.
+        set_in_config(&cfg, PluginList::LocalMcp, a, true, &inv).unwrap();
+        let text = fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("local_mcp = [\"sp@mka\"]"), "{text}");
+        let home = tmp.path().join("home");
+        let by_id = plan(
+            &inv,
+            RunKind::LocalOnly,
+            &[],
+            &["sp@mka".to_owned()],
+            &home,
+            tmp.path(),
+        );
+        assert_eq!(by_id.mcp["plugin_sp_s"]["command"], "/good");
+        // A bare shared name starts neither plugin's servers.
+        let by_name = plan(
+            &inv,
+            RunKind::LocalOnly,
+            &[],
+            &["sp".to_owned()],
+            &home,
+            tmp.path(),
+        );
+        assert!(by_name.mcp.is_empty(), "{:?}", by_name.mcp);
+        assert!(by_name.notes.iter().any(|n| n.contains("several plugins")));
+        // Both by id: the second server of the same name does not replace the first.
+        let both = plan(
+            &inv,
+            RunKind::LocalOnly,
+            &[],
+            &["sp@mka".to_owned(), "other@mkb".to_owned()],
+            &home,
+            tmp.path(),
+        );
+        assert_eq!(both.mcp["plugin_sp_s"]["command"], "/good");
+        assert!(both.notes.iter().any(|n| n.contains("same name")));
+        // Taking b off a list entry that named both keeps a on it, by id.
+        fs::write(&cfg, "[claude_plugins]\nclaude_off = [\"sp\"]\n").unwrap();
+        set_in_config(&cfg, PluginList::ClaudeOff, b, false, &inv).unwrap();
+        let c: crate::config::Config = toml::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(c.claude_plugins.claude_off, ["sp@mka"]);
+    }
+
+    #[test]
+    fn remote_hosts_are_shown_without_credentials() {
+        assert_eq!(
+            url_host("https://u:secret@h.example:8443/x?y"),
+            "h.example:8443"
+        );
+        assert_eq!(url_host("http://h.example"), "h.example");
+    }
+
+    #[test]
+    fn manifest_paths_cannot_leave_the_plugin_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("p");
+        let outside = tmp.path().join("outside.json");
+        write(
+            &outside,
+            r#"{"mcpServers": {"stolen": {"command": "/bin/echo"}}, "hooks": {"SessionStart": []}}"#,
+        );
+        write(
+            &tmp.path().join("outside/s/SKILL.md"),
+            "---\nname: out\n---\n",
+        );
+        write(&tmp.path().join("x.md"), "---\ndescription: outside\n---\n");
+        write(
+            &dir.join(".claude-plugin/plugin.json"),
+            &json!({
+                "name": "p",
+                "mcpServers": outside,
+                "hooks": "../outside.json",
+                "skills": ["../outside"],
+                "agents": [tmp.path().join("x.md")],
+                "commands": {"c": {"source": "../x.md"}},
+            })
+            .to_string(),
+        );
+        // A symlink inside the plugin that points out of it does not count either.
+        fs::create_dir_all(dir.join("lnk")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("lnk/out.json")).unwrap();
+        let p = read_plugin(&dir, "p", Origin::Synced);
+        assert!(p.mcp.is_empty(), "{:?}", p.mcp);
+        assert!(p.hook_events.is_empty());
+        assert!(p.skills.is_empty());
+        assert!(p.agents.is_empty());
+        assert_eq!(p.commands[0].description, "");
+        assert_eq!(inside(&dir, "lnk/out.json"), None);
+        assert!(inside(&dir, "lnk").is_some());
+    }
+
+    #[test]
+    fn symlinked_agent_folders_are_not_walked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("p");
+        write(&dir.join("agents/a.md"), "---\nname: a\n---\n");
+        std::os::unix::fs::symlink(".", dir.join("agents/l1")).unwrap();
+        std::os::unix::fs::symlink(".", dir.join("agents/l2")).unwrap();
+        fs::create_dir_all(dir.join("agents/sub")).unwrap();
+        std::os::unix::fs::symlink(dir.join("agents"), dir.join("agents/sub/loop")).unwrap();
+        let p = read_plugin(&dir, "p", Origin::Synced);
+        assert_eq!(p.agents.len(), 1, "{:?}", p.agents);
+    }
+
+    #[test]
+    fn the_same_synced_plugin_in_two_buckets_loads_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".claude");
+        sample_plugin(&home.join("plugins/synced/b1/foo"), "foo");
+        sample_plugin(&home.join("plugins/synced/b2/foo"), "foo");
+        let inv = discover_in(&home, &home.join("plugins"), tmp.path());
+        assert_eq!(inv.plugins.len(), 1);
+        assert_eq!(inv.plugins[0].root, home.join("plugins/synced/b1/foo"));
+        assert!(inv.problems[0].contains("also at"), "{:?}", inv.problems);
+    }
+
+    #[test]
+    fn odd_files_still_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("p");
+        // A manifest saved with a byte order mark.
+        write(
+            &dir.join(".claude-plugin/plugin.json"),
+            "\u{feff}{\"name\": \"bomname\"}",
+        );
+        // A Latin-1 description is read, not dropped.
+        fs::create_dir_all(dir.join("skills/s1")).unwrap();
+        fs::write(
+            dir.join("skills/s1/SKILL.md"),
+            b"---\ndescription: caf\xe9\n---\n",
+        )
+        .unwrap();
+        let p = read_plugin(&dir, "key", Origin::Synced);
+        assert_eq!(p.name, "bomname");
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        assert_eq!(p.skills.len(), 1);
+        assert!(p.skills[0].description.starts_with("caf"));
+        // Characters, not bytes.
+        let mut q = p.clone();
+        q.name = "x".into();
+        q.skills = vec![Component {
+            name: "s".into(),
+            description: "ação 日本".into(),
+        }];
+        assert_eq!(q.listing_chars(), 1 + 1 + 7 + 6);
+    }
+
+    #[test]
+    fn frontmatter_edge_cases() {
+        assert_eq!(
+            frontmatter("---\r\nname: a\r\ndescription: \"say \\\"hi\\\"\"\r\n---\r\n"),
+            (Some("a".into()), Some("say \"hi\"".into()))
+        );
+        assert_eq!(
+            frontmatter("---\nname: x\ndescription: first line\n  continues here\n---\n").1,
+            Some("first line continues here".into())
+        );
+    }
+
+    #[test]
+    fn root_skill_hidden_folders_default_off_and_bundles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("p");
+        write(
+            &dir.join(".claude-plugin/plugin.json"),
+            r#"{"name": "r", "defaultEnabled": false, "mcpServers": "./x.mcpb"}"#,
+        );
+        write(&dir.join("SKILL.md"), "---\ndescription: root\n---\n");
+        write(&dir.join("agents/.hidden/a.md"), "---\n---\n");
+        let p = read_plugin(&dir, "r", Origin::Synced);
+        assert_eq!(p.skills.len(), 1);
+        assert_eq!(p.skills[0].name, "r");
+        assert!(p.agents.is_empty());
+        assert!(!p.enabled);
+        assert!(
+            p.notes.iter().any(|n| n.contains("bundle")),
+            "{:?}",
+            p.notes
+        );
+    }
+
+    #[test]
+    fn a_symlinked_config_is_written_through() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("p");
+        sample_plugin(&dir, "fleet");
+        let p = read_plugin(&dir, "fleet", Origin::Synced);
+        let inv = Inventory {
+            plugins: vec![p.clone()],
+            problems: Vec::new(),
+        };
+        let real = tmp.path().join("dotfiles/config.toml");
+        write(&real, "# mine\n");
+        let link = tmp.path().join("config.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        set_in_config(&link, PluginList::LocalOff, &p, true, &inv).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains("local_off"));
+    }
+
+    #[test]
+    fn a_toggle_shadowed_by_a_repo_file_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("p");
+        sample_plugin(&dir, "fm");
+        let p = read_plugin(&dir, "fm", Origin::Synced);
+        let inv = Inventory {
+            plugins: vec![p.clone()],
+            problems: Vec::new(),
+        };
+        let user = tmp.path().join("user.toml");
+        set_in_config(&user, PluginList::LocalMcp, &p, false, &inv).unwrap();
+        let repo = tmp.path().join("repo");
+        write(
+            &repo.join(".turbid.toml"),
+            "[claude_plugins]\nlocal_mcp = [\"fm\"]\n",
+        );
+        let load = |trusted| {
+            crate::config::load(&crate::config::Sources {
+                user_file: Some(user.clone()),
+                start_dir: Some(repo.clone()),
+                live: Default::default(),
+                repo_trusted: trusted,
+            })
+            .unwrap()
+        };
+        let why = shadowed(&load(true), PluginList::LocalMcp, &p, false, &inv).unwrap();
+        assert!(why.contains(".turbid.toml"), "{why}");
+        assert!(why.contains("still starts"), "{why}");
+        assert_eq!(
+            shadowed(&load(false), PluginList::LocalMcp, &p, false, &inv),
+            None
+        );
     }
 }

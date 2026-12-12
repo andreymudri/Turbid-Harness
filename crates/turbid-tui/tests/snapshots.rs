@@ -1665,3 +1665,15 @@ fn plugins_screen_shows_routes_mcp_and_cost() {
     assert!(plain.contains("fleetmates"));
     assert_no_colour(&buffer);
 }
+
+#[test]
+fn plugins_title_counts_only_what_loads_locally() {
+    let mut app = plugins_app();
+    app.local_window = Some(400);
+    app.plugin_config.local_off = vec!["fleetmates".to_owned()];
+    let (text, _) = render(&app, 120, 24);
+    assert!(
+        text.contains("local listing ~20 tokens (5% of 400)"),
+        "{text}"
+    );
+}

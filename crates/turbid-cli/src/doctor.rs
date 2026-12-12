@@ -907,7 +907,7 @@ fn check_claude_plugins(
     config: &Config,
     inv: &turbid_core::claude_plugins::Inventory,
 ) {
-    use crate::plugins::names;
+    use turbid_core::claude_plugins::PluginList;
     let cp = &config.claude_plugins;
     for problem in &inv.problems {
         report.add(Finding::warn(format!("Claude Code plugins: {problem}")));
@@ -934,7 +934,7 @@ fn check_claude_plugins(
     let local: Vec<&turbid_core::claude_plugins::ClaudePlugin> = inv
         .plugins
         .iter()
-        .filter(|p| p.enabled && !names(&cp.local_off, p))
+        .filter(|p| p.enabled && !PluginList::LocalOff.contains(cp, p, inv))
         .collect();
     let tokens: usize = local.iter().map(|p| p.listing_tokens()).sum();
     report.add(Finding::ok(format!(
@@ -942,7 +942,10 @@ fn check_claude_plugins(
         inv.plugins.len(),
         local.len()
     )));
-    for p in local.iter().filter(|p| names(&cp.local_mcp, p)) {
+    for p in local
+        .iter()
+        .filter(|p| PluginList::LocalMcp.contains(cp, p, inv))
+    {
         for m in p.mcp.iter().filter(|m| m.needs_user_config()) {
             report.add(Finding::warn(format!(
                 "plugin {}: MCP server {} needs the plugin's settings, which only Claude Code reads, so it never starts in a local-only run",

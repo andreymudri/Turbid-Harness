@@ -53,6 +53,7 @@ pub fn run(args: PluginsArgs) -> anyhow::Result<ExitCode> {
         PluginsCmd::Show { name } => show(&inv, &config.claude_plugins, &name),
         PluginsCmd::Local { name, state } => set(
             &paths,
+            &cwd,
             &inv,
             PluginList::LocalOff,
             &name,
@@ -60,6 +61,7 @@ pub fn run(args: PluginsArgs) -> anyhow::Result<ExitCode> {
         ),
         PluginsCmd::Claude { name, state } => set(
             &paths,
+            &cwd,
             &inv,
             PluginList::ClaudeOff,
             &name,
@@ -67,6 +69,7 @@ pub fn run(args: PluginsArgs) -> anyhow::Result<ExitCode> {
         ),
         PluginsCmd::Mcp { name, state } => set(
             &paths,
+            &cwd,
             &inv,
             PluginList::LocalMcp,
             &name,
@@ -75,21 +78,15 @@ pub fn run(args: PluginsArgs) -> anyhow::Result<ExitCode> {
     }
 }
 
-/// Whether `list` names the plugin by any of its names.
-pub fn names(list: &[String], p: &ClaudePlugin) -> bool {
-    list.iter()
-        .any(|n| *n == p.name || *n == p.key_name || *n == p.id())
-}
-
 /// One row per plugin: its state in Claude runs and local-only runs, and its size.
 pub fn rows(inv: &Inventory, cp: &ClaudePluginsConfig) -> Vec<[String; 7]> {
     inv.plugins
         .iter()
         .map(|p| {
-            let route = |off: &[String]| {
+            let route = |list: PluginList| {
                 if !p.enabled {
                     "off in Claude".to_owned()
-                } else if names(off, p) {
+                } else if list.contains(cp, p, inv) {
                     "left out".to_owned()
                 } else {
                     "loads".to_owned()
@@ -97,7 +94,7 @@ pub fn rows(inv: &Inventory, cp: &ClaudePluginsConfig) -> Vec<[String; 7]> {
             };
             let mcp = if p.mcp.is_empty() {
                 "-".to_owned()
-            } else if names(&cp.local_mcp, p) {
+            } else if PluginList::LocalMcp.contains(cp, p, inv) {
                 format!("{} (local on)", p.mcp.len())
             } else {
                 p.mcp.len().to_string()
@@ -105,8 +102,8 @@ pub fn rows(inv: &Inventory, cp: &ClaudePluginsConfig) -> Vec<[String; 7]> {
             [
                 p.name.clone(),
                 p.origin.label().to_owned(),
-                route(&cp.claude_off),
-                route(&cp.local_off),
+                route(PluginList::ClaudeOff),
+                route(PluginList::LocalOff),
                 format!("{}/{}/{}", p.skills.len(), p.commands.len(), p.agents.len()),
                 mcp,
                 format!("~{}", p.listing_tokens()),
@@ -128,9 +125,9 @@ fn list(inv: &Inventory, cp: &ClaudePluginsConfig, json: bool) -> anyhow::Result
                     "version": p.version,
                     "root": p.root,
                     "enabled_in_claude_code": p.enabled,
-                    "claude": p.enabled && !names(&cp.claude_off, p),
-                    "local": p.enabled && !names(&cp.local_off, p),
-                    "local_mcp": names(&cp.local_mcp, p),
+                    "claude": p.enabled && !PluginList::ClaudeOff.contains(cp, p, inv),
+                    "local": p.enabled && !PluginList::LocalOff.contains(cp, p, inv),
+                    "local_mcp": PluginList::LocalMcp.contains(cp, p, inv),
                     "skills": p.skills.iter().map(|c| &c.name).collect::<Vec<_>>(),
                     "commands": p.commands.iter().map(|c| &c.name).collect::<Vec<_>>(),
                     "agents": p.agents.iter().map(|c| &c.name).collect::<Vec<_>>(),
@@ -166,7 +163,7 @@ fn list(inv: &Inventory, cp: &ClaudePluginsConfig, json: bool) -> anyhow::Result
     let local: usize = inv
         .plugins
         .iter()
-        .filter(|p| p.enabled && !names(&cp.local_off, p))
+        .filter(|p| p.enabled && !PluginList::LocalOff.contains(cp, p, inv))
         .map(ClaudePlugin::listing_tokens)
         .sum();
     println!(
@@ -185,17 +182,17 @@ fn show(inv: &Inventory, cp: &ClaudePluginsConfig, name: &str) -> anyhow::Result
     if let Some(d) = &p.description {
         println!("about    {d}");
     }
-    let state = |off: &[String]| {
+    let state = |list: PluginList| {
         if !p.enabled {
             "off in Claude Code's settings"
-        } else if names(off, p) {
+        } else if list.contains(cp, p, inv) {
             "left out"
         } else {
             "loads"
         }
     };
-    println!("claude   {}", state(&cp.claude_off));
-    println!("local    {}", state(&cp.local_off));
+    println!("claude   {}", state(PluginList::ClaudeOff));
+    println!("local    {}", state(PluginList::LocalOff));
     for (title, items) in [
         ("skills", &p.skills),
         ("commands", &p.commands),
@@ -213,7 +210,7 @@ fn show(inv: &Inventory, cp: &ClaudePluginsConfig, name: &str) -> anyhow::Result
         println!("\nhooks:   {}", p.hook_events.join(", "));
     }
     if !p.mcp.is_empty() {
-        let on = if names(&cp.local_mcp, p) {
+        let on = if PluginList::LocalMcp.contains(cp, p, inv) {
             "start"
         } else {
             "stay off"
@@ -253,6 +250,7 @@ fn find<'a>(inv: &'a Inventory, name: &str) -> anyhow::Result<&'a ClaudePlugin> 
 /// every name of it off.
 fn set(
     paths: &Paths,
+    cwd: &std::path::Path,
     inv: &Inventory,
     list: PluginList,
     name: &str,
@@ -260,7 +258,7 @@ fn set(
 ) -> anyhow::Result<ExitCode> {
     let p = find(inv, name)?;
     let path = paths.user_config();
-    let changed = claude_plugins::set_in_config(&path, list, p, present)?;
+    let changed = claude_plugins::set_in_config(&path, list, p, present, inv)?;
     let key = list.key();
     let what = match (key, present) {
         ("local_off", true) => format!("{} is left out of local-only runs", p.name),
@@ -287,6 +285,15 @@ fn set(
         "already set".to_owned()
     };
     let style = Style::detect();
+    // The user file is only one layer: a trusted repo file that sets the same list wins.
+    let resolved = commands::load_config(paths, cwd)?;
+    if let Some(why) = claude_plugins::shadowed(&resolved, list, p, present, inv) {
+        style.line(
+            Mark::Warn,
+            &format!("saved to {}, but {why}", path.display()),
+        );
+        return Ok(ExitCode::FAILURE);
+    }
     style.line(
         Mark::Ok,
         &format!("{what} ({saved}); it applies from the next `turbid run`"),

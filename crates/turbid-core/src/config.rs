@@ -1457,6 +1457,10 @@ route = ["/tmp/x"]
         let mut bad = c.clone();
         bad.claude_plugins.listing_share = 0;
         assert!(check(&bad).iter().any(|p| p.contains("listing_share")));
+        bad.claude_plugins.listing_share = 101;
+        assert!(check(&bad).iter().any(|p| p.contains("listing_share")));
+        bad.claude_plugins.listing_share = 100;
+        assert!(!check(&bad).iter().any(|p| p.contains("listing_share")));
     }
 
     #[test]
@@ -1524,6 +1528,9 @@ route = ["/tmp/x"]
         let r = load(&fx.sources()).unwrap();
         assert!(!r.config.backends.contains_key("evil"));
         assert_eq!(r.untrusted_ignored.len(), TRUST_GATED_KEYS.len());
+        // Named, not only counted: a key dropped from the list would shrink both sides.
+        assert!(r.untrusted_ignored.iter().any(|k| k == "claude_plugins"));
+        assert!(r.config.claude_plugins.local_mcp.is_empty());
     }
 
     #[test]

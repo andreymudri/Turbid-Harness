@@ -410,11 +410,14 @@ pub fn load_plugins(app: &mut App) {
     };
     let cwd = std::env::current_dir().unwrap_or_default();
     let inv = turbid_core::claude_plugins::discover(&home, &cwd);
-    let config: turbid_core::config::Config = turbid_core::paths::Paths::resolve()
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p.user_config()).ok())
-        .and_then(|t| toml::from_str(&t).ok())
-        .unwrap_or_default();
+    // The same layers `turbid run` reads: the user file, then a trusted repo file.
+    let config = match effective_config(&cwd) {
+        Ok(r) => r.config,
+        Err(e) => {
+            app.error = Some(format!("could not read the config: {e:#}"));
+            turbid_core::config::Config::default()
+        }
+    };
     app.local_window = config
         .backends
         .values()
@@ -424,7 +427,25 @@ pub fn load_plugins(app: &mut App) {
     app.set_plugins(inv, config.claude_plugins);
 }
 
-/// `l`, `c` or `m` on the Plugins screen: writes the user config, then reads it back.
+/// The user file and the repo file found from `cwd`, the latter only when trusted.
+fn effective_config(cwd: &std::path::Path) -> anyhow::Result<turbid_core::config::Resolved> {
+    let paths = turbid_core::paths::Paths::resolve()?;
+    let repo_trusted = match turbid_core::config::find_repo_file(cwd) {
+        Some(file) => {
+            turbid_core::trust::TrustStore::new(&paths.trust_store()).is_trusted(&file)?
+        }
+        None => false,
+    };
+    turbid_core::config::load(&turbid_core::config::Sources {
+        user_file: Some(paths.user_config()),
+        start_dir: Some(cwd.to_path_buf()),
+        live: Default::default(),
+        repo_trusted,
+    })
+}
+
+/// `l`, `c` or `m` on the Plugins screen: writes the user config, then reads it back and
+/// says so when a repo file keeps the old state.
 fn set_plugin(
     app: &mut App,
     list: turbid_core::claude_plugins::PluginList,
@@ -434,11 +455,21 @@ fn set_plugin(
     let Some(p) = app.plugins.find(id).cloned() else {
         return;
     };
+    let inv = app.plugins.clone();
     let result = turbid_core::paths::Paths::resolve().and_then(|paths| {
-        turbid_core::claude_plugins::set_in_config(&paths.user_config(), list, &p, present)
+        turbid_core::claude_plugins::set_in_config(&paths.user_config(), list, &p, present, &inv)
     });
     match result {
-        Ok(_) => load_plugins(app),
+        Ok(_) => {
+            load_plugins(app);
+            let cwd = std::env::current_dir().unwrap_or_default();
+            if let Ok(r) = effective_config(&cwd)
+                && let Some(why) =
+                    turbid_core::claude_plugins::shadowed(&r, list, &p, present, &app.plugins)
+            {
+                app.error = Some(format!("saved, but {why}"));
+            }
+        }
         Err(e) => app.error = Some(format!("could not save the plugin setting: {e:#}")),
     }
 }

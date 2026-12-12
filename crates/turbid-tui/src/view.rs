@@ -1863,7 +1863,7 @@ fn compact_incidents(app: &App, area: Rect, theme: &Theme) -> Vec<Line<'static>>
 fn route_span(p: &ClaudePlugin, list: PluginList, app: &App, theme: &Theme) -> Span<'static> {
     if !p.enabled {
         Span::styled("off", theme.dim)
-    } else if list.contains(&app.plugin_config, p) {
+    } else if list.contains(&app.plugin_config, p, &app.plugins) {
         Span::styled("left out", theme.warn)
     } else if list == PluginList::LocalOff {
         Span::styled("loads", theme.local)
@@ -1875,7 +1875,7 @@ fn route_span(p: &ClaudePlugin, list: PluginList, app: &App, theme: &Theme) -> S
 fn mcp_span(p: &ClaudePlugin, app: &App, theme: &Theme) -> Span<'static> {
     if p.mcp.is_empty() {
         Span::styled("-", theme.dim)
-    } else if PluginList::LocalMcp.contains(&app.plugin_config, p) {
+    } else if PluginList::LocalMcp.contains(&app.plugin_config, p, &app.plugins) {
         Span::styled(format!("{} on", p.mcp.len()), theme.local)
     } else {
         Span::styled(format!("{} off", p.mcp.len()), theme.dim)
@@ -1887,7 +1887,9 @@ fn local_tokens(app: &App) -> usize {
     app.plugins
         .plugins
         .iter()
-        .filter(|p| p.enabled && !PluginList::LocalOff.contains(&app.plugin_config, p))
+        .filter(|p| {
+            p.enabled && !PluginList::LocalOff.contains(&app.plugin_config, p, &app.plugins)
+        })
         .map(ClaudePlugin::listing_tokens)
         .sum()
 }
@@ -2024,7 +2026,7 @@ fn plugin_detail(app: &App, p: &ClaudePlugin, theme: &Theme) -> Vec<Line<'static
         lines.push(kv("hooks", hooks, theme.text));
     }
     if !p.mcp.is_empty() {
-        let on = PluginList::LocalMcp.contains(&app.plugin_config, p);
+        let on = PluginList::LocalMcp.contains(&app.plugin_config, p, &app.plugins);
         let servers = p
             .mcp
             .iter()
