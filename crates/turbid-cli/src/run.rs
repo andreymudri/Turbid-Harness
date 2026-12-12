@@ -1237,6 +1237,31 @@ mod tests {
     }
 
     #[test]
+    fn extra_env_reaches_claude_and_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().to_path_buf());
+        let mut launch = Launch::new(
+            &paths,
+            Path::new("/bin/turbid"),
+            "claude".into(),
+            false,
+            None,
+            &[],
+            true,
+        );
+        launch
+            .extra_env
+            .push(("SLASH_COMMAND_TOOL_CHAR_BUDGET".into(), "77".into()));
+        let cmd = launch.command();
+        assert!(cmd.as_std().get_envs().any(|(k, v)| {
+            k == "SLASH_COMMAND_TOOL_CHAR_BUDGET" && v == Some(std::ffi::OsStr::new("77"))
+        }));
+        let files = launch.files().unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&files[1].1).unwrap();
+        assert_eq!(settings["env"]["SLASH_COMMAND_TOOL_CHAR_BUDGET"], "77");
+    }
+
+    #[test]
     fn plugin_commands_have_front_matter_and_run_turbid() {
         for (rel, text) in CLAUDE_PLUGIN {
             if !rel.starts_with("commands/") {
