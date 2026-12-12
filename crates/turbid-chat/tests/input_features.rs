@@ -163,6 +163,7 @@ fn ctrl_v_reads_the_clipboard_and_a_missing_image_is_a_warning() {
     );
     assert!(s.images.is_empty());
     assert!(screen(&mut s, 60, 10).contains("No image on the clipboard"));
+    update(&mut s, ctrl('v'));
     update(
         &mut s,
         Msg::ClipboardImage(Ok(turbid_chat::images::block("image/png", b"png"))),
@@ -249,6 +250,7 @@ fn multi_byte_spaces_do_not_crash_the_menus() {
 fn a_cleared_input_drops_its_images() {
     let mut s = ready();
     s.input.set_history(vec!["compare with [image 1]".into()]);
+    update(&mut s, ctrl('v'));
     update(
         &mut s,
         Msg::ClipboardImage(Ok(turbid_chat::images::block("image/png", b"SECRET"))),
@@ -284,6 +286,7 @@ fn a_search_hit_in_a_tall_block_shows_the_top_of_the_block() {
 }
 
 fn with_image(s: &mut ChatState) {
+    update(s, ctrl('v'));
     update(
         s,
         Msg::ClipboardImage(Ok(turbid_chat::images::block("image/png", b"SECRET"))),

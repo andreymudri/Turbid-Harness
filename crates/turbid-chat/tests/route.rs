@@ -287,6 +287,7 @@ fn an_image_attached_on_a_local_route_never_reaches_claude() {
         let mut s = on("local:qwen", "s-local");
         // Ctrl+T goes straight to Claude, with whatever is in the input left there.
         s.routes = vec!["local:qwen".into(), "claude".into()];
+        update(&mut s, ctrl('v'));
         update(&mut s, Msg::ClipboardImage(Ok(block.clone())));
         if recall != "ctrl_c_only" {
             update(&mut s, ctrl('c'));
@@ -323,4 +324,50 @@ fn an_image_attached_on_a_local_route_never_reaches_claude() {
         );
         assert!(s.images.is_empty(), "{recall}");
     }
+}
+
+/// Refutation (C3 gate): a clipboard read started on a local route answered after the switch
+/// to Claude, and the image went to Claude.
+#[test]
+fn a_clipboard_read_started_before_a_switch_to_claude_is_dropped() {
+    let block = turbid_chat::images::block("image/png", b"LOCAL-ONLY");
+    for answer_after_attach in [true, false] {
+        let mut s = on("local:qwen", "s-local");
+        s.routes = vec!["local:qwen".into(), "claude".into()];
+        let fx = update(&mut s, ctrl('v'));
+        assert!(matches!(&fx[..], [Effect::ReadClipboard]), "{fx:?}");
+        assert!(relaunch(&update(&mut s, ctrl('t'))).1);
+        if answer_after_attach {
+            attach(&mut s, "claude");
+            update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+        }
+        update(&mut s, Msg::ClipboardImage(Ok(block.clone())));
+        typed(&mut s, "what");
+        let mut fx = update(&mut s, key(KeyCode::Enter));
+        if !answer_after_attach {
+            fx.extend(attach(&mut s, "claude"));
+            fx.extend(update(
+                &mut s,
+                Msg::Engine(EngineEvent::Ready(Box::default())),
+            ));
+        }
+        assert_eq!(image_blocks(&fx), 0, "after attach: {answer_after_attach}");
+    }
+}
+
+/// Refutation (C3 gate): images attached for a local route whose start failed went to Claude.
+#[test]
+fn images_meant_for_a_failed_local_switch_do_not_go_to_claude() {
+    let mut s = on("claude", "s-claude");
+    s.routes = vec!["claude".into(), "local:qwen".into()];
+    update(&mut s, ctrl('t'));
+    update(&mut s, ctrl('v'));
+    update(
+        &mut s,
+        Msg::ClipboardImage(Ok(turbid_chat::images::block("image/png", b"FOR-LOCAL"))),
+    );
+    typed(&mut s, "for local only");
+    update(&mut s, Msg::AttachFailed("boom".into()));
+    let fx = update(&mut s, key(KeyCode::Enter));
+    assert_eq!(image_blocks(&fx), 0);
 }

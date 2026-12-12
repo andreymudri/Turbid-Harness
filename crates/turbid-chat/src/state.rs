@@ -246,6 +246,9 @@ pub struct ChatState {
     pub images: Vec<Value>,
     /// An open transcript search (Ctrl+F).
     pub search: Option<crate::search::Search>,
+    /// A clipboard read (Ctrl+V) is under way for this conversation and route; a relaunch
+    /// voids it, so an answer arriving after a switch is not attached to the new route.
+    clipboard_pending: bool,
     /// A block to bring into view at the next draw.
     pub scroll_to: Option<usize>,
 }
@@ -328,6 +331,7 @@ impl ChatState {
             images: Vec::new(),
             search: None,
             scroll_to: None,
+            clipboard_pending: false,
         }
     }
 
@@ -486,6 +490,13 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 // The switch failed; the earlier Claude Code is still running on its route.
                 // What was typed for the new route is not sent anywhere else.
                 let dropped = std::mem::take(&mut s.queue).len();
+                if !s.images.is_empty() {
+                    s.images.clear();
+                    s.transcript.notice(
+                        "Images attached for the route that failed were dropped",
+                        Level::Info,
+                    );
+                }
                 s.attached = true;
                 s.status.engine = EngineState::Ready;
                 s.transcript.notice(
@@ -507,8 +518,15 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         }
         Msg::Sessions(list) => open_sessions(s, list),
         Msg::Files(f) => s.files = Some(f),
-        Msg::ClipboardImage(Ok(block)) => attach_image(s, block),
-        Msg::ClipboardImage(Err(e)) => s.transcript.notice(e, Level::Warn),
+        Msg::ClipboardImage(r) if s.clipboard_pending => {
+            s.clipboard_pending = false;
+            match r {
+                Ok(block) => attach_image(s, block),
+                Err(e) => s.transcript.notice(e, Level::Warn),
+            }
+        }
+        // Read before a switch: not for this route.
+        Msg::ClipboardImage(_) => {}
         Msg::Notice(t) => s.transcript.notice(t, Level::Warn),
         Msg::History(items) => {
             let n = items.len();
@@ -631,6 +649,7 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         return;
     }
     if k.code == KeyCode::Char('v') && ctrl {
+        s.clipboard_pending = true;
         fx.push(Effect::ReadClipboard);
         return;
     }
@@ -950,6 +969,7 @@ fn relaunch(
     fx: &mut Vec<Effect>,
 ) {
     drop_prompts(s);
+    s.clipboard_pending = false;
     if new_chat {
         // A new conversation: nothing typed for the old one may go to it.
         if !s.images.is_empty() {
