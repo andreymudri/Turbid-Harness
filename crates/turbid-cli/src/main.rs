@@ -5,6 +5,7 @@ mod commands;
 mod doctor;
 mod improve;
 mod init;
+mod plugins;
 mod run;
 
 use clap::{Parser, Subcommand};
@@ -41,6 +42,8 @@ enum Command {
     },
     /// List features or turn one on or off
     Feature(commands::FeatureArgs),
+    /// List Claude Code plugins and choose which load in Claude and local-only runs
+    Plugins(plugins::PluginsArgs),
     /// Let a repo's .turbid.toml set tools, backends, agents, vault and plugins
     Trust {
         /// The .turbid.toml or its directory (default: found from here upwards)
@@ -197,6 +200,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Doctor(args)) => doctor::run(args).await,
         Some(Command::Config { action }) => commands::config(action),
         Some(Command::Feature(args)) => commands::feature(args).await,
+        Some(Command::Plugins(args)) => plugins::run(args),
         Some(Command::Trust { path }) => commands::trust(path),
         Some(Command::Untrust { path }) => commands::untrust(path),
         Some(Command::Traces(args)) => commands::traces(args).await,

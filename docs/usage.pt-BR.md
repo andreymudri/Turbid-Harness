@@ -180,17 +180,19 @@ O `turbid run --no-plugin` abre o Claude Code sem eles.
 
 ## O painel: `turbid`
 
-Rode `turbid` sem comando para abrir a TUI. Ela tem cinco telas: Overview (backends, o
+Rode `turbid` sem comando para abrir a TUI. Ela tem seis telas: Overview (backends, o
 endereço do proxy, os pins ativos, as escalações com os turnos restantes e a contagem de
 incidentes abertos), Traffic (requisições, com a regra, o motivo e o veredito do guard da
 selecionada), Probes (aprovação ou falha de cada alvo local por classe, e a idade), Proposals
 (as propostas do tuner, com a justificativa, a evidência e o diff da selecionada, e o shadow
-run que uma proposta cita) e Incidents (tipo, título, contagem, última vez visto e estado; as
-versões, o id do trace e a fixture redigida do selecionado).
+run que uma proposta cita), Incidents (tipo, título, contagem, última vez visto e estado; as
+versões, o id do trace e a fixture redigida do selecionado) e Plugins (seus plugins do Claude
+Code, onde cada um carrega, os servidores MCP e o custo em contexto; veja
+[claude-plugins.pt-BR.md](claude-plugins.pt-BR.md)).
 
 | Tecla | Ação |
 | --- | --- |
-| `1` / `2` / `3` / `4` / `5` | Overview / Traffic / Probes / Proposals / Incidents |
+| `1` / `2` / `3` / `4` / `5` / `6` | Overview / Traffic / Probes / Proposals / Incidents / Plugins |
 | `Tab` / `Shift-Tab` | Próxima tela / tela anterior |
 | `↑` `↓` ou `j` `k` | Seleciona uma requisição (Traffic) |
 | `PgUp` `PgDn`, `Home` `End` ou `g` `G` | Pula pela lista (Traffic) |
@@ -201,6 +203,7 @@ versões, o id do trace e a fixture redigida do selecionado).
 | `d`, depois `y` | Descarta o incidente aberto ou drafted selecionado (Incidents); qualquer outra tecla cancela |
 | `i` | Mostra o comando `turbid improve <id>` do incidente selecionado (Incidents); a TUI nunca roda ele |
 | `PgUp` `PgDn` | Rola o detalhe do incidente (Incidents) |
+| `l` / `c` / `m` | Carrega o plugin selecionado nos runs local-only / nos runs com Claude, ou sobe os servidores MCP dele no local, ou desfaz (Plugins); grava no `config.toml` |
 | `p` | Pausa os modelos locais (o Claude faz o trabalho) ou retoma |
 | `r` | Atualiza agora (nas outras telas) |
 | `Esc` | Fecha uma mensagem de erro |
@@ -290,6 +293,13 @@ Os traces guardam só metadados (tempo, tokens, veredito), nunca o texto do prom
 resposta. Eles precisam do daemon rodando. No modo API key toda requisição que passa pelo proxy
 também gera trace, com origem `proxy`; o `turbid why [id-do-trace]` explica para onde uma foi e
 por quê.
+
+## Plugins do Claude Code
+
+| Comando | O que faz |
+| --- | --- |
+| `turbid plugins [list\|show <nome>]` | Seus plugins do Claude Code, onde cada um carrega, os servidores MCP e o tamanho ([claude-plugins.pt-BR.md](claude-plugins.pt-BR.md)) |
+| `turbid plugins local\|claude\|mcp <nome> on\|off` | Carrega um plugin nos runs local-only ou com Claude, ou sobe os servidores MCP dele nos runs local-only |
 
 ## Comandos de roteamento (modo API key)
 

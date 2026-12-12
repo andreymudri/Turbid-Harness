@@ -79,6 +79,8 @@ impl Env {
             .env_remove("RUST_LOG")
             .env_remove("TURBID_CLAUDE_BIN")
             .env_remove("OLLAMA_NUM_PARALLEL")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CLAUDE_CODE_PLUGIN_CACHE_DIR")
             .stdin(Stdio::null());
         c
     }
@@ -2365,4 +2367,339 @@ fn the_status_line_shows_a_local_only_run_without_a_daemon() {
         .unwrap())
     .ok();
     assert!(out.contains("[LOCAL-ONLY local:qwen]"), "{out}");
+}
+
+/// A Claude Code home with one installed plugin (with an MCP server) and two synced ones,
+/// one of them turned off in Claude Code's settings.
+fn claude_plugins_home(env: &Env) -> PathBuf {
+    let claude = env.home().join(".claude");
+    let write = |p: PathBuf, text: &str| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    let installed = claude.join("plugins/cache/mk/fleet/1.0.0");
+    write(
+        installed.join(".claude-plugin/plugin.json"),
+        r#"{"name":"fleet"}"#,
+    );
+    write(
+        installed.join("skills/plan/SKILL.md"),
+        &format!("---\nname: plan\ndescription: {}\n---\n", "x".repeat(4000)),
+    );
+    write(
+        installed.join(".mcp.json"),
+        r#"{"mcpServers":{"srv":{"command":"${CLAUDE_PLUGIN_ROOT}/srv"}}}"#,
+    );
+    write(
+        claude.join("plugins/installed_plugins.json"),
+        &json!({"version": 2, "plugins": {"fleet@mk": [{"scope": "user", "installPath": installed}]}})
+            .to_string(),
+    );
+    for name in ["seo", "legal"] {
+        let dir = claude.join("plugins/synced/bucket").join(name);
+        write(
+            dir.join(".claude-plugin/plugin.json"),
+            &json!({"name": name}).to_string(),
+        );
+        write(
+            dir.join("skills/s/SKILL.md"),
+            "---\nname: s\ndescription: d\n---\n",
+        );
+    }
+    write(
+        claude.join("settings.json"),
+        r#"{"enabledPlugins":{"legal@synced":false}}"#,
+    );
+    claude
+}
+
+#[test]
+fn plugins_lists_and_sets_routes() {
+    let env = Env::new();
+    env.write_user_config(&local_config(false, "http://127.0.0.1:9"));
+    claude_plugins_home(&env);
+    let text = env.run(&["plugins"]).ok();
+    assert!(
+        text.contains("fleet") && text.contains("seo") && text.contains("off in Claude"),
+        "{text}"
+    );
+
+    env.run(&["plugins", "local", "seo", "off"]).ok();
+    env.run(&["plugins", "mcp", "fleet", "on"]).ok();
+    let config = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(config.contains("local_off = [\"seo\"]"), "{config}");
+    assert!(config.contains("local_mcp = [\"fleet\"]"), "{config}");
+    // Setting it twice changes nothing; turning it back on removes it.
+    let again = env.run(&["plugins", "local", "seo", "off"]).ok();
+    assert!(again.contains("already set"), "{again}");
+    env.run(&["plugins", "local", "seo", "on"]).ok();
+    let config = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(config.contains("local_off = []"), "{config}");
+
+    let out = env.run(&["plugins", "local", "nope", "off"]);
+    assert_eq!(out.code(), 1);
+    assert!(
+        out.stderr().contains("fleet, legal, seo"),
+        "{}",
+        out.stderr()
+    );
+
+    let json: Value = serde_json::from_str(&env.run(&["plugins", "list", "--json"]).ok()).unwrap();
+    let fleet = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "fleet")
+        .unwrap();
+    assert_eq!(fleet["local_mcp"], true);
+    assert_eq!(fleet["mcp_servers"], json!(["srv"]));
+}
+
+#[test]
+fn run_loads_claude_plugins_per_route() {
+    let env = Env::new();
+    let mut config = local_config(false, "http://127.0.0.1:9");
+    config.push_str("\n[claude_plugins]\nlocal_off = [\"seo\"]\nlocal_mcp = [\"fleet\"]\nclaude_off = [\"fleet\"]\n");
+    env.write_user_config(&config);
+    env.script("claude", "exit 0");
+    let claude = claude_plugins_home(&env);
+
+    // Local-only: the synced plugin that is not left out loads by --plugin-dir, the opted-in
+    // MCP server starts under Claude Code's name for it, and the long listing is capped.
+    let out = Out(env.cmd(&["run", "--local", "--dry-run"]).output().unwrap());
+    let text = out.ok();
+    let err = out.stderr();
+    let seo = claude
+        .join("plugins/synced/bucket/seo")
+        .display()
+        .to_string();
+    let legal = claude
+        .join("plugins/synced/bucket/legal")
+        .display()
+        .to_string();
+    assert!(!text.contains(&seo) && !text.contains(&legal), "{text}");
+    assert!(text.contains("\"plugin_fleet_srv\""), "{text}");
+    assert!(
+        text.contains(&format!(
+            "{}/srv",
+            claude.join("plugins/cache/mk/fleet/1.0.0").display()
+        )),
+        "{text}"
+    );
+    // 5% of 16384 tokens at four characters a token.
+    assert!(
+        text.contains("SLASH_COMMAND_TOOL_CHAR_BUDGET=3276"),
+        "{text}"
+    );
+    assert!(err.contains("plugins: fleet"), "{err}");
+    assert!(
+        err.contains("left out by claude_plugins.local_off: seo"),
+        "{err}"
+    );
+    assert!(
+        err.contains("plugin MCP servers: plugin_fleet_srv"),
+        "{err}"
+    );
+
+    // API-key routing: Claude Code skips synced plugins behind a proxy, so turbid passes
+    // them; the installed one left out of Claude runs is turned off; MCP stays as it was.
+    let out = env
+        .cmd(&["run", "--api-key", "--dry-run"])
+        .env("ANTHROPIC_API_KEY", "sk-test")
+        .output()
+        .unwrap();
+    let text = Out(out).ok();
+    assert!(text.contains(&format!("--plugin-dir {seo}")), "{text}");
+    assert!(!text.contains(&legal), "{text}");
+    assert!(text.contains("\"fleet@mk\": false"), "{text}");
+    assert!(!text.contains("plugin_fleet_srv"), "{text}");
+    assert!(!text.contains("SLASH_COMMAND_TOOL_CHAR_BUDGET"), "{text}");
+}
+
+#[test]
+fn plugins_claude_show_and_shadowed_toggles() {
+    let env = Env::new();
+    env.write_user_config(&local_config(false, "http://127.0.0.1:9"));
+    claude_plugins_home(&env);
+    env.run(&["plugins", "claude", "fleet", "off"]).ok();
+    let config = std::fs::read_to_string(env.user_config()).unwrap();
+    assert!(config.contains("claude_off = [\"fleet\"]"), "{config}");
+    assert!(!config.contains("local_off"), "{config}");
+
+    let show = env.run(&["plugins", "show", "fleet"]).ok();
+    assert!(show.contains("claude   left out"), "{show}");
+    assert!(show.contains("local    loads"), "{show}");
+    assert!(
+        show.contains("MCP servers (stay off in local-only runs)"),
+        "{show}"
+    );
+
+    // A plugin Claude Code itself has off: the toggle is saved, with a warning.
+    let out = env.run(&["plugins", "local", "legal", "on"]);
+    assert!(
+        out.stdout().contains("off in Claude Code's own settings")
+            || out.stderr().contains("off in Claude Code's own settings"),
+        "{}{}",
+        out.stdout(),
+        out.stderr()
+    );
+
+    // A trusted repo file that sets the same list wins: the toggle says so and fails.
+    std::fs::write(
+        env.work().join(".turbid.toml"),
+        "[claude_plugins]\nlocal_mcp = [\"fleet\"]\n",
+    )
+    .unwrap();
+    env.run(&["trust"]).ok();
+    let out = env.run(&["plugins", "mcp", "fleet", "off"]);
+    assert_eq!(out.code(), 1, "{}{}", out.stdout(), out.stderr());
+    let said = format!("{}{}", out.stdout(), out.stderr());
+    assert!(said.contains("wins over your user config"), "{said}");
+    assert!(said.contains(".turbid.toml"), "{said}");
+}
+
+#[test]
+fn run_plugin_dirs_order_direct_runs_and_listing_caps() {
+    let env = Env::new();
+    let base = local_config(false, "http://127.0.0.1:9");
+    env.write_user_config(&format!(
+        "{base}\n[claude_plugins]\nclaude_off = [\"fleet\"]\n"
+    ));
+    env.script("claude", "exit 0");
+    let claude = claude_plugins_home(&env);
+    let seo = claude
+        .join("plugins/synced/bucket/seo")
+        .display()
+        .to_string();
+
+    // The plugin directories go before the user's own arguments.
+    let out = env
+        .cmd(&["run", "--api-key", "--dry-run", "--", "--foo", "bar"])
+        .env("ANTHROPIC_API_KEY", "sk-test")
+        .output()
+        .unwrap();
+    let text = Out(out).ok();
+    let dir_at = text.find(&format!("--plugin-dir {seo}")).expect(&text);
+    let foo_at = text.find("--foo bar\n").expect(&text);
+    assert!(dir_at < foo_at, "{text}");
+
+    // Subscription: Claude Code loads synced plugins itself; the left-out one is off.
+    let out = env
+        .cmd(&["run", "--dry-run"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap();
+    let text = Out(out).ok();
+    assert!(!text.contains(&seo), "{text}");
+    assert!(text.contains("\"fleet@mk\": false"), "{text}");
+
+    // Local-only, auto cap: in claude's environment and in the --settings env.
+    let out = env
+        .cmd(&["run", "--local", "--dry-run"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap();
+    let out = Out(out);
+    let text = out.ok();
+    assert!(
+        text.contains("SLASH_COMMAND_TOOL_CHAR_BUDGET=3276"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"SLASH_COMMAND_TOOL_CHAR_BUDGET\": \"3276\""),
+        "{text}"
+    );
+    assert!(out.stderr().contains("capped at 3276"), "{}", out.stderr());
+
+    // An explicit size wins, and the hint says how to lift it.
+    env.write_user_config(&format!(
+        "{base}\n[claude_plugins]\nskill_listing = \"full\"\nlisting_chars = 1234\n"
+    ));
+    let out = Out(env
+        .cmd(&["run", "--local", "--dry-run"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap());
+    assert!(out.ok().contains("SLASH_COMMAND_TOOL_CHAR_BUDGET=1234"));
+    assert!(
+        out.stderr()
+            .contains("removing claude_plugins.listing_chars"),
+        "{}",
+        out.stderr()
+    );
+
+    // A remote MCP server: the start line warns and shows the host without credentials;
+    // a name that is not installed gets a note.
+    std::fs::write(
+        claude.join("plugins/cache/mk/fleet/1.0.0/.mcp.json"),
+        r#"{"mcpServers":{"r":{"type":"http","url":"https://u:hunter2@h.example/x"}}}"#,
+    )
+    .unwrap();
+    env.write_user_config(&format!(
+        "{base}\n[claude_plugins]\nlocal_mcp = [\"fleet\", \"missing\"]\n"
+    ));
+    let out = Out(env
+        .cmd(&["run", "--local", "--dry-run"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap());
+    let err = out.stderr();
+    assert!(
+        err.contains("leaves this machine: plugin_fleet_r (h.example)"),
+        "{err}"
+    );
+    assert!(!err.contains("hunter2"), "{err}");
+    assert!(
+        err.contains("missing, which is not installed or synced"),
+        "{err}"
+    );
+
+    // `full` without a size: no cap at all.
+    env.write_user_config(&format!(
+        "{base}\n[claude_plugins]\nskill_listing = \"full\"\n"
+    ));
+    let out = Out(env
+        .cmd(&["run", "--local", "--dry-run"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap());
+    assert!(!out.ok().contains("SLASH_COMMAND_TOOL_CHAR_BUDGET"));
+}
+
+#[test]
+fn doctor_reports_claude_plugins() {
+    let env = Env::new();
+    let base = local_config(false, "http://127.0.0.1:9");
+    env.write_user_config(&format!(
+        "{base}\n[claude_plugins]\nlocal_mcp = [\"nope\"]\n"
+    ));
+    let claude = claude_plugins_home(&env);
+    // A big synced plugin: its listing alone is over 15% of the 16384-token window.
+    let big = claude.join("plugins/synced/bucket/big");
+    std::fs::create_dir_all(big.join(".claude-plugin")).unwrap();
+    std::fs::write(big.join(".claude-plugin/plugin.json"), r#"{"name":"big"}"#).unwrap();
+    std::fs::create_dir_all(big.join("skills/s")).unwrap();
+    std::fs::write(
+        big.join("skills/s/SKILL.md"),
+        format!("---\ndescription: {}\n---\n", "y".repeat(12_000)),
+    )
+    .unwrap();
+    let out = env.run(&["doctor"]);
+    let text = out.stdout();
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("warn ") && l.contains("local_mcp names nope")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("ok ") && l.contains("Claude Code plugins:")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("warn ") && l.contains("of qwen's 16384-token window")),
+        "{text}"
+    );
+    assert!(text.contains("largest: big"), "{text}");
 }

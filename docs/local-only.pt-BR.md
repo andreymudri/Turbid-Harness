@@ -58,7 +58,9 @@ O Claude Code é iniciado enxuto:
 - `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, que desliga telemetria, relatórios de erro,
   atualizações e feature flags;
 - `--strict-mcp-config` sem servidores MCP, então nem as ferramentas do turbid nem os seus
-  servidores são carregados;
+  servidores são carregados, a não ser os servidores dos plugins do Claude Code que você põe em
+  `claude_plugins.local_mcp` (as skills, comandos, agents e hooks dos seus plugins continuam
+  carregando; veja [claude-plugins.pt-BR.md](claude-plugins.pt-BR.md));
 - as ferramentas `WebFetch` e `WebSearch` ficam desligadas;
 - sem a skill de delegação;
 - `CLAUDE_CODE_MAX_CONTEXT_TOKENS` recebe a janela que o backend serve, para o Claude Code

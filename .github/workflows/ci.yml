@@ -131,13 +131,24 @@ jobs:
           TURBID_E2E_OLLAMA_URL: ${{ env.TURBID_E2E_OLLAMA }}
           TURBID_E2E_EXPECT_CONTEXT: "12288"
         # install.sh runs Ollama as a systemd service under its own user, where the pulled
-        # model lives, so the variable goes into that service, as a user would set it.
+        # model lives, so the variable goes into that service, as a user would set it. On a
+        # runner where systemd is not running, install.sh starts no service and the server
+        # from "Start Ollama" pulled the model: restart that one with the variable instead.
         run: |
-          sudo mkdir -p /etc/systemd/system/ollama.service.d
-          printf '[Service]\nEnvironment="OLLAMA_CONTEXT_LENGTH=12288"\n' \
-            | sudo tee /etc/systemd/system/ollama.service.d/context.conf
-          sudo systemctl daemon-reload
-          sudo systemctl restart ollama
+          if systemctl is-active --quiet ollama; then
+            sudo mkdir -p /etc/systemd/system/ollama.service.d
+            printf '[Service]\nEnvironment="OLLAMA_CONTEXT_LENGTH=12288"\n' \
+              | sudo tee /etc/systemd/system/ollama.service.d/context.conf
+            sudo systemctl daemon-reload
+            sudo systemctl restart ollama
+          else
+            pkill -x ollama || true
+            for i in $(seq 1 30); do
+              curl -fsS http://127.0.0.1:11434/api/version >/dev/null 2>&1 || break
+              sleep 1
+            done
+            OLLAMA_CONTEXT_LENGTH=12288 nohup ollama serve >> "$RUNNER_TEMP/ollama.log" 2>&1 &
+          fi
           for i in $(seq 1 60); do
             curl -fsS http://127.0.0.1:11434/api/version && break
             sleep 1
