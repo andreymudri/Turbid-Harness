@@ -567,7 +567,10 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 }
                 s.attached = true;
                 s.busy = s.busy_before_switch;
-                s.status.engine = EngineState::Ready;
+                // Unless the old child crashed or died meanwhile, it is still up.
+                if matches!(s.status.engine, EngineState::Preparing) {
+                    s.status.engine = EngineState::Ready;
+                }
                 s.transcript.local = maybe_local(&s.status.route);
                 // A switch to a new session that failed: the old session goes on.
                 s.transcript.session_failed();
@@ -641,7 +644,13 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         // Until the engine lets go of the old Claude Code (after the new route attached and
         // the old child's last lines were drained), what it says belongs to the conversation
         // being left, never to the one starting.
-        Msg::Engine(EngineEvent::Line(l)) if !old_line_kept(s, &l) => {}
+        Msg::Engine(EngineEvent::Line(l)) if !old_line_kept(s, &l) => {
+            // The child being left finished its turn while the switch was prepared: if the
+            // switch fails, nothing is running any more.
+            if s.undrained.is_empty() && matches!(*l, Inbound::Result(_)) {
+                s.busy_before_switch = false;
+            }
+        }
         Msg::Engine(EngineEvent::Switched) => {
             s.undrained.pop_front();
         }
@@ -1685,6 +1694,7 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
         }
         EngineEvent::Restarting { attempt, .. } => {
             s.busy = false;
+            s.busy_before_switch = false;
             drop_prompts(s);
             s.status.engine = EngineState::Restarting { attempt };
             s.transcript.notice(
@@ -1694,6 +1704,7 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
         }
         EngineEvent::Dead { stderr_tail } => {
             s.busy = false;
+            s.busy_before_switch = false;
             drop_prompts(s);
             let tail: Vec<&str> = stderr_tail
                 .lines()

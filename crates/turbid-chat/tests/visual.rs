@@ -1476,3 +1476,33 @@ fn gate_a_failed_second_switch_does_not_unguard_the_first() {
     assert!(s.busy);
     assert!(s.status.cost_usd.abs() < f64::EPSILON);
 }
+
+#[test]
+fn gate_a_failed_switch_is_not_busy_when_the_old_turn_ended_meanwhile() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    send(&mut s, "question");
+    send(&mut s, "/route local:qwen");
+    say(&mut s, "m1", "CLAUDE ANSWER");
+    result(&mut s, 1_000, 0.01, 5);
+    update(&mut s, Msg::AttachFailed("no backend".into()));
+    assert!(!s.busy);
+}
+
+#[test]
+fn gate_a_failed_switch_after_the_engine_died_says_so_and_is_not_busy() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    send(&mut s, "question");
+    send(&mut s, "/route local:qwen");
+    update(
+        &mut s,
+        Msg::Engine(EngineEvent::Dead {
+            stderr_tail: "boom".into(),
+        }),
+    );
+    update(&mut s, Msg::AttachFailed("no backend".into()));
+    assert!(!s.busy);
+    assert!(matches!(
+        s.status.engine,
+        turbid_chat::state::EngineState::Dead(_)
+    ));
+}
