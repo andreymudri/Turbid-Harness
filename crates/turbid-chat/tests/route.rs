@@ -43,6 +43,7 @@ fn on(route: &str, sess: &str) -> ChatState {
             notes: vec![],
         },
     );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
     update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
     let init = json!({"type": "system", "subtype": "init", "session_id": sess, "model": "m"});
     update(
@@ -155,6 +156,7 @@ fn ctrl_t_cycles_routes_with_the_same_rule() {
             notes: vec![],
         },
     );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
     let (req, _) = relaunch(&update(&mut s, ctrl('t')));
     assert_eq!(req.route, RouteChoice::Local("llama".into()));
     update(
@@ -164,6 +166,7 @@ fn ctrl_t_cycles_routes_with_the_same_rule() {
             notes: vec![],
         },
     );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
     let (req, new_chat) = relaunch(&update(&mut s, ctrl('t')));
     assert_eq!(req.route, RouteChoice::Claude);
     assert_eq!(req.resume, None);
@@ -207,13 +210,15 @@ fn sends(fx: &[Effect]) -> Vec<String> {
 }
 
 fn attach(s: &mut ChatState, route: &str) -> Vec<Effect> {
-    update(
+    let fx = update(
         s,
         Msg::Attached {
             route: route.into(),
             notes: vec![],
         },
-    )
+    );
+    update(s, Msg::Engine(EngineEvent::Switched));
+    fx
 }
 
 #[test]

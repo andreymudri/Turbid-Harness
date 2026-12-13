@@ -66,6 +66,7 @@ fn ready() -> ChatState {
             notes: vec![],
         },
     );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
     update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
     s
 }
@@ -87,6 +88,7 @@ fn messages_typed_before_the_route_is_ready_are_queued_then_sent() {
             notes: vec!["turbid: local-only run".into()],
         },
     );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
     assert!(matches!(&fx[..], [Effect::Send(o)] if o.text == "hello"));
     assert!(matches!(
         &s.transcript.blocks[1].kind,

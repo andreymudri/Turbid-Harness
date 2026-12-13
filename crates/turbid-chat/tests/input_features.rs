@@ -33,6 +33,7 @@ fn ready() -> ChatState {
             notes: vec![],
         },
     );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
     update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
     s
 }

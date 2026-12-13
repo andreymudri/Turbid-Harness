@@ -605,3 +605,27 @@ async fn a_relaunch_marks_where_the_old_childs_lines_end() {
     }
     h.shutdown();
 }
+
+/// A relaunch that arrives while the engine waits out a restart says `Switched` too.
+#[tokio::test]
+async fn a_relaunch_during_a_restart_wait_says_switched() {
+    let fake = Fake::new(&[json!({"die": 2})]);
+    let (h, mut rx) = fake.start("chat-b");
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Restarting { attempt: 3, .. }).then_some(())
+    })
+    .await;
+    write_scenario(
+        &fake.path("scenario.jsonl"),
+        &[json!({"expect": "control:initialize", "reply": {}})],
+    );
+    h.relaunch(fake.spec(&["--model", "m"]), None, "chat-new");
+    let switched_first = until(&mut rx, |e| match e {
+        EngineEvent::Switched => Some(true),
+        EngineEvent::Spawned { .. } | EngineEvent::Ready(_) => Some(false),
+        _ => None,
+    })
+    .await;
+    h.shutdown();
+    assert!(switched_first, "the new child started with no Switched");
+}

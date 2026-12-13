@@ -1409,3 +1409,70 @@ fn gate_a_same_session_switch_still_binds_the_in_flight_echo() {
         ]
     );
 }
+
+// Refutation round 3 (C4): more than one relaunch in flight.
+
+#[test]
+fn gate_a_second_switch_before_the_first_is_drained_leaks_nothing_of_the_middle_child() {
+    use turbid_chat::state::Effect;
+    let mut s = on(ChatTheme::plain(), "claude");
+    send(&mut s, "/route local:qwen");
+    attached_only(&mut s, "local:qwen");
+    send(&mut s, "/route claude");
+    send(&mut s, "for claude");
+    attached_only(&mut s, "claude");
+    // The engine lets go of the first Claude child, runs the local child, then drains it.
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
+    update(
+        &mut s,
+        line(
+            json!({"type": "system", "subtype": "init", "session_id": "LOCAL-SESSION", "model": "qwen-local", "permissionMode": "default"}),
+        ),
+    );
+    echo(&mut s, "u-local", "for claude");
+    say(&mut s, "m-local", "LOCAL ANSWER TEXT");
+    update(
+        &mut s,
+        line(
+            json!({"type": "control_request", "request_id": "local-req-9", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "cat LOCAL_SECRET"}, "tool_use_id": "t9"}}),
+        ),
+    );
+    result(&mut s, 9_000, 0.50, 5);
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
+    update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+    let t = s.now_ms + 10_000;
+    update(&mut s, Msg::Tick(t));
+    let fx = update(&mut s, key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_ne!(s.status.session.as_deref(), Some("LOCAL-SESSION"));
+    assert_ne!(s.status.model, "qwen-local");
+    assert!(s.transcript.user_messages().is_empty());
+    assert!(s.busy, "the Claude turn is still open");
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::Permission { .. })),
+        "{fx:?}"
+    );
+    // The new child is heard again.
+    echo(&mut s, "u-claude", "for claude");
+    result(&mut s, 1_000, 0.01, 5);
+    assert!(!s.busy);
+    assert_eq!(s.transcript.user_messages().len(), 1);
+}
+
+#[test]
+fn gate_a_failed_second_switch_does_not_unguard_the_first() {
+    let mut s = on(ChatTheme::plain(), "local:qwen");
+    send(&mut s, "local in flight");
+    send(&mut s, "/route claude");
+    send(&mut s, "for claude");
+    attached_only(&mut s, "claude");
+    send(&mut s, "/route local:qwen");
+    update(&mut s, Msg::AttachFailed("no backend".into()));
+    echo(&mut s, "u-local", "local in flight");
+    say(&mut s, "m-local", "LOCAL ANSWER TEXT");
+    result(&mut s, 9_000, 0.50, 5);
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
+    update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+    assert!(s.transcript.user_messages().is_empty());
+    assert!(s.busy);
+    assert!(s.status.cost_usd.abs() < f64::EPSILON);
+}

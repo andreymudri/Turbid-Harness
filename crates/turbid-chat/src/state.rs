@@ -262,9 +262,15 @@ pub struct ChatState {
     pub pending_route: Option<String>,
     /// A route has attached at least once, so an engine is running.
     ever_attached: bool,
-    /// A relaunch was asked for and the old Claude Code has not been let go yet
-    /// (`EngineEvent::Switched`). `Some(true)` when the new one continues the same session.
-    old_engine: Option<bool>,
+    /// Whether the relaunch being prepared (`pending_route`) continues the same session.
+    pending_keeps_session: bool,
+    /// Whether a turn was running when the pending relaunch was asked for: a failed switch
+    /// leaves that child running, so the turn still is.
+    busy_before_switch: bool,
+    /// Relaunches handed to the engine whose `EngineEvent::Switched` has not come yet, oldest
+    /// first: whether each continues the same session. Until the front one's `Switched`, the
+    /// lines are the old child's.
+    undrained: std::collections::VecDeque<bool>,
     /// The project's files for `@`, once listed.
     pub files: Option<Vec<String>>,
     pub mention_sel: usize,
@@ -362,7 +368,9 @@ impl ChatState {
             esc_armed: false,
             pending_route: None,
             ever_attached: false,
-            old_engine: None,
+            pending_keeps_session: false,
+            busy_before_switch: false,
+            undrained: std::collections::VecDeque::new(),
             files: None,
             mention_sel: 0,
             mention_dismissed: false,
@@ -518,6 +526,12 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             // A question the old child asked can no longer be answered: the answer would go
             // to the new one.
             drop_prompts(s);
+            // run.rs relaunches the engine (or starts one and says Switched at once) here.
+            if s.pending_route.is_some() {
+                s.undrained.push_back(s.pending_keeps_session);
+            } else {
+                s.undrained.push_back(false);
+            }
             s.attached = true;
             s.ever_attached = true;
             s.pending_route = None;
@@ -538,8 +552,6 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         }
         Msg::AttachFailed(e) => {
             let wanted = s.pending_route.take();
-            // Nothing was relaunched: the old Claude Code is still the one talking.
-            s.old_engine = None;
             s.transcript.notice(e.clone(), Level::Error);
             if s.ever_attached {
                 // The switch failed; the earlier Claude Code is still running on its route.
@@ -554,6 +566,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                     );
                 }
                 s.attached = true;
+                s.busy = s.busy_before_switch;
                 s.status.engine = EngineState::Ready;
                 s.transcript.local = maybe_local(&s.status.route);
                 // A switch to a new session that failed: the old session goes on.
@@ -628,8 +641,10 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         // Until the engine lets go of the old Claude Code (after the new route attached and
         // the old child's last lines were drained), what it says belongs to the conversation
         // being left, never to the one starting.
-        Msg::Engine(EngineEvent::Line(l)) if s.old_engine.is_some() && !old_line_kept(s, &l) => {}
-        Msg::Engine(EngineEvent::Switched) => s.old_engine = None,
+        Msg::Engine(EngineEvent::Line(l)) if !old_line_kept(s, &l) => {}
+        Msg::Engine(EngineEvent::Switched) => {
+            s.undrained.pop_front();
+        }
         Msg::Engine(e) => engine(s, e, &mut fx),
     }
     // Images go with the text that names them; an empty input names none.
@@ -1149,12 +1164,13 @@ fn relaunch(
             );
         }
     }
+    s.busy_before_switch = s.busy;
     s.busy = false;
     s.attached = false;
     s.status.engine = EngineState::Preparing;
     s.status.session = resume.clone();
     s.pending_route = Some(route.to_owned());
-    s.old_engine = Some(!new_chat);
+    s.pending_keeps_session = !new_chat;
     fx.push(Effect::Relaunch {
         request: RelaunchRequest {
             route: choice(route),
@@ -1700,18 +1716,26 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
             );
         }
         EngineEvent::Exited => s.status.engine = EngineState::Stopped,
-        EngineEvent::Switched => s.old_engine = None,
+        EngineEvent::Switched => {
+            s.undrained.pop_front();
+        }
     }
 }
 
 /// Prompts from a child that died can no longer be answered: drop them so they stop taking keys.
-/// Which of the old Claude Code's lines still count while a relaunch is under way.
+/// Whether a line still counts. While a relaunch is prepared, the child talking is the one
+/// being left; once handed to the engine, lines are an old child's until its `Switched`.
 fn old_line_kept(s: &ChatState, l: &Inbound) -> bool {
+    let keeps_session = match s.undrained.front() {
+        Some(&keeps) => keeps,
+        None if s.pending_route.is_some() => s.pending_keeps_session,
+        None => return true,
+    };
     match l {
-        // Asked before the relaunch went out, so the answer still reaches the old child.
-        Inbound::ControlRequest(_) => s.pending_route.is_some(),
+        // Asked before the relaunch went to the engine: the answer still reaches that child.
+        Inbound::ControlRequest(_) => s.undrained.is_empty(),
         // The echo of a message of the same session: it says which uuid that message got.
-        Inbound::User(u) => s.old_engine == Some(true) && u.is_replay,
+        Inbound::User(u) => keeps_session && u.is_replay,
         _ => false,
     }
 }

@@ -393,6 +393,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                             tokio::spawn(old.finish());
                         }
                         let route = l.spec.route.clone();
+                        let mut fresh = false;
                         match &engine {
                             None => {
                                 let journal = Journal::open(&opts.journal).or_else(|_| Journal::in_memory())?;
@@ -403,13 +404,16 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                                     resume,
                                 });
                                 engine = Some(Engine { handle, events });
-                                // No earlier child: nothing old is left to drop.
-                                let _ = update(&mut state, Msg::Engine(EngineEvent::Switched));
+                                fresh = true;
                             }
                             Some(e) => e.handle.relaunch(l.spec, resume, &chat),
                         }
                         guards.push(l.guard);
                         effects = update(&mut state, Msg::Attached { route, notes: l.notes });
+                        if fresh {
+                            // No earlier child: nothing old is left to drop.
+                            let _ = update(&mut state, Msg::Engine(EngineEvent::Switched));
+                        }
                     }
                     Err(e) => effects = update(&mut state, Msg::AttachFailed(e)),
                 }

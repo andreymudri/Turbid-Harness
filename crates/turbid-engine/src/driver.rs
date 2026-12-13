@@ -353,6 +353,7 @@ impl Engine {
                         }
                         Some(Cmd::Relaunch { spec, resume, chat }) => {
                             self.switch(*spec, resume, chat);
+                            self.emit(EngineEvent::Switched);
                             return self.spawn_or_dead().await;
                         }
                         Some(Cmd::Request { reply, .. }) => {
