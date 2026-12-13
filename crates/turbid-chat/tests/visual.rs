@@ -353,20 +353,179 @@ fn the_header_names_project_branch_session_and_cost() {
 }
 
 #[test]
-fn the_right_column_shows_plan_route_share_and_pace() {
+fn the_right_column_shows_plan_routes_pace_and_context_in_boxes() {
     let mut s = on(ChatTheme::dark(), "claude");
     send(&mut s, "one");
-    result(&mut s, 2_000, 0.01, 200);
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 76000, "output_tokens": 0}}}),
+        ),
+    );
+    result(&mut s, 2_000, 0.01, 300);
     send(&mut s, "/route local:qwen");
     attach(&mut s, "local:qwen");
     send(&mut s, "two");
-    result(&mut s, 1_000, 0.0, 300);
-    let b = draw(&mut s, 140, 30);
+    result(&mut s, 1_000, 0.0, 100);
+    send(&mut s, "/route claude");
+    attach(&mut s, "claude");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": "x"}], "usage": {"input_tokens": 76000, "output_tokens": 0}}}),
+        ),
+    );
+    let b = draw(&mut s, 140, 40);
     let shown = text(&b);
-    assert!(shown.contains("no plan yet"), "{shown}");
-    assert!(shown.contains("1 local · 1 claude"), "{shown}");
-    assert!(shown.contains("300 tok/s"), "{shown}");
-    assert!(!text(&draw(&mut s, 100, 30)).contains("1 local · 1 claude"));
+    for want in [
+        "╭─ plan ",
+        "no plan yet",
+        "╭─ routes ",
+        " session ─╮",
+        "■ local 25%",
+        "■ claude 75%",
+        "by tokens · 1 local, 1 claude",
+        "╭─ pace ",
+        "100 tok/s",
+        "peak 150",
+        "╭─ context ",
+        "38% used",
+        "76.0k of 200.0k",
+    ] {
+        assert!(shown.contains(want), "{want:?} missing:\n{shown}");
+    }
+    // Every box closes.
+    assert_eq!(shown.matches("╭─").count(), shown.matches("╰─").count());
+    assert!(!text(&draw(&mut s, 100, 30)).contains("╭─ plan"));
+}
+
+#[test]
+fn the_current_todo_stands_out_in_the_plan_box() {
+    let mut s = on(ChatTheme::dark(), "claude");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "t9", "name": "TodoWrite", "input": {"todos": [
+                {"content": "find the split", "status": "completed", "activeForm": "Finding"},
+                {"content": "quoted keys", "status": "in_progress", "activeForm": "Testing quoted keys"},
+                {"content": "update docs", "status": "pending", "activeForm": "Updating"}
+            ]}}]}}),
+        ),
+    );
+    let b = draw(&mut s, 140, 40);
+    let shown = text(&b);
+    assert!(shown.contains(" 1 of 3 "), "{shown}");
+    let cur = cell_in_row(&b, "Testing quoted keys", 110);
+    assert_eq!(cur.bg, turbid_tui::theme::SELECTION);
+}
+
+fn panel_width(s: &mut ChatState, w: u16) -> usize {
+    let b = draw(s, w, 30);
+    let row: String = (0..w).map(|x| b[(x, 1)].symbol().to_owned()).collect();
+    match row.find('╭') {
+        Some(i) => row.chars().count() - row[..i].chars().count() + 1,
+        None => 0,
+    }
+}
+
+#[test]
+fn the_panel_widens_narrows_and_hides_with_keys_and_is_saved() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    assert_eq!(panel_width(&mut s, 160), 34);
+    let fx = update(&mut s, key(KeyCode::Char('.'), KeyModifiers::ALT));
+    assert_eq!(panel_width(&mut s, 160), 36);
+    assert!(matches!(
+        fx[..],
+        [turbid_chat::state::Effect::SaveLayout {
+            side_width: 36,
+            side_hidden: false
+        }]
+    ));
+    for _ in 0..40 {
+        update(&mut s, key(KeyCode::Char(','), KeyModifiers::ALT));
+    }
+    assert_eq!(panel_width(&mut s, 160), turbid_chat::state::SIDE_MIN);
+    for _ in 0..80 {
+        update(&mut s, key(KeyCode::Char('.'), KeyModifiers::ALT));
+    }
+    // The transcript keeps 60 columns.
+    assert_eq!(panel_width(&mut s, 160), 100);
+    // A narrower terminal narrows it without forgetting the choice.
+    assert_eq!(panel_width(&mut s, 130), 70);
+    update(&mut s, key(KeyCode::Char('p'), KeyModifiers::ALT));
+    assert_eq!(panel_width(&mut s, 160), 0);
+    update(&mut s, key(KeyCode::Char('p'), KeyModifiers::ALT));
+    assert!(panel_width(&mut s, 160) > 0);
+}
+
+#[test]
+fn dragging_the_panel_edge_resizes_it() {
+    use turbid_chat::state::MouseKind;
+    let mut s = on(ChatTheme::plain(), "claude");
+    assert_eq!(panel_width(&mut s, 160), 34);
+    let edge = s.side_at.unwrap();
+    assert_eq!(edge, 160 - 34);
+    update(
+        &mut s,
+        Msg::Mouse {
+            kind: MouseKind::Down,
+            col: edge + 1,
+        },
+    );
+    update(
+        &mut s,
+        Msg::Mouse {
+            kind: MouseKind::Drag,
+            col: edge - 10,
+        },
+    );
+    let fx = update(
+        &mut s,
+        Msg::Mouse {
+            kind: MouseKind::Up,
+            col: edge - 10,
+        },
+    );
+    assert_eq!(panel_width(&mut s, 160), 44);
+    assert_eq!(fx.len(), 1, "saved once, on release");
+    // A drag that did not start on the edge does nothing.
+    update(
+        &mut s,
+        Msg::Mouse {
+            kind: MouseKind::Down,
+            col: 5,
+        },
+    );
+    update(
+        &mut s,
+        Msg::Mouse {
+            kind: MouseKind::Drag,
+            col: 50,
+        },
+    );
+    assert_eq!(panel_width(&mut s, 160), 44);
+}
+
+#[test]
+fn the_layout_file_round_trips_privately_and_ignores_junk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = turbid_chat::run::layout_file(&dir.path().join("chat.db"));
+    assert_eq!(turbid_chat::run::load_layout(&path), None);
+    turbid_chat::run::save_layout(&path, 48, true).unwrap();
+    assert_eq!(turbid_chat::run::load_layout(&path), Some((48, true)));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    std::fs::write(&path, "not json").unwrap();
+    assert_eq!(turbid_chat::run::load_layout(&path), None);
+    std::fs::write(&path, r#"{"side_width": 3}"#).unwrap();
+    assert_eq!(
+        turbid_chat::run::load_layout(&path),
+        Some((turbid_chat::state::SIDE_MIN, false))
+    );
 }
 
 #[test]
@@ -464,6 +623,23 @@ fn scene_to_html() {
         &mut s,
         line(
             json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": "test result: ok. 14 passed"}]}}),
+        ),
+    );
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "c5", "content": [{"type": "tool_use", "id": "td", "name": "TodoWrite", "input": {"todos": [
+                {"content": "achar o split", "status": "completed", "activeForm": "Achando"},
+                {"content": "rodar os testes", "status": "completed", "activeForm": "Rodando"},
+                {"content": "teste com aspas escapadas", "status": "in_progress", "activeForm": "teste com aspas escapadas"},
+                {"content": "atualizar docs", "status": "pending", "activeForm": "Atualizando"}
+            ]}}]}}),
+        ),
+    );
+    update(
+        &mut s,
+        line(
+            json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "td", "content": "ok"}]}}),
         ),
     );
     let ev = |e: Value| line(json!({"type": "stream_event", "event": e}));

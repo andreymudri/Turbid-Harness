@@ -15,9 +15,23 @@ use serde_json::Value;
 const SPINNER: [&str; 8] = ["✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳"];
 /// The prompt editor grows to this many rows, then scrolls.
 const MAX_INPUT_ROWS: usize = 8;
-/// The right column opens at this terminal width.
+/// The right column opens at this terminal width (with its default width).
 pub const SIDE_MIN_WIDTH: usize = 120;
-const SIDE_WIDTH: usize = 32;
+
+/// The right column's width now: the chosen width, narrowed so the transcript keeps
+/// `TRANSCRIPT_MIN` columns; none when hidden, too short, or under `SIDE_MIN_WIDTH`.
+fn side_width(s: &ChatState, w: usize, h: usize) -> usize {
+    use crate::state::{SIDE_MIN, side_max};
+    if s.side_hidden || h < 6 || w < SIDE_MIN_WIDTH {
+        return 0;
+    }
+    let max = side_max(w);
+    if max < SIDE_MIN {
+        0
+    } else {
+        s.side_width.clamp(SIDE_MIN, max)
+    }
+}
 
 pub fn route_style(s: &ChatState) -> Style {
     if s.status.route.starts_with("local") {
@@ -64,11 +78,8 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
 
     let route = route_style(s);
     let theme = s.theme;
-    let todo_w = if w >= SIDE_MIN_WIDTH && trans_h >= 6 {
-        SIDE_WIDTH
-    } else {
-        0
-    };
+    let todo_w = side_width(s, w, trans_h);
+    s.side_at = (todo_w > 0).then(|| area.x + u16::try_from(w - todo_w).unwrap_or(0));
     let tw = w - todo_w;
     if let Some(i) = s.scroll_to.take() {
         // A search hit: the whole block in view, or its top when it is taller than the area.
@@ -162,37 +173,20 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
     f.render_widget(Paragraph::new(status_line(s, w)), bar);
 }
 
-/// The right column: the plan (Claude's todos), how the session split between routes, and
-/// the pace of recent turns.
+/// The right column (design P2): boxes for the plan, how the session split between routes,
+/// the pace of recent turns and the context, each with its title in the top border.
 fn side_lines(s: &ChatState, w: usize, h: usize) -> Vec<Line<'static>> {
     let t = &s.theme;
-    let bar = || Span::styled("│ ", t.base.border);
-    let inner = w.saturating_sub(3);
-    let title = |name: &str, right: String| {
-        let gap = inner.saturating_sub(width(name) + width(&right));
-        Line::from(vec![
-            bar(),
-            Span::styled(name.to_owned(), t.heading),
-            Span::raw(" ".repeat(gap)),
-            Span::styled(right, t.base.dim),
-        ])
-    };
-    let mut out = Vec::new();
+    // One blank column between the transcript and the boxes.
+    let bw = w.saturating_sub(1);
+    let inner = bw.saturating_sub(4);
+    let mut boxes: Vec<Vec<Line<'static>>> = Vec::new();
 
+    // Plan.
     let done = s.todos.iter().filter(|x| x.status == "completed").count();
-    out.push(title(
-        "plan",
-        if s.todos.is_empty() {
-            String::new()
-        } else {
-            format!("{done}/{}", s.todos.len())
-        },
-    ));
+    let mut rows: Vec<Line<'static>> = Vec::new();
     if s.todos.is_empty() {
-        out.push(Line::from(vec![
-            bar(),
-            Span::styled("no plan yet", t.base.dim),
-        ]));
+        rows.push(Line::from(Span::styled("no plan yet", t.base.dim)));
     }
     for todo in &s.todos {
         let (mark, mark_style, style, text) = match todo.status.as_str() {
@@ -209,88 +203,235 @@ fn side_lines(s: &ChatState, w: usize, h: usize) -> Vec<Line<'static>> {
             ),
             _ => ("· ", t.base.dim, t.base.text, &todo.content),
         };
-        out.push(Line::from(vec![
-            bar(),
+        let text = truncate(text, inner.saturating_sub(2));
+        let pad = " ".repeat(inner.saturating_sub(2 + width(&text)));
+        let mut line = Line::from(vec![
             Span::styled(mark, mark_style),
-            Span::styled(truncate(text, inner.saturating_sub(2)), style),
-        ]));
+            Span::styled(text, style),
+            Span::raw(pad),
+        ]);
+        if todo.status == "in_progress" {
+            // On the spans: the box keeps only the spans of a row.
+            for sp in &mut line.spans {
+                sp.style = sp.style.patch(t.base.selected);
+            }
+        }
+        rows.push(line);
     }
+    let plan_right = if s.todos.is_empty() {
+        String::new()
+    } else {
+        format!("{done} of {}", s.todos.len())
+    };
 
-    let (mut local, mut claude) = (0usize, 0usize);
+    // Routes: the share of output tokens, or of turns before any token is counted.
+    let (mut lt, mut ct, mut lo, mut co) = (0usize, 0usize, 0u64, 0u64);
     for turn in s.transcript.turns() {
         if turn.local {
-            local += 1;
+            lt += 1;
+            lo += turn.out_tokens;
         } else {
-            claude += 1;
+            ct += 1;
+            co += turn.out_tokens;
         }
     }
-    out.push(Line::from(bar()));
-    out.push(title("routes", "this session".to_owned()));
-    if local + claude == 0 {
-        out.push(Line::from(vec![
-            bar(),
-            Span::styled("no turns yet", t.base.dim),
-        ]));
+    let mut routes: Vec<Line<'static>> = Vec::new();
+    if lt + ct == 0 {
+        routes.push(Line::from(Span::styled("no turns yet", t.base.dim)));
     } else {
-        let cells = inner;
-        let lc = (local * cells).div_ceil(local + claude).min(cells);
+        let (l, total, by) = if lo + co > 0 {
+            (lo, lo + co, "by tokens")
+        } else {
+            (lt as u64, (lt + ct) as u64, "by turns")
+        };
+        let lc = usize::try_from((l * inner as u64).div_ceil(total))
+            .unwrap_or(0)
+            .min(inner);
         // Without colour the two shares still differ: light shade for local.
         let (lg, cg) = if t.syntax {
             ("█", "█")
         } else {
             ("░", "█")
         };
-        out.push(Line::from(vec![
-            bar(),
+        routes.push(Line::from(vec![
             Span::styled(lg.repeat(lc), t.base.local),
-            Span::styled(cg.repeat(cells - lc), t.base.claude),
+            Span::styled(cg.repeat(inner - lc), t.base.claude),
         ]));
-        out.push(Line::from(vec![
-            bar(),
-            Span::styled(format!("{local} local"), t.base.local),
-            Span::styled(" · ", t.base.dim),
-            Span::styled(format!("{claude} claude"), t.base.claude),
+        let lp = l * 100 / total;
+        let left = format!("■ local {lp}%");
+        let right = format!("■ claude {}%", 100 - lp);
+        routes.push(Line::from(vec![
+            Span::styled(left.clone(), t.base.local),
+            Span::raw(" ".repeat(inner.saturating_sub(width(&left) + width(&right)))),
+            Span::styled(right, t.base.claude),
         ]));
+        routes.push(Line::from(Span::styled(
+            truncate(&format!("{by} · {lt} local, {ct} claude"), inner),
+            t.base.dim,
+        )));
     }
 
+    // Pace.
     let rates: Vec<(f64, bool)> = s
         .transcript
         .turns()
         .filter_map(|x| x.tok_per_s().map(|r| (r, x.local)))
         .collect();
-    out.push(Line::from(bar()));
-    out.push(title(
-        "pace",
-        rates
-            .last()
-            .map(|(r, _)| format!("{r:.0} tok/s"))
-            .unwrap_or_default(),
-    ));
+    let mut pace: Vec<Line<'static>> = Vec::new();
     if rates.is_empty() {
-        out.push(Line::from(vec![
-            bar(),
-            Span::styled("no finished turn yet", t.base.dim),
-        ]));
+        pace.push(Line::from(Span::styled("no finished turn yet", t.base.dim)));
     } else {
         const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
-        let shown = &rates[rates.len().saturating_sub(inner)..];
+        let label = format!("{:.0} tok/s", rates[rates.len() - 1].0);
+        let room = inner.saturating_sub(width(&label) + 1);
+        let shown = &rates[rates.len().saturating_sub(room)..];
         let max = shown
             .iter()
             .map(|(r, _)| *r)
             .fold(0.0_f64, f64::max)
             .max(1.0);
-        let mut spans = vec![bar()];
-        for (r, l) in shown {
-            let k = ((r / max) * 7.0).round().clamp(0.0, 7.0) as usize;
-            spans.push(Span::styled(BARS[k], t.side(*l)));
-        }
-        out.push(Line::from(spans));
+        let mut spans: Vec<Span<'static>> = shown
+            .iter()
+            .map(|(r, l)| {
+                let k = ((r / max) * 7.0).round().clamp(0.0, 7.0) as usize;
+                Span::styled(BARS[k], t.side(*l))
+            })
+            .collect();
+        spans.push(Span::raw(
+            " ".repeat(inner.saturating_sub(shown.len() + width(&label))),
+        ));
+        spans.push(Span::styled(label, t.base.bright));
+        pace.push(Line::from(spans));
+        let a = match shown.len() {
+            1 => "last turn".to_owned(),
+            n => format!("last {n} turns"),
+        };
+        let b = format!("peak {max:.0}");
+        pace.push(Line::from(Span::styled(
+            format!(
+                "{a}{}{b}",
+                " ".repeat(inner.saturating_sub(width(&a) + width(&b)))
+            ),
+            t.base.dim,
+        )));
     }
 
+    // Context.
+    let local = crate::state::maybe_local(&s.status.route);
+    let mut ctx: Vec<Line<'static>> = Vec::new();
+    match context_window(s) {
+        _ if s.status.context_tokens == 0 => {
+            ctx.push(Line::from(Span::styled("nothing sent yet", t.base.dim)));
+        }
+        Some(win) => {
+            let pct = (s.status.context_tokens.saturating_mul(100) / win).min(100);
+            let full = usize::try_from(pct).unwrap_or(0) * inner / 100;
+            ctx.push(Line::from(vec![
+                Span::styled("━".repeat(full), t.side(local)),
+                Span::styled("━".repeat(inner - full), t.rule),
+            ]));
+            let a = format!("{pct}% used");
+            let b = format!("{} of {}", tokens(s.status.context_tokens), tokens(win));
+            ctx.push(Line::from(vec![
+                Span::styled(a.clone(), t.base.bright),
+                Span::raw(" ".repeat(inner.saturating_sub(width(&a) + width(&b)))),
+                Span::styled(b, t.base.dim),
+            ]));
+        }
+        None => {
+            ctx.push(Line::from(vec![
+                Span::styled(tokens(s.status.context_tokens), t.base.bright),
+                Span::styled(" in context", t.base.dim),
+            ]));
+            ctx.push(Line::from(Span::styled(
+                truncate("window not reported", inner),
+                t.base.dim,
+            )));
+        }
+    }
+    let ctx_right = if local { "local" } else { "claude" }.to_owned();
+
+    // Each box only when it fits whole; the plan gives up rows first.
+    let room = h;
+    let fixed = [routes.len(), pace.len(), ctx.len()]
+        .iter()
+        .map(|n| n + 3)
+        .sum::<usize>();
+    let plan_rows = room.saturating_sub(fixed + 3).max(1).min(rows.len());
+    if plan_rows < rows.len() {
+        let more = rows.len() - plan_rows + 1;
+        rows.truncate(plan_rows.saturating_sub(1));
+        rows.push(Line::from(Span::styled(
+            format!("… {more} more"),
+            t.base.dim,
+        )));
+    }
+    boxes.push(boxed("plan", &plan_right, rows, bw, t));
+    boxes.push(boxed("routes", "session", routes, bw, t));
+    boxes.push(boxed("pace", "", pace, bw, t));
+    boxes.push(boxed("context", &ctx_right, ctx, bw, t));
+
+    let mut out = Vec::new();
+    for b in boxes {
+        if out.len() + b.len() > h {
+            break;
+        }
+        out.extend(b);
+        if out.len() < h {
+            out.push(Line::default());
+        }
+    }
     while out.len() < h {
-        out.push(Line::from(bar()));
+        out.push(Line::default());
     }
     out.truncate(h);
+    // The blank column on the left.
+    out.into_iter()
+        .map(|l| {
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(l.spans);
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// `╭─ title ─────── right ─╮`, the rows between `│ ` and ` │`, then `╰──╯`.
+fn boxed(
+    title: &str,
+    right: &str,
+    rows: Vec<Line<'static>>,
+    bw: usize,
+    t: &turbid_tui::theme::ChatTheme,
+) -> Vec<Line<'static>> {
+    let border = t.base.border;
+    let inner = bw.saturating_sub(4);
+    let mut top = vec![
+        Span::styled("╭─ ", border),
+        Span::styled(title.to_owned(), t.heading),
+        Span::raw(" "),
+    ];
+    let right = if right.is_empty() {
+        String::new()
+    } else {
+        format!(" {right} ")
+    };
+    let used = 4 + width(title) + width(&right) + 2;
+    top.push(Span::styled("─".repeat(bw.saturating_sub(used)), border));
+    top.push(Span::styled(right, t.base.dim));
+    top.push(Span::styled("─╮", border));
+    let mut out = vec![Line::from(top)];
+    for r in rows {
+        let w: usize = r.spans.iter().map(|s| width(&s.content)).sum();
+        let mut spans = vec![Span::styled("│ ", border)];
+        spans.extend(r.spans);
+        spans.push(Span::raw(" ".repeat(inner.saturating_sub(w))));
+        spans.push(Span::styled(" │", border));
+        out.push(Line::from(spans));
+    }
+    out.push(Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(bw.saturating_sub(2))),
+        border,
+    )));
     out
 }
 
@@ -719,7 +860,7 @@ fn status_line(s: &ChatState, w: usize) -> Line<'static> {
     } else if s.scroll > 0 {
         "pgdn to follow".to_owned()
     } else {
-        "^T route  ^R history  ^F find  alt+↑ tools  F2 manage".to_owned()
+        "^T route  ^R history  ^F find  alt+↑ tools  alt+,/. alt+p panel  F2 manage".to_owned()
     };
     right.push_str(&hint);
     let left_w: usize = left.iter().map(|sp| width(&sp.content)).sum();

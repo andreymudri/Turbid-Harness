@@ -172,7 +172,24 @@ pub enum Msg {
     Notice(String),
     /// The clipboard's image as a block, or why there is none.
     ClipboardImage(Result<Value, String>),
+    /// A mouse button pressed, dragged or released at a cell.
+    Mouse {
+        kind: MouseKind,
+        col: u16,
+    },
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseKind {
+    Down,
+    Drag,
+    Up,
+}
+
+/// The right column's width bounds; the transcript keeps at least `TRANSCRIPT_MIN` columns.
+pub const SIDE_MIN: usize = 24;
+pub const SIDE_DEFAULT: usize = 34;
+pub const TRANSCRIPT_MIN: usize = 60;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -200,6 +217,11 @@ pub enum Effect {
     LoadFiles,
     /// Read an image from the clipboard (answered with [`Msg::ClipboardImage`]).
     ReadClipboard,
+    /// Remember the right column's width and whether it is hidden, for the next run.
+    SaveLayout {
+        side_width: usize,
+        side_hidden: bool,
+    },
 }
 
 pub struct ChatState {
@@ -256,6 +278,12 @@ pub struct ChatState {
     /// The working directory's name and git branch, for the header.
     pub project: String,
     pub branch: Option<String>,
+    /// The right column's chosen width (Alt+, and Alt+. or dragging its edge) and Alt+P.
+    pub side_width: usize,
+    pub side_hidden: bool,
+    /// Where the right column starts on screen, as last drawn (for the mouse).
+    pub side_at: Option<u16>,
+    side_drag: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,6 +368,10 @@ impl ChatState {
             clipboard_pending: false,
             project: String::new(),
             branch: None,
+            side_width: SIDE_DEFAULT,
+            side_hidden: false,
+            side_at: None,
+            side_drag: false,
         }
     }
 
@@ -540,6 +572,20 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         // Read before a switch: not for this route.
         Msg::ClipboardImage(_) => {}
         Msg::Notice(t) => s.transcript.notice(t, Level::Warn),
+        Msg::Mouse { kind, col } => match kind {
+            // The panel's edge: its blank column or the box border next to it.
+            MouseKind::Down => {
+                s.side_drag = s.side_at.is_some_and(|x| col == x || col == x + 1);
+            }
+            MouseKind::Drag if s.side_drag => {
+                set_side_width(s, usize::from(s.size.0).saturating_sub(usize::from(col)));
+            }
+            MouseKind::Up if s.side_drag => {
+                s.side_drag = false;
+                fx.push(save_layout(s));
+            }
+            _ => {}
+        },
         Msg::History(items) => {
             let n = items.len();
             for it in items {
@@ -614,6 +660,23 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         }
         KeyCode::F(2) => {
             fx.push(Effect::Manage);
+            return;
+        }
+        KeyCode::Char(',' | '<') if alt => {
+            set_side_width(s, s.side_width.saturating_sub(2));
+            s.side_hidden = false;
+            fx.push(save_layout(s));
+            return;
+        }
+        KeyCode::Char('.' | '>') if alt => {
+            set_side_width(s, s.side_width + 2);
+            s.side_hidden = false;
+            fx.push(save_layout(s));
+            return;
+        }
+        KeyCode::Char('p') if alt => {
+            s.side_hidden = !s.side_hidden;
+            fx.push(save_layout(s));
             return;
         }
         KeyCode::PageUp => {
@@ -987,6 +1050,23 @@ fn choice(route: &str) -> RouteChoice {
 }
 
 /// For the privacy rule, a route that is not known to be Claude counts as local.
+/// The widest the right column may be at the current terminal width.
+pub fn side_max(term_width: usize) -> usize {
+    term_width.saturating_sub(TRANSCRIPT_MIN)
+}
+
+fn set_side_width(s: &mut ChatState, w: usize) {
+    let max = side_max(usize::from(s.size.0)).max(SIDE_MIN);
+    s.side_width = w.clamp(SIDE_MIN, max);
+}
+
+fn save_layout(s: &ChatState) -> Effect {
+    Effect::SaveLayout {
+        side_width: s.side_width,
+        side_hidden: s.side_hidden,
+    }
+}
+
 /// Alt+Up: the next older foldable thing; Alt+Down: the next newer one, then none.
 fn select_fold(s: &mut ChatState, older: bool) {
     let all = s.transcript.foldables();

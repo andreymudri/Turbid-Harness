@@ -3,42 +3,42 @@ source: crates/turbid-chat/tests/snapshots.rs
 expression: text(&b)
 ---
 ◆ turbid                                                                        session 45ec326a · ↑240 ↓38 · 0s · $0.00
-                                                                                        │ plan
-                                                                                        │ no plan yet
-                                                                                        │
-                                                                                        │ routes           this session
-                                                                                        │ █████████████████████████████
-                                                                                        │ 0 local · 1 claude
-                                                                                        │
-                                                                                        │ pace                500 tok/s
-                                                                                        │ █
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-                                                                                        │
-── 1 · claude · 0s · $0.00 ─────────────────────────────────────────────────────────────│
-◉ Create hello.txt with hi                                                              │
-┃                                                                                       │
-┃ I'll create the file.                                                                 │
-┃                                                                                       │
-┃ ▸ 1 tool  ✓ Write hello.txt +1 −0                                                     │
-┃                                                                                       │
-┃ Done. hi written.                                                                     │
-                                                                                        │
+                                                                                       ╭─ plan ────────────────────────╮
+                                                                                       │ no plan yet                   │
+                                                                                       ╰───────────────────────────────╯
+
+                                                                                       ╭─ routes ──────────── session ─╮
+                                                                                       │ █████████████████████████████ │
+                                                                                       │ ■ local 0%      ■ claude 100% │
+                                                                                       │ by tokens · 0 local, 1 claude │
+                                                                                       ╰───────────────────────────────╯
+
+                                                                                       ╭─ pace ────────────────────────╮
+                                                                                       │ █                   500 tok/s │
+                                                                                       │ last turn            peak 500 │
+                                                                                       ╰───────────────────────────────╯
+
+                                                                                       ╭─ context ──────────── claude ─╮
+                                                                                       │ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ │
+                                                                                       │ 0% used         121 of 200.0k │
+                                                                                       ╰───────────────────────────────╯
+
+
+
+
+
+
+
+
+── 1 · claude · 0s · $0.00 ───────────────────────────────────────────────────────────
+◉ Create hello.txt with hi
+┃
+┃ I'll create the file.
+┃
+┃ ▸ 1 tool  ✓ Write hello.txt +1 −0
+┃
+┃ Done. hi written.
+
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ❯ Message Claude · / for commands · @ for files · shift+tab for modes
- CLAUDE  claude-sonnet-5-5  default  ctx ━━━━━━━━━━ 0%             ^T route  ^R history  ^F find  alt+↑ tools  F2 manage
+ CLAUDE  claude-sonnet-5-5  default  ctx ━━━━━━━━━━ 0%  ^T route  ^R history  ^F find  alt+↑ tools  alt+,/. alt+p panel…
