@@ -75,6 +75,9 @@ pub enum EngineEvent {
     Dead { stderr_tail: String },
     /// The engine stopped because the host asked.
     Exited,
+    /// A relaunch let go of the old child: every line it wrote came before this event, and
+    /// everything after it is the new child's. Sent before the new child is spawned.
+    Switched,
 }
 
 enum Cmd {
@@ -236,6 +239,7 @@ impl Engine {
                     None | Some(Cmd::Shutdown) => break,
                     Some(Cmd::Relaunch { spec, resume, chat }) => {
                         self.switch(*spec, resume, chat);
+                        self.emit(EngineEvent::Switched);
                         child = self.spawn_or_dead().await;
                     }
                     Some(Cmd::Request { reply, .. }) => {
@@ -280,6 +284,7 @@ impl Engine {
                         }
                         self.fail_pending("Claude Code was relaunched");
                         self.switch(*spec, resume, chat);
+                        self.emit(EngineEvent::Switched);
                         child = self.spawn_or_dead().await;
                     }
                 },
@@ -348,6 +353,7 @@ impl Engine {
                         }
                         Some(Cmd::Relaunch { spec, resume, chat }) => {
                             self.switch(*spec, resume, chat);
+                            self.emit(EngineEvent::Switched);
                             return self.spawn_or_dead().await;
                         }
                         Some(Cmd::Request { reply, .. }) => {

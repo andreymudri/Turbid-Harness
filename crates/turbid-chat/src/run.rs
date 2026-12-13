@@ -4,7 +4,7 @@
 //! warm-up) is prepared in the background and the engine starts when it is ready. Messages
 //! typed meanwhile are queued and sent then.
 
-use crate::state::{ChatState, Effect, Msg, update};
+use crate::state::{ChatState, Effect, MouseKind, Msg, update};
 use crate::view;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -185,6 +185,18 @@ fn to_msg(e: Event) -> Option<Msg> {
         Event::Mouse(m) => match m.kind {
             MouseEventKind::ScrollUp => Some(Msg::Scroll(3)),
             MouseEventKind::ScrollDown => Some(Msg::Scroll(-3)),
+            MouseEventKind::Down(_) => Some(Msg::Mouse {
+                kind: MouseKind::Down,
+                col: m.column,
+            }),
+            MouseEventKind::Drag(_) => Some(Msg::Mouse {
+                kind: MouseKind::Drag,
+                col: m.column,
+            }),
+            MouseEventKind::Up(_) => Some(Msg::Mouse {
+                kind: MouseKind::Up,
+                col: m.column,
+            }),
             _ => None,
         },
         _ => None,
@@ -285,6 +297,18 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut state = ChatState::new(ChatTheme::pick(opts.no_color), "…");
     state.routes = opts.routes.clone();
     state.local_only = opts.local_only;
+    let layout_path = layout_file(&opts.journal);
+    if let Some((w, hidden)) = load_layout(&layout_path) {
+        state.side_width = w;
+        state.side_hidden = hidden;
+    }
+    if let Ok(dir) = std::env::current_dir() {
+        state.project = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        state.branch = git_branch(&dir);
+    }
     update(&mut state, Msg::Resize(size.width, size.height));
     if let Ok(j) = Journal::open(&opts.journal)
         && let Ok(prompts) = j.prompts(500)
@@ -369,6 +393,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                             tokio::spawn(old.finish());
                         }
                         let route = l.spec.route.clone();
+                        let mut fresh = false;
                         match &engine {
                             None => {
                                 let journal = Journal::open(&opts.journal).or_else(|_| Journal::in_memory())?;
@@ -379,11 +404,16 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                                     resume,
                                 });
                                 engine = Some(Engine { handle, events });
+                                fresh = true;
                             }
                             Some(e) => e.handle.relaunch(l.spec, resume, &chat),
                         }
                         guards.push(l.guard);
                         effects = update(&mut state, Msg::Attached { route, notes: l.notes });
+                        if fresh {
+                            // No earlier child: nothing old is left to drop.
+                            let _ = update(&mut state, Msg::Engine(EngineEvent::Switched));
+                        }
                     }
                     Err(e) => effects = update(&mut state, Msg::AttachFailed(e)),
                 }
@@ -422,6 +452,17 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     }
                 }
                 Effect::Quit => quit = true,
+                Effect::SaveLayout {
+                    side_width,
+                    side_hidden,
+                } => {
+                    if let Err(e) = save_layout(&layout_path, side_width, side_hidden) {
+                        update(
+                            &mut state,
+                            Msg::Notice(format!("Panel width not saved: {e}")),
+                        );
+                    }
+                }
                 Effect::Manage => {
                     // The management screens take the terminal and the keys until closed.
                     let (btx, mut brx) = mpsc::channel(64);
@@ -542,9 +583,111 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where the chat remembers its layout: beside the journal.
+pub fn layout_file(journal: &std::path::Path) -> PathBuf {
+    journal
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("chat-layout.json")
+}
+
+/// The saved right column width and hidden flag, if the file is there and readable.
+pub fn load_layout(path: &std::path::Path) -> Option<(usize, bool)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let w = usize::try_from(v.get("side_width")?.as_u64()?).ok()?;
+    let hidden = v
+        .get("side_hidden")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some((w.clamp(crate::state::SIDE_MIN, 400), hidden))
+}
+
+/// Write the layout, readable by the user only, replacing the file in one rename.
+pub fn save_layout(
+    path: &std::path::Path,
+    side_width: usize,
+    side_hidden: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let body =
+        serde_json::json!({"side_width": side_width, "side_hidden": side_hidden}).to_string();
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o.open(&tmp)?;
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// The checked-out branch, read from `.git/HEAD` (a worktree's `.git` file is followed).
+/// Only small regular files are read: a FIFO or a huge file in an untrusted folder must not
+/// hang or bloat the start.
+pub fn git_branch(dir: &std::path::Path) -> Option<String> {
+    for d in dir.ancestors() {
+        let git = d.join(".git");
+        let head = if git.is_dir() {
+            git.join("HEAD")
+        } else if git.is_file() {
+            let text = small_file(&git)?;
+            let path = text.strip_prefix("gitdir:")?.trim();
+            d.join(path).join("HEAD")
+        } else {
+            continue;
+        };
+        let text = small_file(&head)?;
+        let text = text.trim();
+        return match text.strip_prefix("ref: refs/heads/") {
+            // A reftable repository keeps a placeholder here.
+            Some(".invalid") => None,
+            Some(b) => Some(b.to_owned()),
+            None => Some(text.get(..7).unwrap_or(text).to_owned()),
+        };
+    }
+    None
+}
+
+/// A regular file of at most 4 KiB, as text.
+fn small_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    // Size 0 is how procfs and sysfs files look (and reading some of them blocks); a git
+    // file is never empty.
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 4096 {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_file_refuses_empty_and_proc_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("empty");
+        std::fs::write(&f, "").unwrap();
+        assert_eq!(small_file(&f), None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(small_file(std::path::Path::new("/proc/self/status")), None);
+    }
 
     #[test]
     fn stat_lines_with_odd_command_names_parse() {

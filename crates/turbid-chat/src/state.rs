@@ -61,6 +61,8 @@ pub struct Status {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
+    /// Tokens in the context at the last answer (prompt, cache and output).
+    pub context_tokens: u64,
     pub session: Option<String>,
     pub version: Option<String>,
 }
@@ -170,7 +172,24 @@ pub enum Msg {
     Notice(String),
     /// The clipboard's image as a block, or why there is none.
     ClipboardImage(Result<Value, String>),
+    /// A mouse button pressed, dragged or released at a cell.
+    Mouse {
+        kind: MouseKind,
+        col: u16,
+    },
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseKind {
+    Down,
+    Drag,
+    Up,
+}
+
+/// The right column's width bounds; the transcript keeps at least `TRANSCRIPT_MIN` columns.
+pub const SIDE_MIN: usize = 24;
+pub const SIDE_DEFAULT: usize = 34;
+pub const TRANSCRIPT_MIN: usize = 60;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -198,6 +217,11 @@ pub enum Effect {
     LoadFiles,
     /// Read an image from the clipboard (answered with [`Msg::ClipboardImage`]).
     ReadClipboard,
+    /// Remember the right column's width and whether it is hidden, for the next run.
+    SaveLayout {
+        side_width: usize,
+        side_hidden: bool,
+    },
 }
 
 pub struct ChatState {
@@ -238,6 +262,15 @@ pub struct ChatState {
     pub pending_route: Option<String>,
     /// A route has attached at least once, so an engine is running.
     ever_attached: bool,
+    /// Whether the relaunch being prepared (`pending_route`) continues the same session.
+    pending_keeps_session: bool,
+    /// Whether a turn was running when the pending relaunch was asked for: a failed switch
+    /// leaves that child running, so the turn still is.
+    busy_before_switch: bool,
+    /// Relaunches handed to the engine whose `EngineEvent::Switched` has not come yet, oldest
+    /// first: whether each continues the same session. Until the front one's `Switched`, the
+    /// lines are the old child's.
+    undrained: std::collections::VecDeque<bool>,
     /// The project's files for `@`, once listed.
     pub files: Option<Vec<String>>,
     pub mention_sel: usize,
@@ -251,6 +284,15 @@ pub struct ChatState {
     clipboard_pending: bool,
     /// A block to bring into view at the next draw.
     pub scroll_to: Option<usize>,
+    /// The working directory's name and git branch, for the header.
+    pub project: String,
+    pub branch: Option<String>,
+    /// The right column's chosen width (Alt+, and Alt+. or dragging its edge) and Alt+P.
+    pub side_width: usize,
+    pub side_hidden: bool,
+    /// Where the right column starts on screen, as last drawn (for the mouse).
+    pub side_at: Option<u16>,
+    side_drag: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +343,7 @@ impl ChatState {
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd: 0.0,
+                context_tokens: 0,
                 session: None,
                 version: None,
             },
@@ -325,6 +368,9 @@ impl ChatState {
             esc_armed: false,
             pending_route: None,
             ever_attached: false,
+            pending_keeps_session: false,
+            busy_before_switch: false,
+            undrained: std::collections::VecDeque::new(),
             files: None,
             mention_sel: 0,
             mention_dismissed: false,
@@ -332,6 +378,12 @@ impl ChatState {
             search: None,
             scroll_to: None,
             clipboard_pending: false,
+            project: String::new(),
+            branch: None,
+            side_width: SIDE_DEFAULT,
+            side_hidden: false,
+            side_at: None,
+            side_drag: false,
         }
     }
 
@@ -388,10 +440,14 @@ impl ChatState {
             .iter()
             .filter(|c| c.get("type").and_then(Value::as_str) == Some("image"))
             .count();
+        let route = self.target_route().to_owned();
+        self.transcript
+            .begin_turn(maybe_local(&route), route_label(&route), self.now_ms);
         self.transcript.push(Kind::User {
             text: o.text.clone(),
             images,
             queued: !self.attached,
+            dropped: false,
         });
         self.scroll = 0;
         if self.attached && matches!(self.status.engine, EngineState::Dead(_)) {
@@ -467,9 +523,20 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         }
         Msg::Key(k) => key(s, k, &mut fx),
         Msg::Attached { route, notes } => {
+            // A question the old child asked can no longer be answered: the answer would go
+            // to the new one.
+            drop_prompts(s);
+            // run.rs relaunches the engine (or starts one and says Switched at once) here.
+            if s.pending_route.is_some() {
+                s.undrained.push_back(s.pending_keeps_session);
+            } else {
+                s.undrained.push_back(false);
+            }
             s.attached = true;
             s.ever_attached = true;
             s.pending_route = None;
+            s.transcript.local = maybe_local(&route);
+            s.transcript.session_started();
             s.status.route = route;
             s.status.engine = EngineState::Booting;
             for n in notes {
@@ -490,6 +557,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 // The switch failed; the earlier Claude Code is still running on its route.
                 // What was typed for the new route is not sent anywhere else.
                 let dropped = std::mem::take(&mut s.queue).len();
+                s.transcript.drop_queued();
                 if !s.images.is_empty() {
                     s.images.clear();
                     s.transcript.notice(
@@ -498,7 +566,18 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                     );
                 }
                 s.attached = true;
-                s.status.engine = EngineState::Ready;
+                s.busy = s.busy_before_switch;
+                // Unless the old child crashed or died meanwhile, it is still up.
+                if matches!(s.status.engine, EngineState::Preparing) {
+                    s.status.engine = EngineState::Ready;
+                }
+                s.transcript.local = maybe_local(&s.status.route);
+                // A switch to a new session that failed: the old session goes on.
+                s.transcript.session_failed();
+                s.transcript.leave(format!(
+                    "could not switch to {}",
+                    wanted.as_deref().unwrap_or("the new route")
+                ));
                 s.transcript.notice(
                     format!(
                         "Could not switch to {}; still on {}{}",
@@ -528,6 +607,20 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         // Read before a switch: not for this route.
         Msg::ClipboardImage(_) => {}
         Msg::Notice(t) => s.transcript.notice(t, Level::Warn),
+        Msg::Mouse { kind, col } => match kind {
+            // The panel's edge: its blank column or the box border next to it.
+            MouseKind::Down => {
+                s.side_drag = s.side_at.is_some_and(|x| col == x || col == x + 1);
+            }
+            MouseKind::Drag if s.side_drag => {
+                set_side_width(s, usize::from(s.size.0).saturating_sub(usize::from(col)));
+            }
+            MouseKind::Up if s.side_drag => {
+                s.side_drag = false;
+                fx.push(save_layout(s));
+            }
+            _ => {}
+        },
         Msg::History(items) => {
             let n = items.len();
             for it in items {
@@ -536,6 +629,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                         text,
                         images: 0,
                         queued: false,
+                        dropped: false,
                     }),
                     HistoryItem::Assistant(text) => s.transcript.push(Kind::Assistant {
                         text,
@@ -546,6 +640,19 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             s.transcript.history_loaded();
             s.transcript
                 .notice(format!("{n} earlier messages shown"), Level::Info);
+        }
+        // Until the engine lets go of the old Claude Code (after the new route attached and
+        // the old child's last lines were drained), what it says belongs to the conversation
+        // being left, never to the one starting.
+        Msg::Engine(EngineEvent::Line(l)) if !old_line_kept(s, &l) => {
+            // The child being left finished its turn while the switch was prepared: if the
+            // switch fails, nothing is running any more.
+            if s.undrained.is_empty() && matches!(*l, Inbound::Result(_)) {
+                s.busy_before_switch = false;
+            }
+        }
+        Msg::Engine(EngineEvent::Switched) => {
+            s.undrained.pop_front();
         }
         Msg::Engine(e) => engine(s, e, &mut fx),
     }
@@ -602,6 +709,23 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         }
         KeyCode::F(2) => {
             fx.push(Effect::Manage);
+            return;
+        }
+        KeyCode::Char(',' | '<') if alt && !ctrl => {
+            set_side_width(s, s.side_width.saturating_sub(2));
+            s.side_hidden = false;
+            fx.push(save_layout(s));
+            return;
+        }
+        KeyCode::Char('.' | '>') if alt && !ctrl => {
+            set_side_width(s, s.side_width + 2);
+            s.side_hidden = false;
+            fx.push(save_layout(s));
+            return;
+        }
+        KeyCode::Char('p') if alt && !ctrl => {
+            s.side_hidden = !s.side_hidden;
+            fx.push(save_layout(s));
             return;
         }
         KeyCode::PageUp => {
@@ -715,6 +839,25 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
     let before = s.input.text().to_owned();
     if k.code != KeyCode::Esc {
         s.esc_armed = false;
+    }
+
+    // Folded tool runs and turns: Alt+Up/Down select one, Enter opens or closes it, Esc lets go.
+    match k.code {
+        KeyCode::Up | KeyCode::Down if alt => {
+            select_fold(s, k.code == KeyCode::Up);
+            return;
+        }
+        KeyCode::Enter if !shift && !alt && s.input.is_empty() => {
+            if let Some(i) = s.transcript.selected {
+                s.scroll_to = Some(s.transcript.toggle(i));
+                return;
+            }
+        }
+        KeyCode::Esc if s.transcript.selected.is_some() => {
+            s.transcript.selected = None;
+            return;
+        }
+        _ => {}
     }
 
     match k.code {
@@ -955,8 +1098,50 @@ fn choice(route: &str) -> RouteChoice {
     }
 }
 
+/// The widest the right column may be at the current terminal width.
+pub fn side_max(term_width: usize) -> usize {
+    term_width.saturating_sub(TRANSCRIPT_MIN)
+}
+
+fn set_side_width(s: &mut ChatState, w: usize) {
+    let max = side_max(usize::from(s.size.0)).max(SIDE_MIN);
+    s.side_width = w.clamp(SIDE_MIN, max);
+}
+
+fn save_layout(s: &ChatState) -> Effect {
+    Effect::SaveLayout {
+        side_width: s.side_width,
+        side_hidden: s.side_hidden,
+    }
+}
+
+/// Alt+Up: the next older foldable thing; Alt+Down: the next newer one, then none.
+fn select_fold(s: &mut ChatState, older: bool) {
+    let all = s.transcript.foldables();
+    let next = match (s.transcript.selected, older) {
+        (None, true) => all.last().copied(),
+        (None, false) => None,
+        (Some(c), true) => all.iter().rev().find(|&&i| i < c).copied().or(Some(c)),
+        (Some(c), false) => all.iter().find(|&&i| i > c).copied(),
+    };
+    s.transcript.selected = next;
+    if let Some(i) = next {
+        s.scroll_to = Some(i);
+    } else {
+        s.scroll = 0;
+    }
+}
+
+/// `claude`, or `local qwen8b` for `local:qwen8b`.
+fn route_label(route: &str) -> String {
+    match route.strip_prefix("local:") {
+        Some(b) => format!("local {b}"),
+        None => route.to_owned(),
+    }
+}
+
 /// For the privacy rule, a route that is not known to be Claude counts as local.
-fn maybe_local(route: &str) -> bool {
+pub fn maybe_local(route: &str) -> bool {
     route != "claude"
 }
 
@@ -980,6 +1165,7 @@ fn relaunch(
             );
         }
         let dropped = std::mem::take(&mut s.queue).len();
+        s.transcript.drop_queued();
         if dropped > 0 {
             s.transcript.notice(
                 format!("{dropped} unsent message(s) of the old conversation dropped"),
@@ -987,11 +1173,13 @@ fn relaunch(
             );
         }
     }
+    s.busy_before_switch = s.busy;
     s.busy = false;
     s.attached = false;
     s.status.engine = EngineState::Preparing;
     s.status.session = resume.clone();
     s.pending_route = Some(route.to_owned());
+    s.pending_keeps_session = !new_chat;
     fx.push(Effect::Relaunch {
         request: RelaunchRequest {
             route: choice(route),
@@ -1019,7 +1207,10 @@ fn switch_route(s: &mut ChatState, to: &str, fx: &mut Vec<Effect>) {
             .iter()
             .filter(|b| matches!(b.kind, Kind::User { .. } | Kind::Assistant { .. }))
             .count();
-        s.transcript.clear();
+        // What is on screen stays, folded; none of it reaches the new session.
+        s.transcript
+            .new_session("new session: nothing from the local turns was sent");
+        s.status.context_tokens = 0;
         s.transcript.notice(
             format!("{from} session: {n} messages, kept on this machine (not sent)"),
             Level::Info,
@@ -1031,6 +1222,9 @@ fn switch_route(s: &mut ChatState, to: &str, fx: &mut Vec<Effect>) {
         );
     } else {
         let resume = s.status.session.clone();
+        // The answer in flight is cut by the restart; queued messages still go, to this session.
+        s.transcript
+            .leave_sent(format!("switched from {from}, same session"));
         relaunch(s, to, resume, false, fx);
         s.transcript.notice(
             format!("Switching to {to}; the conversation continues"),
@@ -1257,6 +1451,7 @@ fn search_key(s: &mut ChatState, k: KeyEvent) {
         .checked_sub(se.current + 1)
         .and_then(|i| se.hits.get(i))
     {
+        s.transcript.reveal(block);
         s.scroll_to = Some(block);
     }
 }
@@ -1499,6 +1694,7 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
         }
         EngineEvent::Restarting { attempt, .. } => {
             s.busy = false;
+            s.busy_before_switch = false;
             drop_prompts(s);
             s.status.engine = EngineState::Restarting { attempt };
             s.transcript.notice(
@@ -1508,6 +1704,7 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
         }
         EngineEvent::Dead { stderr_tail } => {
             s.busy = false;
+            s.busy_before_switch = false;
             drop_prompts(s);
             let tail: Vec<&str> = stderr_tail
                 .lines()
@@ -1530,10 +1727,30 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
             );
         }
         EngineEvent::Exited => s.status.engine = EngineState::Stopped,
+        EngineEvent::Switched => {
+            s.undrained.pop_front();
+        }
     }
 }
 
 /// Prompts from a child that died can no longer be answered: drop them so they stop taking keys.
+/// Whether a line still counts. While a relaunch is prepared, the child talking is the one
+/// being left; once handed to the engine, lines are an old child's until its `Switched`.
+fn old_line_kept(s: &ChatState, l: &Inbound) -> bool {
+    let keeps_session = match s.undrained.front() {
+        Some(&keeps) => keeps,
+        None if s.pending_route.is_some() => s.pending_keeps_session,
+        None => return true,
+    };
+    match l {
+        // Asked before the relaunch went to the engine: the answer still reaches that child.
+        Inbound::ControlRequest(_) => s.undrained.is_empty(),
+        // The echo of a message of the same session: it says which uuid that message got.
+        Inbound::User(u) => keeps_session && u.is_replay,
+        _ => false,
+    }
+}
+
 fn drop_prompts(s: &mut ChatState) {
     for p in std::mem::take(&mut s.prompts) {
         set_tool_status(s, &p, ToolStatus::Failed);
@@ -1592,6 +1809,14 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
                     }
                 }
             }
+            if let Some(u) = &a.message.usage
+                && a.parent_tool_use_id.is_none()
+            {
+                s.status.context_tokens = u.input_tokens
+                    + u.cache_read_input_tokens
+                    + u.cache_creation_input_tokens
+                    + u.output_tokens;
+            }
             if let Some(m) = &a.message.model
                 && a.parent_tool_use_id.is_none()
                 && m != "<synthetic>"
@@ -1613,14 +1838,18 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
         Inbound::Result(r) => {
             s.busy = false;
             s.status.activity = None;
+            let out = r.usage.as_ref().map_or(0, |u| u.output_tokens);
             if let Some(u) = &r.usage {
                 s.status.input_tokens =
                     u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens;
                 s.status.output_tokens += u.output_tokens;
             }
-            if let Some(c) = r.total_cost_usd {
+            // A local model costs nothing, whatever price Claude Code put on its name.
+            let cost = r.total_cost_usd.filter(|_| !maybe_local(&s.status.route));
+            if let Some(c) = cost {
                 s.status.cost_usd += c;
             }
+            s.transcript.end_turn(r.duration_ms, cost, out, s.now_ms);
             if r.is_error
                 && let Some(text) = &r.result
             {
