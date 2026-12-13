@@ -161,7 +161,7 @@ impl Renderer<'_> {
             Event::End(tag) => self.end(tag),
             Event::Text(t) => self.text(&t),
             Event::Code(t) => {
-                let code = self.theme.code;
+                let code = self.theme.inline_code;
                 if let Some(table) = &mut self.table {
                     table.cell.push(Piece::new(t.to_string(), code));
                 } else {

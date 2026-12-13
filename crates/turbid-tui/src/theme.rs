@@ -38,6 +38,17 @@ pub const DIFF_DEL_WORD_BG: Color = Color::Rgb(0x5A, 0x1E, 0x22);
 /// Code block background: `#161B22`.
 pub const CODE_BG: Color = Color::Rgb(0x16, 0x1B, 0x22);
 
+/// Inline code text: `#D2A8FF`.
+pub const INLINE_CODE: Color = Color::Rgb(0xD2, 0xA8, 0xFF);
+/// Inline code background: `#1C2230`.
+pub const INLINE_CODE_BG: Color = Color::Rgb(0x1C, 0x22, 0x30);
+/// Turn separators and empty meter cells: `#3A4555`.
+pub const RULE: Color = Color::Rgb(0x3A, 0x45, 0x55);
+/// Status bar segments, brightest to darkest: `#222A35`, `#1A212B`, `#141922`.
+pub const SEG1: Color = Color::Rgb(0x22, 0x2A, 0x35);
+pub const SEG2: Color = Color::Rgb(0x1A, 0x21, 0x2B);
+pub const SEG3: Color = Color::Rgb(0x14, 0x19, 0x22);
+
 /// A colour from a syntax highlighting theme. The only place a computed colour enters a view.
 pub fn syntax_color(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb(r, g, b)
@@ -159,6 +170,16 @@ pub struct ChatTheme {
     pub diff_del: Style,
     pub diff_add_word: Style,
     pub diff_del_word: Style,
+    /// Inline `code` inside prose.
+    pub inline_code: Style,
+    /// Turn separators.
+    pub rule: Style,
+    /// Status bar segments after the route badge: model, mode, context.
+    pub seg_model: Style,
+    pub seg_mode: Style,
+    pub seg_ctx: Style,
+    /// The empty part of a meter.
+    pub meter_empty: Style,
     /// Whether code gets syntax colours (off for `NO_COLOR`).
     pub syntax: bool,
 }
@@ -178,6 +199,12 @@ impl ChatTheme {
             diff_del: Style::new().fg(TEXT).bg(DIFF_DEL_BG),
             diff_add_word: Style::new().fg(BRIGHT).bg(DIFF_ADD_WORD_BG),
             diff_del_word: Style::new().fg(BRIGHT).bg(DIFF_DEL_WORD_BG),
+            inline_code: Style::new().fg(INLINE_CODE).bg(INLINE_CODE_BG),
+            rule: Style::new().fg(RULE),
+            seg_model: Style::new().fg(TEXT).bg(SEG1),
+            seg_mode: Style::new().fg(GREY).bg(SEG2),
+            seg_ctx: Style::new().fg(GREY).bg(SEG3),
+            meter_empty: Style::new().fg(RULE).bg(SEG3),
             syntax: true,
         }
     }
@@ -197,6 +224,12 @@ impl ChatTheme {
             diff_del: none,
             diff_add_word: none.add_modifier(Modifier::REVERSED),
             diff_del_word: none.add_modifier(Modifier::REVERSED),
+            inline_code: none.add_modifier(Modifier::BOLD),
+            rule: none,
+            seg_model: none,
+            seg_mode: none,
+            seg_ctx: none,
+            meter_empty: none,
             syntax: false,
         }
     }
@@ -207,6 +240,26 @@ impl ChatTheme {
         } else {
             Self::dark()
         }
+    }
+
+    /// The rail and accents of a turn that ran locally (`true`) or on Claude.
+    pub fn side(&self, local: bool) -> Style {
+        if local {
+            self.base.local
+        } else {
+            self.base.claude
+        }
+    }
+
+    /// The route badge: dark ink on the route colour, or reverse video without colour.
+    pub fn side_badge(&self, local: bool) -> Style {
+        if !self.syntax {
+            return self.base.badge;
+        }
+        Style::new()
+            .fg(INK)
+            .bg(if local { TEAL } else { AMBER })
+            .add_modifier(Modifier::BOLD)
     }
 }
 

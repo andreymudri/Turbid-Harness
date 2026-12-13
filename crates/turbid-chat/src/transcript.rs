@@ -65,11 +65,76 @@ pub enum Kind {
     Unsupported {
         kind: String,
     },
+    /// The separator that starts a turn.
+    Turn(TurnInfo),
+}
+
+/// One turn: a user message and everything until Claude Code's result for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnInfo {
+    pub n: usize,
+    pub local: bool,
+    /// `claude` or `local qwen8b`.
+    pub label: String,
+    pub started_ms: u64,
+    pub duration_ms: Option<u64>,
+    /// Claude's cost for the turn; never shown for a local turn ("free").
+    pub cost: Option<f64>,
+    pub out_tokens: u64,
+    /// The turn will never get a result (its conversation was left).
+    pub abandoned: bool,
+    /// Said once, in the separator: a route switch before this turn.
+    pub note: Option<String>,
+}
+
+impl TurnInfo {
+    /// Output tokens per second, once the turn is over.
+    pub fn tok_per_s(&self) -> Option<f64> {
+        let d = self.duration_ms?;
+        (d > 0 && self.out_tokens > 0).then(|| self.out_tokens as f64 * 1000.0 / d as f64)
+    }
+}
+
+/// What the transcript is drawn as: blocks, runs of tool calls, and folded turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Block(usize),
+    /// Consecutive tool calls (and the thinking between them) of one turn.
+    Group {
+        start: usize,
+        end: usize,
+        open: bool,
+    },
+    /// A turn of an earlier session, drawn as its separator, its prompt and one summary line.
+    Fold {
+        start: usize,
+        end: usize,
+    },
+}
+
+impl Unit {
+    pub fn start(&self) -> usize {
+        match *self {
+            Unit::Block(i) => i,
+            Unit::Group { start, .. } | Unit::Fold { start, .. } => start,
+        }
+    }
+
+    fn end(&self) -> usize {
+        match *self {
+            Unit::Block(i) => i + 1,
+            Unit::Group { end, .. } | Unit::Fold { end, .. } => end,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     pub kind: Kind,
+    /// Ran on a local model (teal rail) or on Claude (amber rail).
+    pub local: bool,
+    /// The turn it belongs to (0: before the first one).
+    pub turn: usize,
     version: u64,
     cache: Option<(usize, u64, bool, Vec<Line<'static>>)>,
 }
@@ -78,6 +143,8 @@ impl Block {
     pub fn new(kind: Kind) -> Self {
         Self {
             kind,
+            local: false,
+            turn: 0,
             version: 0,
             cache: None,
         }
@@ -109,12 +176,99 @@ pub struct Transcript {
     user_ids: Vec<(usize, String)>,
     /// Blocks before this index came from a resumed session's file: no echo is theirs.
     no_ack_before: usize,
+    /// The route new blocks run on.
+    pub local: bool,
+    /// Turns begun so far.
+    turns: usize,
+    /// Turns numbered below this belong to an earlier session and are folded.
+    fold_below: usize,
+    /// Folds and tool groups the user opened or closed, by their first block.
+    toggles: HashMap<usize, bool>,
+    /// The fold or group Alt+Up/Down selected, by its first block.
+    pub selected: Option<usize>,
+    /// Goes into the next turn's separator.
+    note: Option<String>,
 }
 
 impl Transcript {
     pub fn push(&mut self, kind: Kind) -> usize {
-        self.blocks.push(Block::new(kind));
+        let mut b = Block::new(kind);
+        b.local = self.local;
+        b.turn = self.turns;
+        self.blocks.push(b);
         self.blocks.len() - 1
+    }
+
+    /// Start a turn: its separator goes before the user's message.
+    pub fn begin_turn(&mut self, local: bool, label: String, now_ms: u64) {
+        self.local = local;
+        self.turns += 1;
+        let note = self.note.take();
+        self.push(Kind::Turn(TurnInfo {
+            n: self.turns,
+            local,
+            label,
+            started_ms: now_ms,
+            duration_ms: None,
+            cost: None,
+            out_tokens: 0,
+            abandoned: false,
+            note,
+        }));
+    }
+
+    /// Claude Code's result for the oldest turn still open.
+    pub fn end_turn(
+        &mut self,
+        duration_ms: Option<u64>,
+        cost: Option<f64>,
+        out_tokens: u64,
+        now_ms: u64,
+    ) {
+        for b in &mut self.blocks {
+            if let Kind::Turn(t) = &mut b.kind
+                && t.duration_ms.is_none()
+                && !t.abandoned
+            {
+                t.duration_ms = Some(duration_ms.unwrap_or(now_ms.saturating_sub(t.started_ms)));
+                t.cost = if t.local { None } else { cost };
+                t.out_tokens = out_tokens;
+                b.touch();
+                return;
+            }
+        }
+    }
+
+    /// The conversation goes on in a new session (local to Claude): what is on screen stays,
+    /// folded, but nothing of it is ever acknowledged, rewound to or answered again.
+    pub fn new_session(&mut self, note: impl Into<String>) {
+        self.leave(note);
+        self.fold_below = self.turns + 1;
+        self.no_ack_before = self.blocks.len();
+        self.user_ids.clear();
+    }
+
+    /// Open turns will get no result now; the next separator says why.
+    pub fn leave(&mut self, note: impl Into<String>) {
+        for b in &mut self.blocks {
+            if let Kind::Turn(t) = &mut b.kind
+                && t.duration_ms.is_none()
+                && !t.abandoned
+            {
+                t.abandoned = true;
+                b.touch();
+            }
+        }
+        self.live.clear();
+        self.note = Some(note.into());
+    }
+
+    /// Every turn's separator data, oldest first.
+    pub fn turns(&self) -> impl Iterator<Item = &TurnInfo> {
+        self.blocks.iter().filter_map(|b| match &b.kind {
+            Kind::Turn(t) => Some(t),
+            _ => None,
+        })
     }
 
     pub fn notice(&mut self, text: impl Into<String>, level: Level) {
@@ -162,6 +316,7 @@ impl Transcript {
     pub fn clear(&mut self) {
         *self = Self {
             detail: self.detail,
+            local: self.local,
             ..Self::default()
         };
     }
@@ -198,7 +353,10 @@ impl Transcript {
                 let b = &mut self.blocks[t];
                 b.touch();
                 if let Kind::Tool(tool) = &mut b.kind {
-                    tool.children.push(Block::new(kind));
+                    let mut child = Block::new(kind);
+                    child.local = b.local;
+                    child.turn = b.turn;
+                    tool.children.push(child);
                     return At(t, Some(tool.children.len() - 1));
                 }
                 At(self.push(kind), None)
@@ -389,61 +547,177 @@ impl Transcript {
         }
     }
 
-    /// The lines to show for a viewport `height` rows tall, `scroll` rows up from the bottom.
-    /// Returns the lines and whether the top of the conversation is in view.
-    /// Rows the blocks after `index` take at `width`: the scroll that puts block `index` at
-    /// the bottom of the view.
+    /// How the blocks are drawn right now: folds, tool groups and single blocks, in order.
+    pub fn units(&self) -> Vec<Unit> {
+        let n = self.blocks.len();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let b = &self.blocks[i];
+            match &b.kind {
+                Kind::Turn(t) => {
+                    let end = (i + 1..n)
+                        .find(|&j| matches!(self.blocks[j].kind, Kind::Turn(_)))
+                        .unwrap_or(n);
+                    let open = self.detail || self.toggles.get(&i).copied().unwrap_or(false);
+                    if t.n < self.fold_below && !open {
+                        out.push(Unit::Fold { start: i, end });
+                        i = end;
+                    } else {
+                        out.push(Unit::Block(i));
+                        i += 1;
+                    }
+                }
+                Kind::Tool(_) => {
+                    let mut j = i;
+                    let mut last = i;
+                    while j < n && self.blocks[j].turn == b.turn {
+                        match self.blocks[j].kind {
+                            Kind::Tool(_) => last = j,
+                            Kind::Thinking { .. } => {}
+                            _ => break,
+                        }
+                        j += 1;
+                    }
+                    let end = last + 1;
+                    let finished = end < n
+                        && self.blocks[i..end].iter().all(|b| match &b.kind {
+                            Kind::Tool(t) => matches!(
+                                t.status,
+                                ToolStatus::Done | ToolStatus::Failed | ToolStatus::Denied
+                            ),
+                            _ => true,
+                        });
+                    let open = self.detail || self.toggles.get(&i).copied().unwrap_or(!finished);
+                    out.push(Unit::Group {
+                        start: i,
+                        end,
+                        open,
+                    });
+                    i = end;
+                }
+                _ => {
+                    out.push(Unit::Block(i));
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// The first blocks of what Alt+Up/Down can select: tool groups, folds and opened folds.
+    pub fn foldables(&self) -> Vec<usize> {
+        self.units()
+            .into_iter()
+            .filter_map(|u| match u {
+                Unit::Group { start, .. } | Unit::Fold { start, .. } => Some(start),
+                Unit::Block(i) => match &self.blocks[i].kind {
+                    Kind::Turn(t) if t.n < self.fold_below => Some(i),
+                    _ => None,
+                },
+            })
+            .collect()
+    }
+
+    /// Open or close the fold or group starting at block `start`. Returns the last block it
+    /// covers, to keep in view.
+    pub fn toggle(&mut self, start: usize) -> usize {
+        let unit = self.units().into_iter().find(|u| u.start() == start);
+        let (open, last) = match unit {
+            Some(Unit::Group { open, end, .. }) => (open, end - 1),
+            Some(Unit::Fold { end, .. }) => (false, end - 1),
+            // An opened fold: its turn runs to the next separator.
+            _ => (
+                true,
+                (start + 1..self.blocks.len())
+                    .find(|&j| matches!(self.blocks[j].kind, Kind::Turn(_)))
+                    .unwrap_or(self.blocks.len())
+                    - 1,
+            ),
+        };
+        self.toggles.insert(start, !open);
+        if open { start } else { last }
+    }
+
+    /// Open whatever hides block `index`, so it can be scrolled to.
+    pub fn reveal(&mut self, index: usize) {
+        for u in self.units() {
+            match u {
+                Unit::Fold { start, end }
+                | Unit::Group {
+                    start,
+                    end,
+                    open: false,
+                } if (start..end).contains(&index) && index != start => {
+                    self.toggles.insert(start, true);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Rows below the unit holding block `index`: the scroll that puts its last line at the
+    /// bottom of the view.
     pub fn rows_after(
         &mut self,
         index: usize,
         width: usize,
         theme: &ChatTheme,
-        route_style: Style,
+        _route: Style,
     ) -> usize {
-        let detail = self.detail;
-        let dv = self.detail_version;
-        self.blocks
-            .iter_mut()
-            .skip(index + 1)
-            .map(|b| block_lines(b, width, theme, route_style, detail, dv).len() + 1)
-            .sum()
+        let units = self.units();
+        let Some(k) = units
+            .iter()
+            .position(|u| (u.start()..u.end()).contains(&index))
+        else {
+            return 0;
+        };
+        let own_gap = usize::from(self.gap(&units, k, theme).is_some());
+        let rest: usize = (k + 1..units.len())
+            .map(|j| {
+                self.unit_lines(&units, j, width, theme).len()
+                    + usize::from(self.gap(&units, j, theme).is_some())
+            })
+            .sum();
+        own_gap + rest
     }
 
-    /// How many rows block `index` takes at `width`.
+    /// How many rows the unit holding block `index` takes at `width`.
     pub fn block_rows(
         &mut self,
         index: usize,
         width: usize,
         theme: &ChatTheme,
-        route_style: Style,
+        _route: Style,
     ) -> usize {
-        let detail = self.detail;
-        let dv = self.detail_version;
-        self.blocks.get_mut(index).map_or(0, |b| {
-            block_lines(b, width, theme, route_style, detail, dv).len()
-        })
+        let units = self.units();
+        units
+            .iter()
+            .position(|u| (u.start()..u.end()).contains(&index))
+            .map_or(0, |k| self.unit_lines(&units, k, width, theme).len())
     }
 
+    /// The lines to show for a viewport `height` rows tall, `scroll` rows up from the bottom.
+    /// Returns the lines and whether the top of the conversation is in view.
     pub fn visible(
         &mut self,
         width: usize,
         height: usize,
         scroll: usize,
         theme: &ChatTheme,
-        route_style: Style,
+        _route: Style,
     ) -> (Vec<Line<'static>>, bool) {
         let need = height + scroll;
+        let units = self.units();
         let mut rev: Vec<Line<'static>> = Vec::with_capacity(need);
-        let detail = self.detail;
-        let dv = self.detail_version;
         let mut reached_top = true;
-        for (i, b) in self.blocks.iter_mut().enumerate().rev() {
-            let lines = block_lines(b, width, theme, route_style, detail, dv);
-            for l in lines.iter().rev() {
-                rev.push(l.clone());
+        for k in (0..units.len()).rev() {
+            if let Some(g) = self.gap(&units, k, theme) {
+                rev.push(g);
             }
-            rev.push(Line::default());
-            if rev.len() >= need && i > 0 {
+            let lines = self.unit_lines(&units, k, width, theme);
+            rev.extend(lines.into_iter().rev());
+            if rev.len() >= need && k > 0 {
                 reached_top = false;
                 break;
             }
@@ -455,6 +729,231 @@ impl Transcript {
         out.reverse();
         let top_visible = reached_top && end >= total;
         (out, top_visible)
+    }
+
+    /// The line under unit `k`: blank before a new turn or around notices, the rail inside a
+    /// turn.
+    fn gap(&self, units: &[Unit], k: usize, theme: &ChatTheme) -> Option<Line<'static>> {
+        let Some(next) = units.get(k + 1) else {
+            return Some(Line::default());
+        };
+        let here = &self.blocks[units[k].start()];
+        let there = &self.blocks[next.start()];
+        let railed = |b: &Block| {
+            !matches!(
+                b.kind,
+                Kind::Turn(_) | Kind::Notice { .. } | Kind::Unsupported { .. }
+            )
+        };
+        if matches!(here.kind, Kind::Turn(_)) && matches!(units[k], Unit::Block(_)) {
+            // A separator sits right on its prompt.
+            return None;
+        }
+        Some(
+            if railed(there) && railed(here) && there.turn == here.turn && there.turn > 0 {
+                Line::from(Span::styled("┃", theme.side(there.local)))
+            } else {
+                Line::default()
+            },
+        )
+    }
+
+    /// The lines of unit `k` (separators of a turn have no blank under them: see `gap`).
+    fn unit_lines(
+        &mut self,
+        units: &[Unit],
+        k: usize,
+        width: usize,
+        theme: &ChatTheme,
+    ) -> Vec<Line<'static>> {
+        let detail = self.detail;
+        let dv = self.detail_version;
+        let selected = self.selected == Some(units[k].start());
+        let mut out: Vec<Line<'static>> = match units[k] {
+            Unit::Block(i) => block_lines(&mut self.blocks[i], width, theme, detail, dv).to_vec(),
+            Unit::Group { start, end, open } => {
+                let tools = self.blocks[start..end]
+                    .iter()
+                    .filter(|b| matches!(b.kind, Kind::Tool(_)))
+                    .count();
+                let local = self.blocks[start].local;
+                let mut lines = Vec::new();
+                if !open || tools > 1 || selected || self.toggles.contains_key(&start) {
+                    lines.push(group_line(
+                        &self.blocks[start..end],
+                        open,
+                        selected,
+                        local,
+                        width,
+                        theme,
+                    ));
+                }
+                if open {
+                    for i in start..end {
+                        lines.extend_from_slice(block_lines(
+                            &mut self.blocks[i],
+                            width,
+                            theme,
+                            detail,
+                            dv,
+                        ));
+                    }
+                }
+                lines
+            }
+            Unit::Fold { start, end } => {
+                let mut lines =
+                    block_lines(&mut self.blocks[start], width, theme, detail, dv).to_vec();
+                if let Some(u) =
+                    (start + 1..end).find(|&i| matches!(self.blocks[i].kind, Kind::User { .. }))
+                {
+                    lines.extend_from_slice(block_lines(
+                        &mut self.blocks[u],
+                        width,
+                        theme,
+                        detail,
+                        dv,
+                    ));
+                }
+                lines.push(fold_line(&self.blocks[start..end], selected, width, theme));
+                lines
+            }
+        };
+        if selected
+            && let Unit::Block(_) = units[k]
+            && let Some(first) = out.first_mut()
+        {
+            *first = std::mem::take(first).patch_style(theme.base.selected);
+        }
+        out
+    }
+}
+
+/// The rail mark and its style for the first line of a block.
+fn rail(kind: &Kind, local: bool, theme: &ChatTheme) -> Option<(&'static str, Style)> {
+    let side = theme.side(local);
+    match kind {
+        Kind::User { .. } => Some(("◉ ", side)),
+        Kind::Assistant { .. } | Kind::Thinking { .. } => Some(("┃ ", side)),
+        Kind::Tool(t) if t.status == ToolStatus::Asking => Some(("◆ ", theme.base.warn)),
+        Kind::Tool(t) if matches!(t.name.as_str(), "Task" | "Agent") => Some(("◇ ", side)),
+        Kind::Tool(_) => Some(("┃ ", side)),
+        Kind::Turn(_) | Kind::Notice { .. } | Kind::Unsupported { .. } => None,
+    }
+}
+
+fn mark(t: &Tool, theme: &ChatTheme) -> (&'static str, Style) {
+    let base = &theme.base;
+    match t.status {
+        ToolStatus::Done => ("✓", base.ok),
+        ToolStatus::Failed => ("✗", base.fail),
+        ToolStatus::Denied => ("○", base.dim),
+        ToolStatus::Asking => ("?", base.warn),
+        ToolStatus::Streaming | ToolStatus::Running => ("●", base.warn),
+    }
+}
+
+/// `▸ 3 tools  ✓ Grep  ✓ Read  ✓ Edit config.rs +2 −1`, under the rail.
+fn group_line(
+    blocks: &[Block],
+    open: bool,
+    selected: bool,
+    local: bool,
+    width: usize,
+    theme: &ChatTheme,
+) -> Line<'static> {
+    let base = &theme.base;
+    let tools: Vec<&Tool> = blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            Kind::Tool(t) => Some(t.as_ref()),
+            _ => None,
+        })
+        .collect();
+    let head = format!(
+        "{} {} tool{}",
+        if open { "▾" } else { "▸" },
+        tools.len(),
+        if tools.len() == 1 { "" } else { "s" }
+    );
+    let mut spans = vec![
+        Span::styled("┃ ", theme.side(local)),
+        Span::styled(head, base.bright),
+    ];
+    let hint = if selected {
+        if open { "  ⏎ close" } else { "  ⏎ open" }
+    } else {
+        ""
+    };
+    let mut room = width.saturating_sub(
+        spans
+            .iter()
+            .map(|s| crate::text::width(&s.content))
+            .sum::<usize>()
+            + crate::text::width(hint),
+    );
+    for t in &tools {
+        let (m, st) = mark(t, theme);
+        let mut label = t.name.clone();
+        if let Some(c) = &t.change {
+            let file = tool_arg(&t.name, &t.input);
+            let file = file.rsplit('/').next().unwrap_or_default().to_owned();
+            let (a, d) = c.stats();
+            label = format!("{label} {file} +{a} −{d}");
+        }
+        let piece = format!("  {m} {label}");
+        let w = crate::text::width(&piece);
+        if w > room {
+            if room >= 3 {
+                spans.push(Span::styled("  …", base.dim));
+            }
+            break;
+        }
+        room -= w;
+        spans.push(Span::styled(format!("  {m} "), st));
+        spans.push(Span::styled(label, base.text));
+    }
+    if !hint.is_empty() {
+        spans.push(Span::styled(hint, base.key));
+    }
+    let line = Line::from(spans);
+    if selected {
+        line.patch_style(base.selected)
+    } else {
+        line
+    }
+}
+
+/// `▸ 6 tools · 12-line answer` for a folded turn.
+fn fold_line(blocks: &[Block], selected: bool, width: usize, theme: &ChatTheme) -> Line<'static> {
+    let base = &theme.base;
+    let local = blocks.first().is_some_and(|b| b.local);
+    let tools = blocks
+        .iter()
+        .filter(|b| matches!(b.kind, Kind::Tool(_)))
+        .count();
+    let lines: usize = blocks
+        .iter()
+        .map(|b| match &b.kind {
+            Kind::Assistant { text, .. } => text.lines().count(),
+            _ => 0,
+        })
+        .sum();
+    let mut text = format!(
+        "▸ {tools} tool{} · {lines}-line answer · earlier session, not sent",
+        if tools == 1 { "" } else { "s" }
+    );
+    if selected {
+        text.push_str("  ⏎ open");
+    }
+    let line = Line::from(vec![
+        Span::styled("┃ ", theme.side(local)),
+        Span::styled(truncate(&text, width.saturating_sub(2)), base.dim),
+    ]);
+    if selected {
+        line.patch_style(base.selected)
+    } else {
+        line
     }
 }
 
@@ -483,14 +982,32 @@ fn block_lines<'b>(
     b: &'b mut Block,
     width: usize,
     theme: &ChatTheme,
-    route: Style,
     detail: bool,
     dv: u64,
 ) -> &'b [Line<'static>] {
     let ver = b.version.wrapping_add(dv << 32);
     let fresh = matches!(&b.cache, Some((w, v, d, _)) if *w == width && *v == ver && *d == detail);
     if !fresh {
-        let lines = draw(&b.kind, width, theme, route, detail, 0);
+        let accent = theme.side(b.local);
+        let lines = match rail(&b.kind, b.local, theme) {
+            Some((first, style)) => {
+                let cont = Span::styled("┃ ", accent);
+                draw(&b.kind, width.saturating_sub(2), theme, accent, detail, 0)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, l)| {
+                        let mut spans = vec![if i == 0 {
+                            Span::styled(first, style)
+                        } else {
+                            cont.clone()
+                        }];
+                        spans.extend(l.spans);
+                        Line::from(spans).style(l.style)
+                    })
+                    .collect()
+            }
+            None => draw(&b.kind, width, theme, accent, detail, 0),
+        };
         b.cache = Some((width, ver, detail, lines));
     }
     match &b.cache {
@@ -540,27 +1057,46 @@ fn draw(
             images,
             queued,
         } => {
-            let mut pieces = vec![Piece::new(text.clone(), base.text)];
+            let mut pieces = vec![Piece::new(text.clone(), theme.user)];
             for i in 0..*images {
                 pieces.push(Piece::new(format!(" [image {}]", i + 1), base.dim));
             }
             if *queued {
                 pieces.push(Piece::new("  (queued)", base.dim));
             }
-            wrap(
-                &pieces,
-                width,
-                &[ind.clone(), Span::styled("> ", theme.user)],
-                &[ind, Span::raw("  ")],
-            )
+            if depth == 0 {
+                wrap(&pieces, width, &[], &[])
+            } else {
+                wrap(
+                    &pieces,
+                    width,
+                    &[ind.clone(), Span::styled("> ", theme.user)],
+                    &[ind, Span::raw("  ")],
+                )
+            }
         }
-        Kind::Assistant { text, .. } => markdown::render(
-            text,
-            width,
-            theme,
-            &[ind.clone(), Span::styled("● ", route)],
-            &[ind, Span::raw("  ")],
-        ),
+        Kind::Assistant { text, streaming } => {
+            let mut lines = if depth == 0 {
+                markdown::render(text, width.saturating_sub(1), theme, &[], &[])
+            } else {
+                markdown::render(
+                    text,
+                    width,
+                    theme,
+                    &[ind.clone(), Span::styled("● ", route)],
+                    &[ind, Span::raw("  ")],
+                )
+            };
+            if *streaming {
+                // The cursor at the end of what has arrived so far.
+                match lines.last_mut() {
+                    Some(l) => l.spans.push(Span::styled("▌", route)),
+                    None => lines.push(Line::from(Span::styled("▌", route))),
+                }
+            }
+            lines
+        }
+        Kind::Turn(t) => vec![turn_line(t, width, theme)],
         Kind::Thinking { text } => {
             if detail {
                 wrap(
@@ -718,4 +1254,52 @@ fn draw_tool(
         }
     }
     out
+}
+
+/// `── 2 · claude · 12s · $0.04 ───`
+fn turn_line(t: &TurnInfo, width: usize, theme: &ChatTheme) -> Line<'static> {
+    let base = &theme.base;
+    let mut spans = vec![
+        Span::styled("── ", theme.rule),
+        Span::styled(format!("{} · ", t.n), base.dim),
+        Span::styled(t.label.clone(), theme.side(t.local)),
+    ];
+    let mut meta = Vec::new();
+    match t.duration_ms {
+        Some(d) => meta.push(duration(d)),
+        None if t.abandoned => meta.push("not answered".to_owned()),
+        None => meta.push("…".to_owned()),
+    }
+    if t.duration_ms.is_some() {
+        meta.push(match (t.local, t.cost) {
+            (true, _) => "free".to_owned(),
+            (false, Some(c)) => format!("${c:.2}"),
+            (false, None) => "$0.00".to_owned(),
+        });
+    }
+    spans.push(Span::styled(format!(" · {}", meta.join(" · ")), base.dim));
+    if let Some(n) = &t.note {
+        spans.push(Span::styled(" · ", base.dim));
+        spans.push(Span::styled(n.clone(), base.warn));
+    }
+    spans.push(Span::raw(" "));
+    let used: usize = spans.iter().map(|s| crate::text::width(&s.content)).sum();
+    if used > width {
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        return Line::from(Span::styled(truncate(&text, width), base.dim));
+    }
+    spans.push(Span::styled("─".repeat(width - used), theme.rule));
+    Line::from(spans)
+}
+
+/// `41s`, `3m12s`, `1h04m`.
+pub fn duration(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+    }
 }

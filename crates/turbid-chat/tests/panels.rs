@@ -130,11 +130,13 @@ fn todos_show_beside_the_transcript_when_wide_and_as_a_count_when_narrow() {
     todos(&mut s);
     assert_eq!(s.todos.len(), 3);
     let wide = screen(&mut s, 120, 30);
-    assert!(wide.contains("Todos 1/3"), "{wide}");
-    assert!(wide.contains("◐ Writing the fix"), "{wide}");
-    assert!(wide.contains("☐ Run the tests"), "{wide}");
+    assert!(wide.contains("plan"), "{wide}");
+    assert!(wide.contains("1/3"), "{wide}");
+    assert!(wide.contains("✓ Read the code"), "{wide}");
+    assert!(wide.contains("→ Writing the fix"), "{wide}");
+    assert!(wide.contains("· Run the tests"), "{wide}");
     let narrow = screen(&mut s, 80, 24);
-    assert!(!narrow.contains("Todos 1/3"), "{narrow}");
+    assert!(!narrow.contains("→ Writing the fix"), "{narrow}");
     assert!(narrow.contains("☐ 2 todos"), "{narrow}");
 }
 

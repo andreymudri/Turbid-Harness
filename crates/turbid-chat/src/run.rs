@@ -285,6 +285,13 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut state = ChatState::new(ChatTheme::pick(opts.no_color), "…");
     state.routes = opts.routes.clone();
     state.local_only = opts.local_only;
+    if let Ok(dir) = std::env::current_dir() {
+        state.project = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        state.branch = git_branch(&dir);
+    }
     update(&mut state, Msg::Resize(size.width, size.height));
     if let Ok(j) = Journal::open(&opts.journal)
         && let Ok(prompts) = j.prompts(500)
@@ -540,6 +547,29 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     }
     drop(term);
     Ok(())
+}
+
+/// The checked-out branch, read from `.git/HEAD` (a worktree's `.git` file is followed).
+pub fn git_branch(dir: &std::path::Path) -> Option<String> {
+    for d in dir.ancestors() {
+        let git = d.join(".git");
+        let head = if git.is_dir() {
+            git.join("HEAD")
+        } else if git.is_file() {
+            let text = std::fs::read_to_string(&git).ok()?;
+            let path = text.strip_prefix("gitdir:")?.trim();
+            d.join(path).join("HEAD")
+        } else {
+            continue;
+        };
+        let text = std::fs::read_to_string(head).ok()?;
+        let text = text.trim();
+        return Some(match text.strip_prefix("ref: refs/heads/") {
+            Some(b) => b.to_owned(),
+            None => text.get(..7).unwrap_or(text).to_owned(),
+        });
+    }
+    None
 }
 
 #[cfg(test)]

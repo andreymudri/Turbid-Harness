@@ -75,8 +75,9 @@ fn messages_typed_before_the_route_is_ready_are_queued_then_sent() {
     let mut s = ChatState::new(ChatTheme::plain(), "…");
     typed(&mut s, "hello");
     assert!(update(&mut s, key(KeyCode::Enter)).is_empty());
+    assert!(matches!(&s.transcript.blocks[0].kind, Kind::Turn(_)));
     assert!(matches!(
-        &s.transcript.blocks[0].kind,
+        &s.transcript.blocks[1].kind,
         Kind::User { queued: true, .. }
     ));
     let fx = update(
@@ -88,7 +89,7 @@ fn messages_typed_before_the_route_is_ready_are_queued_then_sent() {
     );
     assert!(matches!(&fx[..], [Effect::Send(o)] if o.text == "hello"));
     assert!(matches!(
-        &s.transcript.blocks[0].kind,
+        &s.transcript.blocks[1].kind,
         Kind::User { queued: false, .. }
     ));
     assert_eq!(s.status.route, "local:qwen");
@@ -138,11 +139,13 @@ fn a_recorded_turn_builds_the_transcript_and_asks_for_permission() {
             Kind::Notice { text, .. } => format!("notice:{text}"),
             Kind::Thinking { .. } => "thinking".into(),
             Kind::Unsupported { kind } => format!("unsupported:{kind}"),
+            Kind::Turn(t) => format!("turn:{}:{}:{}", t.n, t.label, t.duration_ms.is_some()),
         })
         .collect();
     assert_eq!(
         kinds,
         vec![
+            "turn:1:claude:true".to_owned(),
             "user:Create hello.txt with hi".to_owned(),
             "assistant:I'll create the file.".to_owned(),
             format!("tool:Write:{:?}", ToolStatus::Done),

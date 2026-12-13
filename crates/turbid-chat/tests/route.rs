@@ -73,6 +73,16 @@ fn has_secret(s: &ChatState) -> bool {
 #[test]
 fn local_to_claude_starts_fresh_and_carries_nothing() {
     let mut s = on("local:qwen", "local-session");
+    let echo = json!({"type": "user", "isReplay": true, "uuid": "u-local", "message": {"role": "user", "content": "a secret prompt"}});
+    update(
+        &mut s,
+        Msg::Engine(EngineEvent::Line(Box::new(Inbound::from_value(echo)))),
+    );
+    assert_eq!(
+        s.transcript.user_messages().len(),
+        1,
+        "acknowledged on the local route"
+    );
     let fx = command(&mut s, "/route claude");
     let (req, new_chat) = relaunch(&fx);
     assert_eq!(
@@ -83,7 +93,23 @@ fn local_to_claude_starts_fresh_and_carries_nothing() {
         }
     );
     assert!(new_chat, "the old chat's pending messages must be dropped");
-    assert!(!has_secret(&s), "the local transcript is put away");
+    // The local turns stay on screen, folded, but belong to no session Claude sees: nothing
+    // of them can be rewound to or acknowledged.
+    assert!(has_secret(&s), "the local turns stay visible");
+    assert!(
+        s.transcript
+            .user_messages()
+            .iter()
+            .all(|(_, t)| !t.contains("secret")),
+        "no local message is offered to rewind"
+    );
+    assert!(
+        s.transcript
+            .units()
+            .iter()
+            .any(|u| matches!(u, turbid_chat::transcript::Unit::Fold { .. })),
+        "the local turn is folded"
+    );
     assert!(!s.attached, "messages typed now wait for Claude");
     assert_eq!(s.status.engine, EngineState::Preparing);
     // Something typed while Claude starts is queued, not sent to the old local child.

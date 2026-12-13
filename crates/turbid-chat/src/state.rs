@@ -61,6 +61,8 @@ pub struct Status {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
+    /// Tokens in the context at the last answer (prompt, cache and output).
+    pub context_tokens: u64,
     pub session: Option<String>,
     pub version: Option<String>,
 }
@@ -251,6 +253,9 @@ pub struct ChatState {
     clipboard_pending: bool,
     /// A block to bring into view at the next draw.
     pub scroll_to: Option<usize>,
+    /// The working directory's name and git branch, for the header.
+    pub project: String,
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +306,7 @@ impl ChatState {
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd: 0.0,
+                context_tokens: 0,
                 session: None,
                 version: None,
             },
@@ -332,6 +338,8 @@ impl ChatState {
             search: None,
             scroll_to: None,
             clipboard_pending: false,
+            project: String::new(),
+            branch: None,
         }
     }
 
@@ -388,6 +396,9 @@ impl ChatState {
             .iter()
             .filter(|c| c.get("type").and_then(Value::as_str) == Some("image"))
             .count();
+        let route = self.target_route().to_owned();
+        self.transcript
+            .begin_turn(maybe_local(&route), route_label(&route), self.now_ms);
         self.transcript.push(Kind::User {
             text: o.text.clone(),
             images,
@@ -470,6 +481,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             s.attached = true;
             s.ever_attached = true;
             s.pending_route = None;
+            s.transcript.local = maybe_local(&route);
             s.status.route = route;
             s.status.engine = EngineState::Booting;
             for n in notes {
@@ -717,6 +729,25 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         s.esc_armed = false;
     }
 
+    // Folded tool runs and turns: Alt+Up/Down select one, Enter opens or closes it, Esc lets go.
+    match k.code {
+        KeyCode::Up | KeyCode::Down if alt => {
+            select_fold(s, k.code == KeyCode::Up);
+            return;
+        }
+        KeyCode::Enter if !shift && !alt && s.input.is_empty() => {
+            if let Some(i) = s.transcript.selected {
+                s.scroll_to = Some(s.transcript.toggle(i));
+                return;
+            }
+        }
+        KeyCode::Esc if s.transcript.selected.is_some() => {
+            s.transcript.selected = None;
+            return;
+        }
+        _ => {}
+    }
+
     match k.code {
         KeyCode::Enter if shift || alt => s.input.insert("\n"),
         KeyCode::Char('j') if ctrl => s.input.insert("\n"),
@@ -956,7 +987,32 @@ fn choice(route: &str) -> RouteChoice {
 }
 
 /// For the privacy rule, a route that is not known to be Claude counts as local.
-fn maybe_local(route: &str) -> bool {
+/// Alt+Up: the next older foldable thing; Alt+Down: the next newer one, then none.
+fn select_fold(s: &mut ChatState, older: bool) {
+    let all = s.transcript.foldables();
+    let next = match (s.transcript.selected, older) {
+        (None, true) => all.last().copied(),
+        (None, false) => None,
+        (Some(c), true) => all.iter().rev().find(|&&i| i < c).copied().or(Some(c)),
+        (Some(c), false) => all.iter().find(|&&i| i > c).copied(),
+    };
+    s.transcript.selected = next;
+    if let Some(i) = next {
+        s.scroll_to = Some(i);
+    } else {
+        s.scroll = 0;
+    }
+}
+
+/// `claude`, or `local qwen8b` for `local:qwen8b`.
+fn route_label(route: &str) -> String {
+    match route.strip_prefix("local:") {
+        Some(b) => format!("local {b}"),
+        None => route.to_owned(),
+    }
+}
+
+pub fn maybe_local(route: &str) -> bool {
     route != "claude"
 }
 
@@ -1019,7 +1075,10 @@ fn switch_route(s: &mut ChatState, to: &str, fx: &mut Vec<Effect>) {
             .iter()
             .filter(|b| matches!(b.kind, Kind::User { .. } | Kind::Assistant { .. }))
             .count();
-        s.transcript.clear();
+        // What is on screen stays, folded; none of it reaches the new session.
+        s.transcript
+            .new_session("new session: nothing from the local turns was sent");
+        s.status.context_tokens = 0;
         s.transcript.notice(
             format!("{from} session: {n} messages, kept on this machine (not sent)"),
             Level::Info,
@@ -1031,6 +1090,8 @@ fn switch_route(s: &mut ChatState, to: &str, fx: &mut Vec<Effect>) {
         );
     } else {
         let resume = s.status.session.clone();
+        s.transcript
+            .leave(format!("switched from {from}, same session"));
         relaunch(s, to, resume, false, fx);
         s.transcript.notice(
             format!("Switching to {to}; the conversation continues"),
@@ -1257,6 +1318,7 @@ fn search_key(s: &mut ChatState, k: KeyEvent) {
         .checked_sub(se.current + 1)
         .and_then(|i| se.hits.get(i))
     {
+        s.transcript.reveal(block);
         s.scroll_to = Some(block);
     }
 }
@@ -1592,6 +1654,14 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
                     }
                 }
             }
+            if let Some(u) = &a.message.usage
+                && a.parent_tool_use_id.is_none()
+            {
+                s.status.context_tokens = u.input_tokens
+                    + u.cache_read_input_tokens
+                    + u.cache_creation_input_tokens
+                    + u.output_tokens;
+            }
             if let Some(m) = &a.message.model
                 && a.parent_tool_use_id.is_none()
                 && m != "<synthetic>"
@@ -1613,14 +1683,18 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
         Inbound::Result(r) => {
             s.busy = false;
             s.status.activity = None;
+            let out = r.usage.as_ref().map_or(0, |u| u.output_tokens);
             if let Some(u) = &r.usage {
                 s.status.input_tokens =
                     u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens;
                 s.status.output_tokens += u.output_tokens;
             }
-            if let Some(c) = r.total_cost_usd {
+            // A local model costs nothing, whatever price Claude Code put on its name.
+            let cost = r.total_cost_usd.filter(|_| !maybe_local(&s.status.route));
+            if let Some(c) = cost {
                 s.status.cost_usd += c;
             }
+            s.transcript.end_turn(r.duration_ms, cost, out, s.now_ms);
             if r.is_error
                 && let Some(text) = &r.result
             {

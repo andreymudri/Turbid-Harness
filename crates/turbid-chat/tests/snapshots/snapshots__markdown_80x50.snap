@@ -2,6 +2,7 @@
 source: crates/turbid-chat/tests/snapshots.rs
 expression: text(&b)
 ---
+◆ turbid                                                              0s · $0.00
 
 
 
@@ -16,39 +17,38 @@ expression: text(&b)
 
 
 
+┃ Heading one
+┃
+┃ Heading two
+┃
+┃ A paragraph with bold, italic, code and a link (https://example.com).
+┃
+┃ 1. first
+┃ 2. second
+┃     ◦ nested bullet
+┃     ◦ another
+┃
+┃  ☑ done task
+┃  ☐ open task
+┃
+┃ │ a quoted line
+┃
+┃  rust
+┃   fn main() {
+┃       println!("hi");
+┃   }
+┃
+┃ ┌───────┬───────┐
+┃ │ name  │ value │
+┃ ├───────┼───────┤
+┃ │ alpha │     1 │
+┃ │ beta  │    22 │
+┃ └───────┴───────┘
+┃
+┃ ─────────────────────────────────────────────────────────────────────────────
+┃
+┃ The end.
 
-
-● Heading one
-
-  Heading two
-
-  A paragraph with bold, italic, code and a link (https://example.com).
-
-  1. first
-  2. second
-      ◦ nested bullet
-      ◦ another
-
-   ☑ done task
-   ☐ open task
-
-  │ a quoted line
-
-   rust
-    fn main() {
-        println!("hi");
-    }
-
-  ┌───────┬───────┐
-  │ name  │ value │
-  ├───────┼───────┤
-  │ alpha │     1 │
-  │ beta  │    22 │
-  └───────┴───────┘
-
-  ──────────────────────────────────────────────────────────────────────────────
-
-  The end.
 ────────────────────────────────────────────────────────────────────────────────
-> Message Claude · / for commands · @ for files · shift+tab for modes
- claude
+❯ Message Claude · / for commands · @ for files · shift+tab for modes
+ CLAUDE  default           ^T route  ^R history  ^F find  alt+↑ tools  F2 manage

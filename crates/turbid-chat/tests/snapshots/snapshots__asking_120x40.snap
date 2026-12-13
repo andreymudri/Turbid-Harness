@@ -2,35 +2,35 @@
 source: crates/turbid-chat/tests/snapshots.rs
 expression: text(&b)
 ---
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-> Create hello.txt with hi
-
-● I'll create the file.
-
-? Write(/nonexistent/turbid-test/hello.txt)
-  ⎿ +1 -0 /nonexistent/turbid-test/hello.txt
+◆ turbid                                                                                   session 45ec326a · 0s · $0.00
+                                                                                        │ plan
+                                                                                        │ no plan yet
+                                                                                        │
+                                                                                        │ routes           this session
+                                                                                        │ █████████████████████████████
+                                                                                        │ 0 local · 1 claude
+                                                                                        │
+                                                                                        │ pace
+                                                                                        │ no finished turn yet
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+── 1 · claude · … ──────────────────────────────────────────────────────────────────────│
+◉ Create hello.txt with hi                                                              │
+┃                                                                                       │
+┃ I'll create the file.                                                                 │
+┃                                                                                       │
+◆ ? Write(/nonexistent/turbid-test/hello.txt)                                           │
+┃   ⎿ +1 -0 /nonexistent/turbid-test/hello.txt                                          │
+                                                                                        │
 ─ Edit file ────────────────────────────────────────────────────────────────────────────────────────────────────────────
  Claude wants to use Write(/nonexistent/turbid-test/hello.txt)
  hello.txt
@@ -40,5 +40,5 @@ expression: text(&b)
    2. Yes, and allow all edits this session
    3. No, and tell Claude what to do differently (esc)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-> Esc to interrupt · type the next message
- claude  claude-sonnet-5-5 · ✢ thinking… 0s                                                enter to choose · esc to deny
+❯ Esc to interrupt · type the next message
+ CLAUDE  claude-sonnet-5-5  default  ctx ━━━━━━━━━━ 0%  ✢ thinking… 0s                     enter to choose · esc to deny

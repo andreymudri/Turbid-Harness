@@ -15,6 +15,9 @@ use serde_json::Value;
 const SPINNER: [&str; 8] = ["✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳"];
 /// The prompt editor grows to this many rows, then scrolls.
 const MAX_INPUT_ROWS: usize = 8;
+/// The right column opens at this terminal width.
+pub const SIDE_MIN_WIDTH: usize = 120;
+const SIDE_WIDTH: usize = 32;
 
 pub fn route_style(s: &ChatState) -> Style {
     if s.status.route.starts_with("local") {
@@ -42,13 +45,27 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
     let panel_h = panel.as_ref().map_or(0, Vec::len);
     let below = below_lines(s, w, (h / 3).max(3));
     let below_h = below.len();
-    let used = 1 + input_h + panel_h + below_h;
+    let header_h = usize::from(h >= 16);
+    let used = header_h + 1 + input_h + panel_h + below_h;
     let trans_h = h.saturating_sub(used);
+    if header_h == 1 {
+        f.render_widget(
+            Paragraph::new(header_line(s, w)),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+    }
+    let area = Rect::new(
+        area.x,
+        area.y + u16::try_from(header_h).unwrap_or(0),
+        area.width,
+        area.height
+            .saturating_sub(u16::try_from(header_h).unwrap_or(0)),
+    );
 
     let route = route_style(s);
     let theme = s.theme;
-    let todo_w = if w >= 120 && s.todos.iter().any(|t| t.status != "completed") {
-        40
+    let todo_w = if w >= SIDE_MIN_WIDTH && trans_h >= 6 {
+        SIDE_WIDTH
     } else {
         0
     };
@@ -66,7 +83,7 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
             u16::try_from(todo_w).unwrap_or(0),
             u16::try_from(trans_h).unwrap_or(0),
         );
-        f.render_widget(Paragraph::new(todo_lines(s, todo_w, trans_h)), r);
+        f.render_widget(Paragraph::new(side_lines(s, todo_w, trans_h)), r);
     }
     // Keep the scroll position inside the conversation.
     if lines.len() < trans_h && s.scroll > 0 {
@@ -100,18 +117,19 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
     } else {
         theme.base.dim
     };
+    let prompt_style = s.theme.side(crate::state::maybe_local(s.target_route()));
     let mut input_lines = vec![Line::from(Span::styled("─".repeat(w), rule_style))];
     for (i, row) in rows.iter().enumerate().skip(first_row).take(shown_rows) {
-        let prompt = if i == 0 { "> " } else { "  " };
+        let prompt = if i == 0 { "❯ " } else { "  " };
         input_lines.push(Line::from(vec![
-            Span::styled(prompt, theme.user),
+            Span::styled(prompt, prompt_style),
             Span::styled(row.clone(), theme.base.text),
         ]));
     }
     if s.input.is_empty() {
         let hint = placeholder(s);
         input_lines[1] = Line::from(vec![
-            Span::styled("> ", theme.user),
+            Span::styled("❯ ", prompt_style),
             Span::styled(hint, theme.base.dim),
         ]);
     }
@@ -144,39 +162,168 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
     f.render_widget(Paragraph::new(status_line(s, w)), bar);
 }
 
-/// The todo list beside the transcript: a rule on the left, one line per todo.
-fn todo_lines(s: &ChatState, w: usize, h: usize) -> Vec<Line<'static>> {
+/// The right column: the plan (Claude's todos), how the session split between routes, and
+/// the pace of recent turns.
+fn side_lines(s: &ChatState, w: usize, h: usize) -> Vec<Line<'static>> {
     let t = &s.theme;
+    let bar = || Span::styled("│ ", t.base.border);
+    let inner = w.saturating_sub(3);
+    let title = |name: &str, right: String| {
+        let gap = inner.saturating_sub(width(name) + width(&right));
+        Line::from(vec![
+            bar(),
+            Span::styled(name.to_owned(), t.heading),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(right, t.base.dim),
+        ])
+    };
+    let mut out = Vec::new();
+
     let done = s.todos.iter().filter(|x| x.status == "completed").count();
-    let mut out = vec![Line::from(vec![
-        Span::styled("│ ", t.base.border),
-        Span::styled(format!("Todos {done}/{}", s.todos.len()), t.heading),
-    ])];
+    out.push(title(
+        "plan",
+        if s.todos.is_empty() {
+            String::new()
+        } else {
+            format!("{done}/{}", s.todos.len())
+        },
+    ));
+    if s.todos.is_empty() {
+        out.push(Line::from(vec![
+            bar(),
+            Span::styled("no plan yet", t.base.dim),
+        ]));
+    }
     for todo in &s.todos {
-        let (mark, style, text) = match todo.status.as_str() {
-            "completed" => ("☑ ", t.base.dim, &todo.content),
+        let (mark, mark_style, style, text) = match todo.status.as_str() {
+            "completed" => ("✓ ", t.base.ok, t.base.dim, &todo.content),
             "in_progress" => (
-                "◐ ",
-                t.user,
+                "→ ",
+                t.base.warn,
+                t.base.bright,
                 if todo.active_form.is_empty() {
                     &todo.content
                 } else {
                     &todo.active_form
                 },
             ),
-            _ => ("☐ ", t.base.text, &todo.content),
+            _ => ("· ", t.base.dim, t.base.text, &todo.content),
         };
         out.push(Line::from(vec![
-            Span::styled("│ ", t.base.border),
-            Span::styled(mark, style),
-            Span::styled(truncate(text, w.saturating_sub(5)), style),
+            bar(),
+            Span::styled(mark, mark_style),
+            Span::styled(truncate(text, inner.saturating_sub(2)), style),
         ]));
     }
+
+    let (mut local, mut claude) = (0usize, 0usize);
+    for turn in s.transcript.turns() {
+        if turn.local {
+            local += 1;
+        } else {
+            claude += 1;
+        }
+    }
+    out.push(Line::from(bar()));
+    out.push(title("routes", "this session".to_owned()));
+    if local + claude == 0 {
+        out.push(Line::from(vec![
+            bar(),
+            Span::styled("no turns yet", t.base.dim),
+        ]));
+    } else {
+        let cells = inner;
+        let lc = (local * cells).div_ceil(local + claude).min(cells);
+        // Without colour the two shares still differ: light shade for local.
+        let (lg, cg) = if t.syntax {
+            ("█", "█")
+        } else {
+            ("░", "█")
+        };
+        out.push(Line::from(vec![
+            bar(),
+            Span::styled(lg.repeat(lc), t.base.local),
+            Span::styled(cg.repeat(cells - lc), t.base.claude),
+        ]));
+        out.push(Line::from(vec![
+            bar(),
+            Span::styled(format!("{local} local"), t.base.local),
+            Span::styled(" · ", t.base.dim),
+            Span::styled(format!("{claude} claude"), t.base.claude),
+        ]));
+    }
+
+    let rates: Vec<(f64, bool)> = s
+        .transcript
+        .turns()
+        .filter_map(|x| x.tok_per_s().map(|r| (r, x.local)))
+        .collect();
+    out.push(Line::from(bar()));
+    out.push(title(
+        "pace",
+        rates
+            .last()
+            .map(|(r, _)| format!("{r:.0} tok/s"))
+            .unwrap_or_default(),
+    ));
+    if rates.is_empty() {
+        out.push(Line::from(vec![
+            bar(),
+            Span::styled("no finished turn yet", t.base.dim),
+        ]));
+    } else {
+        const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+        let shown = &rates[rates.len().saturating_sub(inner)..];
+        let max = shown
+            .iter()
+            .map(|(r, _)| *r)
+            .fold(0.0_f64, f64::max)
+            .max(1.0);
+        let mut spans = vec![bar()];
+        for (r, l) in shown {
+            let k = ((r / max) * 7.0).round().clamp(0.0, 7.0) as usize;
+            spans.push(Span::styled(BARS[k], t.side(*l)));
+        }
+        out.push(Line::from(spans));
+    }
+
     while out.len() < h {
-        out.push(Line::from(Span::styled("│", t.base.border)));
+        out.push(Line::from(bar()));
     }
     out.truncate(h);
     out
+}
+
+/// `◆ turbid  project · branch` and, on the right, `session 3f9c1a2b · 3m12s · $0.31`.
+fn header_line(s: &ChatState, w: usize) -> Line<'static> {
+    let t = &s.theme;
+    let local = crate::state::maybe_local(s.target_route());
+    let mut left = vec![Span::styled("◆ turbid", t.side(local).patch(t.heading))];
+    if !s.project.is_empty() {
+        left.push(Span::styled(format!("  {}", s.project), t.base.text));
+    }
+    if let Some(b) = &s.branch {
+        left.push(Span::styled(format!(" · {b}"), t.base.dim));
+    }
+    let mut right = Vec::new();
+    if let Some(id) = &s.status.session {
+        right.push(format!("session {}", id.get(..8).unwrap_or(id)));
+    }
+    if s.status.input_tokens > 0 || s.status.output_tokens > 0 {
+        right.push(format!(
+            "↑{} ↓{}",
+            tokens(s.status.input_tokens),
+            tokens(s.status.output_tokens)
+        ));
+    }
+    right.push(crate::transcript::duration(s.now_ms));
+    right.push(format!("${:.2}", s.status.cost_usd));
+    let right = right.join(" · ");
+    let lw: usize = left.iter().map(|x| width(&x.content)).sum();
+    let right = truncate(&right, w.saturating_sub(lw + 2));
+    left.push(Span::raw(" ".repeat(w.saturating_sub(lw + width(&right)))));
+    left.push(Span::styled(right, t.base.dim));
+    Line::from(left)
 }
 
 /// What opens under the input: a picker, or the `/` menu.
@@ -484,31 +631,50 @@ fn tokens(n: u64) -> String {
     }
 }
 
+/// How many tokens the model's context holds, when known: Claude's models; a local route's
+/// window is not reported by Claude Code.
+fn context_window(s: &ChatState) -> Option<u64> {
+    if crate::state::maybe_local(&s.status.route) {
+        None
+    } else if s.status.model.contains("[1m]") {
+        Some(1_000_000)
+    } else {
+        Some(200_000)
+    }
+}
+
+/// Blocks: `[ CLAUDE ][ model ][ mode ][ ctx ━━━━── 38% ]`, the engine's state, then hints.
 fn status_line(s: &ChatState, w: usize) -> Line<'static> {
     let t = &s.theme;
     let route = route_style(s);
-    let badge = if t.syntax {
-        route.patch(
-            Style::new()
-                .fg(t.base.badge.fg.unwrap_or_default())
-                .bg(route.fg.unwrap_or_default()),
-        )
-    } else {
-        t.base.badge
-    };
-    let mut left = vec![Span::styled(format!(" {} ", s.status.route), badge)];
+    let local = crate::state::maybe_local(&s.status.route);
+    let mut left = vec![Span::styled(
+        format!(
+            " {} ",
+            s.status.route.replace("local:", "local ").to_uppercase()
+        ),
+        t.side_badge(local),
+    )];
     if !s.status.model.is_empty() {
-        left.push(Span::styled(format!(" {}", s.status.model), t.base.dim));
+        left.push(Span::styled(format!(" {} ", s.status.model), t.seg_model));
     }
-    let mode = match s.status.permission_mode.as_str() {
-        "acceptEdits" => Some(("⏵⏵ accept edits", t.base.warn)),
-        "plan" => Some(("⏸ plan mode", t.base.local)),
-        "bypassPermissions" => Some(("⏵⏵ bypass permissions", t.base.fail)),
-        _ => None,
+    let (mode, mode_style) = match s.status.permission_mode.as_str() {
+        "acceptEdits" => ("⏵⏵ accept edits", t.seg_mode.patch(t.base.warn)),
+        "plan" => ("⏸ plan", t.seg_mode.patch(t.base.local)),
+        "bypassPermissions" => ("⏵⏵ bypass", t.seg_mode.patch(t.base.fail)),
+        _ => ("default", t.seg_mode),
     };
-    if let Some((m, st)) = mode {
-        left.push(Span::styled(" · ", t.base.dim));
-        left.push(Span::styled(m, st));
+    left.push(Span::styled(format!(" {mode} "), mode_style));
+    if let Some(win) = context_window(s)
+        && s.status.context_tokens > 0
+    {
+        let pct = (s.status.context_tokens.saturating_mul(100) / win).min(100);
+        let cells = 10usize;
+        let full = usize::try_from(pct).unwrap_or(0) * cells / 100;
+        left.push(Span::styled(" ctx ", t.seg_ctx));
+        left.push(Span::styled("━".repeat(full), t.seg_ctx.patch(route)));
+        left.push(Span::styled("━".repeat(cells - full), t.meter_empty));
+        left.push(Span::styled(format!(" {pct}% "), t.seg_ctx));
     }
     let spin = SPINNER[usize::try_from(s.now_ms / 120).unwrap_or(0) % SPINNER.len()];
     let state: Option<(String, Style)> = match &s.status.engine {
@@ -531,44 +697,31 @@ fn status_line(s: &ChatState, w: usize) -> Line<'static> {
         EngineState::Ready => None,
     };
     if let Some((text, st)) = state {
-        left.push(Span::styled(" · ", t.base.dim));
+        left.push(Span::raw(" "));
         left.push(Span::styled(text, st));
     }
     let mut right = String::new();
     let open = s.todos.iter().filter(|x| x.status != "completed").count();
-    if open > 0 && w < 120 {
+    if open > 0 && w < SIDE_MIN_WIDTH {
         right.push_str(&format!(
-            "☐ {open} todo{} ",
+            "☐ {open} todo{}  ",
             if open == 1 { "" } else { "s" }
         ));
     }
-    if s.status.input_tokens > 0 || s.status.output_tokens > 0 {
-        right.push_str(&format!(
-            "↑{} ↓{}",
-            tokens(s.status.input_tokens),
-            tokens(s.status.output_tokens)
-        ));
-    }
-    if s.status.cost_usd > 0.0 {
-        right.push_str(&format!(" ${:.2}", s.status.cost_usd));
-    }
     let hint = if s.quit_armed() {
-        "ctrl+c again to quit"
+        "ctrl+c again to quit".to_owned()
     } else if !s.prompts.is_empty() {
-        "enter to choose · esc to deny"
+        "enter to choose · esc to deny".to_owned()
+    } else if s.transcript.selected.is_some() {
+        "⏎ open/close · alt+↑↓ move · esc done".to_owned()
     } else if s.busy {
-        "esc to interrupt"
+        "esc to interrupt".to_owned()
     } else if s.scroll > 0 {
-        "pgdn to follow"
+        "pgdn to follow".to_owned()
     } else {
-        ""
+        "^T route  ^R history  ^F find  alt+↑ tools  F2 manage".to_owned()
     };
-    if !hint.is_empty() {
-        if !right.is_empty() {
-            right.push_str("  ");
-        }
-        right.push_str(hint);
-    }
+    right.push_str(&hint);
     let left_w: usize = left.iter().map(|sp| width(&sp.content)).sum();
     let room = w.saturating_sub(left_w + 1);
     let right = truncate(&right, room);

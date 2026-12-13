@@ -2,6 +2,7 @@
 source: crates/turbid-chat/tests/snapshots.rs
 expression: text(&b)
 ---
+◆ turbid                                session 45ec326a · ↑240 ↓38 · 0s · $0.00
 
 
 
@@ -13,16 +14,15 @@ expression: text(&b)
 
 
 
+── 1 · claude · 0s · $0.00 ─────────────────────────────────────────────────────
+◉ Create hello.txt with hi
+┃
+┃ I'll create the file.
+┃
+┃ ▸ 1 tool  ✓ Write hello.txt +1 −0
+┃
+┃ Done. hi written.
 
-
-> Create hello.txt with hi
-
-● I'll create the file.
-
-● Write(/nonexistent/turbid-test/hello.txt)
-  ⎿ +1 -0 /nonexistent/turbid-test/hello.txt
-
-● Done. hi written.
 ────────────────────────────────────────────────────────────────────────────────
-> Message Claude · / for commands · @ for files · shift+tab for modes
- claude  claude-sonnet-5-5                                        ↑240 ↓38 $0.00
+❯ Message Claude · / for commands · @ for files · shift+tab for modes
+ CLAUDE  claude-sonnet-5-5  default  ctx ━━━━━━━━━━ 0%  ^T route  ^R history  ^…
