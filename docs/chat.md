@@ -11,11 +11,34 @@ tested range (`turbid doctor` checks it: `>=2.1.346,<2.2`).
 
 ## The screen
 
-From the top: the conversation, a permission or plan panel when Claude Code asks, the input,
-and the status bar (route, model, permission mode, tokens, todos). At 120 columns or more the
-todo list sits to the right of the conversation. The route is coloured: teal for local, amber
-for Claude. With `NO_COLOR` set, no colour is used and everything colour said is also said in
-text.
+From the top: a header (project, branch, session, tokens, time, cost), the conversation, a
+permission or plan panel when Claude Code asks, the input, and the status bar. The route is
+coloured: teal for local, amber for Claude. With `NO_COLOR` set, no colour is used and
+everything colour says is also said in text (bold, underline, `░`).
+
+**The conversation is a timeline.** Each turn opens with a separator that says its number, the
+route it ran on, how long it took and what it cost (`free` on a local route). A rail on the left
+takes the colour of the route each turn ran on, so a switch is visible where it happened.
+Answers are rendered markdown (headings, lists, tables, quotes, code blocks, inline code). A
+`▌` cursor follows a streaming answer.
+
+**Tool runs fold.** Finished tool calls collapse to one line (`▸ 3 tools ✓ Read config.rs …`);
+an edit shows its diff when opened. Earlier sessions (for example the local turns left behind
+by a switch to Claude) fold to one line each and are never sent. Alt+↑/↓ walk the folded
+groups, Enter opens or closes the selected one, Esc stops selecting. A search hit inside a
+fold opens it.
+
+**The right column** (120 columns or more) holds four boxes: *plan* (the todo list, the step
+in progress highlighted), *routes* (how the session split between local and Claude, by tokens),
+*pace* (tokens per second of recent turns) and *context* (how full the window is; a local route
+shows the tokens in context and says the window is not reported). Alt+, and Alt+. (or Alt+<
+and Alt+>) narrow and widen it, Alt+P hides or shows it, and its left edge can be dragged with
+the mouse. The width is kept between runs (`chat-layout.json` next to the journal).
+
+**The status bar** is a row of blocks: route, model, permission mode, a context meter (at 100
+columns or more), what Claude Code is doing, then the hints. When a key does something right
+now (a permission prompt, quit armed, a selection, a running turn) its hint is never cut: the
+other blocks give way first.
 
 The first frame is drawn before the route is ready. Type at once: what you send is queued and
 goes out when Claude Code is ready.
@@ -30,6 +53,10 @@ goes out when Claude Code is ready.
 | Ctrl+C | clear the input, then interrupt, then twice to quit |
 | Ctrl+D | quit (on an empty input) |
 | Ctrl+O | show or hide tool details |
+| Alt+↑ / Alt+↓ | select the previous / next folded tool run or earlier session |
+| Enter (empty input, something selected) | open or close it |
+| Alt+, / Alt+. | narrow / widen the right column |
+| Alt+P | hide or show the right column |
 | Shift+Tab | next permission mode |
 | Ctrl+T | next route (Claude, each local backend) |
 | PgUp / PgDn, mouse wheel | scroll |
@@ -62,6 +89,10 @@ Turbid's own: `/model`, `/permissions`, `/resume`, `/route claude|local[:backend
 - Switching from a **local route to Claude** starts a fresh session: nothing from the local
   conversation is sent, messages still queued are dropped, and a banner says so.
 - Switching from **Claude to local** (or local to local) continues the same session.
+- While a switch is under way, whatever the Claude Code being left still prints (its answer,
+  echoes, results, permission requests, session id) is dropped once the new route attached, and
+  a question it asked is never answered into the new one. A message dropped this way is shown
+  `(not sent)`.
 - `turbid run --local` never offers Claude.
 - A session that ever ran on a local route, or that Turbid cannot prove ran only on Claude,
   resumes only on a local route.

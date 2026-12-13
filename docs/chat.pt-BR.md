@@ -12,11 +12,35 @@ faixa testada (o `turbid doctor` confere: `>=2.1.346,<2.2`).
 
 ## A tela
 
-De cima para baixo: a conversa, um painel de permissão ou de plano quando o Claude Code pergunta,
-o campo de texto e a barra de status (rota, modelo, modo de permissão, tokens, todos). Com 120
-colunas ou mais, a lista de todos fica à direita da conversa. A rota tem cor: verde-água para
-local, âmbar para Claude. Com `NO_COLOR`, nenhuma cor é usada e tudo o que a cor diria também
-aparece em texto.
+De cima para baixo: um cabeçalho (projeto, branch, sessão, tokens, tempo, custo), a conversa, um
+painel de permissão ou de plano quando o Claude Code pergunta, o campo de texto e a barra de
+status. A rota tem cor: verde-água para local, âmbar para Claude. Com `NO_COLOR`, nenhuma cor é
+usada e tudo o que a cor diz também aparece em texto (negrito, sublinhado, `░`).
+
+**A conversa é uma linha do tempo.** Cada turno abre com um separador que diz o número, a rota
+em que rodou, quanto tempo levou e quanto custou (`free` numa rota local). Um trilho à esquerda
+tem a cor da rota de cada turno, então uma troca aparece onde aconteceu. As respostas são
+markdown renderizado (títulos, listas, tabelas, citações, blocos de código, código em linha). Um
+cursor `▌` acompanha a resposta enquanto chega.
+
+**Ferramentas se dobram.** Chamadas terminadas viram uma linha (`▸ 3 tools ✓ Read config.rs …`);
+uma edição mostra o diff quando aberta. Sessões anteriores (por exemplo, os turnos locais
+deixados para trás numa troca para o Claude) viram uma linha cada e nunca são enviadas.
+Alt+↑/↓ percorrem os grupos dobrados, Enter abre ou fecha o selecionado, Esc para de selecionar.
+Um resultado de busca dentro de um grupo dobrado abre o grupo.
+
+**A coluna da direita** (120 colunas ou mais) tem quatro caixas: *plan* (a lista de todos, com o
+passo em andamento destacado), *routes* (como a sessão se dividiu entre local e Claude, por
+tokens), *pace* (tokens por segundo dos turnos recentes) e *context* (quanto da janela está
+ocupado; numa rota local mostra os tokens em contexto e diz que a janela não é informada).
+Alt+, e Alt+. (ou Alt+< e Alt+>) estreitam e alargam a coluna, Alt+P esconde ou mostra, e a
+borda esquerda pode ser arrastada com o mouse. A largura fica salva entre execuções
+(`chat-layout.json`, ao lado do journal).
+
+**A barra de status** é uma fileira de blocos: rota, modelo, modo de permissão, um medidor de
+contexto (com 100 colunas ou mais), o que o Claude Code está fazendo e as dicas. Quando uma tecla
+faz algo agora (um pedido de permissão, saída armada, uma seleção, um turno rodando), a dica
+nunca é cortada: os outros blocos cedem antes.
 
 O primeiro quadro é desenhado antes de a rota ficar pronta. Digite logo: o que você enviar entra
 na fila e sai quando o Claude Code estiver pronto.
@@ -31,6 +55,10 @@ na fila e sai quando o Claude Code estiver pronto.
 | Ctrl+C | limpa o campo, depois interrompe, depois duas vezes para sair |
 | Ctrl+D | sai (com o campo vazio) |
 | Ctrl+O | mostra ou esconde os detalhes das ferramentas |
+| Alt+↑ / Alt+↓ | seleciona o grupo de ferramentas ou sessão dobrada anterior / seguinte |
+| Enter (campo vazio, algo selecionado) | abre ou fecha o selecionado |
+| Alt+, / Alt+. | estreita / alarga a coluna da direita |
+| Alt+P | esconde ou mostra a coluna da direita |
 | Shift+Tab | próximo modo de permissão |
 | Ctrl+T | próxima rota (Claude, cada backend local) |
 | PgUp / PgDn, roda do mouse | rola |
@@ -66,6 +94,10 @@ Os do Turbid: `/model`, `/permissions`, `/resume`, `/route claude|local[:backend
 - Trocar de uma **rota local para o Claude** começa uma sessão nova: nada da conversa local é
   enviado, mensagens ainda na fila são descartadas, e um aviso diz isso.
 - Trocar do **Claude para local** (ou de local para local) continua a mesma sessão.
+- Durante uma troca, o que o Claude Code que está sendo deixado ainda imprime (resposta, ecos,
+  resultados, pedidos de permissão, id de sessão) é descartado assim que a nova rota conecta, e
+  uma pergunta dele nunca é respondida para o novo. Uma mensagem descartada assim aparece como
+  `(not sent)`.
 - `turbid run --local` nunca oferece o Claude.
 - Uma sessão que já rodou numa rota local, ou que o Turbid não consegue provar que rodou só no
   Claude, só é retomada numa rota local.

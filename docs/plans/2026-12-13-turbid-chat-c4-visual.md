@@ -37,7 +37,7 @@ picked C (timeline), "mas ainda falta algo"; of the six C+ additions he answered
 - Modify: `crates/turbid-chat/src/state.rs`
 - Test: `crates/turbid-chat/tests/visual.rs`
 
-- [ ] Side per block, Kind::Turn, units (block / tool group / folded turn), gaps with rail.
+- [x] Side per block, Kind::Turn, units (block / tool group / folded turn), gaps with rail.
 
 ### Task 2: header, powerline status bar, right column
 
@@ -48,4 +48,4 @@ picked C (timeline), "mas ainda falta algo"; of the six C+ additions he answered
 
 **Depends:** T1
 
-- [ ] Header, status segments, panel (variant per Andrey's pick).
+- [x] Header, status segments, panel (variant per Andrey's pick).
