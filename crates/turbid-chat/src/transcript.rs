@@ -250,17 +250,36 @@ impl Transcript {
 
     /// Open turns will get no result now; the next separator says why.
     pub fn leave(&mut self, note: impl Into<String>) {
-        for b in &mut self.blocks {
-            if let Kind::Turn(t) = &mut b.kind
-                && t.duration_ms.is_none()
-                && !t.abandoned
-            {
-                t.abandoned = true;
-                b.touch();
-            }
-        }
+        self.abandon(true);
         self.live.clear();
         self.note = Some(note.into());
+    }
+
+    /// The same session goes on after a restart: the turn being answered is cut, queued
+    /// turns are still sent and answered.
+    pub fn leave_sent(&mut self, note: impl Into<String>) {
+        self.abandon(false);
+        self.live.clear();
+        self.note = Some(note.into());
+    }
+
+    fn abandon(&mut self, queued_too: bool) {
+        let n = self.blocks.len();
+        for i in 0..n {
+            let open = matches!(&self.blocks[i].kind, Kind::Turn(t) if t.duration_ms.is_none() && !t.abandoned);
+            if !open {
+                continue;
+            }
+            let queued = (i + 1..n)
+                .take_while(|&j| !matches!(self.blocks[j].kind, Kind::Turn(_)))
+                .any(|j| matches!(self.blocks[j].kind, Kind::User { queued: true, .. }));
+            if queued_too || !queued {
+                if let Kind::Turn(t) = &mut self.blocks[i].kind {
+                    t.abandoned = true;
+                }
+                self.blocks[i].touch();
+            }
+        }
     }
 
     /// Every turn's separator data, oldest first.

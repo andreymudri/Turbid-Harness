@@ -543,6 +543,11 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 }
                 s.attached = true;
                 s.status.engine = EngineState::Ready;
+                s.transcript.local = maybe_local(&s.status.route);
+                s.transcript.leave(format!(
+                    "could not switch to {}",
+                    wanted.as_deref().unwrap_or("the new route")
+                ));
                 s.transcript.notice(
                     format!(
                         "Could not switch to {}; still on {}{}",
@@ -1049,7 +1054,6 @@ fn choice(route: &str) -> RouteChoice {
     }
 }
 
-/// For the privacy rule, a route that is not known to be Claude counts as local.
 /// The widest the right column may be at the current terminal width.
 pub fn side_max(term_width: usize) -> usize {
     term_width.saturating_sub(TRANSCRIPT_MIN)
@@ -1092,6 +1096,7 @@ fn route_label(route: &str) -> String {
     }
 }
 
+/// For the privacy rule, a route that is not known to be Claude counts as local.
 pub fn maybe_local(route: &str) -> bool {
     route != "claude"
 }
@@ -1170,8 +1175,9 @@ fn switch_route(s: &mut ChatState, to: &str, fx: &mut Vec<Effect>) {
         );
     } else {
         let resume = s.status.session.clone();
+        // The answer in flight is cut by the restart; queued messages still go, to this session.
         s.transcript
-            .leave(format!("switched from {from}, same session"));
+            .leave_sent(format!("switched from {from}, same session"));
         relaunch(s, to, resume, false, fx);
         s.transcript.notice(
             format!("Switching to {to}; the conversation continues"),

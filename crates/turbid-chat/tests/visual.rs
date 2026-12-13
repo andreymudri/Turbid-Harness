@@ -685,3 +685,54 @@ fn scene_to_html() {
     html.push_str("</pre>");
     std::fs::write(format!("{dir}/scene.html"), html).unwrap();
 }
+
+fn turn_states(s: &ChatState) -> Vec<(usize, bool, Option<u64>)> {
+    s.transcript
+        .turns()
+        .map(|t| (t.n, t.abandoned, t.duration_ms))
+        .collect()
+}
+
+#[test]
+fn a_same_session_switch_cuts_the_answer_in_flight_but_answers_queued_turns() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    send(&mut s, "in flight");
+    send(&mut s, "/route local:qwen");
+    // Typed while the local route starts: queued, sent to the same session later.
+    send(&mut s, "queued");
+    attach(&mut s, "local:qwen");
+    result(&mut s, 5_000, 0.0, 10);
+    assert_eq!(
+        turn_states(&s),
+        vec![(1, true, None), (2, false, Some(5_000))]
+    );
+    let shown = text(&draw(&mut s, 100, 30));
+    assert!(shown.contains("── 1 · claude · not answered"), "{shown}");
+    assert!(
+        shown.contains("── 2 · local qwen · 5s · free · switched from claude, same session"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_failed_switch_goes_back_to_the_old_route_colour_and_says_so() {
+    let mut s = on(ChatTheme::dark(), "claude");
+    send(&mut s, "one");
+    result(&mut s, 1_000, 0.01, 5);
+    send(&mut s, "/route local:qwen");
+    send(&mut s, "typed for local");
+    update(&mut s, Msg::AttachFailed("no backend".into()));
+    assert!(!s.transcript.local, "back on claude");
+    send(&mut s, "after");
+    let b = draw(&mut s, 100, 30);
+    let shown = text(&b);
+    assert!(
+        shown.contains("── 2 · local qwen · not answered"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("── 3 · claude · … · could not switch to local:qwen"),
+        "{shown}"
+    );
+    assert_eq!(cell_in_row(&b, "after", 0).fg, AMBER);
+}
