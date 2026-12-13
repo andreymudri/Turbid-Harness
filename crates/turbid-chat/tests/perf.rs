@@ -24,6 +24,11 @@ fn ms(d: Duration) -> f64 {
 fn report(name: &str, xs: &mut [Duration], p: f64, target_ms: f64) {
     let v = percentile(xs, p);
     let max = xs.iter().max().copied().unwrap_or_default();
+    // Every sample, slowest first: an outlier and a shift read differently.
+    let mut sorted: Vec<f64> = xs.iter().map(|d| ms(*d)).collect();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let top: Vec<String> = sorted.iter().take(8).map(|v| format!("{v:.1}")).collect();
+    println!("{name}: slowest samples (ms): {}", top.join(", "));
     println!(
         "{name}: p{p} {:.2} ms (max {:.2} ms, n {}), target < {target_ms} ms",
         ms(v),
