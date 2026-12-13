@@ -422,14 +422,19 @@ fn scene_to_html() {
     s.branch = Some("main".into());
     update(
         &mut s,
-        line(json!({"type": "system", "subtype": "init", "session_id": "3f9c1a2b-77", "model": "qwen3-8b"})),
+        line(
+            json!({"type": "system", "subtype": "init", "session_id": "3f9c1a2b-77", "model": "qwen3-8b"}),
+        ),
     );
     send(&mut s, "mapeia onde a config é lida");
     tools_then_answer(&mut s);
     result(&mut s, 41_000, 0.0, 900);
     send(&mut s, "/route claude");
     attach(&mut s, "claude");
-    send(&mut s, "o parser quebra com ponto na chave. corrige e roda os testes");
+    send(
+        &mut s,
+        "o parser quebra com ponto na chave. corrige e roda os testes",
+    );
     say(
         &mut s,
         "c1",
@@ -437,27 +442,40 @@ fn scene_to_html() {
     );
     update(
         &mut s,
-        line(json!({"type": "assistant", "message": {"id": "c2", "content": [
-            {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "/nonexistent/config.rs", "old_string": "let parts = key.split('.');", "new_string": "// \"a.\\\"b.c\\\"\" é uma chave só\nlet parts = split_quoted(key, '.');"}}
-        ]}})),
+        line(
+            json!({"type": "assistant", "message": {"id": "c2", "content": [
+                {"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "/nonexistent/config.rs", "old_string": "let parts = key.split('.');", "new_string": "// \"a.\\\"b.c\\\"\" é uma chave só\nlet parts = split_quoted(key, '.');"}}
+            ]}}),
+        ),
     );
     update(
         &mut s,
-        line(json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}})),
+        line(
+            json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}]}}),
+        ),
     );
     update(
         &mut s,
-        line(json!({"type": "assistant", "message": {"id": "c3", "model": "claude-sonnet-5-5", "content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "cargo test -p turbid-core config"}}], "usage": {"input_tokens": 76000, "output_tokens": 0}}})),
+        line(
+            json!({"type": "assistant", "message": {"id": "c3", "model": "claude-sonnet-5-5", "content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "cargo test -p turbid-core config"}}], "usage": {"input_tokens": 76000, "output_tokens": 0}}}),
+        ),
     );
     update(
         &mut s,
-        line(json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": "test result: ok. 14 passed"}]}})),
+        line(
+            json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": "test result: ok. 14 passed"}]}}),
+        ),
     );
     let ev = |e: Value| line(json!({"type": "stream_event", "event": e}));
-    update(&mut s, ev(json!({"type": "message_start", "message": {"id": "c4"}})));
     update(
         &mut s,
-        ev(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Os 14 testes de config passaram. Falta o caso com aspas escapadas"}})),
+        ev(json!({"type": "message_start", "message": {"id": "c4"}})),
+    );
+    update(
+        &mut s,
+        ev(
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Os 14 testes de config passaram. Falta o caso com aspas escapadas"}}),
+        ),
     );
     update(&mut s, Msg::Tick(192_000));
     let b = draw(&mut s, 150, 45);
