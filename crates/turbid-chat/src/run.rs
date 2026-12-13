@@ -403,6 +403,8 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                                     resume,
                                 });
                                 engine = Some(Engine { handle, events });
+                                // No earlier child: nothing old is left to drop.
+                                let _ = update(&mut state, Msg::Engine(EngineEvent::Switched));
                             }
                             Some(e) => e.handle.relaunch(l.spec, resume, &chat),
                         }

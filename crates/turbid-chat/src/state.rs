@@ -262,6 +262,9 @@ pub struct ChatState {
     pub pending_route: Option<String>,
     /// A route has attached at least once, so an engine is running.
     ever_attached: bool,
+    /// A relaunch was asked for and the old Claude Code has not been let go yet
+    /// (`EngineEvent::Switched`). `Some(true)` when the new one continues the same session.
+    old_engine: Option<bool>,
     /// The project's files for `@`, once listed.
     pub files: Option<Vec<String>>,
     pub mention_sel: usize,
@@ -359,6 +362,7 @@ impl ChatState {
             esc_armed: false,
             pending_route: None,
             ever_attached: false,
+            old_engine: None,
             files: None,
             mention_sel: 0,
             mention_dismissed: false,
@@ -511,6 +515,9 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         }
         Msg::Key(k) => key(s, k, &mut fx),
         Msg::Attached { route, notes } => {
+            // A question the old child asked can no longer be answered: the answer would go
+            // to the new one.
+            drop_prompts(s);
             s.attached = true;
             s.ever_attached = true;
             s.pending_route = None;
@@ -531,6 +538,8 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         }
         Msg::AttachFailed(e) => {
             let wanted = s.pending_route.take();
+            // Nothing was relaunched: the old Claude Code is still the one talking.
+            s.old_engine = None;
             s.transcript.notice(e.clone(), Level::Error);
             if s.ever_attached {
                 // The switch failed; the earlier Claude Code is still running on its route.
@@ -616,18 +625,11 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             s.transcript
                 .notice(format!("{n} earlier messages shown"), Level::Info);
         }
-        // Until the new route attaches, the old Claude Code still talks: its answers, echoes
-        // and results belong to the conversation being left, never to the one starting.
-        // Its permission requests still get an answer (they were dropped as denied).
-        Msg::Engine(EngineEvent::Line(l))
-            if s.pending_route.is_some()
-                && matches!(
-                    *l,
-                    Inbound::StreamEvent(_)
-                        | Inbound::Assistant(_)
-                        | Inbound::User(_)
-                        | Inbound::Result(_)
-                ) => {}
+        // Until the engine lets go of the old Claude Code (after the new route attached and
+        // the old child's last lines were drained), what it says belongs to the conversation
+        // being left, never to the one starting.
+        Msg::Engine(EngineEvent::Line(l)) if s.old_engine.is_some() && !old_line_kept(s, &l) => {}
+        Msg::Engine(EngineEvent::Switched) => s.old_engine = None,
         Msg::Engine(e) => engine(s, e, &mut fx),
     }
     // Images go with the text that names them; an empty input names none.
@@ -1152,6 +1154,7 @@ fn relaunch(
     s.status.engine = EngineState::Preparing;
     s.status.session = resume.clone();
     s.pending_route = Some(route.to_owned());
+    s.old_engine = Some(!new_chat);
     fx.push(Effect::Relaunch {
         request: RelaunchRequest {
             route: choice(route),
@@ -1697,10 +1700,22 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
             );
         }
         EngineEvent::Exited => s.status.engine = EngineState::Stopped,
+        EngineEvent::Switched => s.old_engine = None,
     }
 }
 
 /// Prompts from a child that died can no longer be answered: drop them so they stop taking keys.
+/// Which of the old Claude Code's lines still count while a relaunch is under way.
+fn old_line_kept(s: &ChatState, l: &Inbound) -> bool {
+    match l {
+        // Asked before the relaunch went out, so the answer still reaches the old child.
+        Inbound::ControlRequest(_) => s.pending_route.is_some(),
+        // The echo of a message of the same session: it says which uuid that message got.
+        Inbound::User(u) => s.old_engine == Some(true) && u.is_replay,
+        _ => false,
+    }
+}
+
 fn drop_prompts(s: &mut ChatState) {
     for p in std::mem::take(&mut s.prompts) {
         set_tool_status(s, &p, ToolStatus::Failed);

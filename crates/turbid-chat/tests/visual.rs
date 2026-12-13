@@ -30,7 +30,16 @@ fn on(theme: ChatTheme, route: &str) -> ChatState {
     s
 }
 
+/// The order a relaunch really takes: the route attaches, the engine drains the old child
+/// and lets it go, then the new child starts.
 fn attach(s: &mut ChatState, route: &str) {
+    attached_only(s, route);
+    update(s, Msg::Engine(EngineEvent::Switched));
+    update(s, Msg::Engine(EngineEvent::Ready(Box::default())));
+}
+
+/// Attached, but the old child's last lines are still being drained.
+fn attached_only(s: &mut ChatState, route: &str) {
     update(
         s,
         Msg::Attached {
@@ -38,7 +47,6 @@ fn attach(s: &mut ChatState, route: &str) {
             notes: vec![],
         },
     );
-    update(s, Msg::Engine(EngineEvent::Ready(Box::default())));
 }
 
 fn send(s: &mut ChatState, text: &str) {
@@ -1311,4 +1319,93 @@ fn gate_narrow_status_keeps_the_hint_whatever_else_is_on_it() {
             "{route} {mode} {todos}:\n{shown}"
         );
     }
+}
+
+// Refutation round 2 (C4): the old child's lines arrive after Attached, until Switched.
+
+#[test]
+fn gate_a_local_echo_drained_after_attach_never_becomes_a_claude_rewind_point() {
+    let mut s = on(ChatTheme::plain(), "local:qwen");
+    send(&mut s, "local in flight");
+    send(&mut s, "/route claude");
+    send(&mut s, "for claude");
+    attached_only(&mut s, "claude");
+    send(&mut s, "typed after attach");
+    echo(&mut s, "u-local", "local in flight");
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
+    update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+    echo(&mut s, "u-claude", "for claude");
+    let ids: Vec<String> = s
+        .transcript
+        .user_messages()
+        .into_iter()
+        .map(|(u, _)| u)
+        .collect();
+    assert_eq!(ids, vec!["u-claude".to_owned()]);
+}
+
+#[test]
+fn gate_an_old_result_drained_after_attach_neither_closes_nor_costs_the_new_turn() {
+    let mut s = on(ChatTheme::plain(), "local:qwen");
+    send(&mut s, "local in flight");
+    send(&mut s, "/route claude");
+    send(&mut s, "for claude");
+    attached_only(&mut s, "claude");
+    say(&mut s, "m-local", "LOCAL ANSWER TEXT");
+    result(&mut s, 9_000, 0.50, 5);
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
+    assert!(turn_states(&s).iter().all(|t| t.2 != Some(9_000)));
+    assert!(s.status.cost_usd.abs() < f64::EPSILON);
+    assert!(s.busy, "Claude is still answering");
+    assert!(!text(&draw(&mut s, 100, 40)).contains("LOCAL ANSWER TEXT"));
+}
+
+#[test]
+fn gate_a_local_permission_prompt_is_never_answered_into_the_claude_child() {
+    use turbid_chat::state::Effect;
+    let mut s = on(ChatTheme::plain(), "local:qwen");
+    send(&mut s, "local in flight");
+    send(&mut s, "/route claude");
+    // Asked during the switch (and once more as the old child is drained).
+    update(
+        &mut s,
+        line(
+            json!({"type": "control_request", "request_id": "local-req-1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "cat LOCAL_SECRET_FILE"}, "tool_use_id": "t1"}}),
+        ),
+    );
+    attached_only(&mut s, "claude");
+    update(
+        &mut s,
+        line(
+            json!({"type": "control_request", "request_id": "local-req-2", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "cat LOCAL_SECRET_FILE"}, "tool_use_id": "t2"}}),
+        ),
+    );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
+    update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+    assert!(s.prompts.is_empty());
+    let t = s.now_ms + 10_000;
+    update(&mut s, Msg::Tick(t));
+    let fx = update(&mut s, key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::Permission { .. })),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn gate_a_same_session_switch_still_binds_the_in_flight_echo() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    send(&mut s, "in flight");
+    send(&mut s, "/route local:qwen");
+    send(&mut s, "typed during switch");
+    echo(&mut s, "u-inflight", "in flight");
+    attach(&mut s, "local:qwen");
+    echo(&mut s, "u-queued", "typed during switch");
+    assert_eq!(
+        s.transcript.user_messages(),
+        vec![
+            ("u-inflight".to_owned(), "in flight".to_owned()),
+            ("u-queued".to_owned(), "typed during switch".to_owned()),
+        ]
+    );
 }
