@@ -655,7 +655,9 @@ pub fn git_branch(dir: &std::path::Path) -> Option<String> {
 fn small_file(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 4096 {
+    // Size 0 is how procfs and sysfs files look (and reading some of them blocks); a git
+    // file is never empty.
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 4096 {
         return None;
     }
     let mut text = String::new();
@@ -670,6 +672,16 @@ fn small_file(path: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_file_refuses_empty_and_proc_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("empty");
+        std::fs::write(&f, "").unwrap();
+        assert_eq!(small_file(&f), None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(small_file(std::path::Path::new("/proc/self/status")), None);
+    }
 
     #[test]
     fn stat_lines_with_odd_command_names_parse() {

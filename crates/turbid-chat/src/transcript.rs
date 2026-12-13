@@ -49,6 +49,8 @@ pub enum Kind {
         text: String,
         images: usize,
         queued: bool,
+        /// It was queued for a route that never came: it was not sent anywhere.
+        dropped: bool,
     },
     Assistant {
         text: String,
@@ -193,6 +195,8 @@ pub struct Transcript {
     note: Option<String>,
     /// Blocks from here on belong to the current session: a fold of an earlier turn ends here.
     session_start: usize,
+    /// Where each new session began, oldest first: a fold never runs past one.
+    boundaries: Vec<usize>,
     /// What `new_session` changed, to put back if the new session never starts.
     undo: Option<SessionMarks>,
 }
@@ -259,6 +263,7 @@ impl Transcript {
         self.fold_below = self.turns + 1;
         self.no_ack_before = self.blocks.len();
         self.session_start = self.blocks.len();
+        self.boundaries.push(self.blocks.len());
     }
 
     /// The new session started: there is nothing to put back any more.
@@ -274,6 +279,7 @@ impl Transcript {
             self.no_ack_before = no_ack_before;
             self.session_start = session_start;
             self.user_ids = user_ids;
+            self.boundaries.pop();
         }
     }
 
@@ -343,8 +349,18 @@ impl Transcript {
             return;
         }
         let taken: HashSet<usize> = self.user_ids.iter().map(|(i, _)| *i).collect();
+        // Never a message still waiting or dropped: its echo cannot have come yet.
         if let Some(i) = self.blocks.iter().enumerate().position(|(i, b)| {
-            i >= self.no_ack_before && matches!(b.kind, Kind::User { .. }) && !taken.contains(&i)
+            i >= self.no_ack_before
+                && matches!(
+                    b.kind,
+                    Kind::User {
+                        queued: false,
+                        dropped: false,
+                        ..
+                    }
+                )
+                && !taken.contains(&i)
         }) {
             self.user_ids.push((i, uuid.to_owned()));
         }
@@ -582,6 +598,21 @@ impl Transcript {
         }
     }
 
+    /// The queue was thrown away: its messages were never sent, and say so.
+    pub fn drop_queued(&mut self) {
+        for b in &mut self.blocks {
+            if let Kind::User {
+                queued, dropped, ..
+            } = &mut b.kind
+                && *queued
+            {
+                *queued = false;
+                *dropped = true;
+                b.touch();
+            }
+        }
+    }
+
     /// Mark the first queued user message as sent.
     pub fn sent(&mut self) {
         // Only this session's messages: an earlier one's queue was dropped, not sent.
@@ -609,8 +640,8 @@ impl Transcript {
                         .find(|&j| matches!(self.blocks[j].kind, Kind::Turn(_)))
                         .unwrap_or(n);
                     // What came after the session ended (its notices) is never folded away.
-                    if i < self.session_start {
-                        end = end.min(self.session_start);
+                    if let Some(&b) = self.boundaries.iter().find(|&&b| b > i) {
+                        end = end.min(b);
                     }
                     let open = self.detail || self.toggles.get(&i).copied().unwrap_or(false);
                     if t.n < self.fold_below && !open {
@@ -1120,6 +1151,7 @@ fn draw(
             text,
             images,
             queued,
+            dropped,
         } => {
             let mut pieces = vec![Piece::new(text.clone(), theme.user)];
             for i in 0..*images {
@@ -1127,6 +1159,9 @@ fn draw(
             }
             if *queued {
                 pieces.push(Piece::new("  (queued)", base.dim));
+            }
+            if *dropped {
+                pieces.push(Piece::new("  (not sent)", base.dim));
             }
             if depth == 0 {
                 wrap(&pieces, width, &[], &[])

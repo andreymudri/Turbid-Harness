@@ -847,11 +847,14 @@ fn gate_a_dropped_local_queue_is_not_marked_sent_by_claude() {
         Some(false),
         "this one was sent"
     );
-    assert_eq!(
-        queued(&s, "old local queued"),
-        Some(true),
-        "this one never was"
-    );
+    let dropped = s.transcript.blocks.iter().find_map(|b| match &b.kind {
+        turbid_chat::transcript::Kind::User { text, dropped, .. } if text == "old local queued" => {
+            Some(*dropped)
+        }
+        _ => None,
+    });
+    assert_eq!(dropped, Some(true), "this one never was sent");
+    assert!(text(&draw(&mut s, 100, 30)).contains("(not sent)"));
 }
 
 #[test]
@@ -1173,4 +1176,139 @@ fn gate_the_layout_file_refuses_links_and_big_files() {
         assert_eq!(turbid_chat::run::load_layout(&path), None);
     }
     assert!(turbid_chat::run::save_layout(&dir.path().join("missing/x.json"), 30, false).is_err());
+}
+
+// Refutation round (C4): what the first fixes still let through.
+
+#[test]
+fn gate_a_local_echo_during_a_switch_never_becomes_a_claude_rewind_point() {
+    let mut s = on(ChatTheme::plain(), "local:qwen");
+    send(&mut s, "local in flight");
+    send(&mut s, "/route claude");
+    send(&mut s, "for claude");
+    // The old local engine still echoes its message while Claude starts.
+    echo(&mut s, "u-local", "local in flight");
+    attach(&mut s, "claude");
+    echo(&mut s, "u-claude", "for claude");
+    let ids: Vec<String> = s
+        .transcript
+        .user_messages()
+        .into_iter()
+        .map(|(u, _)| u)
+        .collect();
+    assert!(!ids.contains(&"u-local".to_owned()), "{ids:?}");
+    assert_eq!(ids, vec!["u-claude".to_owned()]);
+}
+
+#[test]
+fn gate_an_old_result_during_a_switch_does_not_close_the_queued_turn() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    s.routes.push("local:llama".into());
+    send(&mut s, "in flight");
+    send(&mut s, "/route local:qwen");
+    send(&mut s, "typed during switch");
+    // The old engine finishes before the new one attaches.
+    result(&mut s, 9_000, 0.02, 5);
+    attach(&mut s, "local:qwen");
+    result(&mut s, 5_000, 0.0, 5);
+    assert_eq!(
+        turn_states(&s),
+        vec![(1, true, None), (2, false, Some(5_000))]
+    );
+}
+
+#[test]
+fn gate_a_dropped_message_never_takes_an_echo() {
+    let mut s = on(ChatTheme::plain(), "local:qwen");
+    s.routes.push("local:llama".into());
+    send(&mut s, "/route local:llama");
+    send(&mut s, "queued then dropped");
+    send(&mut s, "/route claude");
+    attach(&mut s, "claude");
+    send(&mut s, "real one");
+    echo(&mut s, "u1", "real one");
+    let msgs = s.transcript.user_messages();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0], ("u1".to_owned(), "real one".to_owned()));
+}
+
+#[test]
+fn gate_two_new_sessions_keep_both_switch_notices_visible() {
+    let mut s = local_turn_then_switch_to_claude();
+    attach(&mut s, "claude");
+    send(&mut s, "claude q");
+    say(&mut s, "c1", "claude answer");
+    result(&mut s, 1_000, 0.01, 5);
+    send(&mut s, "/route local:qwen");
+    attach(&mut s, "local:qwen");
+    send(&mut s, "/route claude");
+    attach(&mut s, "claude");
+    let shown = text(&draw(&mut s, 100, 60));
+    assert_eq!(shown.matches("kept on this machine").count(), 2, "{shown}");
+}
+
+#[test]
+fn gate_a_message_dropped_by_a_failed_switch_never_takes_the_next_echo() {
+    let mut s = on(ChatTheme::plain(), "local:qwen");
+    send(&mut s, "/route claude");
+    send(&mut s, "typed for claude");
+    update(&mut s, Msg::AttachFailed("claude down".into()));
+    send(&mut s, "next local");
+    echo(&mut s, "u1", "next local");
+    assert_eq!(
+        s.transcript.user_messages(),
+        vec![("u1".to_owned(), "next local".to_owned())]
+    );
+}
+
+fn ask_permission(s: &mut ChatState) {
+    update(
+        s,
+        line(
+            json!({"type": "control_request", "request_id": "r1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}, "tool_use_id": "t1"}}),
+        ),
+    );
+}
+
+#[test]
+fn gate_narrow_status_keeps_the_hint_whatever_else_is_on_it() {
+    let cases: [(&str, &str, bool); 3] = [
+        ("claude", "default", true),
+        ("claude", "acceptEdits", false),
+        (
+            "local:a-really-long-local-backend-name-for-testing",
+            "plan",
+            true,
+        ),
+    ];
+    for (route, mode, todos) in cases {
+        let mut s = on(ChatTheme::plain(), route);
+        send(&mut s, "x");
+        update(
+            &mut s,
+            line(
+                json!({"type": "assistant", "message": {"id": "m1", "model": "claude-sonnet-5-5-with-a-long-suffix", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 1000, "output_tokens": 0}}}),
+            ),
+        );
+        s.status.permission_mode = mode.into();
+        if todos {
+            s.todos = (0..3)
+                .map(|i| turbid_chat::state::Todo {
+                    content: format!("step {i}"),
+                    status: "pending".into(),
+                    active_form: String::new(),
+                })
+                .collect();
+        }
+        ask_permission(&mut s);
+        let shown = text(&draw(&mut s, 80, 24));
+        assert!(
+            shown
+                .lines()
+                .last()
+                .unwrap()
+                .contains("enter to choose · esc to deny"),
+            "{route} {mode} {todos}:\n{shown}"
+        );
+    }
 }

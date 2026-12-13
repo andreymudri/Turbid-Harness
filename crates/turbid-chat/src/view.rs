@@ -860,14 +860,6 @@ fn status_line(s: &ChatState, w: usize) -> Line<'static> {
         left.push(Span::raw(" "));
         left.push(Span::styled(text, st));
     }
-    let mut right = String::new();
-    let open = s.todos.iter().filter(|x| x.status != "completed").count();
-    if open > 0 && w < SIDE_MIN_WIDTH {
-        right.push_str(&format!(
-            "☐ {open} todo{}  ",
-            if open == 1 { "" } else { "s" }
-        ));
-    }
     let hint = if s.quit_armed() {
         "ctrl+c again to quit".to_owned()
     } else if !s.prompts.is_empty() {
@@ -881,8 +873,31 @@ fn status_line(s: &ChatState, w: usize) -> Line<'static> {
     } else {
         "^T route  ^R history  ^F find  alt+↑ tools  alt+,/. alt+p panel  F2 manage".to_owned()
     };
+    // A hint that says what a key does right now is never cut: the left blocks give way
+    // first, from the end, then the badge shrinks.
+    let urgent =
+        s.quit_armed() || !s.prompts.is_empty() || s.transcript.selected.is_some() || s.busy;
+    let mut left_w: usize = left.iter().map(|sp| width(&sp.content)).sum();
+    if urgent {
+        while left_w + width(&hint) + 1 > w && left.len() > 1 {
+            left.pop();
+            left_w = left.iter().map(|sp| width(&sp.content)).sum();
+        }
+        if left_w + width(&hint) + 1 > w
+            && let Some(badge) = left.first_mut()
+        {
+            let room = w.saturating_sub(width(&hint) + 1).max(1);
+            badge.content = truncate(&badge.content, room).into();
+            left_w = width(&badge.content);
+        }
+    }
+    let mut right = String::new();
+    let open = s.todos.iter().filter(|x| x.status != "completed").count();
+    let todos = format!("☐ {open} todo{}  ", if open == 1 { "" } else { "s" });
+    if open > 0 && w < SIDE_MIN_WIDTH && (!urgent || left_w + width(&todos) + width(&hint) < w) {
+        right.push_str(&todos);
+    }
     right.push_str(&hint);
-    let left_w: usize = left.iter().map(|sp| width(&sp.content)).sum();
     let room = w.saturating_sub(left_w + 1);
     let right = truncate(&right, room);
     let gap = w.saturating_sub(left_w + width(&right));

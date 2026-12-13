@@ -435,6 +435,7 @@ impl ChatState {
             text: o.text.clone(),
             images,
             queued: !self.attached,
+            dropped: false,
         });
         self.scroll = 0;
         if self.attached && matches!(self.status.engine, EngineState::Dead(_)) {
@@ -535,6 +536,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 // The switch failed; the earlier Claude Code is still running on its route.
                 // What was typed for the new route is not sent anywhere else.
                 let dropped = std::mem::take(&mut s.queue).len();
+                s.transcript.drop_queued();
                 if !s.images.is_empty() {
                     s.images.clear();
                     s.transcript.notice(
@@ -602,6 +604,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                         text,
                         images: 0,
                         queued: false,
+                        dropped: false,
                     }),
                     HistoryItem::Assistant(text) => s.transcript.push(Kind::Assistant {
                         text,
@@ -613,6 +616,18 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             s.transcript
                 .notice(format!("{n} earlier messages shown"), Level::Info);
         }
+        // Until the new route attaches, the old Claude Code still talks: its answers, echoes
+        // and results belong to the conversation being left, never to the one starting.
+        // Its permission requests still get an answer (they were dropped as denied).
+        Msg::Engine(EngineEvent::Line(l))
+            if s.pending_route.is_some()
+                && matches!(
+                    *l,
+                    Inbound::StreamEvent(_)
+                        | Inbound::Assistant(_)
+                        | Inbound::User(_)
+                        | Inbound::Result(_)
+                ) => {}
         Msg::Engine(e) => engine(s, e, &mut fx),
     }
     // Images go with the text that names them; an empty input names none.
@@ -1124,6 +1139,7 @@ fn relaunch(
             );
         }
         let dropped = std::mem::take(&mut s.queue).len();
+        s.transcript.drop_queued();
         if dropped > 0 {
             s.transcript.notice(
                 format!("{dropped} unsent message(s) of the old conversation dropped"),
