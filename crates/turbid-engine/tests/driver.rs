@@ -544,3 +544,88 @@ async fn a_fresh_relaunch_drops_any_resume_from_the_command_line() {
         );
     }
 }
+
+/// What the old child wrote after the relaunch was asked for still arrives, but always before
+/// `Switched`, and the new child's events always after it.
+#[tokio::test]
+async fn a_relaunch_marks_where_the_old_childs_lines_end() {
+    let fake = Fake::new(&[
+        json!({"expect": "control:initialize", "reply": {}}),
+        json!({"expect": "user"}),
+        json!({"sleep_ms": 400}),
+        json!({"echo_last": true}),
+        json!({"stream_text": {"text": "OLD ANSWER", "chunk": 50}}),
+        result_line(),
+        json!({"sleep_ms": 60000}),
+    ]);
+    let (h, mut rx) = fake.start("old");
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Ready(_)).then_some(())
+    })
+    .await;
+    let old = h.send_user(vec![out::text("old prompt")], "old prompt");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    write_scenario(
+        &fake.path("scenario.jsonl"),
+        &[json!({"expect": "control:initialize", "reply": {}})],
+    );
+    h.relaunch(fake.spec(&["--model", "m"]), None, "new");
+    let mut before = Vec::new();
+    loop {
+        match next(&mut rx).await {
+            EngineEvent::Switched => break,
+            EngineEvent::Spawned { .. } | EngineEvent::Ready(_) => {
+                panic!("the new child started before Switched")
+            }
+            e => before.push(e),
+        }
+    }
+    assert!(
+        before.iter().any(|e| matches!(e, EngineEvent::Line(l)
+            if matches!(&**l, Inbound::User(u) if u.uuid.as_deref() == Some(old.as_str())))),
+        "the old echo is drained before Switched"
+    );
+    assert!(
+        before
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Line(l) if matches!(&**l, Inbound::Result(_)))),
+        "the old result is drained before Switched"
+    );
+    loop {
+        match next(&mut rx).await {
+            EngineEvent::Ready(_) => break,
+            EngineEvent::Line(l) => {
+                assert!(
+                    !matches!(&*l, Inbound::User(_) | Inbound::Result(_)),
+                    "nothing old after Switched: {l:?}"
+                );
+            }
+            _ => {}
+        }
+    }
+    h.shutdown();
+}
+
+/// A relaunch that arrives while the engine waits out a restart says `Switched` too.
+#[tokio::test]
+async fn a_relaunch_during_a_restart_wait_says_switched() {
+    let fake = Fake::new(&[json!({"die": 2})]);
+    let (h, mut rx) = fake.start("chat-b");
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Restarting { attempt: 3, .. }).then_some(())
+    })
+    .await;
+    write_scenario(
+        &fake.path("scenario.jsonl"),
+        &[json!({"expect": "control:initialize", "reply": {}})],
+    );
+    h.relaunch(fake.spec(&["--model", "m"]), None, "chat-new");
+    let switched_first = until(&mut rx, |e| match e {
+        EngineEvent::Switched => Some(true),
+        EngineEvent::Spawned { .. } | EngineEvent::Ready(_) => Some(false),
+        _ => None,
+    })
+    .await;
+    h.shutdown();
+    assert!(switched_first, "the new child started with no Switched");
+}

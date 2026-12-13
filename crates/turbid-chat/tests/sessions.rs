@@ -9,6 +9,7 @@ use std::path::Path;
 use turbid_chat::RouteChoice;
 use turbid_chat::sessions::{self, HistoryItem, SessionRoute};
 use turbid_chat::state::{ChatState, Effect, Msg, update};
+use turbid_engine::EngineEvent;
 use turbid_tui::theme::ChatTheme;
 
 fn key(code: KeyCode) -> Msg {
@@ -90,6 +91,7 @@ fn chat(route: &str, routes: &[&str]) -> ChatState {
             notes: vec![],
         },
     );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
     s
 }
 

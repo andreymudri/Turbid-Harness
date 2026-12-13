@@ -6,11 +6,11 @@ expression: text(&b)
 
 
 
+── 1 · claude · … ──────────────────────────────────────────
+◉ hi
+┃
+┃ Hello, wor▌
 
-
-> hi
-
-● Hello, wor
 ────────────────────────────────────────────────────────────
-> Esc to interrupt · type the next message
- claude  · ✽ working… 1s                    esc to interrupt
+❯ Esc to interrupt · type the next message
+ CLAUDE  ✽ working… 1s                      esc to interrupt
