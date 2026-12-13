@@ -160,6 +160,9 @@ impl Block {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct At(usize, Option<usize>);
 
+/// `fold_below`, `no_ack_before`, `session_start` and `user_ids` before a new session.
+type SessionMarks = (usize, usize, usize, Vec<(usize, String)>);
+
 /// Where the live text of a stream goes, keyed by (parent tool, block index).
 type LiveKey = (Option<String>, u64);
 
@@ -188,6 +191,10 @@ pub struct Transcript {
     pub selected: Option<usize>,
     /// Goes into the next turn's separator.
     note: Option<String>,
+    /// Blocks from here on belong to the current session: a fold of an earlier turn ends here.
+    session_start: usize,
+    /// What `new_session` changed, to put back if the new session never starts.
+    undo: Option<SessionMarks>,
 }
 
 impl Transcript {
@@ -242,10 +249,32 @@ impl Transcript {
     /// The conversation goes on in a new session (local to Claude): what is on screen stays,
     /// folded, but nothing of it is ever acknowledged, rewound to or answered again.
     pub fn new_session(&mut self, note: impl Into<String>) {
+        self.undo = Some((
+            self.fold_below,
+            self.no_ack_before,
+            self.session_start,
+            std::mem::take(&mut self.user_ids),
+        ));
         self.leave(note);
         self.fold_below = self.turns + 1;
         self.no_ack_before = self.blocks.len();
-        self.user_ids.clear();
+        self.session_start = self.blocks.len();
+    }
+
+    /// The new session started: there is nothing to put back any more.
+    pub fn session_started(&mut self) {
+        self.undo = None;
+    }
+
+    /// The new session never started and the old one goes on: its turns unfold and its
+    /// messages can be rewound to again.
+    pub fn session_failed(&mut self) {
+        if let Some((fold_below, no_ack_before, session_start, user_ids)) = self.undo.take() {
+            self.fold_below = fold_below;
+            self.no_ack_before = no_ack_before;
+            self.session_start = session_start;
+            self.user_ids = user_ids;
+        }
     }
 
     /// Open turns will get no result now; the next separator says why.
@@ -555,7 +584,8 @@ impl Transcript {
 
     /// Mark the first queued user message as sent.
     pub fn sent(&mut self) {
-        for b in &mut self.blocks {
+        // Only this session's messages: an earlier one's queue was dropped, not sent.
+        for b in self.blocks.iter_mut().skip(self.session_start) {
             if let Kind::User { queued, .. } = &mut b.kind
                 && *queued
             {
@@ -575,9 +605,13 @@ impl Transcript {
             let b = &self.blocks[i];
             match &b.kind {
                 Kind::Turn(t) => {
-                    let end = (i + 1..n)
+                    let mut end = (i + 1..n)
                         .find(|&j| matches!(self.blocks[j].kind, Kind::Turn(_)))
                         .unwrap_or(n);
+                    // What came after the session ended (its notices) is never folded away.
+                    if i < self.session_start {
+                        end = end.min(self.session_start);
+                    }
                     let open = self.detail || self.toggles.get(&i).copied().unwrap_or(false);
                     if t.n < self.fold_below && !open {
                         out.push(Unit::Fold { start: i, end });
@@ -658,16 +692,27 @@ impl Transcript {
         if open { start } else { last }
     }
 
-    /// Open whatever hides block `index`, so it can be scrolled to.
+    /// Open whatever hides block `index` (a group inside a folded turn too), so it can be
+    /// scrolled to.
     pub fn reveal(&mut self, index: usize) {
+        for _ in 0..2 {
+            self.reveal_once(index);
+        }
+    }
+
+    fn reveal_once(&mut self, index: usize) {
         for u in self.units() {
             match u {
-                Unit::Fold { start, end }
-                | Unit::Group {
+                // A fold's first block is its separator, always shown; a closed group hides
+                // all of its blocks.
+                Unit::Fold { start, end } if (start + 1..end).contains(&index) => {
+                    self.toggles.insert(start, true);
+                }
+                Unit::Group {
                     start,
                     end,
                     open: false,
-                } if (start..end).contains(&index) && index != start => {
+                } if (start..end).contains(&index) => {
                     self.toggles.insert(start, true);
                 }
                 _ => {}

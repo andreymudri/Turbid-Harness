@@ -13,4 +13,4 @@ expression: text(&b)
 
 ────────────────────────────────────────────────────────────
 ❯ Esc to interrupt · type the next message
- CLAUDE  default  ✽ working… 1s             esc to interrupt
+ CLAUDE  ✽ working… 1s                      esc to interrupt

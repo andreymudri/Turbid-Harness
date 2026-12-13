@@ -514,6 +514,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             s.ever_attached = true;
             s.pending_route = None;
             s.transcript.local = maybe_local(&route);
+            s.transcript.session_started();
             s.status.route = route;
             s.status.engine = EngineState::Booting;
             for n in notes {
@@ -544,6 +545,8 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 s.attached = true;
                 s.status.engine = EngineState::Ready;
                 s.transcript.local = maybe_local(&s.status.route);
+                // A switch to a new session that failed: the old session goes on.
+                s.transcript.session_failed();
                 s.transcript.leave(format!(
                     "could not switch to {}",
                     wanted.as_deref().unwrap_or("the new route")
@@ -667,19 +670,19 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
             fx.push(Effect::Manage);
             return;
         }
-        KeyCode::Char(',' | '<') if alt => {
+        KeyCode::Char(',' | '<') if alt && !ctrl => {
             set_side_width(s, s.side_width.saturating_sub(2));
             s.side_hidden = false;
             fx.push(save_layout(s));
             return;
         }
-        KeyCode::Char('.' | '>') if alt => {
+        KeyCode::Char('.' | '>') if alt && !ctrl => {
             set_side_width(s, s.side_width + 2);
             s.side_hidden = false;
             fx.push(save_layout(s));
             return;
         }
-        KeyCode::Char('p') if alt => {
+        KeyCode::Char('p') if alt && !ctrl => {
             s.side_hidden = !s.side_hidden;
             fx.push(save_layout(s));
             return;

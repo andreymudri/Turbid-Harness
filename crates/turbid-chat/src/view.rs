@@ -294,7 +294,14 @@ fn side_lines(s: &ChatState, w: usize, h: usize) -> Vec<Line<'static>> {
             .iter()
             .map(|(r, l)| {
                 let k = ((r / max) * 7.0).round().clamp(0.0, 7.0) as usize;
-                Span::styled(BARS[k], t.side(*l))
+                // Without colour, local bars are underlined.
+                let st = if t.syntax || !*l {
+                    t.side(*l)
+                } else {
+                    t.side(*l)
+                        .add_modifier(ratatui::style::Modifier::UNDERLINED)
+                };
+                Span::styled(BARS[k], st)
             })
             .collect();
         spans.push(Span::raw(
@@ -328,7 +335,7 @@ fn side_lines(s: &ChatState, w: usize, h: usize) -> Vec<Line<'static>> {
             let full = usize::try_from(pct).unwrap_or(0) * inner / 100;
             ctx.push(Line::from(vec![
                 Span::styled("━".repeat(full), t.side(local)),
-                Span::styled("━".repeat(inner - full), t.rule),
+                Span::styled(meter_empty(t).repeat(inner - full), t.rule),
             ]));
             let a = format!("{pct}% used");
             let b = format!("{} of {}", tokens(s.status.context_tokens), tokens(win));
@@ -772,6 +779,11 @@ fn tokens(n: u64) -> String {
     }
 }
 
+/// The empty part of a meter: a thinner line without colour, where both parts look alike.
+fn meter_empty(t: &turbid_tui::theme::ChatTheme) -> &'static str {
+    if t.syntax { "━" } else { "─" }
+}
+
 /// How many tokens the model's context holds, when known: Claude's models; a local route's
 /// window is not reported by Claude Code.
 fn context_window(s: &ChatState) -> Option<u64> {
@@ -805,16 +817,23 @@ fn status_line(s: &ChatState, w: usize) -> Line<'static> {
         "bypassPermissions" => ("⏵⏵ bypass", t.seg_mode.patch(t.base.fail)),
         _ => ("default", t.seg_mode),
     };
-    left.push(Span::styled(format!(" {mode} "), mode_style));
+    if w >= 100 || mode != "default" {
+        left.push(Span::styled(format!(" {mode} "), mode_style));
+    }
+    // Narrow: the hints matter more than the meter.
     if let Some(win) = context_window(s)
         && s.status.context_tokens > 0
+        && w >= 100
     {
         let pct = (s.status.context_tokens.saturating_mul(100) / win).min(100);
         let cells = 10usize;
         let full = usize::try_from(pct).unwrap_or(0) * cells / 100;
         left.push(Span::styled(" ctx ", t.seg_ctx));
         left.push(Span::styled("━".repeat(full), t.seg_ctx.patch(route)));
-        left.push(Span::styled("━".repeat(cells - full), t.meter_empty));
+        left.push(Span::styled(
+            meter_empty(t).repeat(cells - full),
+            t.meter_empty,
+        ));
         left.push(Span::styled(format!(" {pct}% "), t.seg_ctx));
     }
     let spin = SPINNER[usize::try_from(s.now_ms / 120).unwrap_or(0) % SPINNER.len()];

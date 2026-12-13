@@ -18,7 +18,7 @@ expression: text(&b)
                                                                                        ╰───────────────────────────────╯
 
                                                                                        ╭─ context ──────────── claude ─╮
-                                                                                       │ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ │
+                                                                                       │ ───────────────────────────── │
                                                                                        │ 0% used         121 of 200.0k │
                                                                                        ╰───────────────────────────────╯
 
@@ -41,4 +41,4 @@ expression: text(&b)
    3. No, and tell Claude what to do differently (esc)
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ❯ Esc to interrupt · type the next message
- CLAUDE  claude-sonnet-5-5  default  ctx ━━━━━━━━━━ 0%  ✢ thinking… 0s                     enter to choose · esc to deny
+ CLAUDE  claude-sonnet-5-5  default  ctx ────────── 0%  ✢ thinking… 0s                     enter to choose · esc to deny

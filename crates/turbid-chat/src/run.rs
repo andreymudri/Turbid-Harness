@@ -625,26 +625,46 @@ pub fn save_layout(
 }
 
 /// The checked-out branch, read from `.git/HEAD` (a worktree's `.git` file is followed).
+/// Only small regular files are read: a FIFO or a huge file in an untrusted folder must not
+/// hang or bloat the start.
 pub fn git_branch(dir: &std::path::Path) -> Option<String> {
     for d in dir.ancestors() {
         let git = d.join(".git");
         let head = if git.is_dir() {
             git.join("HEAD")
         } else if git.is_file() {
-            let text = std::fs::read_to_string(&git).ok()?;
+            let text = small_file(&git)?;
             let path = text.strip_prefix("gitdir:")?.trim();
             d.join(path).join("HEAD")
         } else {
             continue;
         };
-        let text = std::fs::read_to_string(head).ok()?;
+        let text = small_file(&head)?;
         let text = text.trim();
-        return Some(match text.strip_prefix("ref: refs/heads/") {
-            Some(b) => b.to_owned(),
-            None => text.get(..7).unwrap_or(text).to_owned(),
-        });
+        return match text.strip_prefix("ref: refs/heads/") {
+            // A reftable repository keeps a placeholder here.
+            Some(".invalid") => None,
+            Some(b) => Some(b.to_owned()),
+            None => Some(text.get(..7).unwrap_or(text).to_owned()),
+        };
     }
     None
+}
+
+/// A regular file of at most 4 KiB, as text.
+fn small_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
 }
 
 #[cfg(test)]

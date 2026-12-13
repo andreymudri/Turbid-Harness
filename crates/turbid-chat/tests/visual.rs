@@ -736,3 +736,441 @@ fn a_failed_switch_goes_back_to_the_old_route_colour_and_says_so() {
     );
     assert_eq!(cell_in_row(&b, "after", 0).fg, AMBER);
 }
+
+// Phase gate (C4) findings, each with the test that failed before its fix.
+
+fn echo(s: &mut ChatState, uuid: &str, text: &str) {
+    update(
+        s,
+        line(
+            json!({"type": "user", "isReplay": true, "uuid": uuid, "message": {"role": "user", "content": text}}),
+        ),
+    );
+}
+
+fn local_turn_then_switch_to_claude() -> ChatState {
+    let mut s = on(ChatTheme::plain(), "local:qwen");
+    send(&mut s, "a secret prompt");
+    echo(&mut s, "u-local", "a secret prompt");
+    say(&mut s, "m1", "LOCAL ANSWER");
+    result(&mut s, 3_000, 0.0, 10);
+    send(&mut s, "/route claude");
+    s
+}
+
+#[test]
+fn gate_the_switch_notices_are_not_folded_away() {
+    let mut s = local_turn_then_switch_to_claude();
+    let shown = text(&draw(&mut s, 100, 30));
+    assert!(
+        shown.contains("Now on Claude, in a fresh session"),
+        "{shown}"
+    );
+    assert!(shown.contains("kept on this machine (not sent)"), "{shown}");
+}
+
+#[test]
+fn gate_a_failed_switch_to_claude_gives_the_local_session_back() {
+    let mut s = local_turn_then_switch_to_claude();
+    update(&mut s, Msg::AttachFailed("no backend".into()));
+    let shown = text(&draw(&mut s, 100, 30));
+    assert!(shown.contains("Could not switch to claude"), "{shown}");
+    assert!(
+        shown.contains("LOCAL ANSWER"),
+        "the local turns are this session again: {shown}"
+    );
+    assert!(!shown.contains("earlier session, not sent"), "{shown}");
+    assert_eq!(
+        s.transcript.user_messages(),
+        vec![("u-local".to_owned(), "a secret prompt".to_owned())],
+        "the running local session can be rewound again"
+    );
+}
+
+#[test]
+fn gate_claudes_first_echo_never_binds_to_a_local_prompt() {
+    let mut s = local_turn_then_switch_to_claude();
+    attach(&mut s, "claude");
+    send(&mut s, "next");
+    echo(&mut s, "u-claude", "next");
+    assert_eq!(
+        s.transcript.user_messages(),
+        vec![("u-claude".to_owned(), "next".to_owned())]
+    );
+}
+
+#[test]
+fn gate_a_search_hit_in_a_one_tool_run_opens_it() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    send(&mut s, "look");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "a1", "content": [{"type": "tool_use", "id": "t1", "name": "Grep", "input": {"pattern": "split"}}]}}),
+        ),
+    );
+    update(
+        &mut s,
+        line(
+            json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "zqxw found here"}]}}),
+        ),
+    );
+    say(&mut s, "a2", "answer");
+    result(&mut s, 1_000, 0.01, 5);
+    assert!(!text(&draw(&mut s, 100, 30)).contains("zqxw found"));
+    update(&mut s, key(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    for c in "zqxw".chars() {
+        update(&mut s, key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert!(text(&draw(&mut s, 100, 30)).contains("zqxw found"));
+}
+
+#[test]
+fn gate_a_dropped_local_queue_is_not_marked_sent_by_claude() {
+    let mut s = on(ChatTheme::plain(), "local:qwen");
+    s.routes.push("local:llama".into());
+    send(&mut s, "/route local:llama");
+    send(&mut s, "old local queued");
+    send(&mut s, "/route claude");
+    send(&mut s, "new for claude");
+    attach(&mut s, "claude");
+    let queued = |s: &ChatState, want: &str| {
+        s.transcript.blocks.iter().find_map(|b| match &b.kind {
+            turbid_chat::transcript::Kind::User { text, queued, .. } if text == want => {
+                Some(*queued)
+            }
+            _ => None,
+        })
+    };
+    assert_eq!(
+        queued(&s, "new for claude"),
+        Some(false),
+        "this one was sent"
+    );
+    assert_eq!(
+        queued(&s, "old local queued"),
+        Some(true),
+        "this one never was"
+    );
+}
+
+#[test]
+fn gate_a_queued_turn_survives_a_same_session_switch() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    s.routes.push("local:llama".into());
+    send(&mut s, "in flight");
+    send(&mut s, "/route local:qwen");
+    send(&mut s, "typed during switch");
+    send(&mut s, "/route local:llama");
+    let states = turn_states(&s);
+    assert_eq!(states, vec![(1, true, None), (2, false, None)]);
+    attach(&mut s, "local:llama");
+    result(&mut s, 2_000, 0.0, 5);
+    assert_eq!(
+        turn_states(&s),
+        vec![(1, true, None), (2, false, Some(2_000))]
+    );
+}
+
+#[test]
+fn gate_git_branch_reads_only_small_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = dir.path().join(".git");
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\r\n").unwrap();
+    assert_eq!(
+        turbid_chat::run::git_branch(dir.path()).as_deref(),
+        Some("main")
+    );
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+    assert_eq!(
+        turbid_chat::run::git_branch(dir.path()),
+        None,
+        "reftable placeholder"
+    );
+    std::fs::write(git.join("HEAD"), "x".repeat(10_000)).unwrap();
+    assert_eq!(turbid_chat::run::git_branch(dir.path()), None, "too big");
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(git.join("HEAD")).unwrap();
+        let ok = std::process::Command::new("mkfifo")
+            .arg(git.join("HEAD"))
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let p = dir.path().to_owned();
+            std::thread::spawn(move || {
+                let _ = tx.send(turbid_chat::run::git_branch(&p));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+            assert_eq!(got, Ok(None), "a FIFO must not hang the start");
+        }
+    }
+}
+
+#[test]
+fn gate_without_colour_meters_and_pace_still_read() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    send(&mut s, "one");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 100000, "output_tokens": 0}}}),
+        ),
+    );
+    result(&mut s, 1_000, 0.01, 100);
+    let shown = text(&draw(&mut s, 140, 40));
+    let ctx_row = shown
+        .lines()
+        .find(|l| l.contains("│ ━") && l.contains('─'))
+        .unwrap_or_default();
+    assert!(
+        !ctx_row.is_empty(),
+        "filled and empty parts differ: {shown}"
+    );
+    let bar = shown.lines().last().unwrap();
+    assert!(bar.contains("ctx ━━━━━─────"), "{bar}");
+    send(&mut s, "/route local:qwen");
+    attach(&mut s, "local:qwen");
+    send(&mut s, "two");
+    result(&mut s, 1_000, 0.0, 300);
+    let b = draw(&mut s, 140, 40);
+    let shown = text(&b);
+    // The local pace bar is underlined, the Claude one is not.
+    let pace_row = shown.lines().position(|l| l.contains("tok/s")).unwrap();
+    let y = u16::try_from(pace_row).unwrap();
+    let marks: Vec<bool> = (0..140)
+        .map(|x| &b[(x, y)])
+        .filter(|c| "▁▂▃▄▅▆▇█".contains(c.symbol()))
+        .map(|c| c.modifier.contains(Modifier::UNDERLINED))
+        .collect();
+    assert_eq!(marks, vec![false, true], "{shown}");
+}
+
+#[test]
+fn gate_altgr_characters_do_not_resize_the_panel() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    let before = panel_width(&mut s, 160);
+    let fx = update(
+        &mut s,
+        key(
+            KeyCode::Char('>'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ),
+    );
+    assert!(fx.is_empty());
+    assert_eq!(panel_width(&mut s, 160), before);
+}
+
+#[test]
+fn gate_narrow_status_keeps_the_permission_hint() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    send(&mut s, "x");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m1", "model": "claude-sonnet-5-5", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 1000, "output_tokens": 0}}}),
+        ),
+    );
+    update(
+        &mut s,
+        line(
+            json!({"type": "control_request", "request_id": "r1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}, "tool_use_id": "t1"}}),
+        ),
+    );
+    let shown = text(&draw(&mut s, 80, 24));
+    assert!(
+        shown.lines().last().unwrap().contains("esc to deny"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn gate_the_local_context_box_says_the_window_is_unknown() {
+    let mut s = on(ChatTheme::plain(), "local:qwen");
+    send(&mut s, "hi");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 9000, "output_tokens": 0}}}),
+        ),
+    );
+    let shown = text(&draw(&mut s, 140, 40));
+    assert!(shown.contains("9.0k in context"), "{shown}");
+    assert!(shown.contains("window not reported"), "{shown}");
+    assert!(!shown.contains("% used"), "{shown}");
+}
+
+#[test]
+fn gate_a_long_plan_is_cut_and_the_other_boxes_stay() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    let todos: Vec<Value> = (0..30)
+        .map(|i| json!({"content": format!("step {i}"), "status": "pending", "activeForm": "x"}))
+        .collect();
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "t9", "name": "TodoWrite", "input": {"todos": todos}}]}}),
+        ),
+    );
+    let shown = text(&draw(&mut s, 140, 30));
+    assert!(shown.contains("more"), "{shown}");
+    assert!(shown.contains("╭─ context"), "{shown}");
+}
+
+#[test]
+fn gate_a_drag_saves_only_on_release() {
+    use turbid_chat::state::MouseKind;
+    let mut s = on(ChatTheme::plain(), "claude");
+    panel_width(&mut s, 160);
+    let edge = s.side_at.unwrap();
+    assert!(
+        update(
+            &mut s,
+            Msg::Mouse {
+                kind: MouseKind::Down,
+                col: edge
+            }
+        )
+        .is_empty()
+    );
+    assert!(
+        update(
+            &mut s,
+            Msg::Mouse {
+                kind: MouseKind::Drag,
+                col: edge - 4
+            }
+        )
+        .is_empty()
+    );
+    assert!(
+        update(
+            &mut s,
+            Msg::Mouse {
+                kind: MouseKind::Drag,
+                col: edge - 8
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        update(
+            &mut s,
+            Msg::Mouse {
+                kind: MouseKind::Up,
+                col: edge - 8
+            }
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn gate_the_cursor_takes_the_local_colour_too() {
+    let mut s = on(ChatTheme::dark(), "local:qwen");
+    send(&mut s, "hi");
+    let ev = |e: Value| line(json!({"type": "stream_event", "event": e}));
+    update(
+        &mut s,
+        ev(json!({"type": "message_start", "message": {"id": "m1"}})),
+    );
+    update(
+        &mut s,
+        ev(
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Hello"}}),
+        ),
+    );
+    let b = draw(&mut s, 80, 20);
+    assert_eq!(cell_in_row(&b, "Hello▌", 7).fg, TEAL);
+}
+
+#[test]
+fn gate_inline_code_is_highlighted_or_bold_without_colour() {
+    for (theme, plain) in [(ChatTheme::dark(), false), (ChatTheme::plain(), true)] {
+        let mut s = on(theme, "claude");
+        send(&mut s, "hi");
+        say(&mut s, "m1", "run `zz` now");
+        let b = draw(&mut s, 80, 20);
+        let w = b.area.width;
+        let row: Vec<String> = b
+            .content
+            .chunks(w as usize)
+            .map(|r| r.iter().map(|c| c.symbol()).collect())
+            .collect();
+        let y = row.iter().position(|r| r.contains("run zz now")).unwrap();
+        let x = row[y].chars().position(|c| c == 'z').unwrap();
+        let c = &b[(u16::try_from(x).unwrap(), u16::try_from(y).unwrap())];
+        if plain {
+            assert!(c.modifier.contains(Modifier::BOLD));
+        } else {
+            assert_eq!(c.fg, turbid_tui::theme::INLINE_CODE);
+            assert_eq!(c.bg, turbid_tui::theme::INLINE_CODE_BG);
+        }
+    }
+}
+
+#[test]
+fn gate_alt_up_and_down_walk_the_groups_and_a_fold_closes_again() {
+    let mut s = on(ChatTheme::plain(), "claude");
+    send(&mut s, "look");
+    tools_then_answer(&mut s);
+    send(&mut s, "again");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "b1", "content": [{"type": "tool_use", "id": "t3", "name": "Glob", "input": {"pattern": "*.rs"}}]}}),
+        ),
+    );
+    // The newest run is still the tail: open while Claude may add tools.
+    update(
+        &mut s,
+        line(
+            json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t3", "content": "a.rs"}]}}),
+        ),
+    );
+    assert!(!text(&draw(&mut s, 100, 40)).contains("▸ 1 tool"));
+    say(&mut s, "b2", "done");
+    let groups = s.transcript.foldables();
+    assert_eq!(groups.len(), 2);
+    update(&mut s, key(KeyCode::Up, KeyModifiers::ALT));
+    assert_eq!(s.transcript.selected, Some(groups[1]));
+    update(&mut s, key(KeyCode::Up, KeyModifiers::ALT));
+    assert_eq!(s.transcript.selected, Some(groups[0]));
+    update(&mut s, key(KeyCode::Down, KeyModifiers::ALT));
+    assert_eq!(s.transcript.selected, Some(groups[1]));
+    update(&mut s, key(KeyCode::Down, KeyModifiers::ALT));
+    assert_eq!(s.transcript.selected, None);
+}
+
+#[test]
+fn gate_an_opened_earlier_turn_closes_again() {
+    let mut s = local_turn_then_switch_to_claude();
+    attach(&mut s, "claude");
+    update(&mut s, key(KeyCode::Up, KeyModifiers::ALT));
+    update(&mut s, key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(text(&draw(&mut s, 100, 30)).contains("LOCAL ANSWER"));
+    update(&mut s, key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!text(&draw(&mut s, 100, 30)).contains("LOCAL ANSWER"));
+}
+
+#[test]
+fn gate_the_layout_file_refuses_links_and_big_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = turbid_chat::run::layout_file(&dir.path().join("chat.db"));
+    std::fs::write(&path, r#"{"side_width": 9999}"#).unwrap();
+    assert_eq!(turbid_chat::run::load_layout(&path), Some((400, false)));
+    std::fs::write(&path, " ".repeat(5000)).unwrap();
+    assert_eq!(turbid_chat::run::load_layout(&path), None);
+    #[cfg(unix)]
+    {
+        let real = dir.path().join("real.json");
+        std::fs::write(&real, r#"{"side_width": 40}"#).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert_eq!(turbid_chat::run::load_layout(&path), None);
+    }
+    assert!(turbid_chat::run::save_layout(&dir.path().join("missing/x.json"), 30, false).is_err());
+}

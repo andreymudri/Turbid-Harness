@@ -259,8 +259,9 @@ pub fn cooked(stty: &str) -> bool {
 /// The `p`th percentile (0–100) of `xs`.
 pub fn percentile(xs: &mut [Duration], p: f64) -> Duration {
     xs.sort();
-    let i = ((p / 100.0) * (xs.len() as f64 - 1.0)).ceil() as usize;
-    xs[i.min(xs.len() - 1)]
+    // Nearest rank: p95 of 20 samples is the 19th, so one outlier alone cannot fail a gate.
+    let rank = ((p / 100.0) * xs.len() as f64).ceil() as usize;
+    xs[rank.clamp(1, xs.len()) - 1]
 }
 
 /// Resident memory of `pid`, in bytes.

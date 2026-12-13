@@ -19,7 +19,7 @@ expression: text(&b)
                                                                                                                                                                        ╰───────────────────────────────╯
 
                                                                                                                                                                        ╭─ context ──────────── claude ─╮
-                                                                                                                                                                       │ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ │
+                                                                                                                                                                       │ ───────────────────────────── │
                                                                                                                                                                        │ 0% used         121 of 200.0k │
                                                                                                                                                                        ╰───────────────────────────────╯
 
@@ -61,4 +61,4 @@ expression: text(&b)
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ❯ Message Claude · / for commands · @ for files · shift+tab for modes
- CLAUDE  claude-sonnet-5-5  default  ctx ━━━━━━━━━━ 0%                                                                        ^T route  ^R history  ^F find  alt+↑ tools  alt+,/. alt+p panel  F2 manage
+ CLAUDE  claude-sonnet-5-5  default  ctx ────────── 0%                                                                        ^T route  ^R history  ^F find  alt+↑ tools  alt+,/. alt+p panel  F2 manage
