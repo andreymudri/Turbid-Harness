@@ -41,6 +41,11 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ),
     ("status", "", "Version, route, model, session and context"),
     ("hooks", "", "List the hooks your Claude Code settings run"),
+    (
+        "rewind",
+        "",
+        "Rewind the files to before an earlier message (also Esc twice)",
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

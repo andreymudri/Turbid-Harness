@@ -98,6 +98,7 @@ environment"), então o Turbid faz esses ele mesmo:
 |---|---|
 | `/memory [project\|local\|user]` | abre `./CLAUDE.md`, `./CLAUDE.local.md` ou `~/.claude/CLAUDE.md` no seu editor; o Claude Code lê o arquivo na próxima vez que iniciar (`/clear` ou uma troca de rota) |
 | `/add-dir <caminho>` | reinicia o Claude Code na mesma rota e sessão com `--add-dir <caminho>`; os próximos inícios mantêm a pasta, mas uma pasta adicionada numa rota local nunca vai para o Claude; uma pasta que sumiu é pulada com um aviso |
+| `/rewind` | a lista de rewind, como Esc duas vezes: arquivos de volta para antes de uma mensagem |
 | `/export [arquivo]` | grava a conversa em Markdown (por padrão `turbid-export-<hora>.md` na pasta do projeto; `~/` funciona); o arquivo só pode ser lido por você e nunca substitui um arquivo existente |
 | `/status` | versão do Claude Code, rota, modelo, modo, sessão, contexto e pastas adicionadas |
 | `/hooks` | lista os hooks das suas configurações de usuário, projeto e locais (só leitura) |

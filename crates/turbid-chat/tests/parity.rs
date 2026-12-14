@@ -502,3 +502,23 @@ fn local_folders_come_back_when_the_switch_to_claude_fails() {
     attach(&mut s, "claude");
     assert!(relaunch_of(&enter(&mut s, "/clear")).add_dirs.is_empty());
 }
+
+/// `/rewind` by name, as in Claude Code (its headless mode refuses it): the same picker as Esc
+/// twice, and never sent to Claude Code.
+#[test]
+fn rewind_by_name_opens_the_rewind_picker() {
+    let mut s = on("claude");
+    assert!(enter(&mut s, "/rewind").is_empty());
+    assert!(notices(&s).contains("Nothing to rewind to yet"));
+    enter(&mut s, "first");
+    update(
+        &mut s,
+        line(
+            json!({"type": "user", "isReplay": true, "uuid": "u1", "message": {"role": "user", "content": "first"}}),
+        ),
+    );
+    result(&mut s);
+    let fx = enter(&mut s, "/rewind");
+    assert!(sent_text(&fx).is_none(), "not sent to Claude Code");
+    assert!(s.picker.is_some(), "the rewind picker is open");
+}

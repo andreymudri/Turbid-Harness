@@ -1108,7 +1108,7 @@ mode · Ctrl+T switch route · PgUp/PgDn scroll · Ctrl+Z suspend · @ attach a 
 an image · Ctrl+R earlier prompts · Ctrl+F find in the conversation · Ctrl+G edit the input in \
 $EDITOR · !command runs it here and sends its output with the next message.\n\
 Commands: /model, /permissions, /resume, /route claude|local[:backend], /clear, /memory, \
-/add-dir, /export, /status, /hooks, /help; any other /command goes to Claude Code (built-ins, \
+/add-dir, /export, /status, /hooks, /rewind, /help; any other /command goes to Claude Code (built-ins, \
 your commands, plugin skills).\n\
 Privacy: switching from a local route to Claude starts a fresh session; nothing from the local \
 session is sent.";
@@ -1197,6 +1197,7 @@ fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
             markdown: crate::parity::export(&s.transcript),
         }),
         "hooks" => fx.push(Effect::LoadHooks),
+        "rewind" => open_rewind(s),
         "status" => s.transcript.notice(status_text(s), Level::Info),
         "add-dir" => add_dir(s, args.trim(), fx),
         _ => {}

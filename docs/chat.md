@@ -93,6 +93,7 @@ environment"), so Turbid does them itself:
 |---|---|
 | `/memory [project\|local\|user]` | opens `./CLAUDE.md`, `./CLAUDE.local.md` or `~/.claude/CLAUDE.md` in your editor; Claude Code reads it at its next start (`/clear` or a route switch) |
 | `/add-dir <path>` | restarts Claude Code on the same route and session with `--add-dir <path>`; later launches keep it, except that a folder added on a local route is never passed to Claude; a folder that is gone is skipped with a note |
+| `/rewind` | the rewind list, as Esc twice: files back to before an earlier message |
 | `/export [file]` | writes the conversation as Markdown (default `turbid-export-<time>.md` in the project folder; `~/` works); the file is readable by you only and an existing file is never replaced |
 | `/status` | Claude Code's version, route, model, mode, session, context and added folders |
 | `/hooks` | lists the hooks in your user, project and local settings (read-only) |
