@@ -1506,3 +1506,53 @@ fn gate_a_failed_switch_after_the_engine_died_says_so_and_is_not_busy() {
         turbid_chat::state::EngineState::Dead(_)
     ));
 }
+
+/// The meter follows the window Claude Code reports for the model (`modelUsage.<model>.
+/// contextWindow` on the result), not a guess from the model's name.
+#[test]
+fn the_context_meter_follows_the_window_claude_code_reports() {
+    let mut s = on(ChatTheme::dark(), "claude");
+    update(
+        &mut s,
+        line(
+            json!({"type": "system", "subtype": "init", "session_id": "s1", "model": "claude-opus-5-5"}),
+        ),
+    );
+    send(&mut s, "one");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 100000, "output_tokens": 0}}}),
+        ),
+    );
+    update(
+        &mut s,
+        line(
+            json!({"type": "result", "subtype": "success", "duration_ms": 10, "total_cost_usd": 0.0,
+            "usage": {"output_tokens": 1},
+            "modelUsage": {
+                "claude-haiku-5-5": {"contextWindow": 200000},
+                "claude-opus-5-5": {"contextWindow": 1000000, "maxOutputTokens": 128000}
+            }}),
+        ),
+    );
+    let shown = text(&draw(&mut s, 140, 40));
+    assert!(
+        shown.contains("100.0k of 1.0M"),
+        "window from modelUsage:\n{shown}"
+    );
+    assert!(shown.contains("10% used"), "{shown}");
+    // A route change forgets the reported window until the next result says it again.
+    send(&mut s, "/route local:qwen");
+    attach(&mut s, "local:qwen");
+    send(&mut s, "/route claude");
+    attach(&mut s, "claude");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": "x"}], "usage": {"input_tokens": 100000, "output_tokens": 0}}}),
+        ),
+    );
+    let shown = text(&draw(&mut s, 140, 40));
+    assert!(!shown.contains("of 1.0M"), "stale window kept:\n{shown}");
+}

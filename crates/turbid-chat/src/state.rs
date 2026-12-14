@@ -63,6 +63,8 @@ pub struct Status {
     pub cost_usd: f64,
     /// Tokens in the context at the last answer (prompt, cache and output).
     pub context_tokens: u64,
+    /// The context window Claude Code reported for the model on the last result, if any.
+    pub context_window: Option<u64>,
     pub session: Option<String>,
     pub version: Option<String>,
 }
@@ -344,6 +346,7 @@ impl ChatState {
                 output_tokens: 0,
                 cost_usd: 0.0,
                 context_tokens: 0,
+                context_window: None,
                 session: None,
                 version: None,
             },
@@ -538,6 +541,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             s.transcript.local = maybe_local(&route);
             s.transcript.session_started();
             s.status.route = route;
+            s.status.context_window = None;
             s.status.engine = EngineState::Booting;
             for n in notes {
                 s.transcript
@@ -1034,7 +1038,7 @@ fn set_model(s: &mut ChatState, model: &str, fx: &mut Vec<Effect>) {
     fx.push(Effect::Control(ControlOut::SetModel {
         model: Some(model.to_owned()),
     }));
-    s.status.model = model.to_owned();
+    set_status_model(s, model.to_owned());
     s.transcript
         .notice(format!("Model set to {model}"), Level::Info);
 }
@@ -1682,7 +1686,7 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
                     .find(|m| m.value == "default")
                     .and_then(|m| m.resolved_model.clone())
             {
-                s.status.model = m;
+                set_status_model(s, m);
             }
             s.init = Some(*info);
         }
@@ -1765,7 +1769,7 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
     match line {
         Inbound::System(m) => {
             if let Some(init) = m.init() {
-                s.status.model = init.model;
+                set_status_model(s, init.model);
                 if !init.permission_mode.is_empty() {
                     s.status.permission_mode = init.permission_mode;
                 }
@@ -1821,7 +1825,7 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
                 && a.parent_tool_use_id.is_none()
                 && m != "<synthetic>"
             {
-                s.status.model = m.clone();
+                set_status_model(s, m.clone());
             }
             s.transcript
                 .on_assistant(a.parent_tool_use_id.as_deref(), &a.message);
@@ -1846,6 +1850,21 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
             }
             // A local model costs nothing, whatever price Claude Code put on its name.
             let cost = r.total_cost_usd.filter(|_| !maybe_local(&s.status.route));
+            // The window of the model this chat talks to; subagents' models are listed too.
+            let model = &s.status.model;
+            s.status.context_window = r
+                .model_usage
+                .get(model)
+                .or_else(|| {
+                    r.model_usage
+                        .iter()
+                        .find(|(k, _)| {
+                            model.starts_with(k.as_str()) || k.starts_with(model.as_str())
+                        })
+                        .map(|(_, v)| v)
+                })
+                .and_then(|m| m.context_window)
+                .or(s.status.context_window);
             if let Some(c) = cost {
                 s.status.cost_usd += c;
             }
@@ -1885,4 +1904,12 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
             }
         }
     }
+}
+
+/// A new model forgets the window reported for the old one.
+fn set_status_model(s: &mut ChatState, model: String) {
+    if s.status.model != model {
+        s.status.context_window = None;
+    }
+    s.status.model = model;
 }

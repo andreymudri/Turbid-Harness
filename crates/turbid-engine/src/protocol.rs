@@ -374,6 +374,16 @@ pub struct ResultMsg {
     pub usage: Option<Usage>,
     #[serde(default)]
     pub terminal_reason: Option<String>,
+    /// Per model: what Claude Code knows about it, such as its context window.
+    #[serde(default, rename = "modelUsage")]
+    pub model_usage: std::collections::BTreeMap<String, ModelUsage>,
+}
+
+/// One entry of a result's `modelUsage`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ModelUsage {
+    #[serde(default, rename = "contextWindow")]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

@@ -784,11 +784,14 @@ fn meter_empty(t: &turbid_tui::theme::ChatTheme) -> &'static str {
     if t.syntax { "━" } else { "─" }
 }
 
-/// How many tokens the model's context holds, when known: Claude's models; a local route's
-/// window is not reported by Claude Code.
+/// How many tokens the model's context holds, when known: what Claude Code reported on the last
+/// result, else a guess from the name for Claude's models; a local route's window is not
+/// reported by Claude Code.
 fn context_window(s: &ChatState) -> Option<u64> {
     if crate::state::maybe_local(&s.status.route) {
         None
+    } else if let Some(w) = s.status.context_window.filter(|w| *w > 0) {
+        Some(w)
     } else if s.status.model.contains("[1m]") {
         Some(1_000_000)
     } else {
