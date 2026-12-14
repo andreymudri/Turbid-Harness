@@ -139,6 +139,10 @@ pub struct Block {
     pub turn: usize,
     version: u64,
     cache: Option<(usize, u64, bool, Vec<Line<'static>>)>,
+    /// The closed blocks of an answer still streaming, laid out once.
+    stream: markdown::Stream,
+    /// How many lines at the start of `cache` are the stream's kept lines with their rail.
+    railed: usize,
 }
 
 impl Block {
@@ -149,6 +153,8 @@ impl Block {
             turn: 0,
             version: 0,
             cache: None,
+            stream: markdown::Stream::default(),
+            railed: 0,
         }
     }
 
@@ -810,8 +816,29 @@ impl Transcript {
             if let Some(g) = self.gap(&units, k, theme) {
                 rev.push(g);
             }
-            let lines = self.unit_lines(&units, k, width, theme);
-            rev.extend(lines.into_iter().rev());
+            match units[k] {
+                // A block (a long answer, say) is not copied past what the view needs.
+                Unit::Block(i) if self.selected != Some(i) => {
+                    let room = need.saturating_sub(rev.len());
+                    let lines = block_lines(
+                        &mut self.blocks[i],
+                        width,
+                        theme,
+                        self.detail,
+                        self.detail_version,
+                    );
+                    let n = lines.len();
+                    rev.extend(lines[n.saturating_sub(room)..].iter().rev().cloned());
+                    if n > room {
+                        reached_top = false;
+                        break;
+                    }
+                }
+                _ => {
+                    let lines = self.unit_lines(&units, k, width, theme);
+                    rev.extend(lines.into_iter().rev());
+                }
+            }
             if rev.len() >= need && k > 0 {
                 reached_top = false;
                 break;
@@ -1084,24 +1111,70 @@ fn block_lines<'b>(
     let fresh = matches!(&b.cache, Some((w, v, d, _)) if *w == width && *v == ver && *d == detail);
     if !fresh {
         let accent = theme.side(b.local);
-        let lines = match rail(&b.kind, b.local, theme) {
+        let railed = rail(&b.kind, b.local, theme);
+        let inner = if railed.is_some() {
+            width.saturating_sub(2)
+        } else {
+            width
+        };
+        // Put the rail in front of line `i` of the block.
+        let with_rail = |i: usize, l: Line<'static>| match railed {
             Some((first, style)) => {
-                let cont = Span::styled("┃ ", accent);
-                draw(&b.kind, width.saturating_sub(2), theme, accent, detail, 0)
+                let mut spans = vec![if i == 0 {
+                    Span::styled(first, style)
+                } else {
+                    Span::styled("┃ ", accent)
+                }];
+                spans.extend(l.spans);
+                Line::from(spans).style(l.style)
+            }
+            None => l,
+        };
+        let old = b.cache.take();
+        let lines = match &b.kind {
+            // An answer still arriving: only what changed since the last frame is laid out.
+            Kind::Assistant {
+                text,
+                streaming: true,
+            } => {
+                let f =
+                    markdown::render_stream(&mut b.stream, text, inner.saturating_sub(1), theme);
+                let mut lines = match old {
+                    Some((w, _, d, l)) if w == width && d == detail && !f.reset => l,
+                    _ => {
+                        b.railed = 0;
+                        Vec::new()
+                    }
+                };
+                let keep = b.railed.min(f.kept);
+                lines.truncate(keep);
+                let kept = &b.stream.lines()[keep..f.kept];
+                lines.extend(
+                    kept.iter()
+                        .cloned()
+                        .enumerate()
+                        .map(|(j, l)| with_rail(keep + j, l)),
+                );
+                lines.extend(
+                    f.tail
+                        .into_iter()
+                        .enumerate()
+                        .map(|(j, l)| with_rail(f.kept + j, l)),
+                );
+                streaming_cursor(&mut lines, accent);
+                // The last line carries the cursor: it is not a kept line any more.
+                b.railed = f.kept.min(lines.len() - 1);
+                lines
+            }
+            kind => {
+                b.stream = markdown::Stream::default();
+                b.railed = 0;
+                draw(kind, inner, theme, accent, detail, 0)
                     .into_iter()
                     .enumerate()
-                    .map(|(i, l)| {
-                        let mut spans = vec![if i == 0 {
-                            Span::styled(first, style)
-                        } else {
-                            cont.clone()
-                        }];
-                        spans.extend(l.spans);
-                        Line::from(spans).style(l.style)
-                    })
+                    .map(|(i, l)| with_rail(i, l))
                     .collect()
             }
-            None => draw(&b.kind, width, theme, accent, detail, 0),
         };
         b.cache = Some((width, ver, detail, lines));
     }
@@ -1187,11 +1260,7 @@ fn draw(
                 )
             };
             if *streaming {
-                // The cursor at the end of what has arrived so far.
-                match lines.last_mut() {
-                    Some(l) => l.spans.push(Span::styled("▌", route)),
-                    None => lines.push(Line::from(Span::styled("▌", route))),
-                }
+                streaming_cursor(&mut lines, route);
             }
             lines
         }
@@ -1230,6 +1299,14 @@ fn draw(
             Span::styled(format!("· unsupported event: {kind}"), base.dim),
         ])],
         Kind::Tool(t) => draw_tool(t, width, theme, detail, depth),
+    }
+}
+
+/// The cursor at the end of what has arrived so far.
+fn streaming_cursor(lines: &mut Vec<Line<'static>>, route: Style) {
+    match lines.last_mut() {
+        Some(l) => l.spans.push(Span::styled("▌", route)),
+        None => lines.push(Line::from(Span::styled("▌", route))),
     }
 }
 
@@ -1400,5 +1477,183 @@ pub fn duration(ms: u64) -> String {
         format!("{}m{:02}s", s / 60, s % 60)
     } else {
         format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIECES: &[&str] = &[
+        "",
+        "",
+        "words that wrap around the edge of a narrow view",
+        "*open emphasis",
+        "- item",
+        "  - nested",
+        "1. one",
+        "```",
+        "```rust",
+        "    indented",
+        "> quote",
+        "# heading",
+        "---",
+        "| a | b |",
+        "|---|---|",
+        "<div>",
+        "[r]: https://x.y",
+        "中文 text",
+    ];
+
+    fn shown(t: &mut Transcript, width: usize, height: usize, scroll: usize) -> Vec<String> {
+        let theme = ChatTheme::dark();
+        let (lines, _) = t.visible(width, height, scroll, &theme, Style::default());
+        lines.iter().map(|l| format!("{l:?}")).collect()
+    }
+
+    /// A notice and a question above the answer, so the view holds more than one block.
+    fn streaming(text: &str) -> Transcript {
+        let mut t = Transcript::default();
+        t.notice("route ready", Level::Info);
+        t.push(Kind::User {
+            text: "a question".into(),
+            images: 0,
+            queued: false,
+            dropped: false,
+        });
+        t.on_stream(
+            None,
+            &StreamEvent::BlockStart {
+                index: 0,
+                block: ContentBlock::Text(String::new()),
+            },
+        );
+        if !text.is_empty() {
+            t.on_stream(
+                None,
+                &StreamEvent::TextDelta {
+                    index: 0,
+                    text: text.to_owned(),
+                },
+            );
+        }
+        t
+    }
+
+    /// The cursor sits on a kept line when nothing follows it: that line is drawn again once
+    /// text arrives, not reused with the cursor still on it.
+    #[test]
+    fn the_cursor_does_not_stay_behind_on_a_kept_line() {
+        let mut live = streaming("");
+        for (i, part) in ["para\n\n```\n", "code"].iter().enumerate() {
+            live.on_stream(
+                None,
+                &StreamEvent::TextDelta {
+                    index: 0,
+                    text: (*part).to_owned(),
+                },
+            );
+            let text: String = ["para\n\n```\n", "code"][..=i].concat();
+            assert_eq!(
+                shown(&mut live, 40, 100, 0),
+                shown(&mut streaming(&text), 40, 100, 0),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// A view shorter than the only block in it does not show the top of the conversation.
+    #[test]
+    fn a_long_answer_alone_hides_its_top() {
+        let theme = ChatTheme::dark();
+        let mut t = Transcript::default();
+        t.push(Kind::Assistant {
+            text: "one\n\ntwo\n\nthree\n\nfour".into(),
+            streaming: false,
+        });
+        let all = t.visible(40, 1000, 0, &theme, Style::default()).0.len();
+        let (_, top) = t.visible(40, all - 1, 0, &theme, Style::default());
+        assert!(!top, "{all} lines in a view of {}", all - 1);
+        let (_, top) = t.visible(40, all, 0, &theme, Style::default());
+        assert!(top, "{all} lines in a view of {all}");
+    }
+
+    /// A selected block keeps its highlight: the short path in `visible` leaves it alone.
+    #[test]
+    fn a_selected_block_is_highlighted() {
+        let mut t = Transcript::default();
+        t.begin_turn(false, "claude".into(), 0);
+        t.push(Kind::User {
+            text: "q".into(),
+            images: 0,
+            queued: false,
+            dropped: false,
+        });
+        t.push(Kind::Assistant {
+            text: "a".into(),
+            streaming: false,
+        });
+        t.end_turn(Some(10), None, 1, 10);
+        t.new_session("new");
+        t.session_started();
+        let start = t.foldables()[0];
+        t.toggle(start);
+        assert!(t.units().contains(&Unit::Block(start)), "{:?}", t.units());
+        let plain = shown(&mut t, 60, 100, 0);
+        t.selected = Some(start);
+        assert_ne!(shown(&mut t, 60, 100, 0), plain);
+    }
+
+    /// A finished answer drops the second copy of its lines the stream kept.
+    #[test]
+    fn a_finished_answer_lets_the_stream_copy_go() {
+        let mut t = streaming("one\n\ntwo\n\nthree");
+        shown(&mut t, 40, 100, 0);
+        let i = t.blocks.len() - 1;
+        assert!(!t.blocks[i].stream.lines().is_empty());
+        t.on_stream(None, &StreamEvent::BlockStop { index: 0 });
+        shown(&mut t, 40, 100, 0);
+        assert!(t.blocks[i].stream.lines().is_empty());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(300))]
+        /// An answer drawn frame by frame while it streams (resizes and scrolls included)
+        /// shows what the same text drawn in one go shows.
+        #[test]
+        fn a_streaming_answer_draws_as_if_drawn_once(
+            picks in proptest::collection::vec(0..PIECES.len(), 1..30),
+            steps in proptest::collection::vec((1usize..30, 0usize..3, 0usize..4), 1..40),
+        ) {
+            let md: String = picks.iter().map(|&i| PIECES[i]).collect::<Vec<_>>().join("\n");
+            let mut live = streaming("");
+            let mut at = 0;
+            let widths = [24usize, 50, 90];
+            for (len, w, scroll) in steps.iter().cycle() {
+                let mut end = (at + len).min(md.len());
+                while !md.is_char_boundary(end) {
+                    end += 1;
+                }
+                live.on_stream(
+                    None,
+                    &StreamEvent::TextDelta { index: 0, text: md[at..end].to_owned() },
+                );
+                at = end;
+                let width = widths[*w];
+                let mut once = streaming(&md[..at]);
+                let all = shown(&mut once, width, 10_000, 0);
+                proptest::prop_assert_eq!(&shown(&mut live, width, 10_000, 0), &all);
+                // A short view scrolled up shows that part of the whole.
+                let h = 5;
+                let s = (*scroll * 3).min(all.len().saturating_sub(1));
+                let got = shown(&mut live, width, h, s);
+                let top = all.len().saturating_sub(s + h);
+                let bottom = all.len() - s.min(all.len());
+                proptest::prop_assert_eq!(&got[..], &all[top..bottom]);
+                if at == md.len() {
+                    break;
+                }
+            }
+        }
     }
 }

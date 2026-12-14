@@ -3,10 +3,15 @@
 
 use crate::highlight;
 use crate::text::{Piece, truncate, width, wrap};
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, BrokenLink, CodeBlockKind, CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use turbid_tui::theme::ChatTheme;
+use unicase::UniCase;
 
 /// Render `md` to lines at most `width` columns wide. `first` prefixes the first line, `rest`
 /// every other line (the transcript passes its gutter here).
@@ -22,33 +27,34 @@ pub fn render(
         .map(|s| crate::text::width(&s.content))
         .sum::<usize>()
         .max(rest.iter().map(|s| crate::text::width(&s.content)).sum());
-    let mut r = Renderer {
-        theme,
-        width: width.saturating_sub(gutter).max(8),
-        out: Vec::new(),
-        pieces: Vec::new(),
-        styles: vec![theme.base.text],
-        lists: Vec::new(),
-        quote: 0,
-        item_marker: None,
-        code: None,
-        table: None,
-        link: None,
-    };
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for ev in Parser::new_ext(md, opts) {
+    let mut r = Renderer::new(theme, width.saturating_sub(gutter).max(8));
+    for ev in Parser::new_ext(md, OPTIONS) {
         r.event(ev);
     }
     r.flush();
-    while r.out.last().is_some_and(|l: &Line<'_>| l.width() == 0) {
-        r.out.pop();
+    finish(r.out, first, rest)
+}
+
+const OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS);
+
+/// Trim the blank lines at the end and put the gutter in front of every line.
+fn finish(
+    mut out: Vec<Line<'static>>,
+    first: &[Span<'static>],
+    rest: &[Span<'static>],
+) -> Vec<Line<'static>> {
+    while out.last().is_some_and(|l: &Line<'_>| l.width() == 0) {
+        out.pop();
     }
-    if r.out.is_empty() {
-        r.out.push(Line::default());
+    if out.is_empty() {
+        out.push(Line::default());
     }
-    // Put the gutter in front of every line.
-    r.out
-        .into_iter()
+    if first.is_empty() && rest.is_empty() {
+        return out;
+    }
+    out.into_iter()
         .enumerate()
         .map(|(i, line)| {
             let mut spans = if i == 0 {
@@ -60,6 +66,227 @@ pub fn render(
             Line::from(spans)
         })
         .collect()
+}
+
+/// The laid-out part of a text that is still arriving: the blocks before `done` never change
+/// again, so a frame lays out only the text after it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stream {
+    width: usize,
+    /// Bytes of the text whose blocks are in `lines`.
+    done: usize,
+    /// The last bytes before `done`, to notice a text that changed instead of growing.
+    tail: String,
+    /// The lines of `text[..done]`, blank lines at the end kept.
+    lines: Vec<Line<'static>>,
+    /// Link reference definitions in `text[..done]`, by label as the parser compares them:
+    /// the text after `done` is parsed without them, so its references are resolved here.
+    defs: HashMap<UniCase<String>, (String, String)>,
+    /// References in `text[..done]` no definition matched: a definition arriving later for
+    /// one of them changes a kept block, so the cache starts over.
+    unmatched: Vec<String>,
+    /// `]` in `text[..done]` and the longest definition (URL and title) kept: together they
+    /// bound how much the references can expand (see `EXPANSION`).
+    brackets: usize,
+    longest: usize,
+    /// A label was defined twice across `done` (the first wins in the whole text but the
+    /// second would in the rest), or references may expand past `EXPANSION`: every frame lays
+    /// out the whole text.
+    whole: bool,
+}
+
+/// pulldown-cmark stops resolving references once they have expanded to more than
+/// `max(text length, 100,000)` bytes in one parse. Parsing the rest alone starts that count
+/// again, so the cache is only used while no parse can get there: every reference ends in a
+/// `]`, and each expands at most to the longest definition.
+const EXPANSION: usize = 100_000;
+
+/// One frame of a streaming text: the first `kept` lines of the cache, then `tail`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Streamed {
+    pub kept: usize,
+    pub tail: Vec<Line<'static>>,
+    /// The cache started over (new width, or a text that did not just grow).
+    pub reset: bool,
+}
+
+impl Stream {
+    /// The lines kept from earlier frames, in order: they never change until a reset.
+    pub fn lines(&self) -> &[Line<'static>] {
+        &self.lines
+    }
+}
+
+/// What `render(md, width, theme, &[], &[])` returns, for a text that only ever grows between
+/// calls: top-level blocks that are closed (the parser started another one on a complete line
+/// after them) are laid out once and kept in `cache`, so a frame costs the open block, not the
+/// whole text. Link reference definitions kept so far resolve the references after them; one
+/// arriving for a reference in a kept block lays the text out again once.
+pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatTheme) -> Streamed {
+    let width = width.max(8);
+    let grew = cache.width == width
+        && md.len() >= cache.done
+        && md.is_char_boundary(cache.done)
+        && md[..cache.done].ends_with(cache.tail.as_str());
+    if !grew {
+        *cache = Stream {
+            width,
+            ..Stream::default()
+        };
+    }
+    let mut reset = !grew;
+    if !cache.whole {
+        let rest = &md[cache.done..];
+        let defined = Parser::new_ext(rest, OPTIONS);
+        let defined = defined.reference_definitions();
+        if cache
+            .unmatched
+            .iter()
+            .any(|label| defined.get(label).is_some())
+        {
+            // A kept block refers to what this defines: lay it all out again.
+            reset = true;
+            *cache = Stream {
+                width,
+                ..Stream::default()
+            };
+        } else if defined
+            .iter()
+            .any(|(label, _)| cache.defs.contains_key(&UniCase::new(label.to_owned())))
+        {
+            cache.whole = true;
+        }
+    }
+    if cache.whole {
+        return Streamed {
+            kept: 0,
+            tail: render(md, width, theme, &[], &[]),
+            reset,
+        };
+    }
+    let rest = &md[cache.done..];
+    let unmatched: RefCell<Vec<(usize, String)>> = RefCell::new(Vec::new());
+    let defs = &cache.defs;
+    let resolve = |link: BrokenLink<'_>| -> Option<(CowStr<'_>, CowStr<'_>)> {
+        let label = link.reference.to_string();
+        match defs.get(&UniCase::new(label.clone())) {
+            Some((dest, title)) => Some((dest.clone().into(), title.clone().into())),
+            None => {
+                unmatched.borrow_mut().push((link.span.start, label));
+                None
+            }
+        }
+    };
+    let parser = Parser::new_with_broken_link_callback(rest, OPTIONS, Some(resolve));
+    let found: Vec<(usize, String, String, String)> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(label, d)| {
+            let title = d.title.as_ref().map(|t| t.to_string()).unwrap_or_default();
+            (d.span.end, label.to_owned(), d.dest.to_string(), title)
+        })
+        .collect();
+    let longest = found
+        .iter()
+        .map(|(_, _, dest, title)| dest.len() + title.len())
+        .fold(cache.longest, usize::max);
+    let brackets = rest.bytes().filter(|&b| b == b']').count();
+    if longest > 0 && (cache.brackets + brackets).saturating_mul(longest) >= EXPANSION {
+        cache.whole = true;
+        return Streamed {
+            kept: 0,
+            tail: render(md, width, theme, &[], &[]),
+            reset,
+        };
+    }
+    // A definition after a cut could still change the blocks kept before it (its URL may
+    // still be arriving): cut only after every one. And with definitions about (a label
+    // defined twice shows once in the parser's map), cut only after a blank line: the lines
+    // right after a definition still read as part of its paragraph.
+    let defs_end = found.iter().map(|(end, ..)| *end).max().unwrap_or(0);
+    // Every top-level block ends in a blank line, so what comes next starts as a text does.
+    let mut r = Renderer::new(theme, width);
+    let mut depth = 0usize;
+    let mut cut: Option<(usize, usize)> = None;
+    for (ev, range) in parser.into_offset_iter() {
+        if depth == 0
+            && let Event::Start(tag) = &ev
+            && r.neutral()
+            && let Some(at) = block_line(
+                rest,
+                range.start,
+                matches!(tag, Tag::Table(_)) || rest[range.start..].starts_with('|'),
+            )
+            && (found.is_empty() || at >= defs_end && blank_line_before(rest, at))
+        {
+            cut = Some((at, r.out.len()));
+        }
+        match ev {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        r.event(ev);
+    }
+    r.flush();
+    let mut tail = r.out;
+    if let Some((at, n)) = cut {
+        for (_, label, dest, title) in found {
+            cache.defs.insert(UniCase::new(label), (dest, title));
+        }
+        cache.longest = longest;
+        cache.brackets += rest[..at].bytes().filter(|&b| b == b']').count();
+        cache.unmatched.extend(
+            unmatched
+                .into_inner()
+                .into_iter()
+                .filter(|(start, _)| *start < at)
+                .map(|(_, label)| label),
+        );
+        cache.lines.extend(tail.drain(..n));
+        cache.done += at;
+        let from = md[..cache.done]
+            .char_indices()
+            .rev()
+            .nth(31)
+            .map_or(0, |(i, _)| i);
+        cache.tail = md[from..cache.done].to_owned();
+    }
+    // The blank lines at the end go, as in `finish`.
+    while tail.last().is_some_and(|l| l.width() == 0) {
+        tail.pop();
+    }
+    let mut kept = cache.lines.len();
+    if tail.is_empty() {
+        while kept > 0 && cache.lines[kept - 1].width() == 0 {
+            kept -= 1;
+        }
+        if kept == 0 {
+            tail.push(Line::default());
+        }
+    }
+    Streamed { kept, tail, reset }
+}
+
+/// Whether the line before the one starting at byte `at` is blank.
+fn blank_line_before(md: &str, at: usize) -> bool {
+    md[..at.saturating_sub(1)]
+        .rsplit('\n')
+        .next()
+        .is_some_and(|l| l.trim_matches([' ', '\t', '\r']).is_empty())
+}
+
+/// Where a top-level block starting at byte `start` can be cut from what is before it: the
+/// start of its line, when only spaces come before it on that line and the line is complete
+/// (a line still arriving can turn into another block: `2` into `2. item` of a list above). A
+/// table, or any line starting with `|`, also waits for the next line (`|-` may still turn out
+/// not to be a delimiter row, and then those lines were the end of the paragraph above).
+fn block_line(md: &str, start: usize, table: bool) -> Option<usize> {
+    let line = md[..start].rfind('\n')? + 1;
+    let indent_only = md[line..start].bytes().all(|b| b == b' ' || b == b'\t');
+    let lines_needed = if table { 2 } else { 1 };
+    let complete = md[start..].matches('\n').nth(lines_needed - 1).is_some();
+    (indent_only && complete).then_some(line)
 }
 
 struct Table {
@@ -84,7 +311,35 @@ struct Renderer<'t> {
     link: Option<String>,
 }
 
-impl Renderer<'_> {
+impl<'t> Renderer<'t> {
+    fn new(theme: &'t ChatTheme, width: usize) -> Self {
+        Self {
+            theme,
+            width,
+            out: Vec::new(),
+            pieces: Vec::new(),
+            styles: vec![theme.base.text],
+            lists: Vec::new(),
+            quote: 0,
+            item_marker: None,
+            code: None,
+            table: None,
+            link: None,
+        }
+    }
+
+    /// Nothing is open or pending: what comes next lays out as if it started a text.
+    fn neutral(&self) -> bool {
+        self.pieces.is_empty()
+            && self.styles.len() == 1
+            && self.lists.is_empty()
+            && self.quote == 0
+            && self.item_marker.is_none()
+            && self.code.is_none()
+            && self.table.is_none()
+            && self.link.is_none()
+    }
+
     fn style(&self) -> Style {
         self.styles.last().copied().unwrap_or(self.theme.base.text)
     }
@@ -482,5 +737,242 @@ mod tests {
                 assert!(l.width() <= w, "width {w}: {l:?}");
             }
         }
+    }
+
+    fn plain(lines: &[Line<'_>]) -> Vec<String> {
+        lines.iter().map(|l| format!("{l:?}")).collect()
+    }
+
+    const PIECES: &[&str] = &[
+        "",
+        "",
+        "",
+        "some words here",
+        "more *open emphasis",
+        "closing* it **bold**",
+        "`code` and [link](https://x.y)",
+        "- item",
+        "  - nested item",
+        "* star item",
+        "+ plus item",
+        "1. one",
+        "2. two",
+        "2) two",
+        "- [ ] task",
+        "```",
+        "```rust",
+        "~~~",
+        "````",
+        "    indented code",
+        "\tindented by tab",
+        "> quoted",
+        ">",
+        "# heading",
+        "### deeper",
+        "===",
+        "---",
+        "***",
+        "| a | b |",
+        "|---|--:|",
+        "<div>",
+        "</div>",
+        "<!-- comment",
+        "-->",
+        "<pre>",
+        "</pre>",
+        "  ",
+        "   three spaces",
+        "[ref]: https://example.com",
+        "> [ref]: https://example.com",
+        "- [ref]: https://example.com",
+        "   [ref]: https://example.com",
+        "[ref",
+        "label]: https://example.com",
+        "see [ref] here",
+        "see [ref label] here",
+        "see [REF] and [ref  label] and [1]",
+        "[1]: https://one.example \"title\"",
+        "[1]: https://other.example",
+        "- [enter]: submit the form",
+        "  [key: string]: number;",
+        "|-",
+        "|-x",
+        "é wide 中文 text",
+    ];
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(600))]
+        /// Laying out a growing text piece by piece gives the same lines as laying it out
+        /// whole, at every step.
+        #[test]
+        fn a_growing_text_lays_out_as_if_whole(
+            picks in proptest::collection::vec(0..PIECES.len(), 1..40),
+            cuts in proptest::collection::vec(1usize..40, 1..60),
+            width in proptest::sample::select(vec![8usize, 20, 41, 80]),
+        ) {
+            let theme = ChatTheme::dark();
+            let md: String = picks.iter().map(|&i| PIECES[i]).collect::<Vec<_>>().join("\n");
+            let mut cache = Stream::default();
+            let mut at = 0;
+            let mut steps = cuts.into_iter().cycle();
+            loop {
+                at = (at + steps.next().unwrap_or(1)).min(md.len());
+                while !md.is_char_boundary(at) {
+                    at += 1;
+                }
+                let part = &md[..at];
+                let f = render_stream(&mut cache, part, width, &theme);
+                let mut got = cache.lines()[..f.kept].to_vec();
+                got.extend(f.tail);
+                let want = render(part, width, &theme, &[], &[]);
+                proptest::prop_assert_eq!(plain(&got), plain(&want), "text {:?}", part);
+                if at == md.len() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A line still arriving is not cut off: `2` alone reads as a paragraph, `2. two` as the
+    /// list above it going on.
+    #[test]
+    fn a_line_still_arriving_is_not_cut_off() {
+        let t = ChatTheme::plain();
+        let mut cache = Stream::default();
+        for md in ["1. one\n\n2", "1. one\n\n2. two\n"] {
+            let f = render_stream(&mut cache, md, 40, &t);
+            let mut got = cache.lines()[..f.kept].to_vec();
+            got.extend(f.tail);
+            assert_eq!(text(&got), text(&render(md, 40, &t, &[], &[])), "{md:?}");
+        }
+    }
+
+    fn frames(md: &[&str], width: usize) {
+        let t = ChatTheme::dark();
+        let mut cache = Stream::default();
+        for part in md {
+            let f = render_stream(&mut cache, part, width, &t);
+            let mut got = cache.lines()[..f.kept].to_vec();
+            got.extend(f.tail);
+            assert_eq!(
+                plain(&got),
+                plain(&render(part, width, &t, &[], &[])),
+                "{part:?}"
+            );
+        }
+    }
+
+    /// Definitions the parser takes, wherever they sit, change blocks kept earlier.
+    #[test]
+    fn a_late_reference_definition_reaches_kept_blocks() {
+        let head = "see [ref] here\n\nnext\n\n";
+        for def in [
+            "> [ref]: https://x.y\n",
+            "- [ref]: https://x.y\n",
+            "   [ref]: https://x.y\n",
+            "[ref\n]: https://x.y\n",
+        ] {
+            frames(&[head, &format!("{head}{def}")], 40);
+        }
+        frames(&["\r[x]: /u\na", "\r[x]: /u\na[x]: /u\na"], 8);
+        // The URL of a definition after a cut is still arriving.
+        let md = "see [ref] here\n>\n[ref]: https://example.com\n";
+        let steps: Vec<&str> = (1..=md.len()).map(|i| &md[..i]).collect();
+        frames(&steps, 8);
+        // A definition whose URL is still arriving is not cut off from what refers to it.
+        let md = "see [ref] here\n\n>\n\n[ref]: https://example.com\n\nend\n";
+        let steps: Vec<&str> = (1..=md.len()).map(|i| &md[..i]).collect();
+        frames(&steps, 8);
+        // A label defined twice: the parser's map shows the first only, and the lines after
+        // the second still belong to its paragraph.
+        let md = "> [ref]: https://x.y\n\nsee [ref]\n\n   [ref]: https://x.y\n2. two\n    more";
+        let steps: Vec<&str> = (1..=md.len()).map(|i| &md[..i]).collect();
+        frames(&steps, 8);
+        // The lines right after a definition still belong to its paragraph.
+        let md = "[ref\nlabel]: https://example.com\n    indented code\ns";
+        let steps: Vec<&str> = (1..=md.len()).map(|i| &md[..i]).collect();
+        frames(&steps, 40);
+    }
+
+    /// A code block that looks like a definition (a TypeScript index signature) does not turn
+    /// the cache off.
+    #[test]
+    fn code_that_looks_like_a_definition_keeps_the_cache() {
+        let t = ChatTheme::plain();
+        let mut cache = Stream::default();
+        let md = "```ts\ninterface M {\n  [key: string]: number;\n}\n```\n\nafter\n\nmore\n";
+        render_stream(&mut cache, md, 40, &t);
+        assert!(!cache.whole && cache.done > 0, "{cache:?}");
+    }
+
+    /// Footnote-style definitions ("[1]: url") keep the cache on: the references after them
+    /// are resolved from the kept definitions, and a definition still arriving holds the cut.
+    #[test]
+    fn definitions_keep_the_cache_on() {
+        let t = ChatTheme::plain();
+        let md = "see [1] here\n\n>\n\n[1]: https://example.com\n\n- [enter]: submit\n\nand [1] again\n\nend\n";
+        let mut cache = Stream::default();
+        for i in 1..=md.len() {
+            let f = render_stream(&mut cache, &md[..i], 8, &t);
+            let mut got = cache.lines()[..f.kept].to_vec();
+            got.extend(f.tail);
+            assert_eq!(
+                plain(&got),
+                plain(&render(&md[..i], 8, &t, &[], &[])),
+                "{:?}",
+                &md[..i]
+            );
+        }
+        assert!(
+            !cache.whole && cache.done == md.rfind("end").unwrap_or(0),
+            "{cache:?}"
+        );
+    }
+
+    /// References stop resolving past pulldown-cmark's expansion limit in the whole text: the
+    /// rest parsed alone must not resolve them either.
+    #[test]
+    fn references_stop_where_the_whole_text_stops_them() {
+        // 1,000 bytes a reference: the 100th uses up the limit, long after the definition and
+        // the first references were kept.
+        let mut md = format!("[a]: /{}\n\n", "u".repeat(1_000));
+        let mut steps = vec![md.clone()];
+        for _ in 0..120 {
+            md.push_str("![x][a]\n\n");
+            steps.push(md.clone());
+        }
+        md.push_str("end\n");
+        steps.push(md);
+        let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+        frames(&steps, 80);
+    }
+
+    /// A row that may still become a table's delimiter does not cut the paragraph above it.
+    #[test]
+    fn a_table_waits_for_its_delimiter_row() {
+        frames(&["Intro\n| col |\n|-", "Intro\n| col |\n|-x\n"], 40);
+        frames(&["=\n|a\n-|", "=\n|a\n-|a"], 8);
+        // A row ending in a backslash starts a paragraph, not a table, yet still waits.
+        frames(&["para\n|x\\\n|-", "para\n|x\\\n|-x\n"], 40);
+    }
+
+    /// A text that changed instead of growing starts over (the app only ever appends, but the
+    /// function says so).
+    #[test]
+    fn a_text_that_changed_starts_over() {
+        frames(&["aaaa\n\nbbbb\n\ncc", "zzzz\n\nyyyy\n\ncc dd"], 40);
+        frames(&["aaaa\n\nbbbb\n\ncc", "a\u{e9}x6\n\nx\n\ny"], 40);
+        // The old cut (byte 6) falls inside a character of the new text.
+        frames(&["aaaa\n\nbbbb\n\ncc", "aaaa中x\n\ny\n\nz"], 40);
+    }
+
+    #[test]
+    fn blocks_that_closed_are_kept() {
+        let t = ChatTheme::plain();
+        let mut cache = Stream::default();
+        let md = "first paragraph\n\n# heading\n\nsecond one\n\nthird";
+        render_stream(&mut cache, md, 40, &t);
+        // "third" may still grow into another kind of block: it is not kept yet.
+        assert_eq!(cache.done, md.rfind("second").unwrap_or(0), "{cache:?}");
     }
 }

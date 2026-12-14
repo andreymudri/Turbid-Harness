@@ -25,6 +25,7 @@ tracing.workspace = true
 turbid-engine.workspace = true
 turbid-tui.workspace = true
 unicode-width.workspace = true
+unicase.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
