@@ -132,3 +132,57 @@ fn ctrl_z_under_a_shell_stops_cooked_and_fg_redraws() {
     p.send(b"exit\r");
     p.wait_exit(LIMIT);
 }
+
+/// Every frame goes out as one synchronized update (DEC mode 2026), so terminals that support
+/// it never show half a frame while Claude streams; others ignore the mode.
+#[test]
+#[ignore = "PTY: run by the chat-gates job"]
+fn every_frame_is_a_synchronized_update() {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    const END: &[u8] = b"\x1b[?2026l";
+    let mut p = Pty::spawn(Opts {
+        scenario: vec![
+            json!({"expect": "user", "echo": true}),
+            json!({"stream_text": {"text": "word ".repeat(2000), "chunk": 4, "per_s": 2000}}),
+            json!({"expect": "user"}),
+        ],
+        ..Opts::default()
+    });
+    p.wait(b"claude", LIMIT);
+    p.drain(Duration::from_millis(300));
+    let start = p.out.len();
+    p.send(b"go\r");
+    p.drain(Duration::from_millis(1500));
+    let out = &p.out[start..];
+    let begins = out.windows(BEGIN.len()).filter(|w| *w == BEGIN).count();
+    let ends = out.windows(END.len()).filter(|w| *w == END).count();
+    assert!(
+        begins >= 10,
+        "only {begins} synchronized frames while streaming"
+    );
+    assert!(
+        begins.abs_diff(ends) <= 1,
+        "{begins} begins and {ends} ends"
+    );
+    // Nothing is drawn outside a frame: every byte after an end waits for the next begin.
+    let mut i = 0;
+    let mut inside = false;
+    while i < out.len() {
+        if out[i..].starts_with(BEGIN) {
+            inside = true;
+            i += BEGIN.len();
+        } else if out[i..].starts_with(END) {
+            inside = false;
+            i += END.len();
+        } else {
+            assert!(
+                inside,
+                "drawn outside a synchronized update at byte {i}: {:?}",
+                String::from_utf8_lossy(&out[i..(i + 40).min(out.len())])
+            );
+            i += 1;
+        }
+    }
+    p.signal("TERM");
+    p.wait_exit(LIMIT);
+}

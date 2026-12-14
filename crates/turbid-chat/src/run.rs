@@ -11,7 +11,8 @@ use crossterm::event::{
     Event, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
-use crossterm::{cursor, execute, terminal};
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use crossterm::{cursor, execute, queue, terminal};
 use futures::future::BoxFuture;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -136,6 +137,16 @@ impl Term {
 }
 
 impl Term {
+    /// Draw one frame as a synchronized update (DEC mode 2026): terminals that support it show
+    /// the whole frame at once instead of half of it while Claude streams; others ignore it.
+    fn frame(&mut self, state: &mut ChatState) -> anyhow::Result<()> {
+        queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
+        let drawn = self.terminal.draw(|f| view::draw(f, state)).map(|_| ());
+        execute!(self.terminal.backend_mut(), EndSynchronizedUpdate)?;
+        drawn?;
+        Ok(())
+    }
+
     /// Forget what is on screen and clear it, so the next draw paints every cell. Not
     /// `Terminal::clear`: that asks the terminal for the cursor position, and the key reader
     /// thread would swallow the answer (the query times out).
@@ -317,7 +328,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
             .input
             .set_history(prompts.into_iter().rev().map(|p| p.text).collect());
     }
-    term.terminal.draw(|f| view::draw(f, &mut state))?;
+    term.frame(&mut state)?;
     let mut last_draw = Instant::now();
 
     // A prepared launch: generation, chat id, session to resume, result.
@@ -558,7 +569,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
         }
         if dirty && (urgent || last_draw.elapsed() >= FRAME) {
             state.now_ms = now();
-            term.terminal.draw(|f| view::draw(f, &mut state))?;
+            term.frame(&mut state)?;
             last_draw = Instant::now();
             dirty = false;
             urgent = false;
