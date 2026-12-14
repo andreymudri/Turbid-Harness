@@ -112,7 +112,11 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
     }
     let reset = !grew;
     let rest = &md[cache.done..];
-    if cache.whole || has_reference_definition(rest) {
+    let parser = Parser::new_ext(rest, OPTIONS);
+    // A link reference definition can change any block before it, kept ones included: the
+    // parser's own map finds every one (in lists, quotes, over several lines) and nothing in
+    // a code block.
+    if cache.whole || parser.reference_definitions().iter().next().is_some() {
         cache.whole = true;
         return Streamed {
             kept: 0,
@@ -124,11 +128,11 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
     let mut r = Renderer::new(theme, width);
     let mut depth = 0usize;
     let mut cut: Option<(usize, usize)> = None;
-    for (ev, range) in Parser::new_ext(rest, OPTIONS).into_offset_iter() {
+    for (ev, range) in parser.into_offset_iter() {
         if depth == 0
-            && matches!(ev, Event::Start(_))
+            && let Event::Start(tag) = &ev
             && r.neutral()
-            && let Some(at) = block_line(rest, range.start)
+            && let Some(at) = block_line(rest, range.start, matches!(tag, Tag::Table(_)))
         {
             cut = Some((at, r.out.len()));
         }
@@ -169,21 +173,15 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
 
 /// Where a top-level block starting at byte `start` can be cut from what is before it: the
 /// start of its line, when only spaces come before it on that line and the line is complete
-/// (a line still arriving can turn into another block: `2` into `2. item` of a list above).
-fn block_line(md: &str, start: usize) -> Option<usize> {
+/// (a line still arriving can turn into another block: `2` into `2. item` of a list above). A
+/// table also waits for its delimiter row (`|-` may still turn out not to be one, and then the
+/// table was a paragraph's last lines).
+fn block_line(md: &str, start: usize, table: bool) -> Option<usize> {
     let line = md[..start].rfind('\n')? + 1;
     let indent_only = md[line..start].bytes().all(|b| b == b' ' || b == b'\t');
-    let complete = md[start..].contains('\n');
+    let lines_needed = if table { 2 } else { 1 };
+    let complete = md[start..].matches('\n').nth(lines_needed - 1).is_some();
     (indent_only && complete).then_some(line)
-}
-
-/// A line that may define a link reference (`[label]: url`), which changes how any earlier
-/// block reads.
-fn has_reference_definition(md: &str) -> bool {
-    md.lines().any(|l| {
-        let t = l.trim_start_matches([' ', '\t', '>']);
-        t.starts_with('[') && t.contains("]:")
-    })
 }
 
 struct Table {
@@ -680,7 +678,16 @@ mod tests {
         "  ",
         "   three spaces",
         "[ref]: https://example.com",
+        "> [ref]: https://example.com",
+        "- [ref]: https://example.com",
+        "   [ref]: https://example.com",
+        "[ref",
+        "label]: https://example.com",
         "see [ref] here",
+        "see [ref label] here",
+        "  [key: string]: number;",
+        "|-",
+        "|-x",
         "é wide 中文 text",
     ];
 
@@ -729,6 +736,64 @@ mod tests {
             got.extend(f.tail);
             assert_eq!(text(&got), text(&render(md, 40, &t, &[], &[])), "{md:?}");
         }
+    }
+
+    fn frames(md: &[&str], width: usize) {
+        let t = ChatTheme::dark();
+        let mut cache = Stream::default();
+        for part in md {
+            let f = render_stream(&mut cache, part, width, &t);
+            let mut got = cache.lines()[..f.kept].to_vec();
+            got.extend(f.tail);
+            assert_eq!(
+                plain(&got),
+                plain(&render(part, width, &t, &[], &[])),
+                "{part:?}"
+            );
+        }
+    }
+
+    /// Definitions the parser takes, wherever they sit, change blocks kept earlier.
+    #[test]
+    fn a_late_reference_definition_reaches_kept_blocks() {
+        let head = "see [ref] here\n\nnext\n\n";
+        for def in [
+            "> [ref]: https://x.y\n",
+            "- [ref]: https://x.y\n",
+            "   [ref]: https://x.y\n",
+            "[ref\n]: https://x.y\n",
+        ] {
+            frames(&[head, &format!("{head}{def}")], 40);
+        }
+        frames(&["\r[x]: /u\na", "\r[x]: /u\na[x]: /u\na"], 8);
+    }
+
+    /// A code block that looks like a definition (a TypeScript index signature) does not turn
+    /// the cache off.
+    #[test]
+    fn code_that_looks_like_a_definition_keeps_the_cache() {
+        let t = ChatTheme::plain();
+        let mut cache = Stream::default();
+        let md = "```ts\ninterface M {\n  [key: string]: number;\n}\n```\n\nafter\n\nmore\n";
+        render_stream(&mut cache, md, 40, &t);
+        assert!(!cache.whole && cache.done > 0, "{cache:?}");
+    }
+
+    /// A row that may still become a table's delimiter does not cut the paragraph above it.
+    #[test]
+    fn a_table_waits_for_its_delimiter_row() {
+        frames(&["Intro\n| col |\n|-", "Intro\n| col |\n|-x\n"], 40);
+        frames(&["=\n|a\n-|", "=\n|a\n-|a"], 8);
+    }
+
+    /// A text that changed instead of growing starts over (the app only ever appends, but the
+    /// function says so).
+    #[test]
+    fn a_text_that_changed_starts_over() {
+        frames(&["aaaa\n\nbbbb\n\ncc", "zzzz\n\nyyyy\n\ncc dd"], 40);
+        frames(&["aaaa\n\nbbbb\n\ncc", "a\u{e9}x6\n\nx\n\ny"], 40);
+        // The old cut (byte 6) falls inside a character of the new text.
+        frames(&["aaaa\n\nbbbb\n\ncc", "aaaa中x\n\ny\n\nz"], 40);
     }
 
     #[test]

@@ -1578,6 +1578,44 @@ mod tests {
         assert!(top, "{all} lines in a view of {all}");
     }
 
+    /// A selected block keeps its highlight: the short path in `visible` leaves it alone.
+    #[test]
+    fn a_selected_block_is_highlighted() {
+        let mut t = Transcript::default();
+        t.begin_turn(false, "claude".into(), 0);
+        t.push(Kind::User {
+            text: "q".into(),
+            images: 0,
+            queued: false,
+            dropped: false,
+        });
+        t.push(Kind::Assistant {
+            text: "a".into(),
+            streaming: false,
+        });
+        t.end_turn(Some(10), None, 1, 10);
+        t.new_session("new");
+        t.session_started();
+        let start = t.foldables()[0];
+        t.toggle(start);
+        assert!(t.units().contains(&Unit::Block(start)), "{:?}", t.units());
+        let plain = shown(&mut t, 60, 100, 0);
+        t.selected = Some(start);
+        assert_ne!(shown(&mut t, 60, 100, 0), plain);
+    }
+
+    /// A finished answer drops the second copy of its lines the stream kept.
+    #[test]
+    fn a_finished_answer_lets_the_stream_copy_go() {
+        let mut t = streaming("one\n\ntwo\n\nthree");
+        shown(&mut t, 40, 100, 0);
+        let i = t.blocks.len() - 1;
+        assert!(!t.blocks[i].stream.lines().is_empty());
+        t.on_stream(None, &StreamEvent::BlockStop { index: 0 });
+        shown(&mut t, 40, 100, 0);
+        assert!(t.blocks[i].stream.lines().is_empty());
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(300))]
         /// An answer drawn frame by frame while it streams (resizes and scrolls included)

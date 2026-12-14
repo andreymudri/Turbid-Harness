@@ -120,10 +120,12 @@ fn typing_stays_fast_while_claude_streams() {
     report("key to frame while streaming", &mut times, 99.0, 16.0);
 }
 
-/// A long answer shaped like Claude's: paragraphs, headings, lists, code fences and tables,
+/// A long answer shaped like Claude's: paragraphs, headings, lists, code fences (one with a
+/// TypeScript index signature) and tables,
 /// lower-case only (the keys typed are capitals).
 fn answer(chars: usize) -> String {
-    let mut s = String::new();
+    // Code that reads like a link reference definition must not cost every frame the answer.
+    let mut s = String::from("```ts\ninterface m {\n  [key: string]: number;\n}\n```\n\n");
     let mut n = 0usize;
     while s.len() < chars {
         match n % 6 {
