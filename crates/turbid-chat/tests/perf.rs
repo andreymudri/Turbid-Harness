@@ -4,6 +4,7 @@
 //!
 //! - First frame < 50 ms (p95 of 20 launches), while preparing the route takes 2 s.
 //! - Key to frame < 16 ms (p99) while Claude streams 5,000 tokens a second.
+//! - The same deep into a long markdown answer (past 150,000 characters) at 320x90.
 //! - A scroll frame over 10,000 messages < 16 ms (p99).
 //! - Resident memory < 60 MB holding those 10,000 messages.
 
@@ -117,6 +118,65 @@ fn typing_stays_fast_while_claude_streams() {
         p.drain(Duration::from_millis(15));
     }
     report("key to frame while streaming", &mut times, 99.0, 16.0);
+}
+
+/// A long answer shaped like Claude's: paragraphs, headings, lists, code fences and tables,
+/// lower-case only (the keys typed are capitals).
+fn answer(chars: usize) -> String {
+    let mut s = String::new();
+    let mut n = 0usize;
+    while s.len() < chars {
+        match n % 6 {
+            0 => s.push_str(&format!("## part {n}\n\n")),
+            2 => s.push_str("- first point with `code`\n- second **point**\n  - nested one\n\n"),
+            4 => s.push_str("```rust\nfn main() {\n    let x = 1;\n}\n```\n\n"),
+            5 => s.push_str("| name | value |\n|---|--:|\n| one | 1 |\n| two | 2 |\n\n"),
+            _ => {}
+        }
+        s.push_str(lorem(600).trim_end());
+        s.push_str("\n\n");
+        n += 1;
+    }
+    s
+}
+
+/// Typing deep into a long answer on a wide terminal: a frame must not cost what the whole
+/// answer costs to lay out.
+#[test]
+#[ignore = "PTY perf: run by the chat-gates job on a release build"]
+fn typing_stays_fast_deep_into_a_long_answer_on_a_wide_terminal() {
+    // 20,000 characters a second for about 40 s.
+    let mut p = Pty::spawn(Opts {
+        scenario: vec![
+            json!({"expect": "user", "echo": true}),
+            json!({"stream_text": {"text": answer(800_000), "chunk": 4, "per_s": 5000}}),
+        ],
+        size: (320, 90),
+        ..Opts::default()
+    });
+    p.wait(b"claude", LIMIT);
+    p.send(b"go\r");
+    p.wait_new(b"tempor", LIMIT);
+    // Past about 150,000 characters before the first sample.
+    p.drain(Duration::from_secs(8));
+    let keys = b"ZQVWY";
+    let mut times = Vec::new();
+    for i in 0..200 {
+        let k = keys[i % keys.len()];
+        let sent = p.send(&[k]);
+        let at = p.until(LIMIT, "the typed key on screen", |out, from| {
+            out[from..].contains(&k)
+        });
+        times.push(at - sent);
+        p.send(b"\x7f");
+        p.drain(Duration::from_millis(15));
+    }
+    report(
+        "key to frame deep into a long answer, 320x90",
+        &mut times,
+        99.0,
+        16.0,
+    );
 }
 
 #[test]

@@ -22,33 +22,34 @@ pub fn render(
         .map(|s| crate::text::width(&s.content))
         .sum::<usize>()
         .max(rest.iter().map(|s| crate::text::width(&s.content)).sum());
-    let mut r = Renderer {
-        theme,
-        width: width.saturating_sub(gutter).max(8),
-        out: Vec::new(),
-        pieces: Vec::new(),
-        styles: vec![theme.base.text],
-        lists: Vec::new(),
-        quote: 0,
-        item_marker: None,
-        code: None,
-        table: None,
-        link: None,
-    };
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for ev in Parser::new_ext(md, opts) {
+    let mut r = Renderer::new(theme, width.saturating_sub(gutter).max(8));
+    for ev in Parser::new_ext(md, OPTIONS) {
         r.event(ev);
     }
     r.flush();
-    while r.out.last().is_some_and(|l: &Line<'_>| l.width() == 0) {
-        r.out.pop();
+    finish(r.out, first, rest)
+}
+
+const OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS);
+
+/// Trim the blank lines at the end and put the gutter in front of every line.
+fn finish(
+    mut out: Vec<Line<'static>>,
+    first: &[Span<'static>],
+    rest: &[Span<'static>],
+) -> Vec<Line<'static>> {
+    while out.last().is_some_and(|l: &Line<'_>| l.width() == 0) {
+        out.pop();
     }
-    if r.out.is_empty() {
-        r.out.push(Line::default());
+    if out.is_empty() {
+        out.push(Line::default());
     }
-    // Put the gutter in front of every line.
-    r.out
-        .into_iter()
+    if first.is_empty() && rest.is_empty() {
+        return out;
+    }
+    out.into_iter()
         .enumerate()
         .map(|(i, line)| {
             let mut spans = if i == 0 {
@@ -60,6 +61,129 @@ pub fn render(
             Line::from(spans)
         })
         .collect()
+}
+
+/// The laid-out part of a text that is still arriving: the blocks before `done` never change
+/// again, so a frame lays out only the text after it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stream {
+    width: usize,
+    /// Bytes of the text whose blocks are in `lines`.
+    done: usize,
+    /// The last bytes before `done`, to notice a text that changed instead of growing.
+    tail: String,
+    /// The lines of `text[..done]`, blank lines at the end kept.
+    lines: Vec<Line<'static>>,
+    /// A link reference definition was seen: it can change any block, so lay out it all.
+    whole: bool,
+}
+
+/// One frame of a streaming text: the first `kept` lines of the cache, then `tail`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Streamed {
+    pub kept: usize,
+    pub tail: Vec<Line<'static>>,
+    /// The cache started over (new width, or a text that did not just grow).
+    pub reset: bool,
+}
+
+impl Stream {
+    /// The lines kept from earlier frames, in order: they never change until a reset.
+    pub fn lines(&self) -> &[Line<'static>] {
+        &self.lines
+    }
+}
+
+/// What `render(md, width, theme, &[], &[])` returns, for a text that only ever grows between
+/// calls: blocks that are closed (a blank line after them and a complete line starting the
+/// next one) are laid out once and kept in `cache`, so a frame costs the open block, not the
+/// whole text.
+pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatTheme) -> Streamed {
+    let width = width.max(8);
+    let grew = cache.width == width
+        && md.len() >= cache.done
+        && md.is_char_boundary(cache.done)
+        && md[..cache.done].ends_with(cache.tail.as_str());
+    if !grew {
+        *cache = Stream {
+            width,
+            ..Stream::default()
+        };
+    }
+    let reset = !grew;
+    let rest = &md[cache.done..];
+    if cache.whole || has_reference_definition(rest) {
+        cache.whole = true;
+        return Streamed {
+            kept: 0,
+            tail: render(md, width, theme, &[], &[]),
+            reset,
+        };
+    }
+    // Every top-level block ends in a blank line, so what comes next starts as a text does.
+    let mut r = Renderer::new(theme, width);
+    let mut depth = 0usize;
+    let mut cut: Option<(usize, usize)> = None;
+    for (ev, range) in Parser::new_ext(rest, OPTIONS).into_offset_iter() {
+        if depth == 0
+            && matches!(ev, Event::Start(_))
+            && r.neutral()
+            && let Some(at) = block_line(rest, range.start)
+        {
+            cut = Some((at, r.out.len()));
+        }
+        match ev {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        r.event(ev);
+    }
+    r.flush();
+    let mut tail = r.out;
+    if let Some((at, n)) = cut {
+        cache.lines.extend(tail.drain(..n));
+        cache.done += at;
+        let from = md[..cache.done]
+            .char_indices()
+            .rev()
+            .nth(31)
+            .map_or(0, |(i, _)| i);
+        cache.tail = md[from..cache.done].to_owned();
+    }
+    // The blank lines at the end go, as in `finish`.
+    while tail.last().is_some_and(|l| l.width() == 0) {
+        tail.pop();
+    }
+    let mut kept = cache.lines.len();
+    if tail.is_empty() {
+        while kept > 0 && cache.lines[kept - 1].width() == 0 {
+            kept -= 1;
+        }
+        if kept == 0 {
+            tail.push(Line::default());
+        }
+    }
+    Streamed { kept, tail, reset }
+}
+
+/// Where a top-level block starting at byte `start` can be cut from what is before it: the
+/// start of its line, when only spaces come before it on that line and the line is complete
+/// (a line still arriving can turn into another block: `2` into `2. item` of a list above).
+fn block_line(md: &str, start: usize) -> Option<usize> {
+    let line = md[..start].rfind('\n')? + 1;
+    let indent_only = md[line..start].bytes().all(|b| b == b' ' || b == b'\t');
+    let complete = md[start..].contains('\n');
+    (indent_only && complete).then_some(line)
+}
+
+/// A line that may define a link reference (`[label]: url`), which changes how any earlier
+/// block reads.
+fn has_reference_definition(md: &str) -> bool {
+    md.lines().any(|l| {
+        let t = l.trim_start_matches([' ', '\t', '>']);
+        t.starts_with('[') && t.contains("]:")
+    })
 }
 
 struct Table {
@@ -84,7 +208,35 @@ struct Renderer<'t> {
     link: Option<String>,
 }
 
-impl Renderer<'_> {
+impl<'t> Renderer<'t> {
+    fn new(theme: &'t ChatTheme, width: usize) -> Self {
+        Self {
+            theme,
+            width,
+            out: Vec::new(),
+            pieces: Vec::new(),
+            styles: vec![theme.base.text],
+            lists: Vec::new(),
+            quote: 0,
+            item_marker: None,
+            code: None,
+            table: None,
+            link: None,
+        }
+    }
+
+    /// Nothing is open or pending: what comes next lays out as if it started a text.
+    fn neutral(&self) -> bool {
+        self.pieces.is_empty()
+            && self.styles.len() == 1
+            && self.lists.is_empty()
+            && self.quote == 0
+            && self.item_marker.is_none()
+            && self.code.is_none()
+            && self.table.is_none()
+            && self.link.is_none()
+    }
+
     fn style(&self) -> Style {
         self.styles.last().copied().unwrap_or(self.theme.base.text)
     }
@@ -482,5 +634,110 @@ mod tests {
                 assert!(l.width() <= w, "width {w}: {l:?}");
             }
         }
+    }
+
+    fn plain(lines: &[Line<'_>]) -> Vec<String> {
+        lines.iter().map(|l| format!("{l:?}")).collect()
+    }
+
+    const PIECES: &[&str] = &[
+        "",
+        "",
+        "",
+        "some words here",
+        "more *open emphasis",
+        "closing* it **bold**",
+        "`code` and [link](https://x.y)",
+        "- item",
+        "  - nested item",
+        "* star item",
+        "+ plus item",
+        "1. one",
+        "2. two",
+        "2) two",
+        "- [ ] task",
+        "```",
+        "```rust",
+        "~~~",
+        "````",
+        "    indented code",
+        "\tindented by tab",
+        "> quoted",
+        ">",
+        "# heading",
+        "### deeper",
+        "===",
+        "---",
+        "***",
+        "| a | b |",
+        "|---|--:|",
+        "<div>",
+        "</div>",
+        "<!-- comment",
+        "-->",
+        "<pre>",
+        "</pre>",
+        "  ",
+        "   three spaces",
+        "[ref]: https://example.com",
+        "see [ref] here",
+        "é wide 中文 text",
+    ];
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(600))]
+        /// Laying out a growing text piece by piece gives the same lines as laying it out
+        /// whole, at every step.
+        #[test]
+        fn a_growing_text_lays_out_as_if_whole(
+            picks in proptest::collection::vec(0..PIECES.len(), 1..40),
+            cuts in proptest::collection::vec(1usize..40, 1..60),
+            width in proptest::sample::select(vec![8usize, 20, 41, 80]),
+        ) {
+            let theme = ChatTheme::dark();
+            let md: String = picks.iter().map(|&i| PIECES[i]).collect::<Vec<_>>().join("\n");
+            let mut cache = Stream::default();
+            let mut at = 0;
+            let mut steps = cuts.into_iter().cycle();
+            loop {
+                at = (at + steps.next().unwrap_or(1)).min(md.len());
+                while !md.is_char_boundary(at) {
+                    at += 1;
+                }
+                let part = &md[..at];
+                let f = render_stream(&mut cache, part, width, &theme);
+                let mut got = cache.lines()[..f.kept].to_vec();
+                got.extend(f.tail);
+                let want = render(part, width, &theme, &[], &[]);
+                proptest::prop_assert_eq!(plain(&got), plain(&want), "text {:?}", part);
+                if at == md.len() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A line still arriving is not cut off: `2` alone reads as a paragraph, `2. two` as the
+    /// list above it going on.
+    #[test]
+    fn a_line_still_arriving_is_not_cut_off() {
+        let t = ChatTheme::plain();
+        let mut cache = Stream::default();
+        for md in ["1. one\n\n2", "1. one\n\n2. two\n"] {
+            let f = render_stream(&mut cache, md, 40, &t);
+            let mut got = cache.lines()[..f.kept].to_vec();
+            got.extend(f.tail);
+            assert_eq!(text(&got), text(&render(md, 40, &t, &[], &[])), "{md:?}");
+        }
+    }
+
+    #[test]
+    fn blocks_that_closed_are_kept() {
+        let t = ChatTheme::plain();
+        let mut cache = Stream::default();
+        let md = "first paragraph\n\n# heading\n\nsecond one\n\nthird";
+        render_stream(&mut cache, md, 40, &t);
+        // "third" may still grow into another kind of block: it is not kept yet.
+        assert_eq!(cache.done, md.rfind("second").unwrap_or(0), "{cache:?}");
     }
 }
