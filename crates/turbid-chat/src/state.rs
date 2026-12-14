@@ -444,14 +444,25 @@ impl ChatState {
             .filter(|c| c.get("type").and_then(Value::as_str) == Some("image"))
             .count();
         let route = self.target_route().to_owned();
+        // No Claude Code started yet and none is coming (the first launch failed): a queued
+        // message would wait forever, so it is shown as not sent.
+        let nowhere = !self.attached && matches!(self.status.engine, EngineState::Dead(_));
         self.transcript
             .begin_turn(maybe_local(&route), route_label(&route), self.now_ms);
         self.transcript.push(Kind::User {
             text: o.text.clone(),
             images,
-            queued: !self.attached,
-            dropped: false,
+            queued: !self.attached && !nowhere,
+            dropped: nowhere,
         });
+        if nowhere {
+            self.scroll = 0;
+            self.transcript.notice(
+                "Message not sent: Claude Code is not running. Fix the error above, then /route to start it.",
+                Level::Warn,
+            );
+            return;
+        }
         self.scroll = 0;
         if self.attached && matches!(self.status.engine, EngineState::Dead(_)) {
             // Nothing runs: the engine keeps it for the next start of this chat. Not busy, so
@@ -597,6 +608,16 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 );
             } else {
                 s.status.engine = EngineState::Dead(e);
+                // Nothing will take what was typed while the route was being prepared.
+                let dropped = std::mem::take(&mut s.queue).len();
+                s.transcript.drop_queued();
+                s.images.clear();
+                if dropped > 0 {
+                    s.transcript.notice(
+                        format!("{dropped} message(s) typed meanwhile were not sent."),
+                        Level::Warn,
+                    );
+                }
             }
         }
         Msg::Sessions(list) => open_sessions(s, list),
