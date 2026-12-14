@@ -90,7 +90,8 @@ fn local_to_claude_starts_fresh_and_carries_nothing() {
         req,
         RelaunchRequest {
             route: RouteChoice::Claude,
-            resume: None
+            resume: None,
+            add_dirs: Vec::new()
         }
     );
     assert!(new_chat, "the old chat's pending messages must be dropped");
@@ -128,7 +129,8 @@ fn claude_to_local_continues_the_session() {
         req,
         RelaunchRequest {
             route: RouteChoice::Local("qwen".into()),
-            resume: Some("claude-session".into())
+            resume: Some("claude-session".into()),
+            add_dirs: Vec::new()
         }
     );
     assert!(!new_chat);

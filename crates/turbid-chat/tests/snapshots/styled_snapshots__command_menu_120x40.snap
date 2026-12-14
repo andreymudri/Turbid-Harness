@@ -1,0 +1,44 @@
+---
+source: crates/turbid-chat/tests/styled_snapshots.rs
+expression: styled(&b)
+---
+⟦e6edf3/- b⟧◆ turbid⟦-/-⟧                                                                          ⟦7d8590/-⟧session 45ec326a · ↑0 ↓78 · 0s · $0.00
+⟦-/-⟧                                                                                       ⟦2a313b/-⟧╭─ ⟦e6edf3/- b⟧plan⟦-/-⟧ ⟦2a313b/-⟧────────────────────────╮
+⟦-/-⟧                                                                                       ⟦2a313b/-⟧│ ⟦7d8590/-⟧no plan yet⟦-/-⟧                  ⟦2a313b/-⟧ │
+⟦-/-⟧                                                                                       ⟦2a313b/-⟧╰───────────────────────────────╯
+⟦-/-⟧
+⟦-/-⟧                                                                                       ⟦2a313b/-⟧╭─ ⟦e6edf3/- b⟧routes⟦-/-⟧ ⟦2a313b/-⟧────────────⟦7d8590/-⟧ session ⟦2a313b/-⟧─╮
+⟦-/-⟧                                                                                       ⟦2a313b/-⟧│ ⟦5fd7c9/-⟧███████████████⟦e8a35b/-⟧██████████████⟦2a313b/-⟧ │
+⟦3a4555/-⟧── ⟦7d8590/-⟧1 · ⟦e8a35b/-⟧claude⟦7d8590/-⟧ · 0s · $0.00⟦-/-⟧ ⟦3a4555/-⟧───────────────────────────────────────────────────────────⟦-/-⟧ ⟦2a313b/-⟧│ ⟦5fd7c9/-⟧■ local 51%⟦-/-⟧      ⟦e8a35b/-⟧■ claude 49%⟦2a313b/-⟧ │
+⟦e8a35b/-⟧◉ ⟦e6edf3/- b⟧Create hello.txt with hi⟦-/-⟧                                                             ⟦2a313b/-⟧│ ⟦7d8590/-⟧by tokens · 1 local, 1 claude⟦2a313b/-⟧ │
+⟦e8a35b/-⟧┃⟦-/-⟧                                                                                      ⟦2a313b/-⟧╰───────────────────────────────╯
+⟦e8a35b/-⟧┃ ⟦c9d1d9/-⟧I'll create the file.⟦-/-⟧
+⟦e8a35b/-⟧┃⟦-/-⟧                                                                                      ⟦2a313b/-⟧╭─ ⟦e6edf3/- b⟧pace⟦-/-⟧ ⟦2a313b/-⟧────────────────────────╮
+⟦e8a35b/-⟧┃ ⟦e6edf3/- b⟧▸ 1 tool⟦3fb950/-⟧  ✓ ⟦c9d1d9/-⟧Write hello.txt +1 −0⟦-/-⟧                                                    ⟦2a313b/-⟧│ ⟦e8a35b/-⟧█⟦5fd7c9/-⟧▂⟦-/-⟧                   ⟦e6edf3/- b⟧50 tok/s⟦2a313b/-⟧ │
+⟦e8a35b/-⟧┃⟦-/-⟧                                                                                      ⟦2a313b/-⟧│ ⟦7d8590/-⟧last 2 turns         peak 500⟦2a313b/-⟧ │
+⟦e8a35b/-⟧┃ ⟦c9d1d9/-⟧Done. ⟦c9d1d9/- b⟧hi⟦c9d1d9/-⟧ written.⟦-/-⟧                                                                    ⟦2a313b/-⟧╰───────────────────────────────╯
+⟦-/-⟧
+⟦7d8590/-⟧· Switching to local:qwen; the conversation continues⟦-/-⟧                                  ⟦2a313b/-⟧╭─ ⟦e6edf3/- b⟧context⟦-/-⟧ ⟦2a313b/-⟧─────────────⟦7d8590/-⟧ local ⟦2a313b/-⟧─╮
+⟦-/-⟧                                                                                       ⟦2a313b/-⟧│ ⟦e6edf3/- b⟧12.0k⟦7d8590/-⟧ in context⟦-/-⟧             ⟦2a313b/-⟧ │
+⟦3a4555/-⟧── ⟦7d8590/-⟧2 · ⟦5fd7c9/-⟧local qwen⟦7d8590/-⟧ · 0s · free · ⟦e8a35b/-⟧switched from claude, same session⟦-/-⟧ ⟦3a4555/-⟧───────────────────⟦-/-⟧ ⟦2a313b/-⟧│ ⟦7d8590/-⟧window not reported⟦-/-⟧          ⟦2a313b/-⟧ │
+⟦5fd7c9/-⟧◉ ⟦e6edf3/- b⟧summarize⟦-/-⟧                                                                            ⟦2a313b/-⟧╰───────────────────────────────╯
+⟦5fd7c9/-⟧┃⟦-/-⟧
+⟦5fd7c9/-⟧┃ ⟦e6edf3/- b⟧Summary⟦-/-⟧
+⟦5fd7c9/-⟧┃ ⟦-/-⟧
+⟦5fd7c9/-⟧┃ ⟦-/-⟧ ⟦7d8590/-⟧• ⟦c9d1d9/-⟧wrote ⟦d2a8ff/1c2230⟧hello.txt⟦-/-⟧
+⟦5fd7c9/-⟧┃ ⟦-/-⟧ ⟦7d8590/-⟧• ⟦c9d1d9/- b⟧one⟦c9d1d9/-⟧ line⟦-/-⟧
+⟦5fd7c9/-⟧┃ ⟦-/-⟧
+⟦5fd7c9/-⟧┃ ⟦2a313b/-⟧┌───────────┬───────┐⟦-/-⟧
+⟦5fd7c9/-⟧┃ ⟦2a313b/-⟧│⟦-/-⟧ ⟦e6edf3/- b⟧file⟦-/-⟧      ⟦2a313b/-⟧│⟦-/-⟧ ⟦e6edf3/- b⟧lines⟦-/-⟧ ⟦2a313b/-⟧│⟦-/-⟧
+⟦5fd7c9/-⟧┃ ⟦2a313b/-⟧├───────────┼───────┤⟦-/-⟧
+⟦5fd7c9/-⟧┃ ⟦2a313b/-⟧│⟦-/-⟧ ⟦c9d1d9/-⟧hello.txt⟦-/-⟧ ⟦2a313b/-⟧│⟦-/-⟧     ⟦c9d1d9/-⟧1⟦-/-⟧ ⟦2a313b/-⟧│⟦-/-⟧
+⟦5fd7c9/-⟧┃ ⟦2a313b/-⟧└───────────┴───────┘⟦-/-⟧
+⟦-/-⟧
+⟦2a313b/-⟧────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+⟦5fd7c9/-⟧❯ ⟦c9d1d9/-⟧/m⟦-/-⟧
+⟦e6edf3/- b⟧› /model⟦-/-⟧        ⟦7d8590/-⟧[model] Choose the model for this session (turbid)⟦-/-⟧
+⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/memory⟦-/-⟧       ⟦7d8590/-⟧[project | local | user] Edit a CLAUDE.md memory file in $EDITOR (turbid)⟦-/-⟧
+⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/permissions⟦-/-⟧  ⟦7d8590/-⟧[mode] Choose the permission mode (also Shift+Tab) (turbid)⟦-/-⟧
+⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/resume⟦-/-⟧       ⟦7d8590/-⟧Resume an earlier session in this folder (turbid)⟦-/-⟧
+⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/compact⟦-/-⟧      ⟦7d8590/-⟧Clear history but keep a summary⟦-/-⟧
+⟦0d1117/5fd7c9 b⟧ LOCAL QWEN ⟦c9d1d9/222a35⟧ claude-sonnet-5-5 ⟦7d8590/1a212b⟧ default ⟦-/-⟧      ⟦7d8590/-⟧^T route  ^R history  ^F find  alt+↑ tools  alt+,/. alt+p panel  F2 manage

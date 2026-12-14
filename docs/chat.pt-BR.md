@@ -69,6 +69,8 @@ na fila e sai quando o Claude Code estiver pronto.
 | `/` | comandos: os do Turbid, depois os do Claude Code (embutidos, seus, skills de plugins) |
 | F2 | telas de gestão do Turbid; q, F2 ou Ctrl+C voltam |
 | Ctrl+Z | suspende; `fg` retoma |
+| Ctrl+G | edita o campo no `$VISUAL` ou `$EDITOR` (senão `vi`), rodado pelo `sh` como o git faz; Ctrl+C lá é do editor, Ctrl+Z suspende o editor e o chat juntos |
+| `!comando` | roda o comando na pasta do projeto, sem o terminal (um pedido de senha falha em vez de ler suas teclas); é parado junto com tudo o que iniciou após 120 s; a saída vai junto com a sua próxima mensagem |
 
 Pedidos de permissão aceitam y (permite), n ou Esc (nega), o número de uma opção listada, ou as
 setas e Enter. Um pedido que acabou de
@@ -88,6 +90,29 @@ ferramenta.
 
 Os do Turbid: `/model`, `/permissions`, `/resume`, `/route claude|local[:backend]`, `/clear`,
 `/help`. Qualquer outro `/comando` vai para o Claude Code como foi digitado.
+
+O modo headless do Claude Code recusa alguns dos próprios comandos ("isn't available in this
+environment"), então o Turbid faz esses ele mesmo:
+
+| Comando | O que faz |
+|---|---|
+| `/memory [project\|local\|user]` | abre `./CLAUDE.md`, `./CLAUDE.local.md` ou `~/.claude/CLAUDE.md` no seu editor; o Claude Code lê o arquivo na próxima vez que iniciar (`/clear` ou uma troca de rota) |
+| `/add-dir <caminho>` | reinicia o Claude Code na mesma rota e sessão com `--add-dir <caminho>`; os próximos inícios mantêm a pasta, mas uma pasta adicionada numa rota local nunca vai para o Claude; uma pasta que sumiu é pulada com um aviso |
+| `/rewind` | a lista de rewind, como Esc duas vezes: arquivos de volta para antes de uma mensagem |
+| `/export [arquivo]` | grava a conversa em Markdown (por padrão `turbid-export-<hora>.md` na pasta do projeto; `~/` funciona); o arquivo só pode ser lido por você e nunca substitui um arquivo existente |
+| `/status` | versão do Claude Code, rota, modelo, modo, sessão, contexto e pastas adicionadas |
+| `/hooks` | lista os hooks das suas configurações de usuário, projeto e locais (só leitura) |
+
+`/vim`, `/statusline`, `/terminal-setup` e `/bashes` respondem por que o Turbid não tem esses comandos.
+
+Quando um turno termina, ou o Claude pede uma permissão, com o terminal sem foco, o Turbid toca o
+sino e manda uma notificação de desktop (OSC 777 no foot e rxvt, OSC 9 nos demais; terminais ignoram o
+que não conhecem). Um
+terminal que não informa o foco só recebe o aviso em turnos de mais de 30 s.
+
+Privacidade: a saída de `!` rodado numa conversa local nunca vai para o Claude: ela é descartada
+quando você troca de local para o Claude, e quando uma troca falha. Pastas adicionadas com `/add-dir`
+numa rota local também não vão para um início no Claude (troca, `/clear` ou `/resume`).
 
 ## Rotas e privacidade
 

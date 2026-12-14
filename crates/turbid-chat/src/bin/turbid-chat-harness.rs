@@ -74,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
         initial: RelaunchRequest {
             route: RouteChoice::Default,
             resume: None,
+            add_dirs: Vec::new(),
         },
         routes: vec!["claude".into()],
         local_only: false,

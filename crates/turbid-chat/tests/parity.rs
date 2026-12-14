@@ -1,0 +1,524 @@
+//! What Turbid does itself where Claude Code's headless mode refuses: `/memory`, `/add-dir`,
+//! `/export`, `/status`, `/hooks`, `!` commands, Ctrl+G and notifications.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::{Value, json};
+use turbid_chat::parity::Memory;
+use turbid_chat::state::{ChatState, Effect, Msg, NOTIFY_AFTER_MS, update};
+use turbid_chat::transcript::Kind;
+use turbid_chat::{RelaunchRequest, RouteChoice};
+use turbid_engine::EngineEvent;
+use turbid_engine::protocol::Inbound;
+use turbid_tui::theme::ChatTheme;
+
+fn key(code: KeyCode, m: KeyModifiers) -> Msg {
+    Msg::Key(KeyEvent::new(code, m))
+}
+
+fn line(v: Value) -> Msg {
+    Msg::Engine(EngineEvent::Line(Box::new(Inbound::from_value(v))))
+}
+
+fn on(route: &str) -> ChatState {
+    let mut s = ChatState::new(ChatTheme::plain(), route);
+    s.routes = vec!["claude".into(), "local:qwen".into()];
+    attach(&mut s, route);
+    update(
+        &mut s,
+        line(json!({"type": "system", "subtype": "init", "session_id": "sess-1", "model": "opus"})),
+    );
+    s
+}
+
+fn attach(s: &mut ChatState, route: &str) {
+    update(
+        s,
+        Msg::Attached {
+            route: route.into(),
+            notes: vec![],
+        },
+    );
+    update(s, Msg::Engine(EngineEvent::Switched));
+    update(s, Msg::Engine(EngineEvent::Ready(Box::default())));
+}
+
+/// Type `text` and press Enter; the effects of the Enter.
+fn enter(s: &mut ChatState, text: &str) -> Vec<Effect> {
+    for c in text.chars() {
+        update(s, key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    // Commands: a trailing space closes the menu so Enter submits exactly this.
+    if text.starts_with('/') {
+        update(s, key(KeyCode::Char(' '), KeyModifiers::NONE));
+    }
+    update(s, key(KeyCode::Enter, KeyModifiers::NONE))
+}
+
+fn sent_text(fx: &[Effect]) -> Option<String> {
+    fx.iter().find_map(|e| match e {
+        Effect::Send(o) => o.content[0]["text"].as_str().map(str::to_owned),
+        _ => None,
+    })
+}
+
+fn notices(s: &ChatState) -> String {
+    s.transcript
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            Kind::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn result(s: &mut ChatState) -> Vec<Effect> {
+    update(
+        s,
+        line(
+            json!({"type": "result", "subtype": "success", "duration_ms": 5, "total_cost_usd": 0.0, "usage": {"output_tokens": 1}}),
+        ),
+    )
+}
+
+#[test]
+fn a_bang_command_runs_here_and_its_output_goes_with_the_next_message() {
+    let mut s = on("claude");
+    let fx = enter(&mut s, "!git status");
+    let epoch = match fx.as_slice() {
+        [Effect::RunShell { epoch, cmd }] => {
+            assert_eq!(cmd, "git status");
+            *epoch
+        }
+        other => panic!("one RunShell, got {other:?}"),
+    };
+    update(
+        &mut s,
+        Msg::ShellDone {
+            epoch,
+            cmd: "git status".into(),
+            output: "On branch main\n".into(),
+            code: Some(0),
+        },
+    );
+    assert!(notices(&s).contains("On branch main"));
+    let fx = enter(&mut s, "what changed?");
+    let text = sent_text(&fx).expect("sent");
+    assert!(
+        text.starts_with(
+            "<bash-input>git status</bash-input>\n<bash-stdout>On branch main\n</bash-stdout>"
+        ),
+        "{text}"
+    );
+    assert!(text.ends_with("what changed?"));
+    // The transcript shows what the user typed, and the context went once.
+    assert!(
+        s.transcript
+            .blocks
+            .iter()
+            .any(|b| matches!(&b.kind, Kind::User { text, .. } if text == "what changed?"))
+    );
+    result(&mut s);
+    assert_eq!(sent_text(&enter(&mut s, "again")).unwrap(), "again");
+}
+
+#[test]
+fn bang_output_from_a_local_conversation_never_goes_to_claude() {
+    let mut s = on("local:qwen");
+    let fx = enter(&mut s, "!cat notes.txt");
+    let Effect::RunShell { epoch, .. } = fx[0].clone() else {
+        panic!("RunShell")
+    };
+    // Output that arrived on the local route, then a switch to Claude.
+    update(
+        &mut s,
+        Msg::ShellDone {
+            epoch,
+            cmd: "cat notes.txt".into(),
+            output: "local secret".into(),
+            code: Some(0),
+        },
+    );
+    enter(&mut s, "/route claude");
+    assert!(
+        s.shell_context.is_empty(),
+        "dropped with the old conversation"
+    );
+    attach(&mut s, "claude");
+    assert!(!sent_text(&enter(&mut s, "hi")).unwrap().contains("secret"));
+    // Output still running when the switch happened: it comes back too late and is dropped.
+    let mut s = on("local:qwen");
+    let fx = enter(&mut s, "!cat notes.txt");
+    let Effect::RunShell { epoch, .. } = fx[0].clone() else {
+        panic!("RunShell")
+    };
+    enter(&mut s, "/route claude");
+    attach(&mut s, "claude");
+    update(
+        &mut s,
+        Msg::ShellDone {
+            epoch,
+            cmd: "cat notes.txt".into(),
+            output: "local secret".into(),
+            code: Some(0),
+        },
+    );
+    assert!(s.shell_context.is_empty());
+    assert!(!sent_text(&enter(&mut s, "hi")).unwrap().contains("secret"));
+}
+
+#[test]
+fn ctrl_g_edits_the_input_in_the_editor() {
+    let mut s = on("claude");
+    for c in "draft".chars() {
+        update(&mut s, key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let fx = update(&mut s, key(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    assert_eq!(fx, vec![Effect::EditInput("draft".into())]);
+    update(&mut s, Msg::Edited("a longer\nmessage".into()));
+    assert_eq!(s.input.text(), "a longer\nmessage");
+}
+
+#[test]
+fn memory_export_hooks_status_and_the_refused_ones() {
+    let mut s = on("claude");
+    assert_eq!(
+        enter(&mut s, "/memory"),
+        vec![Effect::EditMemory(Memory::Project)]
+    );
+    assert_eq!(
+        enter(&mut s, "/memory user"),
+        vec![Effect::EditMemory(Memory::User)]
+    );
+    assert!(enter(&mut s, "/memory team").is_empty());
+    assert!(notices(&s).contains("Usage: /memory"));
+    assert_eq!(enter(&mut s, "/hooks"), vec![Effect::LoadHooks]);
+
+    enter(&mut s, "hello there");
+    match enter(&mut s, "/export notes.md").as_slice() {
+        [Effect::Export { path, markdown }] => {
+            assert_eq!(path.as_deref(), Some("notes.md"));
+            assert!(markdown.contains("hello there"), "{markdown}");
+        }
+        other => panic!("one Export, got {other:?}"),
+    }
+
+    assert!(enter(&mut s, "/status").is_empty());
+    let n = notices(&s);
+    assert!(
+        n.contains("route claude") && n.contains("model opus") && n.contains("sess-1"),
+        "{n}"
+    );
+
+    for c in ["vim", "statusline", "terminal-setup", "bashes"] {
+        let fx = enter(&mut s, &format!("/{c}"));
+        assert!(fx.is_empty(), "/{c} is not sent to Claude Code: {fx:?}");
+        assert!(notices(&s).contains(&format!("/{c}:")));
+    }
+    // The menu offers the new commands.
+    let names: Vec<String> = turbid_chat::commands::entries(None)
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    for c in ["memory", "add-dir", "export", "status", "hooks"] {
+        assert!(names.iter().any(|n| n == c), "{c} in the menu");
+    }
+}
+
+#[test]
+fn add_dir_restarts_on_the_same_route_and_session_and_sticks() {
+    let mut s = on("local:qwen");
+    s.routes.push("local:llama".into());
+    let fx = enter(&mut s, "/add-dir ../shared");
+    let req = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::Relaunch { request, new_chat } => {
+                assert!(!new_chat, "same conversation");
+                Some(request.clone())
+            }
+            _ => None,
+        })
+        .expect("a relaunch");
+    assert_eq!(
+        req,
+        RelaunchRequest {
+            route: RouteChoice::Local("qwen".into()),
+            resume: Some("sess-1".into()),
+            add_dirs: vec!["../shared".into()],
+        }
+    );
+    attach(&mut s, "local:qwen");
+    // The same folder twice is passed once.
+    let fx = enter(&mut s, "/add-dir ../shared");
+    assert_eq!(relaunch_of(&fx).add_dirs, vec!["../shared".to_owned()]);
+    attach(&mut s, "local:qwen");
+    // Another local route keeps it.
+    let fx = enter(&mut s, "/route local:llama");
+    assert_eq!(relaunch_of(&fx).add_dirs, vec!["../shared".to_owned()]);
+    attach(&mut s, "local:llama");
+    // Not while a switch is under way.
+    enter(&mut s, "/route claude");
+    let fx = enter(&mut s, "/add-dir other");
+    assert!(fx.is_empty());
+    assert!(notices(&s).contains("Wait until Claude Code is ready"));
+}
+
+fn relaunch_of(fx: &[Effect]) -> RelaunchRequest {
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::Relaunch { request, .. } => Some(request.clone()),
+            _ => None,
+        })
+        .expect("a relaunch")
+}
+
+/// A folder typed in a local conversation is part of it: Claude never gets it (its path, nor
+/// read access to it), whether by a switch, `/clear` or `/resume`.
+#[test]
+fn a_folder_added_on_a_local_route_never_reaches_claude() {
+    let mut s = on("claude");
+    enter(&mut s, "/add-dir ../team");
+    attach(&mut s, "claude");
+    enter(&mut s, "/route local:qwen");
+    attach(&mut s, "local:qwen");
+    let fx = enter(&mut s, "/add-dir ../private");
+    assert_eq!(
+        relaunch_of(&fx).add_dirs,
+        vec!["../team".to_owned(), "../private".to_owned()]
+    );
+    attach(&mut s, "local:qwen");
+    let fx = enter(&mut s, "/route claude");
+    let req = relaunch_of(&fx);
+    assert_eq!(req.add_dirs, vec!["../team".to_owned()]);
+    assert_eq!(req.resume, None);
+    assert!(notices(&s).contains("were not passed on: ../private"));
+    assert!(!s.add_dirs.iter().any(|d| d == "../private"));
+    // `/resume` of a Claude session from a local route: same.
+    let mut s = on("local:qwen");
+    enter(&mut s, "/add-dir ../private");
+    attach(&mut s, "local:qwen");
+    let fx = enter(&mut s, "/clear");
+    assert_eq!(relaunch_of(&fx).add_dirs, vec!["../private".to_owned()]);
+    attach(&mut s, "local:qwen");
+    update(
+        &mut s,
+        Msg::Sessions(vec![turbid_chat::sessions::SessionInfo {
+            id: "c1".into(),
+            path: "/nowhere/c1.jsonl".into(),
+            title: "claude one".into(),
+            last: String::new(),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            custom_endpoint: false,
+            route: turbid_chat::sessions::SessionRoute::Claude,
+        }]),
+    );
+    let fx = update(
+        &mut s,
+        Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+    );
+    let req = relaunch_of(&fx);
+    assert_eq!(req.route, RouteChoice::Claude);
+    assert!(req.add_dirs.is_empty(), "{req:?}");
+}
+
+#[test]
+fn add_dir_waits_for_a_running_claude_code() {
+    // Before the first launch is ready.
+    let mut s = ChatState::new(ChatTheme::plain(), "claude");
+    update(&mut s, Msg::Resize(100, 30));
+    assert!(enter(&mut s, "/add-dir x").is_empty());
+    // After the first launch failed.
+    update(&mut s, Msg::AttachFailed("no claude".into()));
+    assert!(enter(&mut s, "/add-dir x").is_empty());
+    assert!(s.add_dirs.is_empty());
+    // Attached, a switch prepared: the attached half alone does not let it through.
+    let mut s = on("claude");
+    enter(&mut s, "/route local:qwen");
+    assert!(enter(&mut s, "/add-dir x").is_empty());
+}
+
+/// `!` output stays for the next message when the message itself could not go anywhere.
+#[test]
+fn bang_output_is_kept_when_the_message_is_not_sent() {
+    let mut s = ChatState::new(ChatTheme::plain(), "claude");
+    update(&mut s, Msg::Resize(100, 30));
+    update(&mut s, Msg::AttachFailed("claude not found".into()));
+    let fx = enter(&mut s, "!echo hi");
+    let Some(Effect::RunShell { epoch, cmd }) = fx.into_iter().next() else {
+        panic!("a shell run")
+    };
+    update(
+        &mut s,
+        Msg::ShellDone {
+            epoch,
+            cmd,
+            output: "hi\n".into(),
+            code: Some(0),
+        },
+    );
+    assert!(enter(&mut s, "explain").is_empty());
+    assert_eq!(s.shell_context.len(), 1);
+}
+
+#[test]
+fn a_turn_that_ends_while_the_user_is_away_notifies() {
+    let notified = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::Notify(_)));
+    // Focus lost: notify at the end of any turn, and for a permission request.
+    let mut s = on("claude");
+    update(&mut s, Msg::Focus(false));
+    enter(&mut s, "go");
+    assert!(notified(&result(&mut s)));
+    let ask = update(
+        &mut s,
+        line(
+            json!({"type": "control_request", "request_id": "r1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}}}),
+        ),
+    );
+    assert!(notified(&ask));
+    // Focus here: never.
+    let mut s = on("claude");
+    update(&mut s, Msg::Focus(true));
+    update(&mut s, Msg::Tick(0));
+    enter(&mut s, "go");
+    update(&mut s, Msg::Tick(NOTIFY_AFTER_MS * 2));
+    assert!(!notified(&result(&mut s)));
+    // Focus never reported: only after a long turn.
+    let mut s = on("claude");
+    update(&mut s, Msg::Tick(1_000));
+    enter(&mut s, "go");
+    update(&mut s, Msg::Tick(2_000));
+    assert!(!notified(&result(&mut s)));
+    enter(&mut s, "go again");
+    update(&mut s, Msg::Tick(2_000 + NOTIFY_AFTER_MS + 1));
+    assert!(notified(&result(&mut s)));
+}
+
+/// A `!` command that outlives its time is stopped with everything it started: nothing it put
+/// in the background keeps running after the chat said "stopped".
+#[tokio::test]
+async fn a_bang_command_past_its_time_is_stopped_with_its_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("still-running");
+    let cmd = format!(
+        "(sleep 2; touch '{}') & echo started; sleep 30",
+        marker.display()
+    );
+    let t = std::time::Instant::now();
+    let (out, code) =
+        turbid_chat::run::run_shell(&cmd, dir.path(), std::time::Duration::from_millis(700)).await;
+    assert_eq!(code, Some(124), "{out}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert!(!marker.exists(), "a child of the ! command survived it");
+    // An ordinary command: output and code.
+    let (out, code) = turbid_chat::run::run_shell(
+        "echo hi; echo err >&2; exit 3",
+        dir.path(),
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!((out.as_str(), code), ("hi\nerr\n", Some(3)));
+}
+
+/// The window reported for a model: matched to the chat's model by name or prefix, kept when a
+/// result reports none, forgotten when the model changes.
+#[test]
+fn the_reported_context_window_follows_the_model() {
+    let mut s = on("claude");
+    update(
+        &mut s,
+        line(
+            json!({"type": "system", "subtype": "init", "session_id": "sess-1", "model": "claude-opus-5-5[1m]"}),
+        ),
+    );
+    enter(&mut s, "go");
+    update(
+        &mut s,
+        line(
+            json!({"type": "result", "subtype": "success", "duration_ms": 5, "usage": {"output_tokens": 1},
+                    "modelUsage": {"claude-haiku-5-5": {"contextWindow": 200000}, "claude-opus-5-5": {"contextWindow": 1000000}}}),
+        ),
+    );
+    assert_eq!(s.status.context_window, Some(1_000_000));
+    enter(&mut s, "again");
+    result(&mut s);
+    assert_eq!(
+        s.status.context_window,
+        Some(1_000_000),
+        "kept without modelUsage"
+    );
+    enter(&mut s, "/model sonnet");
+    assert_eq!(
+        s.status.context_window, None,
+        "a new model forgets the old window"
+    );
+}
+
+/// `/export` leaves the model's thinking out, as Claude Code's export does.
+#[test]
+fn an_export_leaves_thinking_out() {
+    let mut s = on("claude");
+    enter(&mut s, "go");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m1", "role": "assistant", "model": "opus",
+                    "content": [{"type": "thinking", "thinking": "PRIVATE-THOUGHT"}, {"type": "text", "text": "the answer"}]}}),
+        ),
+    );
+    let md = turbid_chat::parity::export(&s.transcript);
+    assert!(md.contains("the answer"), "{md}");
+    assert!(!md.contains("PRIVATE-THOUGHT"), "{md}");
+}
+
+/// Local folders held back for a switch to Claude come back when that switch fails.
+#[test]
+fn local_folders_come_back_when_the_switch_to_claude_fails() {
+    let mut s = on("local:qwen");
+    enter(&mut s, "/add-dir ../private");
+    attach(&mut s, "local:qwen");
+    assert!(
+        relaunch_of(&enter(&mut s, "/route claude"))
+            .add_dirs
+            .is_empty()
+    );
+    update(&mut s, Msg::AttachFailed("no claude".into()));
+    assert_eq!(s.add_dirs, vec!["../private".to_owned()]);
+    assert_eq!(
+        relaunch_of(&enter(&mut s, "/clear")).add_dirs,
+        vec!["../private".to_owned()]
+    );
+    attach(&mut s, "local:qwen");
+    // Once on Claude they are gone, and stay out of later Claude launches.
+    assert!(
+        relaunch_of(&enter(&mut s, "/route claude"))
+            .add_dirs
+            .is_empty()
+    );
+    attach(&mut s, "claude");
+    assert!(relaunch_of(&enter(&mut s, "/clear")).add_dirs.is_empty());
+}
+
+/// `/rewind` by name, as in Claude Code (its headless mode refuses it): the same picker as Esc
+/// twice, and never sent to Claude Code.
+#[test]
+fn rewind_by_name_opens_the_rewind_picker() {
+    let mut s = on("claude");
+    assert!(enter(&mut s, "/rewind").is_empty());
+    assert!(notices(&s).contains("Nothing to rewind to yet"));
+    enter(&mut s, "first");
+    update(
+        &mut s,
+        line(
+            json!({"type": "user", "isReplay": true, "uuid": "u1", "message": {"role": "user", "content": "first"}}),
+        ),
+    );
+    result(&mut s);
+    let fx = enter(&mut s, "/rewind");
+    assert!(sent_text(&fx).is_none(), "not sent to Claude Code");
+    assert!(s.picker.is_some(), "the rewind picker is open");
+}
