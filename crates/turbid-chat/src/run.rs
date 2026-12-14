@@ -84,6 +84,8 @@ const SIGTSTP: i32 = 20;
 const SIGCONT: i32 = 19;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const SIGTSTP: i32 = 18;
+/// The same everywhere.
+const SIGINT: i32 = 2;
 
 /// Minimum time between two frames.
 const FRAME: Duration = Duration::from_millis(16);
@@ -281,7 +283,17 @@ async fn hand_terminal(
         Err(e) => Err(format!("could not run {prog}: {e}")),
         Ok(mut child) => loop {
             tokio::select! {
-                st = child.wait() => break st.map_err(|e| e.to_string()),
+                st = child.wait() => {
+                    // Ctrl+C reached the editor and the chat at once; the editor may be reaped
+                    // before the chat's own SIGINT is seen, which would then quit the chat.
+                    // Take it here.
+                    if let Ok(st) = &st
+                        && std::os::unix::process::ExitStatusExt::signal(st) == Some(SIGINT)
+                    {
+                        let _ = tokio::time::timeout(Duration::from_millis(300), sigs.int.recv()).await;
+                    }
+                    break st.map_err(|e| e.to_string());
+                }
                 // The terminal's Ctrl+C, meant for the editor.
                 _ = sigs.int.recv() => {}
                 _ = sigs.tstp.recv() => {
