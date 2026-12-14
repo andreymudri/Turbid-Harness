@@ -3746,6 +3746,7 @@ dependencies = [
  "tracing",
  "turbid-engine",
  "turbid-tui",
+ "unicase",
  "unicode-width",
  "uuid",
 ]
