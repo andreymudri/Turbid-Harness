@@ -95,9 +95,9 @@ impl Stream {
 }
 
 /// What `render(md, width, theme, &[], &[])` returns, for a text that only ever grows between
-/// calls: blocks that are closed (a blank line after them and a complete line starting the
-/// next one) are laid out once and kept in `cache`, so a frame costs the open block, not the
-/// whole text.
+/// calls: top-level blocks that are closed (the parser started another one on a complete line
+/// after them) are laid out once and kept in `cache`, so a frame costs the open block, not the
+/// whole text. A link reference definition anywhere turns this off for the text.
 pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatTheme) -> Streamed {
     let width = width.max(8);
     let grew = cache.width == width
