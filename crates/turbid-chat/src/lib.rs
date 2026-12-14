@@ -4,6 +4,7 @@
 //! and the engine. [`transcript`], [`markdown`], [`highlight`], [`diff`], [`input`] and [`text`]
 //! are the pieces the views are made of.
 
+pub mod ask;
 pub mod commands;
 pub mod diff;
 pub mod highlight;

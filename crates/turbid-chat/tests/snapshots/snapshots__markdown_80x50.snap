@@ -2,8 +2,7 @@
 source: crates/turbid-chat/tests/snapshots.rs
 expression: text(&b)
 ---
-◆ turbid                                                              0s · $0.00
-
+◆ turbid
 
 
 
@@ -49,6 +48,7 @@ expression: text(&b)
 ┃
 ┃ The end.
 
-────────────────────────────────────────────────────────────────────────────────
-❯ Message Claude · / for commands · @ for files · shift+tab for modes
- CLAUDE  ^T route  ^R history  ^F find  alt+↑ tools  alt+,/. alt+p panel  F2 ma…
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ❯  Message Claude · / for commands · @ for files · shift+tab for modes       │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ CLAUDE  ^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel  F…

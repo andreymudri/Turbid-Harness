@@ -67,6 +67,118 @@ pub struct Status {
     pub context_window: Option<u64>,
     pub session: Option<String>,
     pub version: Option<String>,
+    /// The folder Claude Code runs in (`system/init`), for the risk of a command.
+    pub cwd: String,
+    /// What Claude Code says fills the context (`get_context_usage`, the source of its own
+    /// `/context`): the only window and total the chat trusts.
+    pub context_usage: Option<ContextUsage>,
+}
+
+/// Claude Code's answer to `get_context_usage`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ContextUsage {
+    pub total: u64,
+    pub max: u64,
+    pub percentage: f64,
+    pub parts: Vec<ContextPart>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextPart {
+    pub name: String,
+    pub tokens: u64,
+    /// `used`, `free`, `buffer` or `deferred`.
+    pub kind: String,
+}
+
+impl ContextUsage {
+    /// `None` when the answer does not have a window.
+    pub fn parse(v: &Value) -> Option<Self> {
+        let n = |k: &str| v.get(k).and_then(Value::as_u64);
+        let max = n("maxTokens").filter(|m| *m > 0)?;
+        let total = n("totalTokens").unwrap_or(0);
+        let percentage = v
+            .get("percentage")
+            .and_then(Value::as_f64)
+            .unwrap_or(total as f64 * 100.0 / max as f64);
+        let parts = v
+            .get("categories")
+            .and_then(Value::as_array)
+            .map(|cs| {
+                cs.iter()
+                    .filter_map(|c| {
+                        let name = c.get("name").and_then(Value::as_str)?.to_owned();
+                        let tokens = c.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+                        let kind = c
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                // An older Claude Code: classify by the name it uses.
+                                let l = name.to_lowercase();
+                                if l.contains("free") {
+                                    "free"
+                                } else if l.contains("buffer") {
+                                    "buffer"
+                                } else {
+                                    "used"
+                                }
+                                .to_owned()
+                            });
+                        Some(ContextPart { name, tokens, kind })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            total,
+            max,
+            percentage,
+            parts,
+        })
+    }
+}
+
+/// What a mouse click on a part of the screen does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Click {
+    /// A permission choice.
+    Choice(usize),
+    /// A row of the question picker's current tab.
+    AskRow(usize),
+    /// A tab of the question picker.
+    AskTab(usize),
+    /// Open or close the tool group or fold starting at this block.
+    Toggle(usize),
+    /// Show or hide every detail (Ctrl+O).
+    Detail,
+    /// The status bar's route, model, mode and context blocks.
+    Route,
+    Model,
+    Mode,
+    Context,
+    /// An item of the `/` or `@` menu.
+    Menu(usize),
+    /// A file or URL to open.
+    Open(String),
+    /// The right column's thinking box: show it whole or not.
+    Thinking,
+}
+
+/// A clickable area, drawn this frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub click: Click,
+}
+
+impl Hit {
+    pub fn contains(&self, col: u16, row: u16) -> bool {
+        col >= self.x && col < self.x + self.w && row >= self.y && row < self.y + self.h
+    }
 }
 
 /// A permission request waiting for an answer.
@@ -77,6 +189,8 @@ pub struct Prompt {
     pub choice: usize,
     /// `now_ms` when the prompt appeared; allow keys work [`PROMPT_ARM_MS`] later.
     pub shown_ms: u64,
+    /// `AskUserQuestion`: the picker that answers it, instead of allow and deny.
+    pub picker: Option<crate::ask::Ask>,
 }
 
 impl Prompt {
@@ -180,6 +294,12 @@ pub enum Msg {
     Mouse {
         kind: MouseKind,
         col: u16,
+        row: u16,
+    },
+    /// Claude Code's answer to `get_context_usage`, for the session it was asked in.
+    ContextUsage {
+        epoch: u64,
+        usage: Result<Value, String>,
     },
     /// The input as the editor left it (Ctrl+G).
     Edited(String),
@@ -214,6 +334,10 @@ pub enum Effect {
         answer: PermissionAnswer,
     },
     Control(ControlOut),
+    /// Ask Claude Code what fills the context (answered with [`Msg::ContextUsage`]).
+    AskContextUsage(u64),
+    /// Open a file in the editor (`path` or `path:line`) or a URL in the browser.
+    Open(String),
     Quit,
     Suspend,
     /// Prepare `request` and restart Claude Code on it. With `new_chat`, the engine drops
@@ -340,6 +464,12 @@ pub struct ChatState {
     /// Where the right column starts on screen, as last drawn (for the mouse).
     pub side_at: Option<u16>,
     side_drag: bool,
+    /// What can be clicked, as last drawn.
+    pub hits: Vec<Hit>,
+    /// Bumped on every relaunch, so a context answer for an old child is dropped.
+    pub context_epoch: u64,
+    /// The right column's thinking box shows the whole text (a click toggles it).
+    pub thinking_open: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,6 +524,8 @@ impl ChatState {
                 context_window: None,
                 session: None,
                 version: None,
+                cwd: String::new(),
+                context_usage: None,
             },
             prompts: VecDeque::new(),
             queue: Vec::new(),
@@ -437,6 +569,9 @@ impl ChatState {
             side_width: SIDE_DEFAULT,
             side_hidden: false,
             side_at: None,
+            hits: Vec::new(),
+            context_epoch: 0,
+            thinking_open: false,
             side_drag: false,
         }
     }
@@ -638,6 +773,8 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             s.transcript.session_started();
             s.status.route = route;
             s.status.context_window = None;
+            s.status.context_usage = None;
+            s.context_epoch += 1;
             s.status.engine = EngineState::Booting;
             for n in notes {
                 s.transcript
@@ -767,10 +904,25 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::Focus(f) => s.focused = Some(f),
-        Msg::Mouse { kind, col } => match kind {
+        Msg::ContextUsage { epoch, usage } => {
+            if epoch == s.context_epoch
+                && let Ok(v) = usage
+                && let Some(u) = ContextUsage::parse(&v)
+            {
+                s.status.context_tokens = u.total;
+                s.status.context_window = Some(u.max);
+                s.status.context_usage = Some(u);
+            }
+        }
+        Msg::Mouse { kind, col, row } => match kind {
             // The panel's edge: its blank column or the box border next to it.
             MouseKind::Down => {
                 s.side_drag = s.side_at.is_some_and(|x| col == x || col == x + 1);
+                if !s.side_drag
+                    && let Some(hit) = s.hits.iter().find(|h| h.contains(col, row)).cloned()
+                {
+                    click(s, hit.click, &mut fx);
+                }
             }
             MouseKind::Drag if s.side_drag => {
                 set_side_width(s, usize::from(s.size.0).saturating_sub(usize::from(col)));
@@ -1802,6 +1954,10 @@ fn prompt_key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
     let Some(p) = s.prompts.front_mut() else {
         return;
     };
+    if p.picker.is_some() {
+        ask_key(s, k, fx);
+        return;
+    }
     let n = p.choices().len();
     let armed = s.now_ms.saturating_sub(p.shown_ms) >= PROMPT_ARM_MS;
     let allows = matches!(k.code, KeyCode::Enter | KeyCode::Char('y'))
@@ -1863,6 +2019,202 @@ fn confirm(s: &mut ChatState, fx: &mut Vec<Effect>) {
         0 => answer(s, true, fx),
         c if c == last => answer(s, false, fx),
         _ => remember(s, fx),
+    }
+}
+
+/// What a click does.
+fn click(s: &mut ChatState, c: Click, fx: &mut Vec<Effect>) {
+    match c {
+        Click::Choice(i) => {
+            let armed = s
+                .prompts
+                .front()
+                .is_some_and(|p| s.now_ms.saturating_sub(p.shown_ms) >= PROMPT_ARM_MS);
+            if let Some(p) = s.prompts.front_mut()
+                && armed
+                && i < p.choices().len()
+            {
+                p.choice = i;
+                confirm(s, fx);
+            }
+        }
+        Click::AskRow(i) => {
+            let armed = s
+                .prompts
+                .front()
+                .is_some_and(|p| s.now_ms.saturating_sub(p.shown_ms) >= PROMPT_ARM_MS);
+            let outcome = match s.prompts.front_mut().and_then(|p| p.picker.as_mut()) {
+                Some(a) if armed => {
+                    if a.on_submit() {
+                        a.enter()
+                    } else {
+                        a.choose(i)
+                    }
+                }
+                _ => return,
+            };
+            finish_ask(s, outcome, fx);
+        }
+        Click::AskTab(i) => {
+            if let Some(a) = s.prompts.front_mut().and_then(|p| p.picker.as_mut())
+                && i < a.tabs()
+            {
+                a.tab = i;
+                a.typing = false;
+            }
+        }
+        Click::Toggle(start) => {
+            s.transcript.toggle(start);
+        }
+        Click::Detail => s.transcript.toggle_detail(),
+        Click::Route => native(s, "route", "", fx),
+        Click::Model => native(s, "model", "", fx),
+        Click::Mode => cycle_mode(s, fx),
+        Click::Context => {
+            if !maybe_local(&s.status.route) {
+                fx.push(Effect::AskContextUsage(s.context_epoch));
+            }
+        }
+        Click::Thinking => s.thinking_open = !s.thinking_open,
+        Click::Open(target) => fx.push(Effect::Open(target)),
+        Click::Menu(k) => {
+            if let Some(p) = s.picker.as_mut() {
+                p.selected = k;
+            } else if s.mentions().is_some() {
+                s.mention_sel = k;
+            } else {
+                s.menu_sel = k;
+            }
+            key(s, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), fx);
+        }
+    }
+}
+
+/// Keys on an `AskUserQuestion` picker.
+fn ask_key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
+    use crate::ask::Outcome;
+    let Some(p) = s.prompts.front_mut() else {
+        return;
+    };
+    let armed = s.now_ms.saturating_sub(p.shown_ms) >= PROMPT_ARM_MS;
+    let Some(a) = p.picker.as_mut() else {
+        return;
+    };
+    let outcome = if a.typing {
+        match k.code {
+            KeyCode::Char(c) => {
+                a.type_char(c);
+                Outcome::Stay
+            }
+            KeyCode::Backspace => {
+                a.backspace();
+                Outcome::Stay
+            }
+            KeyCode::Enter if armed => a.enter(),
+            KeyCode::Esc => {
+                a.typing = false;
+                Outcome::Stay
+            }
+            KeyCode::Up => {
+                a.up();
+                Outcome::Stay
+            }
+            KeyCode::Down => {
+                a.down();
+                Outcome::Stay
+            }
+            KeyCode::Tab => {
+                a.next_tab();
+                Outcome::Stay
+            }
+            KeyCode::BackTab => {
+                a.prev_tab();
+                Outcome::Stay
+            }
+            _ => Outcome::Stay,
+        }
+    } else {
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                a.up();
+                Outcome::Stay
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                a.down();
+                Outcome::Stay
+            }
+            KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
+                a.next_tab();
+                Outcome::Stay
+            }
+            KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') => {
+                a.prev_tab();
+                Outcome::Stay
+            }
+            KeyCode::Char(' ') if armed && !a.on_submit() => {
+                let row = a.cursor[a.tab];
+                if a.questions[a.tab].multi {
+                    a.choose(row)
+                } else {
+                    Outcome::Stay
+                }
+            }
+            KeyCode::Char(c) if armed && c.is_ascii_digit() => {
+                let i = c
+                    .to_digit(10)
+                    .and_then(|d| usize::try_from(d).ok())
+                    .unwrap_or(0);
+                if (1..=a.rows()).contains(&i) {
+                    a.choose(i - 1)
+                } else {
+                    Outcome::Stay
+                }
+            }
+            KeyCode::Enter if armed => a.enter(),
+            KeyCode::Esc => Outcome::Dismiss,
+            _ => Outcome::Stay,
+        }
+    };
+    finish_ask(s, outcome, fx);
+}
+
+/// Answer the picker's request when it is submitted or dismissed.
+pub(crate) fn finish_ask(s: &mut ChatState, outcome: crate::ask::Outcome, fx: &mut Vec<Effect>) {
+    use crate::ask::Outcome;
+    match outcome {
+        Outcome::Stay => {}
+        Outcome::Dismiss => {
+            let Some(p) = s.prompts.pop_front() else {
+                return;
+            };
+            set_tool_status(s, &p, ToolStatus::Denied);
+            fx.push(Effect::Permission {
+                request_id: p.request_id,
+                answer: PermissionAnswer::Deny {
+                    message: "The user dismissed the question without answering. Ask in plain text if you still need the answer, or go on with your best judgement and say which you chose.".to_owned(),
+                    interrupt: false,
+                },
+            });
+        }
+        Outcome::Submit => {
+            let Some(p) = s.prompts.pop_front() else {
+                return;
+            };
+            set_tool_status(s, &p, ToolStatus::Running);
+            let Some(a) = &p.picker else {
+                return;
+            };
+            if let Some(id) = &p.ask.tool_use_id {
+                s.transcript.set_answer(id, a.summary());
+            }
+            fx.push(Effect::Permission {
+                request_id: p.request_id.clone(),
+                answer: PermissionAnswer::Allow {
+                    updated_input: a.updated_input(&p.ask.input),
+                    remember: Vec::new(),
+                },
+            });
+        }
     }
 }
 
@@ -1966,6 +2318,9 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
                 set_status_model(s, m);
             }
             s.init = Some(*info);
+            if !maybe_local(&s.status.route) {
+                fx.push(Effect::AskContextUsage(s.context_epoch));
+            }
         }
         EngineEvent::Line(line) => on_line(s, *line, fx),
         EngineEvent::Garbage(line) => {
@@ -2050,6 +2405,7 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
         Inbound::System(m) => {
             if let Some(init) = m.init() {
                 set_status_model(s, init.model);
+                s.status.cwd = init.cwd;
                 if !init.permission_mode.is_empty() {
                     s.status.permission_mode = init.permission_mode;
                 }
@@ -2069,7 +2425,12 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
                         s.transcript.notice(text.to_owned(), Level::Info);
                     }
                 }
-                "compact_boundary" => s.transcript.notice("Conversation compacted", Level::Info),
+                "compact_boundary" => {
+                    s.transcript.notice("Conversation compacted", Level::Info);
+                    if !maybe_local(&s.status.route) {
+                        fx.push(Effect::AskContextUsage(s.context_epoch));
+                    }
+                }
                 "task_summary" => {
                     s.status.activity = m
                         .rest
@@ -2096,10 +2457,10 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
             if let Some(u) = &a.message.usage
                 && a.parent_tool_use_id.is_none()
             {
-                s.status.context_tokens = u.input_tokens
-                    + u.cache_read_input_tokens
-                    + u.cache_creation_input_tokens
-                    + u.output_tokens;
+                // What the next request starts from; Claude Code's own count replaces it at
+                // the end of the turn.
+                s.status.context_tokens =
+                    u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens;
             }
             if let Some(m) = &a.message.model
                 && a.parent_tool_use_id.is_none()
@@ -2148,6 +2509,9 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
             if let Some(c) = cost {
                 s.status.cost_usd += c;
             }
+            if !maybe_local(&s.status.route) {
+                fx.push(Effect::AskContextUsage(s.context_epoch));
+            }
             s.transcript.end_turn(r.duration_ms, cost, out, s.now_ms);
             // Away from the terminal, or a long turn where focus is not reported: say so.
             let long = s.now_ms.saturating_sub(s.busy_since_ms) >= NOTIFY_AFTER_MS;
@@ -2174,11 +2538,15 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
                         ask.tool_name
                     )));
                 }
+                let picker = (ask.tool_name == "AskUserQuestion")
+                    .then(|| crate::ask::Ask::parse(&ask.input))
+                    .flatten();
                 s.prompts.push_back(Prompt {
                     request_id: req.request_id,
                     ask,
                     choice: 0,
                     shown_ms: s.now_ms,
+                    picker,
                 });
             }
         }
@@ -2201,6 +2569,7 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
 fn set_status_model(s: &mut ChatState, model: String) {
     if s.status.model != model {
         s.status.context_window = None;
+        s.status.context_usage = None;
     }
     s.status.model = model;
 }
