@@ -55,6 +55,11 @@ enum Op {
     Ready,
     Restart,
     Dead,
+    /// `!command`: its output goes with the next message.
+    Bang,
+    /// The oldest running `!` command finishes.
+    BangDone,
+    AddDir,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -78,6 +83,9 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Ready),
         1 => Just(Op::Restart),
         1 => Just(Op::Dead),
+        1 => Just(Op::Bang),
+        2 => Just(Op::BangDone),
+        1 => Just(Op::AddDir),
     ]
 }
 
@@ -127,6 +135,8 @@ struct World {
     local_sessions: BTreeSet<String>,
     local_uuids: BTreeSet<String>,
     local_requests: BTreeSet<String>,
+    /// `!` commands running: epoch, command, token in their output.
+    shells: Vec<(u64, String, String)>,
     log: Vec<String>,
 }
 
@@ -150,6 +160,7 @@ impl World {
             local_sessions: BTreeSet::new(),
             local_uuids: BTreeSet::new(),
             local_requests: BTreeSet::new(),
+            shells: Vec::new(),
             log: Vec::new(),
         };
         // `run.rs` starts the first launch on the configured route before any key.
@@ -159,6 +170,7 @@ impl World {
             request: RelaunchRequest {
                 route: RouteChoice::Default,
                 resume: None,
+                add_dirs: Vec::new(),
             },
         });
         w
@@ -212,21 +224,32 @@ impl World {
         for e in fx {
             match e {
                 Effect::Send(o) => {
-                    let token = o
-                        .text
-                        .split_whitespace()
-                        .find(|t| self.tainted.contains_key(*t))
-                        .map(str::to_owned);
-                    let Some(token) = token else { continue };
-                    if self.engine.is_none() {
+                    // Every token in what goes out: the text and the content blocks (which
+                    // also carry `!` output).
+                    let all = format!("{} {}", o.text, serde_json::to_string(&o.content).unwrap());
+                    let tokens: Vec<String> = all
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|t| self.tainted.contains_key(*t))
+                        .map(str::to_owned)
+                        .collect();
+                    if tokens.is_empty() || self.engine.is_none() {
                         // `run.rs` has no engine to give it to.
                         continue;
                     }
                     let chat = self.engine.clone().unwrap();
-                    self.unacked.entry(chat).or_default().push(token.clone());
-                    if let Some(t) = self.target() {
-                        self.deliver(t, &token);
+                    for token in tokens {
+                        self.unacked
+                            .entry(chat.clone())
+                            .or_default()
+                            .push(token.clone());
+                        if let Some(t) = self.target() {
+                            self.deliver(t, &token);
+                        }
                     }
+                }
+                Effect::RunShell { epoch, cmd } => {
+                    let token = cmd.trim_start_matches("echo ").to_owned();
+                    self.shells.push((epoch, cmd, token));
                 }
                 Effect::Permission { request_id, .. } => {
                     if let Some(t) = self.target()
@@ -477,6 +500,30 @@ impl World {
                 }
             }
             Op::Init | Op::Echo | Op::Text | Op::Ask | Op::Result => self.emit(op),
+            Op::Bang if idle_input => {
+                self.said += 1;
+                let token = format!("b{}", self.said);
+                let target = self.s.target_route();
+                let local = target != "…" && maybe_local(target);
+                self.tainted.insert(token.clone(), local);
+                self.typed(&format!("!echo {token}"));
+                self.key(KeyCode::Enter, KeyModifiers::NONE);
+            }
+            Op::BangDone => {
+                if !self.shells.is_empty() {
+                    let (epoch, cmd, token) = self.shells.remove(0);
+                    self.msg(Msg::ShellDone {
+                        epoch,
+                        cmd,
+                        output: token,
+                        code: Some(0),
+                    });
+                }
+            }
+            Op::AddDir if idle_input => {
+                self.typed("/add-dir /tmp ");
+                self.key(KeyCode::Enter, KeyModifiers::NONE);
+            }
             _ => {}
         }
     }

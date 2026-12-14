@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{Stdout, stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
@@ -39,6 +39,8 @@ pub struct RelaunchRequest {
     pub route: RouteChoice,
     /// A Claude Code session to resume on that route.
     pub resume: Option<String>,
+    /// Folders added with `/add-dir`, each passed as `--add-dir`.
+    pub add_dirs: Vec<String>,
 }
 
 /// What must happen when a launch is over (withdraw the proxy token, stop supervising).
@@ -103,6 +105,8 @@ fn enter() -> std::io::Result<()> {
         terminal::EnterAlternateScreen,
         EnableBracketedPaste,
         EnableMouseCapture,
+        // Focus reports: a turn that ends while the user is elsewhere notifies them.
+        event::EnableFocusChange,
         // Terminals without the kitty protocol ignore this; those with it report Shift+Enter.
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )
@@ -114,6 +118,7 @@ pub fn restore() {
     let _ = execute!(
         out,
         PopKeyboardEnhancementFlags,
+        event::DisableFocusChange,
         DisableMouseCapture,
         DisableBracketedPaste,
         terminal::LeaveAlternateScreen,
@@ -168,10 +173,59 @@ enum Input {
     Closed,
 }
 
-fn spawn_reader() -> mpsc::UnboundedReceiver<Input> {
+/// Stops the key reader while another program (the editor) owns the terminal: otherwise the
+/// reader would take the keys meant for it.
+#[derive(Clone)]
+struct ReaderPause {
+    paused: Arc<std::sync::atomic::AtomicBool>,
+    acked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ReaderPause {
+    fn new() -> Self {
+        Self {
+            paused: Arc::new(false.into()),
+            acked: Arc::new(false.into()),
+        }
+    }
+
+    /// Ask the reader to stop and wait until it no longer reads (at most one poll interval).
+    async fn pause(&self) {
+        use std::sync::atomic::Ordering;
+        self.acked.store(false, Ordering::SeqCst);
+        self.paused.store(true, Ordering::SeqCst);
+        for _ in 0..50 {
+            if self.acked.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn resume(&self) {
+        self.paused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn spawn_reader(pause: ReaderPause) -> mpsc::UnboundedReceiver<Input> {
+    use std::sync::atomic::Ordering;
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         loop {
+            if pause.paused.load(Ordering::SeqCst) {
+                pause.acked.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            match event::poll(Duration::from_millis(50)) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(_) => {
+                    let _ = tx.send(Input::Closed);
+                    break;
+                }
+            }
             match event::read() {
                 Ok(e) => {
                     if tx.send(Input::Term(e)).is_err() {
@@ -188,11 +242,81 @@ fn spawn_reader() -> mpsc::UnboundedReceiver<Input> {
     rx
 }
 
+/// Run `argv` (an editor) on the real terminal, the chat stepped aside; whether it ran.
+async fn hand_terminal(pause: &ReaderPause, argv: &[String], file: &Path) -> Result<bool, String> {
+    let Some((prog, args)) = argv.split_first() else {
+        return Err("no editor".to_owned());
+    };
+    pause.pause().await;
+    restore();
+    let status = std::process::Command::new(prog)
+        .args(args)
+        .arg(file)
+        .status();
+    let entered = enter();
+    pause.resume();
+    entered.map_err(|e| e.to_string())?;
+    match status {
+        Ok(st) => Ok(st.success()),
+        Err(e) => Err(format!("could not run {prog}: {e}")),
+    }
+}
+
+fn editor_argv() -> Vec<String> {
+    let v = std::env::var("VISUAL").ok();
+    let e = std::env::var("EDITOR").ok();
+    crate::parity::editor(v.as_deref(), e.as_deref())
+}
+
+/// Claude Code's config folder: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
+fn claude_config_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
+    crate::sessions::claude_dir(&home, config.as_deref())
+}
+
+/// A notification through the terminal: the bell, OSC 9 and OSC 777 (terminals ignore the
+/// ones they do not know).
+fn notify(text: &str) {
+    use std::io::Write;
+    let clean: String = text.chars().filter(|c| !c.is_control()).take(120).collect();
+    let mut out = stdout();
+    let _ = write!(
+        out,
+        "\x07\x1b]9;Turbid: {clean}\x07\x1b]777;notify;Turbid;{clean}\x07"
+    );
+    let _ = out.flush();
+}
+
+/// A new private file for the input being edited (0600, created only if absent).
+fn input_file() -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir();
+    for _ in 0..8 {
+        let p = dir.join(format!("turbid-input-{}.md", uuid::Uuid::new_v4()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+        {
+            Ok(f) => return Ok((p, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free temporary file name"))
+}
+
 fn to_msg(e: Event) -> Option<Msg> {
     match e {
         Event::Key(k) => Some(Msg::Key(k)),
         Event::Paste(p) => Some(Msg::Paste(p)),
         Event::Resize(w, h) => Some(Msg::Resize(w, h)),
+        Event::FocusGained => Some(Msg::Focus(true)),
+        Event::FocusLost => Some(Msg::Focus(false)),
         Event::Mouse(m) => match m.kind {
             MouseEventKind::ScrollUp => Some(Msg::Scroll(3)),
             MouseEventKind::ScrollDown => Some(Msg::Scroll(-3)),
@@ -210,7 +334,6 @@ fn to_msg(e: Event) -> Option<Msg> {
             }),
             _ => None,
         },
-        _ => None,
     }
 }
 
@@ -353,7 +476,9 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     // Answers to effects done off the loop (session list, history).
     let (aux_tx, mut aux_rx) = mpsc::unbounded_channel::<Msg>();
 
-    let mut keys = spawn_reader();
+    let reader_pause = ReaderPause::new();
+    let mut keys = spawn_reader(reader_pause.clone());
+    let cwd = std::env::current_dir().unwrap_or_default();
     let mut engine: Option<Engine> = None;
     let mut guards: Vec<Box<dyn Guard>> = Vec::new();
     let mut term_sig = signal(SignalKind::terminate())?;
@@ -445,7 +570,10 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                 dirty = dirty || state.animating();
             },
         }
-        for fx in effects {
+        // Effects can lead to more (an editor's answer updates the state).
+        let mut pending: std::collections::VecDeque<Effect> = effects.into();
+        while let Some(fx) = pending.pop_front() {
+            let mut effects_after: Vec<Effect> = Vec::new();
             match fx {
                 Effect::Send(o) => {
                     if let Some(e) = &engine {
@@ -500,6 +628,119 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     term.redraw_all()?;
                     dirty = true;
                 }
+                Effect::EditMemory(which) => {
+                    let path = which.path(&cwd, &claude_config_dir());
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let before = std::fs::read(&path).ok();
+                    let r = hand_terminal(&reader_pause, &editor_argv(), &path).await;
+                    let after = std::fs::read(&path).ok();
+                    let m = match r {
+                        Err(e) => Msg::Notice(format!("/memory: {e}")),
+                        Ok(_) if before != after => Msg::Info(format!(
+                            "Saved {}. Claude Code reads memory files when it starts: /clear or a route switch picks it up.",
+                            path.display()
+                        )),
+                        Ok(_) => Msg::Info(format!("{} unchanged", path.display())),
+                    };
+                    effects_after.extend(update(&mut state, m));
+                    term.redraw_all()?;
+                    dirty = true;
+                }
+                Effect::EditInput(text) => {
+                    let m = match input_file() {
+                        Err(e) => Msg::Notice(format!("Ctrl+G: {e}")),
+                        Ok((path, mut f)) => {
+                            use std::io::Write;
+                            let _ = f.write_all(text.as_bytes());
+                            drop(f);
+                            let r = hand_terminal(&reader_pause, &editor_argv(), &path).await;
+                            let edited = std::fs::read_to_string(&path);
+                            let _ = std::fs::remove_file(&path);
+                            match (r, edited) {
+                                (Err(e), _) => Msg::Notice(format!("Ctrl+G: {e}")),
+                                (Ok(_), Ok(t)) => Msg::Edited(t.trim_end_matches('\n').to_owned()),
+                                (Ok(_), Err(e)) => Msg::Notice(format!("Ctrl+G: {e}")),
+                            }
+                        }
+                    };
+                    effects_after.extend(update(&mut state, m));
+                    term.redraw_all()?;
+                    dirty = true;
+                }
+                Effect::RunShell { epoch, cmd } => {
+                    let tx = aux_tx.clone();
+                    let dir = cwd.clone();
+                    tokio::spawn(async move {
+                        let run = tokio::process::Command::new("sh")
+                            .arg("-c")
+                            .arg(&cmd)
+                            .current_dir(&dir)
+                            .stdin(std::process::Stdio::null())
+                            .kill_on_drop(true)
+                            .output();
+                        let (output, code) =
+                            match tokio::time::timeout(Duration::from_secs(120), run).await {
+                                Ok(Ok(o)) => {
+                                    let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+                                    text.push_str(&String::from_utf8_lossy(&o.stderr));
+                                    (text, o.status.code())
+                                }
+                                Ok(Err(e)) => (format!("could not run: {e}"), Some(127)),
+                                Err(_) => ("stopped after 120 s".to_owned(), Some(124)),
+                            };
+                        let _ = tx.send(Msg::ShellDone {
+                            epoch,
+                            cmd,
+                            output,
+                            code,
+                        });
+                    });
+                }
+                Effect::Export { path, markdown } => {
+                    let target = path.map_or_else(
+                        || {
+                            let secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or_default();
+                            cwd.join(format!("turbid-export-{secs}.md"))
+                        },
+                        |p| cwd.join(p),
+                    );
+                    let m = match std::fs::write(&target, markdown) {
+                        Ok(()) => Msg::Info(format!("Exported to {}", target.display())),
+                        Err(e) => Msg::Notice(format!("/export: {}: {e}", target.display())),
+                    };
+                    effects_after.extend(update(&mut state, m));
+                    dirty = true;
+                }
+                Effect::LoadHooks => {
+                    let read = |p: PathBuf| {
+                        std::fs::read_to_string(p)
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    };
+                    let files = vec![
+                        (
+                            "user".to_owned(),
+                            read(claude_config_dir().join("settings.json")),
+                        ),
+                        (
+                            "project".to_owned(),
+                            read(cwd.join(".claude/settings.json")),
+                        ),
+                        (
+                            "local".to_owned(),
+                            read(cwd.join(".claude/settings.local.json")),
+                        ),
+                    ];
+                    effects_after
+                        .extend(update(&mut state, Msg::Info(crate::parity::hooks(&files))));
+                    dirty = true;
+                }
+                Effect::Notify(text) => notify(&text),
                 Effect::Relaunch { request, new_chat } => {
                     next_launch(&mut chat_id, &mut generation, new_chat);
                     launch(generation, chat_id.clone(), request, prep_tx.clone());
@@ -566,6 +807,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     dirty = true;
                 }
             }
+            pending.extend(effects_after);
         }
         if dirty && (urgent || last_draw.elapsed() >= FRAME) {
             state.now_ms = now();

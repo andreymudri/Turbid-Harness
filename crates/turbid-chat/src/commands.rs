@@ -24,6 +24,23 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ),
     ("clear", "", "Start a fresh session"),
     ("help", "", "Keys and commands"),
+    (
+        "memory",
+        "[project | local | user]",
+        "Edit a CLAUDE.md memory file in $EDITOR",
+    ),
+    (
+        "add-dir",
+        "<path>",
+        "Let Claude Code work in another folder too (same session)",
+    ),
+    (
+        "export",
+        "[file]",
+        "Write the conversation to a Markdown file",
+    ),
+    ("status", "", "Version, route, model, session and context"),
+    ("hooks", "", "List the hooks your Claude Code settings run"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

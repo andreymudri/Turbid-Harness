@@ -66,13 +66,30 @@ pub async fn launch(
     req: &RelaunchRequest,
 ) -> anyhow::Result<Launched> {
     let p = prepared(ctx, args, req, false).await?;
-    let spec = p.launch_spec(&ctx.cwd);
+    let mut spec = p.launch_spec(&ctx.cwd);
+    for d in &req.add_dirs {
+        spec.args.push("--add-dir".to_owned());
+        spec.args.push(add_dir(&ctx.cwd, d)?);
+    }
     let Prepared { notes, guard, .. } = p;
     Ok(Launched {
         spec,
         notes,
         guard: Box::new(GuardBox(guard)),
     })
+}
+
+/// A `/add-dir` folder as Claude Code gets it: `~` and relative paths resolved, and it must be a
+/// folder.
+pub fn add_dir(cwd: &std::path::Path, d: &str) -> anyhow::Result<String> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let p = match (d.strip_prefix("~/"), &home) {
+        (Some(rest), Some(h)) => h.join(rest),
+        _ if d == "~" => home.clone().unwrap_or_default(),
+        _ => cwd.join(d),
+    };
+    anyhow::ensure!(p.is_dir(), "/add-dir: {} is not a folder", p.display());
+    Ok(p.display().to_string())
 }
 
 /// The session a `--resume <id>` among claude's arguments asks for.
@@ -126,6 +143,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         initial: RelaunchRequest {
             route: RouteChoice::Default,
             resume,
+            add_dirs: Vec::new(),
         },
         routes,
         local_only,
