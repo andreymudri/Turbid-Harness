@@ -1762,11 +1762,14 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
 /// Whether a line still counts. While a relaunch is prepared, the child talking is the one
 /// being left; once handed to the engine, lines are an old child's until its `Switched`.
 fn old_line_kept(s: &ChatState, l: &Inbound) -> bool {
-    let keeps_session = match s.undrained.front() {
-        Some(&keeps) => keeps,
-        None if s.pending_route.is_some() => s.pending_keeps_session,
-        None => return true,
-    };
+    if s.undrained.is_empty() && s.pending_route.is_none() {
+        return true;
+    }
+    // An old child's echo belongs to the conversation going on only if no relaunch since it
+    // (drained or still being prepared) started a new one: two quick switches, the second to a
+    // fresh Claude session, leave the first child's echoes with the conversation left behind.
+    let keeps_session = s.undrained.iter().all(|&keeps| keeps)
+        && (s.pending_route.is_none() || s.pending_keeps_session);
     match l {
         // Asked before the relaunch went to the engine: the answer still reaches that child.
         Inbound::ControlRequest(_) => s.undrained.is_empty(),

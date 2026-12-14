@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5e2983c80312362c328b1680b032f088b9159e131608aa9cc9f3f1fa9c158105 # shrinks to ops = [Say, Resolve { ok: true, default_claude: true }]
+cc 91cc35bedf1c975dd05e2114260752faaf2e4408af1dbccf04ac3d376a829a78 # shrinks to ops = [Resolve { ok: true, default_claude: false }, Say, Route(2), Route(0), Resolve { ok: true, default_claude: true }]
+cc 3d953d97440ba5174916cb8fd3bb7c57f2a79ab27392f359b9c7ba0fa394a547 # shrinks to ops = [Resolve { ok: true, default_claude: false }, CtrlT, CtrlT, Resolve { ok: true, default_claude: true }, Ask, Allow]
+cc 970b42fedc771559970dc3e54e3f06be4fe9e8f6c345e160b9f2627b8560ac7c # shrinks to ops = [Say, Say, Say, Say, Say, Resolve { ok: true, default_claude: false }, Route(0), Clear, Resolve { ok: true, default_claude: true }, Esc, Say, Echo, Switched, Restart, Rewind]
+cc f682bcd67b23701147a8679c5aa68e4b7cb32de34d141c2d94046e6629771eb6 # shrinks to ops = [Say, Route(1), Resolve { ok: true, default_claude: true }, CtrlT, Allow, Resolve { ok: true, default_claude: true }, CtrlT, Resolve { ok: true, default_claude: true }, Rewind, Echo, Route(1), Rewind]
