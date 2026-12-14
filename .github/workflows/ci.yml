@@ -75,8 +75,12 @@ jobs:
         with:
           toolchain: "1.97"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p turbid-engine -p turbid-chat --bins
-      - run: cargo test --release -p turbid-chat --test pty --test perf --test theme_lint -- --include-ignored --test-threads=1 --nocapture
+      - run: cargo build --release -p turbid-engine -p turbid-chat -p turbid-cli --bins
+      - run: cargo test --release -p turbid-chat --test pty --test perf --test theme_lint --test real_launcher -- --include-ignored --test-threads=1 --nocapture
+      # The route-switch privacy model, far past the 3,000 sequences of the normal suite.
+      - run: cargo test --release -p turbid-chat --test privacy_model
+        env:
+          PROPTEST_CASES: "200000"
   deny:
     runs-on: ubuntu-latest
     steps:
