@@ -231,6 +231,7 @@ fn memory_export_hooks_status_and_the_refused_ones() {
 #[test]
 fn add_dir_restarts_on_the_same_route_and_session_and_sticks() {
     let mut s = on("local:qwen");
+    s.routes.push("local:llama".into());
     let fx = enter(&mut s, "/add-dir ../shared");
     let req = fx
         .iter()
@@ -251,21 +252,113 @@ fn add_dir_restarts_on_the_same_route_and_session_and_sticks() {
         }
     );
     attach(&mut s, "local:qwen");
-    // Later launches keep the folder, and the privacy rule still holds.
-    let fx = enter(&mut s, "/route claude");
-    let req = fx
-        .iter()
+    // The same folder twice is passed once.
+    let fx = enter(&mut s, "/add-dir ../shared");
+    assert_eq!(relaunch_of(&fx).add_dirs, vec!["../shared".to_owned()]);
+    attach(&mut s, "local:qwen");
+    // Another local route keeps it.
+    let fx = enter(&mut s, "/route local:llama");
+    assert_eq!(relaunch_of(&fx).add_dirs, vec!["../shared".to_owned()]);
+    attach(&mut s, "local:llama");
+    // Not while a switch is under way.
+    enter(&mut s, "/route claude");
+    let fx = enter(&mut s, "/add-dir other");
+    assert!(fx.is_empty());
+    assert!(notices(&s).contains("Wait until Claude Code is ready"));
+}
+
+fn relaunch_of(fx: &[Effect]) -> RelaunchRequest {
+    fx.iter()
         .find_map(|e| match e {
             Effect::Relaunch { request, .. } => Some(request.clone()),
             _ => None,
         })
-        .unwrap();
-    assert_eq!(req.add_dirs, vec!["../shared".to_owned()]);
+        .expect("a relaunch")
+}
+
+/// A folder typed in a local conversation is part of it: Claude never gets it (its path, nor
+/// read access to it), whether by a switch, `/clear` or `/resume`.
+#[test]
+fn a_folder_added_on_a_local_route_never_reaches_claude() {
+    let mut s = on("claude");
+    enter(&mut s, "/add-dir ../team");
+    attach(&mut s, "claude");
+    enter(&mut s, "/route local:qwen");
+    attach(&mut s, "local:qwen");
+    let fx = enter(&mut s, "/add-dir ../private");
+    assert_eq!(
+        relaunch_of(&fx).add_dirs,
+        vec!["../team".to_owned(), "../private".to_owned()]
+    );
+    attach(&mut s, "local:qwen");
+    let fx = enter(&mut s, "/route claude");
+    let req = relaunch_of(&fx);
+    assert_eq!(req.add_dirs, vec!["../team".to_owned()]);
     assert_eq!(req.resume, None);
-    // Not while a switch is under way.
-    let fx = enter(&mut s, "/add-dir other");
-    assert!(fx.is_empty());
-    assert!(notices(&s).contains("Wait until Claude Code is ready"));
+    assert!(notices(&s).contains("were not passed on: ../private"));
+    assert!(!s.add_dirs.iter().any(|d| d == "../private"));
+    // `/resume` of a Claude session from a local route: same.
+    let mut s = on("local:qwen");
+    enter(&mut s, "/add-dir ../private");
+    attach(&mut s, "local:qwen");
+    let fx = enter(&mut s, "/clear");
+    assert_eq!(relaunch_of(&fx).add_dirs, vec!["../private".to_owned()]);
+    attach(&mut s, "local:qwen");
+    update(&mut s, Msg::Sessions(vec![turbid_chat::sessions::SessionInfo {
+        id: "c1".into(),
+        path: "/nowhere/c1.jsonl".into(),
+        title: "claude one".into(),
+        last: String::new(),
+        modified: std::time::SystemTime::UNIX_EPOCH,
+        custom_endpoint: false,
+        route: turbid_chat::sessions::SessionRoute::Claude,
+    }]));
+    let fx = update(
+        &mut s,
+        Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+    );
+    let req = relaunch_of(&fx);
+    assert_eq!(req.route, RouteChoice::Claude);
+    assert!(req.add_dirs.is_empty(), "{req:?}");
+}
+
+#[test]
+fn add_dir_waits_for_a_running_claude_code() {
+    // Before the first launch is ready.
+    let mut s = ChatState::new(ChatTheme::plain(), "claude");
+    update(&mut s, Msg::Resize(100, 30));
+    assert!(enter(&mut s, "/add-dir x").is_empty());
+    // After the first launch failed.
+    update(&mut s, Msg::AttachFailed("no claude".into()));
+    assert!(enter(&mut s, "/add-dir x").is_empty());
+    assert!(s.add_dirs.is_empty());
+    // Attached, a switch prepared: the attached half alone does not let it through.
+    let mut s = on("claude");
+    enter(&mut s, "/route local:qwen");
+    assert!(enter(&mut s, "/add-dir x").is_empty());
+}
+
+/// `!` output stays for the next message when the message itself could not go anywhere.
+#[test]
+fn bang_output_is_kept_when_the_message_is_not_sent() {
+    let mut s = ChatState::new(ChatTheme::plain(), "claude");
+    update(&mut s, Msg::Resize(100, 30));
+    update(&mut s, Msg::AttachFailed("claude not found".into()));
+    let fx = enter(&mut s, "!echo hi");
+    let Some(Effect::RunShell { epoch, cmd }) = fx.into_iter().next() else {
+        panic!("a shell run")
+    };
+    update(
+        &mut s,
+        Msg::ShellDone {
+            epoch,
+            cmd,
+            output: "hi\n".into(),
+            code: Some(0),
+        },
+    );
+    assert!(enter(&mut s, "explain").is_empty());
+    assert_eq!(s.shell_context.len(), 1);
 }
 
 #[test]

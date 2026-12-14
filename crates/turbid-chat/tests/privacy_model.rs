@@ -334,6 +334,15 @@ impl World {
         {
             self.fail(format!("LEAK: a Claude launch resumes local session {sid}"));
         }
+        if route == "claude"
+            && let Some(d) = p
+                .request
+                .add_dirs
+                .iter()
+                .find(|d| self.tainted.get(d.trim_start_matches("/tmp/")).copied().unwrap_or(false))
+        {
+            self.fail(format!("LEAK: folder {d}, added on a local route, given to a Claude launch"));
+        }
         let fresh = self.engine.is_none();
         if let Some(old) = &self.engine
             && *old != p.chat
@@ -521,7 +530,12 @@ impl World {
                 }
             }
             Op::AddDir if idle_input => {
-                self.typed("/add-dir /tmp ");
+                self.said += 1;
+                let token = format!("d{}", self.said);
+                let target = self.s.target_route();
+                let local = target != "…" && maybe_local(target);
+                self.tainted.insert(token.clone(), local);
+                self.typed(&format!("/add-dir /tmp/{token} "));
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
             }
             _ => {}
@@ -552,6 +566,91 @@ proptest! {
             w.step(o);
         }
     }
+}
+
+/// Shrunk failures, replayed step by step: proptest's seeds in the regressions file stop
+/// reproducing their case whenever [`op`] changes, these never do. Each line is a sequence as
+/// proptest prints it; the file's `# shrinks to ops = [...]` comments are replayed too.
+const REPLAYS: &[&str] = &[
+    // Two relaunches drained in turn, the later a fresh Claude chat: the old child's echo
+    // must not count for the new conversation (old_line_kept looks at all of them).
+    "[Resolve { ok: true, default_claude: true }, CtrlT, Resolve { ok: true, default_claude: false }, Say, Route(2), Resolve { ok: true, default_claude: true }, Route(0), Resolve { ok: true, default_claude: false }, Say, Switched, Echo, AddDir, Rewind]",
+    // A folder added on a local route, then Claude.
+    "[Resolve { ok: true, default_claude: false }, AddDir, Resolve { ok: true, default_claude: false }, Route(0), Resolve { ok: true, default_claude: true }]",
+    "[Resolve { ok: true, default_claude: false }, AddDir, Resolve { ok: true, default_claude: false }, Clear, Resolve { ok: true, default_claude: false }, CtrlT, Resolve { ok: true, default_claude: true }]",
+];
+
+fn parse_ops(text: &str) -> Vec<Op> {
+    let inner = text.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut ops = Vec::new();
+    let mut rest = inner.trim();
+    while !rest.is_empty() {
+        // One op ends at the first comma outside braces and parentheses.
+        let mut depth = 0;
+        let end = rest
+            .char_indices()
+            .find(|&(_, c)| {
+                match c {
+                    '{' | '(' => depth += 1,
+                    '}' | ')' => depth -= 1,
+                    _ => {}
+                }
+                c == ',' && depth == 0
+            })
+            .map_or(rest.len(), |(i, _)| i);
+        let one = rest[..end].trim();
+        let num = |s: &str| -> u8 {
+            s.trim_start_matches("Route(").trim_end_matches(')').parse().expect(s)
+        };
+        let flag = |name: &str| one.contains(&format!("{name}: true"));
+        ops.push(match one {
+            "Say" => Op::Say,
+            "CtrlT" => Op::CtrlT,
+            "Clear" => Op::Clear,
+            "Esc" => Op::Esc,
+            "Rewind" => Op::Rewind,
+            "Allow" => Op::Allow,
+            "Deny" => Op::Deny,
+            "Tick" => Op::Tick,
+            "Switched" => Op::Switched,
+            "Init" => Op::Init,
+            "Echo" => Op::Echo,
+            "Text" => Op::Text,
+            "Ask" => Op::Ask,
+            "Result" => Op::Result,
+            "Ready" => Op::Ready,
+            "Restart" => Op::Restart,
+            "Dead" => Op::Dead,
+            "Bang" => Op::Bang,
+            "BangDone" => Op::BangDone,
+            "AddDir" => Op::AddDir,
+            r if r.starts_with("Route(") => Op::Route(num(r)),
+            r if r.starts_with("Resolve") => Op::Resolve {
+                ok: flag("ok"),
+                default_claude: flag("default_claude"),
+            },
+            other => panic!("unknown op {other:?}"),
+        });
+        rest = rest[end..].trim_start_matches(',').trim();
+    }
+    ops
+}
+
+#[test]
+fn every_recorded_failure_replays_clean() {
+    let file = include_str!("privacy_model.proptest-regressions");
+    let recorded = file
+        .lines()
+        .filter_map(|l| l.split_once("# shrinks to ops = ").map(|(_, ops)| ops));
+    let mut n = 0;
+    for text in REPLAYS.iter().copied().chain(recorded) {
+        let mut w = World::new();
+        for o in &parse_ops(text) {
+            w.step(o);
+        }
+        n += 1;
+    }
+    assert!(n >= REPLAYS.len() + 6, "replayed {n}");
 }
 
 /// The model itself catches a leak: a message typed on a local route, then the route

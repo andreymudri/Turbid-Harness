@@ -306,6 +306,9 @@ pub struct ChatState {
     undrained: std::collections::VecDeque<bool>,
     /// Folders added with `/add-dir`, passed to every later launch as `--add-dir`.
     pub add_dirs: Vec<String>,
+    /// Those of [`Self::add_dirs`] added on a route that may be local: never passed to a
+    /// launch that is not known to be local (the privacy rule).
+    local_dirs: Vec<String>,
     /// `!` command output waiting to go with the next message.
     pub shell_context: Vec<String>,
     /// Bumped when a new conversation starts: a `!` command's output from before is dropped.
@@ -414,6 +417,7 @@ impl ChatState {
             busy_before_switch: false,
             undrained: std::collections::VecDeque::new(),
             add_dirs: Vec::new(),
+            local_dirs: Vec::new(),
             shell_context: Vec::new(),
             shell_epoch: 0,
             focused: None,
@@ -510,6 +514,7 @@ impl ChatState {
         if self.attached && matches!(self.status.engine, EngineState::Dead(_)) {
             // Nothing runs: the engine keeps it for the next start of this chat. Not busy, so
             // Ctrl+C still quits.
+            self.busy_since_ms = self.now_ms;
             effects.push(Effect::Send(o));
             self.transcript.notice(
                 "Claude Code is not running; the message is kept and sent when it starts again."
@@ -563,7 +568,9 @@ impl ChatState {
             text
         };
         // Output of `!` commands run since the last message goes first, as Claude Code does.
-        let sent_text = if self.shell_context.is_empty() {
+        // Kept for later when nothing runs to take the message (it is shown as not sent).
+        let nowhere = !self.attached && matches!(self.status.engine, EngineState::Dead(_));
+        let sent_text = if self.shell_context.is_empty() || nowhere {
             text.clone()
         } else {
             let ctx = std::mem::take(&mut self.shell_context).join("\n\n");
@@ -1229,10 +1236,13 @@ fn add_dir(s: &mut ChatState, dir: &str, fx: &mut Vec<Effect>) {
         );
         return;
     }
+    let route = s.status.route.clone();
     if !s.add_dirs.iter().any(|d| d == dir) {
         s.add_dirs.push(dir.to_owned());
+        if maybe_local(&route) {
+            s.local_dirs.push(dir.to_owned());
+        }
     }
-    let route = s.status.route.clone();
     let resume = s.status.session.clone();
     s.transcript
         .leave_sent(format!("added folder {dir}, same session"));
@@ -1402,6 +1412,18 @@ fn relaunch(
                 Level::Info,
             );
         }
+    }
+    // Folders added on a local route are not given to a launch that may be Claude's.
+    if !route.starts_with("local:") && !s.local_dirs.is_empty() {
+        let local = std::mem::take(&mut s.local_dirs);
+        s.add_dirs.retain(|d| !local.contains(d));
+        s.transcript.notice(
+            format!(
+                "Folders added on the local route were not passed on: {}",
+                local.join(", ")
+            ),
+            Level::Info,
+        );
     }
     s.busy_before_switch = s.busy;
     s.busy = false;
