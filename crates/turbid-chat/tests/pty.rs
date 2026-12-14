@@ -132,3 +132,164 @@ fn ctrl_z_under_a_shell_stops_cooked_and_fg_redraws() {
     p.send(b"exit\r");
     p.wait_exit(LIMIT);
 }
+
+/// Every frame goes out as one synchronized update (DEC mode 2026), so terminals that support
+/// it never show half a frame while Claude streams; others ignore the mode.
+#[test]
+#[ignore = "PTY: run by the chat-gates job"]
+fn every_frame_is_a_synchronized_update() {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    const END: &[u8] = b"\x1b[?2026l";
+    let mut p = Pty::spawn(Opts {
+        scenario: vec![
+            json!({"expect": "user", "echo": true}),
+            json!({"stream_text": {"text": "word ".repeat(2000), "chunk": 4, "per_s": 2000}}),
+            json!({"expect": "user"}),
+        ],
+        ..Opts::default()
+    });
+    p.wait(b"claude", LIMIT);
+    p.drain(Duration::from_millis(300));
+    let start = p.out.len();
+    p.send(b"go\r");
+    p.drain(Duration::from_millis(1500));
+    let out = &p.out[start..];
+    let begins = out.windows(BEGIN.len()).filter(|w| *w == BEGIN).count();
+    let ends = out.windows(END.len()).filter(|w| *w == END).count();
+    assert!(
+        begins >= 10,
+        "only {begins} synchronized frames while streaming"
+    );
+    assert!(
+        begins.abs_diff(ends) <= 1,
+        "{begins} begins and {ends} ends"
+    );
+    // Nothing is drawn outside a frame: every byte after an end waits for the next begin.
+    let mut i = 0;
+    let mut inside = false;
+    while i < out.len() {
+        if out[i..].starts_with(BEGIN) {
+            inside = true;
+            i += BEGIN.len();
+        } else if out[i..].starts_with(END) {
+            inside = false;
+            i += END.len();
+        } else {
+            assert!(
+                inside,
+                "drawn outside a synchronized update at byte {i}: {:?}",
+                String::from_utf8_lossy(&out[i..(i + 40).min(out.len())])
+            );
+            i += 1;
+        }
+    }
+    p.signal("TERM");
+    p.wait_exit(LIMIT);
+}
+
+/// A `!` command has no terminal: one that opens /dev/tty (a password prompt) would draw over
+/// the chat and share its keys, so what the user types for it could go to the model.
+#[test]
+#[ignore = "PTY: run by the chat-gates job"]
+fn a_bang_command_cannot_reach_the_chats_terminal() {
+    let mut p = idle(vec![]);
+    // The command's text is echoed in the transcript; only its output says `OPEN2`/`CLOSED2`.
+    p.send(b"!(: </dev/tty) 2>/dev/null && echo OPEN$((1+1)) || echo CLOSED$((1+1))\r");
+    p.until(LIMIT, "the command's output", |out, _| {
+        find(out, b"CLOSED2").is_some() || find(out, b"OPEN2").is_some()
+    });
+    assert!(
+        find(&p.out, b"OPEN2").is_none(),
+        "a ! command opened the chat's terminal"
+    );
+    p.signal("TERM");
+    p.wait_exit(LIMIT);
+}
+
+/// An editor that waits in cooked mode (a GUI editor's `--wait`, a script): Ctrl+C ends the
+/// editor, not the chat, the way git treats its editor.
+#[test]
+#[ignore = "PTY: run by the chat-gates job"]
+fn ctrl_c_in_the_editor_does_not_kill_the_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let editor = dir.path().join("waiting-editor");
+    std::fs::write(&editor, "#!/bin/sh\necho EDITOR-WAITING\nread x\n").unwrap();
+    std::process::Command::new("chmod")
+        .args(["+x", editor.to_str().unwrap()])
+        .status()
+        .unwrap();
+    let mut p = idle(vec![
+        ("EDITOR", editor.display().to_string()),
+        ("VISUAL", String::new()),
+    ]);
+    p.send(b"draft");
+    p.drain(Duration::from_millis(200));
+    p.send(b"\x07");
+    p.wait_new(b"EDITOR-WAITING", LIMIT);
+    let at = p.out.len();
+    p.send(b"\x03");
+    p.until(LIMIT, "the chat back after the editor", |out, _| {
+        find(&out[at..], common::ENTER_ALT).is_some() && find(&out[at..], b"draft").is_some()
+    });
+    p.drain(Duration::from_millis(300));
+    assert!(!cooked(&p.stty()), "the chat is back in raw mode");
+    p.signal("TERM");
+    p.wait_exit(LIMIT);
+}
+
+/// Ctrl+Z while the editor runs stops the whole job, editor and chat, and `fg` brings both
+/// back: the chat must not sit blocked behind a stopped editor.
+#[test]
+#[ignore = "PTY: run by the chat-gates job"]
+fn ctrl_z_in_the_editor_stops_the_job_and_fg_resumes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let editor = dir.path().join("waiting-editor");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\necho EDITOR-WAITING\nread x\necho \"edited $x\" > \"$1\"\n",
+    )
+    .unwrap();
+    std::process::Command::new("chmod")
+        .args(["+x", editor.to_str().unwrap()])
+        .status()
+        .unwrap();
+    let harness = common::harness();
+    let mut p = Pty::spawn(Opts {
+        scenario: vec![json!({"expect": "user"})],
+        program: Some("bash"),
+        args: vec!["--norc", "--noprofile", "--noediting", "-i"],
+        env: vec![
+            ("PS1", "PROMPT$ ".to_owned()),
+            ("EDITOR", editor.display().to_string()),
+            ("VISUAL", String::new()),
+        ],
+        ..Opts::default()
+    });
+    p.wait(b"PROMPT$ ", LIMIT);
+    p.send(format!("{}\r", harness.display()).as_bytes());
+    p.wait_new(b"claude", LIMIT);
+    p.drain(Duration::from_millis(300));
+    p.send(b"\x07");
+    p.wait_new(b"EDITOR-WAITING", LIMIT);
+    p.send(b"\x1a");
+    p.wait_new(b"Stopped", LIMIT);
+    p.until(LIMIT, "the prompt after Stopped", |out, _| {
+        let s = rfind(out, b"Stopped").unwrap();
+        find(&out[s..], b"PROMPT$ ").is_some()
+    });
+    p.send(b"fg\r");
+    p.drain(Duration::from_millis(500));
+    p.send(b"words\r");
+    p.until(LIMIT, "the edited input in the chat", |out, _| {
+        find(out, b"edited words").is_some()
+    });
+    p.drain(Duration::from_millis(300));
+    assert!(!cooked(&p.stty()), "raw again after the editor");
+    // Ctrl+C clears the edited input, then Ctrl+D quits.
+    p.send(b"\x03");
+    p.drain(Duration::from_millis(200));
+    p.send(b"\x04");
+    p.wait_new(b"PROMPT$ ", LIMIT);
+    p.send(b"exit\r");
+    p.wait_exit(LIMIT);
+}

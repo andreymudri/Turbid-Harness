@@ -66,13 +66,45 @@ pub async fn launch(
     req: &RelaunchRequest,
 ) -> anyhow::Result<Launched> {
     let p = prepared(ctx, args, req, false).await?;
-    let spec = p.launch_spec(&ctx.cwd);
-    let Prepared { notes, guard, .. } = p;
+    let mut spec = p.launch_spec(&ctx.cwd);
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from);
+    let (args, skipped) = add_dir_args(&ctx.cwd, home.as_deref(), &req.add_dirs);
+    spec.args.extend(args);
+    let Prepared {
+        mut notes, guard, ..
+    } = p;
+    notes.extend(skipped);
     Ok(Launched {
         spec,
         notes,
         guard: Box::new(GuardBox(guard)),
     })
+}
+
+/// `/add-dir` folders as Claude Code gets them: `--add-dir <absolute folder>` each, `~` and
+/// relative paths resolved. A folder that is not there (a typo, deleted since) is skipped with a
+/// note rather than failing the launch: otherwise no later launch, switch or `/clear` could work.
+pub fn add_dir_args(
+    cwd: &std::path::Path,
+    home: Option<&std::path::Path>,
+    dirs: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let (mut args, mut notes) = (Vec::new(), Vec::new());
+    for d in dirs {
+        let p = turbid_chat::parity::resolve_path(cwd, home, d);
+        if p.is_dir() {
+            args.push("--add-dir".to_owned());
+            args.push(p.display().to_string());
+        } else {
+            notes.push(format!(
+                "/add-dir {d}: {} is not a folder; skipped",
+                p.display()
+            ));
+        }
+    }
+    (args, notes)
 }
 
 /// The session a `--resume <id>` among claude's arguments asks for.
@@ -126,6 +158,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         initial: RelaunchRequest {
             route: RouteChoice::Default,
             resume,
+            add_dirs: Vec::new(),
         },
         routes,
         local_only,
@@ -134,4 +167,36 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
     })
     .await?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod add_dir_tests {
+    use super::add_dir_args;
+
+    #[test]
+    fn folders_are_resolved_and_missing_ones_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let (cwd, home) = (root.path().join("proj"), root.path().join("home"));
+        for d in [cwd.join("sub"), home.join("notes"), root.path().join("abs")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(cwd.join("file"), "").unwrap();
+        let abs = root.path().join("abs").display().to_string();
+        let dirs: Vec<String> = ["sub", "~/notes", abs.as_str(), "~", "nope", "file"]
+            .map(str::to_owned)
+            .to_vec();
+        let (args, notes) = add_dir_args(&cwd, Some(&home), &dirs);
+        let want: Vec<String> = [
+            cwd.join("sub"),
+            home.join("notes"),
+            root.path().join("abs"),
+            home.clone(),
+        ]
+        .iter()
+        .flat_map(|p| ["--add-dir".to_owned(), p.display().to_string()])
+        .collect();
+        assert_eq!(args, want);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].starts_with("/add-dir nope:") && notes[0].ends_with("skipped"));
+    }
 }

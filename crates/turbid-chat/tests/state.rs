@@ -412,6 +412,47 @@ fn a_failed_attach_kills_the_engine_state_with_a_notice() {
 }
 
 #[test]
+fn when_the_first_launch_fails_nothing_stays_queued_forever() {
+    let mut s = ChatState::new(ChatTheme::plain(), "…");
+    // Typed while the route is being prepared: queued, as usual.
+    typed(&mut s, "before");
+    update(&mut s, key(KeyCode::Enter));
+    assert_eq!(s.queue.len(), 1);
+    update(
+        &mut s,
+        Msg::AttachFailed("could not find `claude` on PATH".into()),
+    );
+    assert!(
+        s.queue.is_empty(),
+        "the queue waits for a launch that is not coming"
+    );
+    // Typed after the failure: shown as not sent at once, never queued.
+    typed(&mut s, "after");
+    update(&mut s, key(KeyCode::Enter));
+    assert!(s.queue.is_empty());
+    let users: Vec<(bool, bool)> = s
+        .transcript
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            Kind::User {
+                queued, dropped, ..
+            } => Some((*queued, *dropped)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        users,
+        vec![(false, true), (false, true)],
+        "both shown as not sent"
+    );
+    assert!(s.transcript.blocks.iter().any(|b| matches!(
+        &b.kind,
+        Kind::Notice { text, .. } if text.contains("not sent")
+    )));
+}
+
+#[test]
 fn paste_goes_to_the_input_but_not_while_a_prompt_is_open() {
     let mut s = ready();
     update(&mut s, Msg::Paste("pasted".into()));

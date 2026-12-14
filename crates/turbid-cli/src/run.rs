@@ -1973,6 +1973,7 @@ mod chat_launch_tests {
             let req = RelaunchRequest {
                 route: choice.clone(),
                 resume: None,
+                add_dirs: Vec::new(),
             };
             let p = crate::chat::prepared(&c, &a, &req, true)
                 .await
@@ -1982,6 +1983,7 @@ mod chat_launch_tests {
         let req = RelaunchRequest {
             route: RouteChoice::Local("nope".into()),
             resume: None,
+            add_dirs: Vec::new(),
         };
         assert!(crate::chat::prepared(&c, &a, &req, true).await.is_err());
     }
@@ -2008,6 +2010,7 @@ mod chat_launch_tests {
         let req = RelaunchRequest {
             route: RouteChoice::Claude,
             resume: None,
+            add_dirs: Vec::new(),
         };
         let err = crate::chat::prepared(&c, &a, &req, true)
             .await

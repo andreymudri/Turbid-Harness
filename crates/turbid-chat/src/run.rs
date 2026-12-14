@@ -11,12 +11,13 @@ use crossterm::event::{
     Event, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
-use crossterm::{cursor, execute, terminal};
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use crossterm::{cursor, execute, queue, terminal};
 use futures::future::BoxFuture;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{Stdout, stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
@@ -38,6 +39,8 @@ pub struct RelaunchRequest {
     pub route: RouteChoice,
     /// A Claude Code session to resume on that route.
     pub resume: Option<String>,
+    /// Folders added with `/add-dir`, each passed as `--add-dir`.
+    pub add_dirs: Vec<String>,
 }
 
 /// What must happen when a launch is over (withdraw the proxy token, stop supervising).
@@ -102,6 +105,8 @@ fn enter() -> std::io::Result<()> {
         terminal::EnterAlternateScreen,
         EnableBracketedPaste,
         EnableMouseCapture,
+        // Focus reports: a turn that ends while the user is elsewhere notifies them.
+        event::EnableFocusChange,
         // Terminals without the kitty protocol ignore this; those with it report Shift+Enter.
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )
@@ -113,6 +118,7 @@ pub fn restore() {
     let _ = execute!(
         out,
         PopKeyboardEnhancementFlags,
+        event::DisableFocusChange,
         DisableMouseCapture,
         DisableBracketedPaste,
         terminal::LeaveAlternateScreen,
@@ -136,6 +142,16 @@ impl Term {
 }
 
 impl Term {
+    /// Draw one frame as a synchronized update (DEC mode 2026): terminals that support it show
+    /// the whole frame at once instead of half of it while Claude streams; others ignore it.
+    fn frame(&mut self, state: &mut ChatState) -> anyhow::Result<()> {
+        queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
+        let drawn = self.terminal.draw(|f| view::draw(f, state)).map(|_| ());
+        execute!(self.terminal.backend_mut(), EndSynchronizedUpdate)?;
+        drawn?;
+        Ok(())
+    }
+
     /// Forget what is on screen and clear it, so the next draw paints every cell. Not
     /// `Terminal::clear`: that asks the terminal for the cursor position, and the key reader
     /// thread would swallow the answer (the query times out).
@@ -157,10 +173,59 @@ enum Input {
     Closed,
 }
 
-fn spawn_reader() -> mpsc::UnboundedReceiver<Input> {
+/// Stops the key reader while another program (the editor) owns the terminal: otherwise the
+/// reader would take the keys meant for it.
+#[derive(Clone)]
+struct ReaderPause {
+    paused: Arc<std::sync::atomic::AtomicBool>,
+    acked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ReaderPause {
+    fn new() -> Self {
+        Self {
+            paused: Arc::new(false.into()),
+            acked: Arc::new(false.into()),
+        }
+    }
+
+    /// Ask the reader to stop and wait until it no longer reads (at most one poll interval).
+    async fn pause(&self) {
+        use std::sync::atomic::Ordering;
+        self.acked.store(false, Ordering::SeqCst);
+        self.paused.store(true, Ordering::SeqCst);
+        for _ in 0..50 {
+            if self.acked.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn resume(&self) {
+        self.paused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn spawn_reader(pause: ReaderPause) -> mpsc::UnboundedReceiver<Input> {
+    use std::sync::atomic::Ordering;
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         loop {
+            if pause.paused.load(Ordering::SeqCst) {
+                pause.acked.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            match event::poll(Duration::from_millis(50)) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(_) => {
+                    let _ = tx.send(Input::Closed);
+                    break;
+                }
+            }
             match event::read() {
                 Ok(e) => {
                     if tx.send(Input::Term(e)).is_err() {
@@ -177,11 +242,173 @@ fn spawn_reader() -> mpsc::UnboundedReceiver<Input> {
     rx
 }
 
+/// The signals the chat handles itself, which matter while another program owns the terminal.
+struct JobSignals {
+    tstp: tokio::signal::unix::Signal,
+    cont: tokio::signal::unix::Signal,
+    /// Ctrl+C is a key in raw mode; SIGINT only comes from `kill`, or from the terminal while
+    /// an editor owns it (then it is the editor's). Handled, so the terminal is always restored.
+    int: tokio::signal::unix::Signal,
+}
+
+/// Stop this process like any job (`fg` sends SIGCONT). SIGSTOP, not SIGTSTP: this process
+/// handles SIGTSTP itself.
+fn stop_self() {
+    let _ = std::process::Command::new("kill")
+        .args(["-STOP", &std::process::id().to_string()])
+        .status();
+}
+
+/// Run `argv` (an editor) on the real terminal, the chat stepped aside; whether it ran.
+/// Ctrl+C there is the editor's (SIGINT is handled, not fatal, while it runs), and Ctrl+Z stops
+/// the whole job, chat included, so the shell gets the terminal back and `fg` resumes both.
+async fn hand_terminal(
+    pause: &ReaderPause,
+    sigs: &mut JobSignals,
+    argv: &[String],
+    file: &Path,
+) -> Result<bool, String> {
+    let Some((prog, args)) = argv.split_first() else {
+        return Err("no editor".to_owned());
+    };
+    pause.pause().await;
+    restore();
+    let status = match tokio::process::Command::new(prog)
+        .args(args)
+        .arg(file)
+        .spawn()
+    {
+        Err(e) => Err(format!("could not run {prog}: {e}")),
+        Ok(mut child) => loop {
+            tokio::select! {
+                st = child.wait() => break st.map_err(|e| e.to_string()),
+                // The terminal's Ctrl+C, meant for the editor.
+                _ = sigs.int.recv() => {}
+                _ = sigs.tstp.recv() => {
+                    // The editor was stopped with the rest of the group; stop with it.
+                    if job_control() {
+                        stop_self();
+                        let _ = tokio::time::timeout(Duration::from_millis(300), sigs.cont.recv()).await;
+                    }
+                }
+            }
+        },
+    };
+    let entered = enter();
+    pause.resume();
+    entered.map_err(|e| e.to_string())?;
+    status.map(|st| st.success())
+}
+
+/// A `!` command, kept away from the chat's terminal: in a session of its own (`setsid`), so it
+/// cannot open /dev/tty and read the keys meant for the chat; where there is no `setsid`, in a
+/// process group of its own. At `limit` its whole group is killed. Output and exit code.
+pub async fn run_shell(cmd: &str, dir: &Path, limit: Duration) -> (String, Option<i32>) {
+    use std::process::Stdio;
+    let setsid = ["/usr/bin/setsid", "/bin/setsid"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.exists());
+    let mut c = match setsid {
+        Some(bin) => {
+            let mut c = tokio::process::Command::new(bin);
+            c.arg("sh");
+            c
+        }
+        None => {
+            let mut c = tokio::process::Command::new("sh");
+            c.process_group(0);
+            c
+        }
+    };
+    c.arg("-c")
+        .arg(cmd)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = match c.spawn() {
+        Ok(c) => c,
+        Err(e) => return (format!("could not run: {e}"), Some(127)),
+    };
+    // Leader of its session or group: the group id is its pid.
+    let pid = child.id();
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(Ok(o)) => {
+            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
+            (text, o.status.code())
+        }
+        Ok(Err(e)) => (format!("could not run: {e}"), Some(127)),
+        Err(_) => {
+            if let Some(pid) = pid {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{pid}")])
+                    .status();
+            }
+            (format!("stopped after {} s", limit.as_secs()), Some(124))
+        }
+    }
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+fn editor_argv() -> Vec<String> {
+    let v = std::env::var("VISUAL").ok();
+    let e = std::env::var("EDITOR").ok();
+    crate::parity::editor(v.as_deref(), e.as_deref())
+}
+
+/// Claude Code's config folder: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
+fn claude_config_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
+    crate::sessions::claude_dir(&home, config.as_deref())
+}
+
+/// A notification through the terminal (see [`crate::parity::notification`]).
+fn notify(text: &str) {
+    use std::io::Write;
+    let term = std::env::var("TERM").unwrap_or_default();
+    let mut out = stdout();
+    let _ = out.write_all(crate::parity::notification(text, &term).as_bytes());
+    let _ = out.flush();
+}
+
+/// A new private file for the input being edited (0600, created only if absent).
+fn input_file() -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir();
+    for _ in 0..8 {
+        let p = dir.join(format!("turbid-input-{}.md", uuid::Uuid::new_v4()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+        {
+            Ok(f) => return Ok((p, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free temporary file name"))
+}
+
 fn to_msg(e: Event) -> Option<Msg> {
     match e {
         Event::Key(k) => Some(Msg::Key(k)),
         Event::Paste(p) => Some(Msg::Paste(p)),
         Event::Resize(w, h) => Some(Msg::Resize(w, h)),
+        Event::FocusGained => Some(Msg::Focus(true)),
+        Event::FocusLost => Some(Msg::Focus(false)),
         Event::Mouse(m) => match m.kind {
             MouseEventKind::ScrollUp => Some(Msg::Scroll(3)),
             MouseEventKind::ScrollDown => Some(Msg::Scroll(-3)),
@@ -199,7 +426,6 @@ fn to_msg(e: Event) -> Option<Msg> {
             }),
             _ => None,
         },
-        _ => None,
     }
 }
 
@@ -317,7 +543,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
             .input
             .set_history(prompts.into_iter().rev().map(|p| p.text).collect());
     }
-    term.terminal.draw(|f| view::draw(f, &mut state))?;
+    term.frame(&mut state)?;
     let mut last_draw = Instant::now();
 
     // A prepared launch: generation, chat id, session to resume, result.
@@ -342,15 +568,20 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     // Answers to effects done off the loop (session list, history).
     let (aux_tx, mut aux_rx) = mpsc::unbounded_channel::<Msg>();
 
-    let mut keys = spawn_reader();
+    let reader_pause = ReaderPause::new();
+    let mut keys = spawn_reader(reader_pause.clone());
+    let cwd = std::env::current_dir().unwrap_or_default();
     let mut engine: Option<Engine> = None;
     let mut guards: Vec<Box<dyn Guard>> = Vec::new();
     let mut term_sig = signal(SignalKind::terminate())?;
     let mut hup_sig = signal(SignalKind::hangup())?;
-    let mut cont_sig = signal(SignalKind::from_raw(SIGCONT))?;
     // An external `kill -TSTP` would stop the chat with the terminal still raw; handled, it
     // suspends like Ctrl+Z.
-    let mut tstp_sig = signal(SignalKind::from_raw(SIGTSTP))?;
+    let mut job = JobSignals {
+        tstp: signal(SignalKind::from_raw(SIGTSTP))?,
+        cont: signal(SignalKind::from_raw(SIGCONT))?,
+        int: signal(SignalKind::interrupt())?,
+    };
     let mut urgent = false;
     let mut dirty = false;
     let mut quit = false;
@@ -428,13 +659,17 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
             },
             _ = term_sig.recv() => quit = true,
             _ = hup_sig.recv() => quit = true,
-            _ = tstp_sig.recv() => effects = vec![Effect::Suspend],
+            _ = job.tstp.recv() => effects = vec![Effect::Suspend],
+            _ = job.int.recv() => quit = true,
             () = tokio::time::sleep(wait) => {
                 update(&mut state, Msg::Tick(now()));
                 dirty = dirty || state.animating();
             },
         }
-        for fx in effects {
+        // Effects can lead to more (an editor's answer updates the state).
+        let mut pending: std::collections::VecDeque<Effect> = effects.into();
+        while let Some(fx) = pending.pop_front() {
+            let mut effects_after: Vec<Effect> = Vec::new();
             match fx {
                 Effect::Send(o) => {
                     if let Some(e) = &engine {
@@ -489,6 +724,113 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     term.redraw_all()?;
                     dirty = true;
                 }
+                Effect::EditMemory(which) => {
+                    let path = which.path(&cwd, &claude_config_dir());
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let before = std::fs::read(&path).ok();
+                    let r = hand_terminal(&reader_pause, &mut job, &editor_argv(), &path).await;
+                    let after = std::fs::read(&path).ok();
+                    let m = match r {
+                        Err(e) => Msg::Notice(format!("/memory: {e}")),
+                        Ok(_) if before != after => Msg::Info(format!(
+                            "Saved {}. Claude Code reads memory files when it starts: /clear or a route switch picks it up.",
+                            path.display()
+                        )),
+                        Ok(_) => Msg::Info(format!("{} unchanged", path.display())),
+                    };
+                    effects_after.extend(update(&mut state, m));
+                    term.redraw_all()?;
+                    dirty = true;
+                }
+                Effect::EditInput(text) => {
+                    let m = match input_file() {
+                        Err(e) => Msg::Notice(format!("Ctrl+G: {e}")),
+                        Ok((path, mut f)) => {
+                            use std::io::Write;
+                            let _ = f.write_all(text.as_bytes());
+                            drop(f);
+                            let r =
+                                hand_terminal(&reader_pause, &mut job, &editor_argv(), &path).await;
+                            let edited = std::fs::read_to_string(&path);
+                            let _ = std::fs::remove_file(&path);
+                            match (r, edited) {
+                                (Err(e), _) => Msg::Notice(format!("Ctrl+G: {e}")),
+                                (Ok(_), Ok(t)) => Msg::Edited(t.trim_end_matches('\n').to_owned()),
+                                (Ok(_), Err(e)) => Msg::Notice(format!("Ctrl+G: {e}")),
+                            }
+                        }
+                    };
+                    effects_after.extend(update(&mut state, m));
+                    term.redraw_all()?;
+                    dirty = true;
+                }
+                Effect::RunShell { epoch, cmd } => {
+                    let tx = aux_tx.clone();
+                    let dir = cwd.clone();
+                    tokio::spawn(async move {
+                        let (output, code) = run_shell(&cmd, &dir, Duration::from_secs(120)).await;
+                        let _ = tx.send(Msg::ShellDone {
+                            epoch,
+                            cmd,
+                            output,
+                            code,
+                        });
+                    });
+                }
+                Effect::Export { path, markdown } => {
+                    let target = path.map_or_else(
+                        || {
+                            let secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or_default();
+                            cwd.join(format!("turbid-export-{secs}.md"))
+                        },
+                        |p| crate::parity::resolve_path(&cwd, home().as_deref(), &p),
+                    );
+                    let m = match crate::parity::write_new_private(&target, markdown.as_bytes()) {
+                        Ok(()) => Msg::Info(format!(
+                            "Exported to {} (readable by you only)",
+                            target.display()
+                        )),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            Msg::Notice(format!(
+                                "/export: {} already exists; give another file name",
+                                target.display()
+                            ))
+                        }
+                        Err(e) => Msg::Notice(format!("/export: {}: {e}", target.display())),
+                    };
+                    effects_after.extend(update(&mut state, m));
+                    dirty = true;
+                }
+                Effect::LoadHooks => {
+                    let read = |p: PathBuf| {
+                        std::fs::read_to_string(p)
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    };
+                    let files = vec![
+                        (
+                            "user".to_owned(),
+                            read(claude_config_dir().join("settings.json")),
+                        ),
+                        (
+                            "project".to_owned(),
+                            read(cwd.join(".claude/settings.json")),
+                        ),
+                        (
+                            "local".to_owned(),
+                            read(cwd.join(".claude/settings.local.json")),
+                        ),
+                    ];
+                    effects_after
+                        .extend(update(&mut state, Msg::Info(crate::parity::hooks(&files))));
+                    dirty = true;
+                }
+                Effect::Notify(text) => notify(&text),
                 Effect::Relaunch { request, new_chat } => {
                     next_launch(&mut chat_id, &mut generation, new_chat);
                     launch(generation, chat_id.clone(), request, prep_tx.clone());
@@ -535,12 +877,10 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     if job_control() {
                         // Stop like any job; `fg` sends SIGCONT and the chat comes back. SIGSTOP,
                         // not SIGTSTP: this process handles SIGTSTP itself.
-                        let _ = std::process::Command::new("kill")
-                            .args(["-STOP", &std::process::id().to_string()])
-                            .status();
+                        stop_self();
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_millis(300),
-                            cont_sig.recv(),
+                            job.cont.recv(),
                         )
                         .await;
                     } else {
@@ -555,10 +895,11 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     dirty = true;
                 }
             }
+            pending.extend(effects_after);
         }
         if dirty && (urgent || last_draw.elapsed() >= FRAME) {
             state.now_ms = now();
-            term.terminal.draw(|f| view::draw(f, &mut state))?;
+            term.frame(&mut state)?;
             last_draw = Instant::now();
             dirty = false;
             urgent = false;

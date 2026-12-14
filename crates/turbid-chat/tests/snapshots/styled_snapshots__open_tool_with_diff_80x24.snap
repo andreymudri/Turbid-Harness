@@ -1,0 +1,28 @@
+---
+source: crates/turbid-chat/tests/styled_snapshots.rs
+expression: styled(&b)
+---
+⟦e6edf3/- b⟧◆ turbid⟦-/-⟧                                  ⟦7d8590/-⟧session 45ec326a · ↑0 ↓78 · 0s · $0.00
+⟦-/-⟧
+⟦-/-⟧
+⟦-/-⟧
+⟦-/-⟧
+⟦-/-⟧
+⟦-/-⟧
+⟦-/-⟧
+⟦-/-⟧
+⟦-/-⟧
+⟦-/-⟧
+⟦-/-⟧
+⟦-/-⟧
+⟦3a4555/-⟧── ⟦7d8590/-⟧1 · ⟦e8a35b/-⟧claude⟦7d8590/-⟧ · 0s · $0.00⟦-/-⟧ ⟦3a4555/-⟧─────────────────────────────────────────────────────
+⟦e8a35b/-⟧◉ ⟦e6edf3/- b⟧Create hello.txt with hi⟦-/-⟧
+⟦e8a35b/-⟧┃⟦-/-⟧
+⟦e8a35b/-⟧┃ ⟦c9d1d9/-⟧I'll create the file.⟦-/-⟧
+⟦e8a35b/-⟧┃⟦-/-⟧
+⟦e8a35b/1a2230 b⟧┃ ⟦e6edf3/1a2230 b⟧▾ 1 tool⟦3fb950/1a2230 b⟧  ✓ ⟦c9d1d9/1a2230 b⟧Write hello.txt +1 −0⟦e6edf3/1a2230 b⟧  ⏎ close⟦-/-⟧
+⟦e8a35b/-⟧┃ ⟦3fb950/-⟧● ⟦e6edf3/- b⟧Write⟦c9d1d9/-⟧(/nonexistent/turbid-test/hello.txt)⟦-/-⟧
+⟦e8a35b/-⟧┃ ⟦-/-⟧  ⟦7d8590/-⟧⎿ +1 -0 /nonexistent/turbid-test/hello.txt⟦-/-⟧
+⟦2a313b/-⟧────────────────────────────────────────────────────────────────────────────────
+⟦5fd7c9/-⟧❯ ⟦7d8590/-⟧Message local qwen · / for commands · @ for files · shift+tab for modes⟦-/-⟧
+⟦0d1117/5fd7c9 b⟧ LOCAL QWEN ⟦c9d1d9/222a35⟧ claude-sonnet-5-5 ⟦-/-⟧            ⟦7d8590/-⟧⏎ open/close · alt+↑↓ move · esc done

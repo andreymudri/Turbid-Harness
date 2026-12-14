@@ -11,6 +11,7 @@ pub mod images;
 pub mod input;
 pub mod markdown;
 pub mod mentions;
+pub mod parity;
 pub mod run;
 pub mod search;
 pub mod sessions;

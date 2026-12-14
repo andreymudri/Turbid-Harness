@@ -67,6 +67,8 @@ goes out when Claude Code is ready.
 | `/` | commands: Turbid's, then Claude Code's (built-ins, yours, plugin skills) |
 | F2 | Turbid's management screens; q, F2 or Ctrl+C come back |
 | Ctrl+Z | suspend; `fg` resumes |
+| Ctrl+G | edit the input in `$VISUAL` or `$EDITOR` (else `vi`), run through `sh` like git does; Ctrl+C there is the editor's, Ctrl+Z stops the editor and the chat together |
+| `!command` | run it in the project folder, without the terminal (a password prompt fails instead of reading your keys); stopped with everything it started after 120 s; its output goes with your next message |
 
 Permission prompts take y (allow), n or Esc (deny), the number of a listed choice, or the
 arrows and Enter. A prompt that just
@@ -83,6 +85,28 @@ appeared ignores keys for 400 ms, so a key meant for the input never allows a to
 
 Turbid's own: `/model`, `/permissions`, `/resume`, `/route claude|local[:backend]`, `/clear`,
 `/help`. Any other `/command` goes to Claude Code as typed.
+
+Claude Code's headless mode refuses some of its own commands ("isn't available in this
+environment"), so Turbid does them itself:
+
+| Command | What it does |
+|---|---|
+| `/memory [project\|local\|user]` | opens `./CLAUDE.md`, `./CLAUDE.local.md` or `~/.claude/CLAUDE.md` in your editor; Claude Code reads it at its next start (`/clear` or a route switch) |
+| `/add-dir <path>` | restarts Claude Code on the same route and session with `--add-dir <path>`; later launches keep it, except that a folder added on a local route is never passed to Claude; a folder that is gone is skipped with a note |
+| `/rewind` | the rewind list, as Esc twice: files back to before an earlier message |
+| `/export [file]` | writes the conversation as Markdown (default `turbid-export-<time>.md` in the project folder; `~/` works); the file is readable by you only and an existing file is never replaced |
+| `/status` | Claude Code's version, route, model, mode, session, context and added folders |
+| `/hooks` | lists the hooks in your user, project and local settings (read-only) |
+
+`/vim`, `/statusline`, `/terminal-setup` and `/bashes` answer with why Turbid does not have them.
+
+When a turn ends, or Claude asks for a permission, while the terminal does not have focus, Turbid
+rings the bell and sends one desktop notification (OSC 777 on foot and rxvt, OSC 9 elsewhere;
+terminals ignore what they do not know). A terminal that does not report focus gets it only for turns longer than 30 s.
+
+Privacy: `!` output run for a local conversation never goes to Claude: it is dropped when you
+switch from local to Claude, and when a switch fails. Folders added with `/add-dir` on a local route
+are not passed to a Claude launch either (switch, `/clear` or `/resume`).
 
 ## Routes and privacy
 

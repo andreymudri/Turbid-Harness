@@ -63,6 +63,8 @@ pub struct Status {
     pub cost_usd: f64,
     /// Tokens in the context at the last answer (prompt, cache and output).
     pub context_tokens: u64,
+    /// The context window Claude Code reported for the model on the last result, if any.
+    pub context_window: Option<u64>,
     pub session: Option<String>,
     pub version: Option<String>,
 }
@@ -170,6 +172,8 @@ pub enum Msg {
     Files(Vec<String>),
     /// A warning from the event loop itself.
     Notice(String),
+    /// Information from the event loop itself (an export written, the hooks listed).
+    Info(String),
     /// The clipboard's image as a block, or why there is none.
     ClipboardImage(Result<Value, String>),
     /// A mouse button pressed, dragged or released at a cell.
@@ -177,6 +181,17 @@ pub enum Msg {
         kind: MouseKind,
         col: u16,
     },
+    /// The input as the editor left it (Ctrl+G).
+    Edited(String),
+    /// A `!` command finished.
+    ShellDone {
+        epoch: u64,
+        cmd: String,
+        output: String,
+        code: Option<i32>,
+    },
+    /// The terminal gained (`true`) or lost focus.
+    Focus(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +237,24 @@ pub enum Effect {
         side_width: usize,
         side_hidden: bool,
     },
+    /// Open a CLAUDE.md in the editor (`/memory`).
+    EditMemory(crate::parity::Memory),
+    /// Open the input in the editor (Ctrl+G); answered with [`Msg::Edited`].
+    EditInput(String),
+    /// Run a `!` command in the project folder; answered with [`Msg::ShellDone`].
+    RunShell {
+        epoch: u64,
+        cmd: String,
+    },
+    /// Write the conversation (`/export`); no path: a dated file in the project folder.
+    Export {
+        path: Option<String>,
+        markdown: String,
+    },
+    /// List the hooks of Claude Code's settings files (`/hooks`), answered with a notice.
+    LoadHooks,
+    /// Tell the user, through the terminal (bell and OSC 9), that something needs them.
+    Notify(String),
 }
 
 pub struct ChatState {
@@ -271,6 +304,20 @@ pub struct ChatState {
     /// first: whether each continues the same session. Until the front one's `Switched`, the
     /// lines are the old child's.
     undrained: std::collections::VecDeque<bool>,
+    /// Folders added with `/add-dir`, passed to every later launch as `--add-dir`.
+    pub add_dirs: Vec<String>,
+    /// Those of [`Self::add_dirs`] added on a route that may be local: never passed to a
+    /// launch that is not known to be local (the privacy rule).
+    local_dirs: Vec<String>,
+    /// Local folders taken out for a launch that may be Claude's, until it attaches: a switch
+    /// that fails, or goes back to a local route meanwhile, gets them back.
+    held_dirs: Vec<String>,
+    /// `!` command output waiting to go with the next message.
+    pub shell_context: Vec<String>,
+    /// Bumped when a new conversation starts: a `!` command's output from before is dropped.
+    shell_epoch: u64,
+    /// Whether the terminal has focus, once it said (focus reporting); `None` before.
+    pub focused: Option<bool>,
     /// The project's files for `@`, once listed.
     pub files: Option<Vec<String>>,
     pub mention_sel: usize,
@@ -344,6 +391,7 @@ impl ChatState {
                 output_tokens: 0,
                 cost_usd: 0.0,
                 context_tokens: 0,
+                context_window: None,
                 session: None,
                 version: None,
             },
@@ -371,6 +419,12 @@ impl ChatState {
             pending_keeps_session: false,
             busy_before_switch: false,
             undrained: std::collections::VecDeque::new(),
+            add_dirs: Vec::new(),
+            local_dirs: Vec::new(),
+            held_dirs: Vec::new(),
+            shell_context: Vec::new(),
+            shell_epoch: 0,
+            focused: None,
             files: None,
             mention_sel: 0,
             mention_dismissed: false,
@@ -441,18 +495,30 @@ impl ChatState {
             .filter(|c| c.get("type").and_then(Value::as_str) == Some("image"))
             .count();
         let route = self.target_route().to_owned();
+        // No Claude Code started yet and none is coming (the first launch failed): a queued
+        // message would wait forever, so it is shown as not sent.
+        let nowhere = !self.attached && matches!(self.status.engine, EngineState::Dead(_));
         self.transcript
             .begin_turn(maybe_local(&route), route_label(&route), self.now_ms);
         self.transcript.push(Kind::User {
             text: o.text.clone(),
             images,
-            queued: !self.attached,
-            dropped: false,
+            queued: !self.attached && !nowhere,
+            dropped: nowhere,
         });
+        if nowhere {
+            self.scroll = 0;
+            self.transcript.notice(
+                "Message not sent: Claude Code is not running. Fix the error above, then /route to start it.",
+                Level::Warn,
+            );
+            return;
+        }
         self.scroll = 0;
         if self.attached && matches!(self.status.engine, EngineState::Dead(_)) {
             // Nothing runs: the engine keeps it for the next start of this chat. Not busy, so
             // Ctrl+C still quits.
+            self.busy_since_ms = self.now_ms;
             effects.push(Effect::Send(o));
             self.transcript.notice(
                 "Claude Code is not running; the message is kept and sent when it starts again."
@@ -479,13 +545,42 @@ impl ChatState {
             native(self, name, args, effects);
             return;
         }
+        if let Some((name, _)) = commands::parse(&text)
+            && let Some((_, why)) = crate::parity::NOT_IN_TURBID
+                .iter()
+                .find(|(n, _)| *n == name)
+        {
+            self.transcript
+                .notice(format!("/{name}: {why}"), Level::Info);
+            return;
+        }
+        // `!command`: run it here; its output goes with the next message.
+        if let Some(cmd) = text.strip_prefix('!').map(str::trim)
+            && !cmd.is_empty()
+        {
+            self.transcript.notice(format!("! {cmd}"), Level::Info);
+            effects.push(Effect::RunShell {
+                epoch: self.shell_epoch,
+                cmd: cmd.to_owned(),
+            });
+            return;
+        }
         // A Claude Code command: no trailing blank left by the menu.
         let text = if text.starts_with('/') {
             text.trim_end().to_owned()
         } else {
             text
         };
-        let mut content = vec![out::text(&text)];
+        // Output of `!` commands run since the last message goes first, as Claude Code does.
+        // Kept for later when nothing runs to take the message (it is shown as not sent).
+        let nowhere = !self.attached && matches!(self.status.engine, EngineState::Dead(_));
+        let sent_text = if self.shell_context.is_empty() || nowhere {
+            text.clone()
+        } else {
+            let ctx = std::mem::take(&mut self.shell_context).join("\n\n");
+            format!("{ctx}\n\n{text}")
+        };
+        let mut content = vec![out::text(&sent_text)];
         // Each `[image N]` still in the text sends the Nth attached image.
         for (i, block) in std::mem::take(&mut self.images).into_iter().enumerate() {
             if text.contains(&format!("[image {}]", i + 1)) {
@@ -526,6 +621,10 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             // A question the old child asked can no longer be answered: the answer would go
             // to the new one.
             drop_prompts(s);
+            // On a route that may be Claude's, folders held back stay out for good.
+            if !route.starts_with("local:") {
+                s.held_dirs.clear();
+            }
             // run.rs relaunches the engine (or starts one and says Switched at once) here.
             if s.pending_route.is_some() {
                 s.undrained.push_back(s.pending_keeps_session);
@@ -538,6 +637,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             s.transcript.local = maybe_local(&route);
             s.transcript.session_started();
             s.status.route = route;
+            s.status.context_window = None;
             s.status.engine = EngineState::Booting;
             for n in notes {
                 s.transcript
@@ -562,6 +662,18 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                     s.images.clear();
                     s.transcript.notice(
                         "Images attached for the route that failed were dropped",
+                        Level::Info,
+                    );
+                }
+                // Still on a local route: its folders are its own again.
+                if s.status.route.starts_with("local:") {
+                    restore_held_dirs(s);
+                }
+                // `!` output run for the route that failed (or still running) goes nowhere.
+                s.shell_epoch += 1;
+                if !std::mem::take(&mut s.shell_context).is_empty() {
+                    s.transcript.notice(
+                        "Output of ! commands run for the route that failed was dropped",
                         Level::Info,
                     );
                 }
@@ -593,6 +705,16 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 );
             } else {
                 s.status.engine = EngineState::Dead(e);
+                // Nothing will take what was typed while the route was being prepared.
+                let dropped = std::mem::take(&mut s.queue).len();
+                s.transcript.drop_queued();
+                s.images.clear();
+                if dropped > 0 {
+                    s.transcript.notice(
+                        format!("{dropped} message(s) typed meanwhile were not sent."),
+                        Level::Warn,
+                    );
+                }
             }
         }
         Msg::Sessions(list) => open_sessions(s, list),
@@ -607,6 +729,44 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         // Read before a switch: not for this route.
         Msg::ClipboardImage(_) => {}
         Msg::Notice(t) => s.transcript.notice(t, Level::Warn),
+        Msg::Info(t) => s.transcript.notice(t, Level::Info),
+        Msg::Edited(text) => s.input.set(&text),
+        Msg::ShellDone {
+            epoch,
+            cmd,
+            output,
+            code,
+        } => {
+            if epoch == s.shell_epoch {
+                let shown: Vec<&str> = output.lines().take(20).collect();
+                let more = output.lines().count().saturating_sub(shown.len());
+                let mut text = shown.join("\n");
+                if more > 0 {
+                    text.push_str(&format!("\n… {more} more lines"));
+                }
+                if text.is_empty() {
+                    text = "(no output)".to_owned();
+                }
+                let exit = code
+                    .filter(|c| *c != 0)
+                    .map(|c| format!(" (exit {c})"))
+                    .unwrap_or_default();
+                s.transcript.notice(
+                    format!("{text}\n↳ goes with your next message{exit}"),
+                    if exit.is_empty() {
+                        Level::Info
+                    } else {
+                        Level::Warn
+                    },
+                );
+                s.shell_context.push(crate::parity::shell_context(
+                    &cmd,
+                    &crate::parity::cap(&output),
+                    code,
+                ));
+            }
+        }
+        Msg::Focus(f) => s.focused = Some(f),
         Msg::Mouse { kind, col } => match kind {
             // The panel's edge: its blank column or the box border next to it.
             MouseKind::Down => {
@@ -762,6 +922,10 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
     }
     if k.code == KeyCode::Char('t') && ctrl {
         cycle_route(s, fx);
+        return;
+    }
+    if k.code == KeyCode::Char('g') && ctrl {
+        fx.push(Effect::EditInput(s.input.text().to_owned()));
         return;
     }
     if k.code == KeyCode::Char('r') && ctrl {
@@ -935,12 +1099,17 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
     }
 }
 
+/// A turn this long ends with a notification when the terminal does not report focus.
+pub const NOTIFY_AFTER_MS: u64 = 30_000;
+
 const HELP: &str = "Keys: Enter send · Shift+Enter or Ctrl+J or \\ newline · Esc interrupt · \
 Ctrl+C clear, interrupt, then twice to quit · Ctrl+D quit · Ctrl+O details · Shift+Tab permission \
 mode · Ctrl+T switch route · PgUp/PgDn scroll · Ctrl+Z suspend · @ attach a file · Ctrl+V paste \
-an image · Ctrl+R earlier prompts · Ctrl+F find in the conversation.\n\
-Commands: /model, /permissions, /resume, /route claude|local[:backend], /clear, /help; any other \
-/command goes to Claude Code (built-ins, your commands, plugin skills).\n\
+an image · Ctrl+R earlier prompts · Ctrl+F find in the conversation · Ctrl+G edit the input in \
+$EDITOR · !command runs it here and sends its output with the next message.\n\
+Commands: /model, /permissions, /resume, /route claude|local[:backend], /clear, /memory, \
+/add-dir, /export, /status, /hooks, /rewind, /help; any other /command goes to Claude Code (built-ins, \
+your commands, plugin skills).\n\
 Privacy: switching from a local route to Claude starts a fresh session; nothing from the local \
 session is sent.";
 
@@ -1017,8 +1186,84 @@ fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
             s.picker = Some(Picker::new(PickKind::Route, "Route", items));
         }
         "resume" => fx.push(Effect::LoadSessions),
+        "memory" => match crate::parity::Memory::parse(args) {
+            Some(m) => fx.push(Effect::EditMemory(m)),
+            None => s
+                .transcript
+                .notice("Usage: /memory [project | local | user]", Level::Warn),
+        },
+        "export" => fx.push(Effect::Export {
+            path: (!args.trim().is_empty()).then(|| args.trim().to_owned()),
+            markdown: crate::parity::export(&s.transcript),
+        }),
+        "hooks" => fx.push(Effect::LoadHooks),
+        "rewind" => open_rewind(s),
+        "status" => s.transcript.notice(status_text(s), Level::Info),
+        "add-dir" => add_dir(s, args.trim(), fx),
         _ => {}
     }
+}
+
+/// `/status`: what Claude Code's own status screen shows that the chat knows.
+fn status_text(s: &ChatState) -> String {
+    let version = s
+        .status
+        .version
+        .clone()
+        .or_else(|| s.init.as_ref().and_then(|i| i.claude_code_version.clone()))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let window = s
+        .status
+        .context_window
+        .map_or_else(|| "unknown".to_owned(), |w| w.to_string());
+    let dirs = if s.add_dirs.is_empty() {
+        "none".to_owned()
+    } else {
+        s.add_dirs.join(", ")
+    };
+    format!(
+        "Claude Code {version} · route {} · model {} · mode {}\nsession {} · context {} of {window} tokens · cost ${:.2}\nadded folders: {dirs}",
+        s.status.route,
+        if s.status.model.is_empty() {
+            "default"
+        } else {
+            &s.status.model
+        },
+        s.status.permission_mode,
+        s.status.session.as_deref().unwrap_or("none yet"),
+        s.status.context_tokens,
+        s.status.cost_usd,
+    )
+}
+
+/// `/add-dir <path>`: restart Claude Code on the same route and session with one more folder.
+fn add_dir(s: &mut ChatState, dir: &str, fx: &mut Vec<Effect>) {
+    if dir.is_empty() {
+        s.transcript.notice("Usage: /add-dir <path>", Level::Warn);
+        return;
+    }
+    if s.pending_route.is_some() || !s.attached {
+        s.transcript.notice(
+            "Wait until Claude Code is ready, then /add-dir again",
+            Level::Warn,
+        );
+        return;
+    }
+    let route = s.status.route.clone();
+    if !s.add_dirs.iter().any(|d| d == dir) {
+        s.add_dirs.push(dir.to_owned());
+        if maybe_local(&route) {
+            s.local_dirs.push(dir.to_owned());
+        }
+    }
+    let resume = s.status.session.clone();
+    s.transcript
+        .leave_sent(format!("added folder {dir}, same session"));
+    relaunch(s, &route, resume, false, fx);
+    s.transcript.notice(
+        format!("Restarting Claude Code with {dir}; the conversation continues"),
+        Level::Info,
+    );
 }
 
 fn mode_label(m: &str) -> &'static str {
@@ -1034,7 +1279,7 @@ fn set_model(s: &mut ChatState, model: &str, fx: &mut Vec<Effect>) {
     fx.push(Effect::Control(ControlOut::SetModel {
         model: Some(model.to_owned()),
     }));
-    s.status.model = model.to_owned();
+    set_status_model(s, model.to_owned());
     s.transcript
         .notice(format!("Model set to {model}"), Level::Info);
 }
@@ -1156,7 +1401,15 @@ fn relaunch(
     drop_prompts(s);
     s.clipboard_pending = false;
     if new_chat {
-        // A new conversation: nothing typed for the old one may go to it.
+        // A new conversation: nothing typed or run for the old one may go to it.
+        s.shell_epoch += 1;
+        if !s.shell_context.is_empty() {
+            s.shell_context.clear();
+            s.transcript.notice(
+                "Output of ! commands for the old conversation was dropped",
+                Level::Info,
+            );
+        }
         if !s.images.is_empty() {
             s.images.clear();
             s.transcript.notice(
@@ -1173,6 +1426,21 @@ fn relaunch(
             );
         }
     }
+    // Folders added on a local route are not given to a launch that may be Claude's.
+    if !route.starts_with("local:") && !s.local_dirs.is_empty() {
+        let local = std::mem::take(&mut s.local_dirs);
+        s.add_dirs.retain(|d| !local.contains(d));
+        s.transcript.notice(
+            format!(
+                "Folders added on the local route were not passed on: {}",
+                local.join(", ")
+            ),
+            Level::Info,
+        );
+        s.held_dirs.extend(local);
+    } else if route.starts_with("local:") {
+        restore_held_dirs(s);
+    }
     s.busy_before_switch = s.busy;
     s.busy = false;
     s.attached = false;
@@ -1184,9 +1452,22 @@ fn relaunch(
         request: RelaunchRequest {
             route: choice(route),
             resume,
+            add_dirs: s.add_dirs.clone(),
         },
         new_chat,
     });
+}
+
+/// Local folders held back for a launch that may be Claude's come back for a local one.
+fn restore_held_dirs(s: &mut ChatState) {
+    for d in std::mem::take(&mut s.held_dirs) {
+        if !s.add_dirs.contains(&d) {
+            s.add_dirs.push(d.clone());
+        }
+        if !s.local_dirs.contains(&d) {
+            s.local_dirs.push(d);
+        }
+    }
 }
 
 /// Switch the conversation to another route, keeping the privacy rule: a local conversation
@@ -1682,7 +1963,7 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
                     .find(|m| m.value == "default")
                     .and_then(|m| m.resolved_model.clone())
             {
-                s.status.model = m;
+                set_status_model(s, m);
             }
             s.init = Some(*info);
         }
@@ -1737,11 +2018,14 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
 /// Whether a line still counts. While a relaunch is prepared, the child talking is the one
 /// being left; once handed to the engine, lines are an old child's until its `Switched`.
 fn old_line_kept(s: &ChatState, l: &Inbound) -> bool {
-    let keeps_session = match s.undrained.front() {
-        Some(&keeps) => keeps,
-        None if s.pending_route.is_some() => s.pending_keeps_session,
-        None => return true,
-    };
+    if s.undrained.is_empty() && s.pending_route.is_none() {
+        return true;
+    }
+    // An old child's echo belongs to the conversation going on only if no relaunch since it
+    // (drained or still being prepared) started a new one: two quick switches, the second to a
+    // fresh Claude session, leave the first child's echoes with the conversation left behind.
+    let keeps_session = s.undrained.iter().all(|&keeps| keeps)
+        && (s.pending_route.is_none() || s.pending_keeps_session);
     match l {
         // Asked before the relaunch went to the engine: the answer still reaches that child.
         Inbound::ControlRequest(_) => s.undrained.is_empty(),
@@ -1761,11 +2045,11 @@ fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
-fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
+fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
     match line {
         Inbound::System(m) => {
             if let Some(init) = m.init() {
-                s.status.model = init.model;
+                set_status_model(s, init.model);
                 if !init.permission_mode.is_empty() {
                     s.status.permission_mode = init.permission_mode;
                 }
@@ -1821,7 +2105,7 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
                 && a.parent_tool_use_id.is_none()
                 && m != "<synthetic>"
             {
-                s.status.model = m.clone();
+                set_status_model(s, m.clone());
             }
             s.transcript
                 .on_assistant(a.parent_tool_use_id.as_deref(), &a.message);
@@ -1846,10 +2130,30 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
             }
             // A local model costs nothing, whatever price Claude Code put on its name.
             let cost = r.total_cost_usd.filter(|_| !maybe_local(&s.status.route));
+            // The window of the model this chat talks to; subagents' models are listed too.
+            let model = &s.status.model;
+            s.status.context_window = r
+                .model_usage
+                .get(model)
+                .or_else(|| {
+                    r.model_usage
+                        .iter()
+                        .find(|(k, _)| {
+                            model.starts_with(k.as_str()) || k.starts_with(model.as_str())
+                        })
+                        .map(|(_, v)| v)
+                })
+                .and_then(|m| m.context_window)
+                .or(s.status.context_window);
             if let Some(c) = cost {
                 s.status.cost_usd += c;
             }
             s.transcript.end_turn(r.duration_ms, cost, out, s.now_ms);
+            // Away from the terminal, or a long turn where focus is not reported: say so.
+            let long = s.now_ms.saturating_sub(s.busy_since_ms) >= NOTIFY_AFTER_MS;
+            if s.focused == Some(false) || (s.focused.is_none() && long) {
+                fx.push(Effect::Notify("Claude finished".to_owned()));
+            }
             if r.is_error
                 && let Some(text) = &r.result
             {
@@ -1864,6 +2168,12 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
                     t.status = ToolStatus::Asking;
                 }
                 s.scroll = 0;
+                if s.focused == Some(false) {
+                    fx.push(Effect::Notify(format!(
+                        "Claude asks to use {}",
+                        ask.tool_name
+                    )));
+                }
                 s.prompts.push_back(Prompt {
                     request_id: req.request_id,
                     ask,
@@ -1885,4 +2195,12 @@ fn on_line(s: &mut ChatState, line: Inbound, _fx: &mut Vec<Effect>) {
             }
         }
     }
+}
+
+/// A new model forgets the window reported for the old one.
+fn set_status_model(s: &mut ChatState, model: String) {
+    if s.status.model != model {
+        s.status.context_window = None;
+    }
+    s.status.model = model;
 }

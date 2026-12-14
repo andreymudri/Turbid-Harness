@@ -640,7 +640,15 @@ fn placeholder(s: &ChatState) -> String {
             "Type now; it is sent as soon as Claude Code is ready".to_owned()
         }
         _ if s.busy => "Esc to interrupt · type the next message".to_owned(),
-        _ => "Message Claude · / for commands · @ for files · shift+tab for modes".to_owned(),
+        _ => {
+            // Who the message goes to: a local model is not "Claude".
+            let to = match s.target_route().strip_prefix("local:") {
+                Some(b) => format!("local {b}"),
+                None if s.target_route() == "claude" => "Claude".to_owned(),
+                None => "the model".to_owned(),
+            };
+            format!("Message {to} · / for commands · @ for files · shift+tab for modes")
+        }
     }
 }
 
@@ -784,11 +792,14 @@ fn meter_empty(t: &turbid_tui::theme::ChatTheme) -> &'static str {
     if t.syntax { "━" } else { "─" }
 }
 
-/// How many tokens the model's context holds, when known: Claude's models; a local route's
-/// window is not reported by Claude Code.
+/// How many tokens the model's context holds, when known: what Claude Code reported on the last
+/// result, else a guess from the name for Claude's models; a local route's window is not
+/// reported by Claude Code.
 fn context_window(s: &ChatState) -> Option<u64> {
     if crate::state::maybe_local(&s.status.route) {
         None
+    } else if let Some(w) = s.status.context_window.filter(|w| *w > 0) {
+        Some(w)
     } else if s.status.model.contains("[1m]") {
         Some(1_000_000)
     } else {
