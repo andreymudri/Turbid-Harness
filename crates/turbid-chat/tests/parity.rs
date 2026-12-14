@@ -474,3 +474,31 @@ fn an_export_leaves_thinking_out() {
     assert!(md.contains("the answer"), "{md}");
     assert!(!md.contains("PRIVATE-THOUGHT"), "{md}");
 }
+
+/// Local folders held back for a switch to Claude come back when that switch fails.
+#[test]
+fn local_folders_come_back_when_the_switch_to_claude_fails() {
+    let mut s = on("local:qwen");
+    enter(&mut s, "/add-dir ../private");
+    attach(&mut s, "local:qwen");
+    assert!(
+        relaunch_of(&enter(&mut s, "/route claude"))
+            .add_dirs
+            .is_empty()
+    );
+    update(&mut s, Msg::AttachFailed("no claude".into()));
+    assert_eq!(s.add_dirs, vec!["../private".to_owned()]);
+    assert_eq!(
+        relaunch_of(&enter(&mut s, "/clear")).add_dirs,
+        vec!["../private".to_owned()]
+    );
+    attach(&mut s, "local:qwen");
+    // Once on Claude they are gone, and stay out of later Claude launches.
+    assert!(
+        relaunch_of(&enter(&mut s, "/route claude"))
+            .add_dirs
+            .is_empty()
+    );
+    attach(&mut s, "claude");
+    assert!(relaunch_of(&enter(&mut s, "/clear")).add_dirs.is_empty());
+}

@@ -608,7 +608,11 @@ fn parse_ops(text: &str) -> Vec<Op> {
                 .parse()
                 .expect(s)
         };
-        let flag = |name: &str| one.contains(&format!("{name}: true"));
+        let flag = |name: &str| {
+            let field = |v: &str| one.contains(&format!("{name}: {v}"));
+            assert!(field("true") != field("false"), "{name} in {one:?}");
+            field("true")
+        };
         ops.push(match one {
             "Say" => Op::Say,
             "CtrlT" => Op::CtrlT,
@@ -631,7 +635,7 @@ fn parse_ops(text: &str) -> Vec<Op> {
             "BangDone" => Op::BangDone,
             "AddDir" => Op::AddDir,
             r if r.starts_with("Route(") => Op::Route(num(r)),
-            r if r.starts_with("Resolve") => Op::Resolve {
+            r if r.starts_with("Resolve {") => Op::Resolve {
                 ok: flag("ok"),
                 default_claude: flag("default_claude"),
             },
@@ -648,6 +652,13 @@ fn every_recorded_failure_replays_clean() {
     let recorded = file
         .lines()
         .filter_map(|l| l.split_once("# shrinks to ops = ").map(|(_, ops)| ops));
+    // Every seed line must carry its sequence, so none is skipped without notice.
+    let seeds = file.lines().filter(|l| l.starts_with("cc ")).count();
+    assert_eq!(
+        recorded.clone().count(),
+        seeds,
+        "a seed without its shrunk sequence"
+    );
     let mut n = 0;
     for text in REPLAYS.iter().copied().chain(recorded) {
         let mut w = World::new();
@@ -656,7 +667,8 @@ fn every_recorded_failure_replays_clean() {
         }
         n += 1;
     }
-    assert!(n >= REPLAYS.len() + 6, "replayed {n}");
+    assert_eq!(n, REPLAYS.len() + seeds);
+    assert!(seeds >= 6, "the recorded seeds are gone");
 }
 
 /// The model itself catches a leak: a message typed on a local route, then the route

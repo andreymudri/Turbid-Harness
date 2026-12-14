@@ -309,6 +309,9 @@ pub struct ChatState {
     /// Those of [`Self::add_dirs`] added on a route that may be local: never passed to a
     /// launch that is not known to be local (the privacy rule).
     local_dirs: Vec<String>,
+    /// Local folders taken out for a launch that may be Claude's, until it attaches: a switch
+    /// that fails, or goes back to a local route meanwhile, gets them back.
+    held_dirs: Vec<String>,
     /// `!` command output waiting to go with the next message.
     pub shell_context: Vec<String>,
     /// Bumped when a new conversation starts: a `!` command's output from before is dropped.
@@ -418,6 +421,7 @@ impl ChatState {
             undrained: std::collections::VecDeque::new(),
             add_dirs: Vec::new(),
             local_dirs: Vec::new(),
+            held_dirs: Vec::new(),
             shell_context: Vec::new(),
             shell_epoch: 0,
             focused: None,
@@ -617,6 +621,10 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             // A question the old child asked can no longer be answered: the answer would go
             // to the new one.
             drop_prompts(s);
+            // On a route that may be Claude's, folders held back stay out for good.
+            if !route.starts_with("local:") {
+                s.held_dirs.clear();
+            }
             // run.rs relaunches the engine (or starts one and says Switched at once) here.
             if s.pending_route.is_some() {
                 s.undrained.push_back(s.pending_keeps_session);
@@ -656,6 +664,10 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                         "Images attached for the route that failed were dropped",
                         Level::Info,
                     );
+                }
+                // Still on a local route: its folders are its own again.
+                if s.status.route.starts_with("local:") {
+                    restore_held_dirs(s);
                 }
                 // `!` output run for the route that failed (or still running) goes nowhere.
                 s.shell_epoch += 1;
@@ -1424,6 +1436,9 @@ fn relaunch(
             ),
             Level::Info,
         );
+        s.held_dirs.extend(local);
+    } else if route.starts_with("local:") {
+        restore_held_dirs(s);
     }
     s.busy_before_switch = s.busy;
     s.busy = false;
@@ -1440,6 +1455,18 @@ fn relaunch(
         },
         new_chat,
     });
+}
+
+/// Local folders held back for a launch that may be Claude's come back for a local one.
+fn restore_held_dirs(s: &mut ChatState) {
+    for d in std::mem::take(&mut s.held_dirs) {
+        if !s.add_dirs.contains(&d) {
+            s.add_dirs.push(d.clone());
+        }
+        if !s.local_dirs.contains(&d) {
+            s.local_dirs.push(d);
+        }
+    }
 }
 
 /// Switch the conversation to another route, keeping the privacy rule: a local conversation
