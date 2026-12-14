@@ -60,8 +60,9 @@ pub const NOT_IN_TURBID: &[(&str, &str)] = &[
     ),
 ];
 
-/// The editor to run: `$VISUAL`, then `$EDITOR`, then `vi`, split on whitespace like a shell
-/// would for a plain command (`code --wait` works).
+/// The editor to run: `$VISUAL`, then `$EDITOR`, then `vi`, through `sh` as git does, so the
+/// variable's own quoting and arguments work (`code --wait`, a path with spaces in quotes). The
+/// file goes last, as `$1`.
 pub fn editor(visual: Option<&str>, editor: Option<&str>) -> Vec<String> {
     let pick = [visual, editor]
         .into_iter()
@@ -69,7 +70,47 @@ pub fn editor(visual: Option<&str>, editor: Option<&str>) -> Vec<String> {
         .map(str::trim)
         .find(|v| !v.is_empty())
         .unwrap_or("vi");
-    pick.split_whitespace().map(str::to_owned).collect()
+    vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!("{pick} \"$1\""),
+        "sh".to_owned(),
+    ]
+}
+
+/// A path the user typed: `~` and `~/…` from the home folder, anything else from `cwd`
+/// (absolute paths stay as they are).
+pub fn resolve_path(cwd: &Path, home: Option<&Path>, typed: &str) -> PathBuf {
+    match (typed, home) {
+        ("~", Some(h)) => h.to_path_buf(),
+        (t, Some(h)) if t.starts_with("~/") => h.join(&t[2..]),
+        (t, _) => cwd.join(t),
+    }
+}
+
+/// Write a new file only this user can read (0600). An existing file or link there is left
+/// alone (`AlreadyExists`): a transcript can hold secrets, and must not replace anything.
+pub fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(bytes)
+}
+
+/// The bytes that notify through the terminal: the bell, and one desktop notification, OSC 777
+/// for the terminals that know only that one (foot, rxvt), else OSC 9; terminals that know both
+/// would show two. Control characters are taken out of `text`.
+pub fn notification(text: &str, term: &str) -> String {
+    let clean: String = text.chars().filter(|c| !c.is_control()).take(120).collect();
+    if term.starts_with("foot") || term.contains("rxvt") {
+        format!("\x07\x1b]777;notify;Turbid;{clean}\x07")
+    } else {
+        format!("\x07\x1b]9;Turbid: {clean}\x07")
+    }
 }
 
 /// What a `!` command adds to the next message, the way Claude Code records it.
@@ -209,10 +250,69 @@ mod tests {
     fn the_editor_follows_visual_then_editor_then_vi() {
         assert_eq!(
             editor(Some("code --wait"), Some("nano")),
-            ["code", "--wait"]
+            ["sh", "-c", "code --wait \"$1\"", "sh"]
         );
-        assert_eq!(editor(Some("  "), Some("nano")), ["nano"]);
-        assert_eq!(editor(None, None), ["vi"]);
+        assert_eq!(editor(Some("  "), Some("nano"))[2], "nano \"$1\"");
+        assert_eq!(editor(None, None)[2], "vi \"$1\"");
+    }
+
+    #[test]
+    fn a_quoted_editor_path_with_spaces_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("my editor");
+        std::fs::write(&bin, "#!/bin/sh\necho \"$1\" > \"$2\"\n").unwrap();
+        std::process::Command::new("chmod")
+            .arg("+x")
+            .arg(&bin)
+            .status()
+            .unwrap();
+        let file = dir.path().join("f.md");
+        let ed = format!("'{}' 'two words'", bin.display());
+        let argv = editor(Some(&ed), None);
+        let ok = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two words\n");
+    }
+
+    #[test]
+    fn typed_paths() {
+        let (cwd, home) = (Path::new("/p"), Some(Path::new("/h")));
+        assert_eq!(resolve_path(cwd, home, "~/n.md"), Path::new("/h/n.md"));
+        assert_eq!(resolve_path(cwd, home, "~"), Path::new("/h"));
+        assert_eq!(resolve_path(cwd, home, "n.md"), Path::new("/p/n.md"));
+        assert_eq!(resolve_path(cwd, home, "/abs"), Path::new("/abs"));
+        assert_eq!(resolve_path(cwd, None, "~/n"), Path::new("/p/~/n"));
+    }
+
+    #[test]
+    fn an_export_is_private_and_never_replaces_a_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("e.md");
+        write_new_private(&p, b"secret").unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let err = write_new_private(&p, b"again").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        // A link planted where the export goes: its target is not written.
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(write_new_private(&link, b"x").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    #[test]
+    fn one_notification_per_event() {
+        let n = notification("done\x1b]0;x\x07", "xterm-256color");
+        assert_eq!(n, "\x07\x1b]9;Turbid: done]0;x\x07");
+        assert!(notification("done", "foot").contains("]777;notify;Turbid;done"));
+        assert!(!notification("done", "foot").contains("]9;"));
     }
 
     #[test]

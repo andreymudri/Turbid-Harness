@@ -335,13 +335,16 @@ impl World {
             self.fail(format!("LEAK: a Claude launch resumes local session {sid}"));
         }
         if route == "claude"
-            && let Some(d) = p
-                .request
-                .add_dirs
-                .iter()
-                .find(|d| self.tainted.get(d.trim_start_matches("/tmp/")).copied().unwrap_or(false))
+            && let Some(d) = p.request.add_dirs.iter().find(|d| {
+                self.tainted
+                    .get(d.trim_start_matches("/tmp/"))
+                    .copied()
+                    .unwrap_or(false)
+            })
         {
-            self.fail(format!("LEAK: folder {d}, added on a local route, given to a Claude launch"));
+            self.fail(format!(
+                "LEAK: folder {d}, added on a local route, given to a Claude launch"
+            ));
         }
         let fresh = self.engine.is_none();
         if let Some(old) = &self.engine
@@ -600,7 +603,10 @@ fn parse_ops(text: &str) -> Vec<Op> {
             .map_or(rest.len(), |(i, _)| i);
         let one = rest[..end].trim();
         let num = |s: &str| -> u8 {
-            s.trim_start_matches("Route(").trim_end_matches(')').parse().expect(s)
+            s.trim_start_matches("Route(")
+                .trim_end_matches(')')
+                .parse()
+                .expect(s)
         };
         let flag = |name: &str| one.contains(&format!("{name}: true"));
         ops.push(match one {

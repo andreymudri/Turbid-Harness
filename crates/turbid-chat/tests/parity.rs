@@ -304,15 +304,18 @@ fn a_folder_added_on_a_local_route_never_reaches_claude() {
     let fx = enter(&mut s, "/clear");
     assert_eq!(relaunch_of(&fx).add_dirs, vec!["../private".to_owned()]);
     attach(&mut s, "local:qwen");
-    update(&mut s, Msg::Sessions(vec![turbid_chat::sessions::SessionInfo {
-        id: "c1".into(),
-        path: "/nowhere/c1.jsonl".into(),
-        title: "claude one".into(),
-        last: String::new(),
-        modified: std::time::SystemTime::UNIX_EPOCH,
-        custom_endpoint: false,
-        route: turbid_chat::sessions::SessionRoute::Claude,
-    }]));
+    update(
+        &mut s,
+        Msg::Sessions(vec![turbid_chat::sessions::SessionInfo {
+            id: "c1".into(),
+            path: "/nowhere/c1.jsonl".into(),
+            title: "claude one".into(),
+            last: String::new(),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            custom_endpoint: false,
+            route: turbid_chat::sessions::SessionRoute::Claude,
+        }]),
+    );
     let fx = update(
         &mut s,
         Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -392,4 +395,82 @@ fn a_turn_that_ends_while_the_user_is_away_notifies() {
     enter(&mut s, "go again");
     update(&mut s, Msg::Tick(2_000 + NOTIFY_AFTER_MS + 1));
     assert!(notified(&result(&mut s)));
+}
+
+/// A `!` command that outlives its time is stopped with everything it started: nothing it put
+/// in the background keeps running after the chat said "stopped".
+#[tokio::test]
+async fn a_bang_command_past_its_time_is_stopped_with_its_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("still-running");
+    let cmd = format!(
+        "(sleep 2; touch '{}') & echo started; sleep 30",
+        marker.display()
+    );
+    let t = std::time::Instant::now();
+    let (out, code) =
+        turbid_chat::run::run_shell(&cmd, dir.path(), std::time::Duration::from_millis(700)).await;
+    assert_eq!(code, Some(124), "{out}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert!(!marker.exists(), "a child of the ! command survived it");
+    // An ordinary command: output and code.
+    let (out, code) = turbid_chat::run::run_shell(
+        "echo hi; echo err >&2; exit 3",
+        dir.path(),
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!((out.as_str(), code), ("hi\nerr\n", Some(3)));
+}
+
+/// The window reported for a model: matched to the chat's model by name or prefix, kept when a
+/// result reports none, forgotten when the model changes.
+#[test]
+fn the_reported_context_window_follows_the_model() {
+    let mut s = on("claude");
+    update(
+        &mut s,
+        line(
+            json!({"type": "system", "subtype": "init", "session_id": "sess-1", "model": "claude-opus-5-5[1m]"}),
+        ),
+    );
+    enter(&mut s, "go");
+    update(
+        &mut s,
+        line(
+            json!({"type": "result", "subtype": "success", "duration_ms": 5, "usage": {"output_tokens": 1},
+                    "modelUsage": {"claude-haiku-5-5": {"contextWindow": 200000}, "claude-opus-5-5": {"contextWindow": 1000000}}}),
+        ),
+    );
+    assert_eq!(s.status.context_window, Some(1_000_000));
+    enter(&mut s, "again");
+    result(&mut s);
+    assert_eq!(
+        s.status.context_window,
+        Some(1_000_000),
+        "kept without modelUsage"
+    );
+    enter(&mut s, "/model sonnet");
+    assert_eq!(
+        s.status.context_window, None,
+        "a new model forgets the old window"
+    );
+}
+
+/// `/export` leaves the model's thinking out, as Claude Code's export does.
+#[test]
+fn an_export_leaves_thinking_out() {
+    let mut s = on("claude");
+    enter(&mut s, "go");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "m1", "role": "assistant", "model": "opus",
+                    "content": [{"type": "thinking", "thinking": "PRIVATE-THOUGHT"}, {"type": "text", "text": "the answer"}]}}),
+        ),
+    );
+    let md = turbid_chat::parity::export(&s.transcript);
+    assert!(md.contains("the answer"), "{md}");
+    assert!(!md.contains("PRIVATE-THOUGHT"), "{md}");
 }

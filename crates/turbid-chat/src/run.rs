@@ -242,24 +242,120 @@ fn spawn_reader(pause: ReaderPause) -> mpsc::UnboundedReceiver<Input> {
     rx
 }
 
+/// The signals the chat handles itself, which matter while another program owns the terminal.
+struct JobSignals {
+    tstp: tokio::signal::unix::Signal,
+    cont: tokio::signal::unix::Signal,
+    /// Ctrl+C is a key in raw mode; SIGINT only comes from `kill`, or from the terminal while
+    /// an editor owns it (then it is the editor's). Handled, so the terminal is always restored.
+    int: tokio::signal::unix::Signal,
+}
+
+/// Stop this process like any job (`fg` sends SIGCONT). SIGSTOP, not SIGTSTP: this process
+/// handles SIGTSTP itself.
+fn stop_self() {
+    let _ = std::process::Command::new("kill")
+        .args(["-STOP", &std::process::id().to_string()])
+        .status();
+}
+
 /// Run `argv` (an editor) on the real terminal, the chat stepped aside; whether it ran.
-async fn hand_terminal(pause: &ReaderPause, argv: &[String], file: &Path) -> Result<bool, String> {
+/// Ctrl+C there is the editor's (SIGINT is handled, not fatal, while it runs), and Ctrl+Z stops
+/// the whole job, chat included, so the shell gets the terminal back and `fg` resumes both.
+async fn hand_terminal(
+    pause: &ReaderPause,
+    sigs: &mut JobSignals,
+    argv: &[String],
+    file: &Path,
+) -> Result<bool, String> {
     let Some((prog, args)) = argv.split_first() else {
         return Err("no editor".to_owned());
     };
     pause.pause().await;
     restore();
-    let status = std::process::Command::new(prog)
+    let status = match tokio::process::Command::new(prog)
         .args(args)
         .arg(file)
-        .status();
+        .spawn()
+    {
+        Err(e) => Err(format!("could not run {prog}: {e}")),
+        Ok(mut child) => loop {
+            tokio::select! {
+                st = child.wait() => break st.map_err(|e| e.to_string()),
+                // The terminal's Ctrl+C, meant for the editor.
+                _ = sigs.int.recv() => {}
+                _ = sigs.tstp.recv() => {
+                    // The editor was stopped with the rest of the group; stop with it.
+                    if job_control() {
+                        stop_self();
+                        let _ = tokio::time::timeout(Duration::from_millis(300), sigs.cont.recv()).await;
+                    }
+                }
+            }
+        },
+    };
     let entered = enter();
     pause.resume();
     entered.map_err(|e| e.to_string())?;
-    match status {
-        Ok(st) => Ok(st.success()),
-        Err(e) => Err(format!("could not run {prog}: {e}")),
+    status.map(|st| st.success())
+}
+
+/// A `!` command, kept away from the chat's terminal: in a session of its own (`setsid`), so it
+/// cannot open /dev/tty and read the keys meant for the chat; where there is no `setsid`, in a
+/// process group of its own. At `limit` its whole group is killed. Output and exit code.
+pub async fn run_shell(cmd: &str, dir: &Path, limit: Duration) -> (String, Option<i32>) {
+    use std::process::Stdio;
+    let setsid = ["/usr/bin/setsid", "/bin/setsid"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.exists());
+    let mut c = match setsid {
+        Some(bin) => {
+            let mut c = tokio::process::Command::new(bin);
+            c.arg("sh");
+            c
+        }
+        None => {
+            let mut c = tokio::process::Command::new("sh");
+            c.process_group(0);
+            c
+        }
+    };
+    c.arg("-c")
+        .arg(cmd)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = match c.spawn() {
+        Ok(c) => c,
+        Err(e) => return (format!("could not run: {e}"), Some(127)),
+    };
+    // Leader of its session or group: the group id is its pid.
+    let pid = child.id();
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(Ok(o)) => {
+            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
+            (text, o.status.code())
+        }
+        Ok(Err(e)) => (format!("could not run: {e}"), Some(127)),
+        Err(_) => {
+            if let Some(pid) = pid {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{pid}")])
+                    .status();
+            }
+            (format!("stopped after {} s", limit.as_secs()), Some(124))
+        }
     }
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
 }
 
 fn editor_argv() -> Vec<String> {
@@ -277,16 +373,12 @@ fn claude_config_dir() -> PathBuf {
     crate::sessions::claude_dir(&home, config.as_deref())
 }
 
-/// A notification through the terminal: the bell, OSC 9 and OSC 777 (terminals ignore the
-/// ones they do not know).
+/// A notification through the terminal (see [`crate::parity::notification`]).
 fn notify(text: &str) {
     use std::io::Write;
-    let clean: String = text.chars().filter(|c| !c.is_control()).take(120).collect();
+    let term = std::env::var("TERM").unwrap_or_default();
     let mut out = stdout();
-    let _ = write!(
-        out,
-        "\x07\x1b]9;Turbid: {clean}\x07\x1b]777;notify;Turbid;{clean}\x07"
-    );
+    let _ = out.write_all(crate::parity::notification(text, &term).as_bytes());
     let _ = out.flush();
 }
 
@@ -483,10 +575,13 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut guards: Vec<Box<dyn Guard>> = Vec::new();
     let mut term_sig = signal(SignalKind::terminate())?;
     let mut hup_sig = signal(SignalKind::hangup())?;
-    let mut cont_sig = signal(SignalKind::from_raw(SIGCONT))?;
     // An external `kill -TSTP` would stop the chat with the terminal still raw; handled, it
     // suspends like Ctrl+Z.
-    let mut tstp_sig = signal(SignalKind::from_raw(SIGTSTP))?;
+    let mut job = JobSignals {
+        tstp: signal(SignalKind::from_raw(SIGTSTP))?,
+        cont: signal(SignalKind::from_raw(SIGCONT))?,
+        int: signal(SignalKind::interrupt())?,
+    };
     let mut urgent = false;
     let mut dirty = false;
     let mut quit = false;
@@ -564,7 +659,8 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
             },
             _ = term_sig.recv() => quit = true,
             _ = hup_sig.recv() => quit = true,
-            _ = tstp_sig.recv() => effects = vec![Effect::Suspend],
+            _ = job.tstp.recv() => effects = vec![Effect::Suspend],
+            _ = job.int.recv() => quit = true,
             () = tokio::time::sleep(wait) => {
                 update(&mut state, Msg::Tick(now()));
                 dirty = dirty || state.animating();
@@ -634,7 +730,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                         let _ = std::fs::create_dir_all(dir);
                     }
                     let before = std::fs::read(&path).ok();
-                    let r = hand_terminal(&reader_pause, &editor_argv(), &path).await;
+                    let r = hand_terminal(&reader_pause, &mut job, &editor_argv(), &path).await;
                     let after = std::fs::read(&path).ok();
                     let m = match r {
                         Err(e) => Msg::Notice(format!("/memory: {e}")),
@@ -655,7 +751,8 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                             use std::io::Write;
                             let _ = f.write_all(text.as_bytes());
                             drop(f);
-                            let r = hand_terminal(&reader_pause, &editor_argv(), &path).await;
+                            let r =
+                                hand_terminal(&reader_pause, &mut job, &editor_argv(), &path).await;
                             let edited = std::fs::read_to_string(&path);
                             let _ = std::fs::remove_file(&path);
                             match (r, edited) {
@@ -673,23 +770,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     let tx = aux_tx.clone();
                     let dir = cwd.clone();
                     tokio::spawn(async move {
-                        let run = tokio::process::Command::new("sh")
-                            .arg("-c")
-                            .arg(&cmd)
-                            .current_dir(&dir)
-                            .stdin(std::process::Stdio::null())
-                            .kill_on_drop(true)
-                            .output();
-                        let (output, code) =
-                            match tokio::time::timeout(Duration::from_secs(120), run).await {
-                                Ok(Ok(o)) => {
-                                    let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
-                                    text.push_str(&String::from_utf8_lossy(&o.stderr));
-                                    (text, o.status.code())
-                                }
-                                Ok(Err(e)) => (format!("could not run: {e}"), Some(127)),
-                                Err(_) => ("stopped after 120 s".to_owned(), Some(124)),
-                            };
+                        let (output, code) = run_shell(&cmd, &dir, Duration::from_secs(120)).await;
                         let _ = tx.send(Msg::ShellDone {
                             epoch,
                             cmd,
@@ -707,10 +788,19 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                                 .unwrap_or_default();
                             cwd.join(format!("turbid-export-{secs}.md"))
                         },
-                        |p| cwd.join(p),
+                        |p| crate::parity::resolve_path(&cwd, home().as_deref(), &p),
                     );
-                    let m = match std::fs::write(&target, markdown) {
-                        Ok(()) => Msg::Info(format!("Exported to {}", target.display())),
+                    let m = match crate::parity::write_new_private(&target, markdown.as_bytes()) {
+                        Ok(()) => Msg::Info(format!(
+                            "Exported to {} (readable by you only)",
+                            target.display()
+                        )),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            Msg::Notice(format!(
+                                "/export: {} already exists; give another file name",
+                                target.display()
+                            ))
+                        }
                         Err(e) => Msg::Notice(format!("/export: {}: {e}", target.display())),
                     };
                     effects_after.extend(update(&mut state, m));
@@ -787,12 +877,10 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     if job_control() {
                         // Stop like any job; `fg` sends SIGCONT and the chat comes back. SIGSTOP,
                         // not SIGTSTP: this process handles SIGTSTP itself.
-                        let _ = std::process::Command::new("kill")
-                            .args(["-STOP", &std::process::id().to_string()])
-                            .status();
+                        stop_self();
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_millis(300),
-                            cont_sig.recv(),
+                            job.cont.recv(),
                         )
                         .await;
                     } else {
