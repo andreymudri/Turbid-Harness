@@ -734,3 +734,67 @@ fn the_task_list_sits_under_the_working_line() {
     assert!(!shown.contains("Doing task 560…"), "{shown}");
     assert!(shown.contains("plan"), "{shown}");
 }
+
+#[test]
+fn a_fresh_session_starts_its_own_task_list() {
+    let mut s = on();
+    send(&mut s, "work");
+    tasks(&mut s, 2);
+    // A create still waiting for its result when the session ends.
+    update(
+        &mut s,
+        tool_use(
+            "late",
+            "TaskCreate",
+            json!({"subject": "late", "description": "d"}),
+        ),
+    );
+    send(&mut s, "/clear");
+    update(
+        &mut s,
+        Msg::Attached {
+            route: "claude".into(),
+            notes: vec![],
+        },
+    );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
+    update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+    assert!(s.todos.is_empty(), "{:?}", s.todos);
+    send(&mut s, "again");
+    update(
+        &mut s,
+        tool_use(
+            "n1",
+            "TaskCreate",
+            json!({"subject": "fresh", "description": "d"}),
+        ),
+    );
+    update(
+        &mut s,
+        tool_result(
+            "n1",
+            "Task #1 created successfully: fresh",
+            json!({"task": {"id": "1"}}),
+        ),
+    );
+    update(
+        &mut s,
+        tool_result("late", "Task #560 created successfully: late", Value::Null),
+    );
+    let got: Vec<&str> = s.todos.iter().map(|t| t.content.as_str()).collect();
+    assert_eq!(got, ["fresh"]);
+}
+
+#[test]
+fn the_task_list_never_pushes_the_input_off_a_short_screen() {
+    let mut s = on();
+    send(&mut s, "work");
+    tasks(&mut s, 5);
+    for _ in 0..400 {
+        update(&mut s, key(KeyCode::Char('x')));
+    }
+    let shown = text(&draw(&mut s, 60, 12));
+    let rows: Vec<&str> = shown.lines().collect();
+    assert!(rows[10].starts_with('╰'), "{shown}");
+    assert!(rows[11].contains("esc to interrupt"), "{shown}");
+}

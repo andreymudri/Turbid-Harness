@@ -791,6 +791,13 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             if !route.starts_with("local:") {
                 s.held_dirs.clear();
             }
+            // Tool calls of the old child get no result now; a new session starts its own
+            // task list (Claude Code numbers it from 1 again).
+            s.task_creates.clear();
+            s.task_lists.clear();
+            if s.pending_route.is_none() || !s.pending_keeps_session {
+                s.todos.clear();
+            }
             // run.rs relaunches the engine (or starts one and says Switched at once) here.
             if s.pending_route.is_some() {
                 s.undrained.push_back(s.pending_keeps_session);

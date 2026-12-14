@@ -87,8 +87,11 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
         && s.prompts.is_empty()
         && h >= 12
         && matches!(s.status.engine, crate::state::EngineState::Ready);
+    // Never more rows than leaves the rest of the screen its place.
+    let work_room = h.saturating_sub(header_h + 1 + input_h + panel_h + below_h);
+    s.work_shown &= work_room > 0;
     let work = if s.work_shown {
-        work_lines(s, w, (h / 4).clamp(2, 7))
+        work_lines(s, w, (h / 4).clamp(2, 7).min(work_room))
     } else {
         Vec::new()
     };
