@@ -3,10 +3,15 @@
 
 use crate::highlight;
 use crate::text::{Piece, truncate, width, wrap};
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, BrokenLink, CodeBlockKind, CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use turbid_tui::theme::ChatTheme;
+use unicase::UniCase;
 
 /// Render `md` to lines at most `width` columns wide. `first` prefixes the first line, `rest`
 /// every other line (the transcript passes its gutter here).
@@ -74,7 +79,14 @@ pub struct Stream {
     tail: String,
     /// The lines of `text[..done]`, blank lines at the end kept.
     lines: Vec<Line<'static>>,
-    /// A link reference definition was seen: it can change any block, so lay out it all.
+    /// Link reference definitions in `text[..done]`, by label as the parser compares them:
+    /// the text after `done` is parsed without them, so its references are resolved here.
+    defs: HashMap<UniCase<String>, (String, String)>,
+    /// References in `text[..done]` no definition matched: a definition arriving later for
+    /// one of them changes a kept block, so the cache starts over.
+    unmatched: Vec<String>,
+    /// A label was defined twice across `done`: the first wins in the whole text but the
+    /// second would in the rest, so every frame lays out the whole text.
     whole: bool,
 }
 
@@ -97,7 +109,8 @@ impl Stream {
 /// What `render(md, width, theme, &[], &[])` returns, for a text that only ever grows between
 /// calls: top-level blocks that are closed (the parser started another one on a complete line
 /// after them) are laid out once and kept in `cache`, so a frame costs the open block, not the
-/// whole text. A link reference definition anywhere turns this off for the text.
+/// whole text. Link reference definitions kept so far resolve the references after them; one
+/// arriving for a reference in a kept block lays the text out again once.
 pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatTheme) -> Streamed {
     let width = width.max(8);
     let grew = cache.width == width
@@ -110,20 +123,63 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
             ..Stream::default()
         };
     }
-    let reset = !grew;
-    let rest = &md[cache.done..];
-    let parser = Parser::new_ext(rest, OPTIONS);
-    // A link reference definition can change any block before it, kept ones included: the
-    // parser's own map finds every one (in lists, quotes, over several lines) and nothing in
-    // a code block.
-    if cache.whole || parser.reference_definitions().iter().next().is_some() {
-        cache.whole = true;
+    let mut reset = !grew;
+    if !cache.whole {
+        let rest = &md[cache.done..];
+        let defined = Parser::new_ext(rest, OPTIONS);
+        let defined = defined.reference_definitions();
+        if cache
+            .unmatched
+            .iter()
+            .any(|label| defined.get(label).is_some())
+        {
+            // A kept block refers to what this defines: lay it all out again.
+            reset = true;
+            *cache = Stream {
+                width,
+                ..Stream::default()
+            };
+        } else if defined
+            .iter()
+            .any(|(label, _)| cache.defs.contains_key(&UniCase::new(label.to_owned())))
+        {
+            cache.whole = true;
+        }
+    }
+    if cache.whole {
         return Streamed {
             kept: 0,
             tail: render(md, width, theme, &[], &[]),
             reset,
         };
     }
+    let rest = &md[cache.done..];
+    let unmatched: RefCell<Vec<(usize, String)>> = RefCell::new(Vec::new());
+    let defs = &cache.defs;
+    let resolve = |link: BrokenLink<'_>| -> Option<(CowStr<'_>, CowStr<'_>)> {
+        let label = link.reference.to_string();
+        match defs.get(&UniCase::new(label.clone())) {
+            Some((dest, title)) => Some((dest.clone().into(), title.clone().into())),
+            None => {
+                unmatched.borrow_mut().push((link.span.start, label));
+                None
+            }
+        }
+    };
+    let parser = Parser::new_with_broken_link_callback(rest, OPTIONS, Some(resolve));
+    let found: Vec<(usize, String, String, String)> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(label, d)| {
+            let title = d.title.as_ref().map(|t| t.to_string()).unwrap_or_default();
+            (d.span.end, label.to_owned(), d.dest.to_string(), title)
+        })
+        .collect();
+    // A definition after a cut could still change the blocks kept before it (its URL may
+    // still be arriving): cut only after every one. And with definitions about (a label
+    // defined twice shows once in the parser's map), cut only after a blank line: the lines
+    // right after a definition still read as part of its paragraph.
+    let defs_end = found.iter().map(|(end, ..)| *end).max().unwrap_or(0);
     // Every top-level block ends in a blank line, so what comes next starts as a text does.
     let mut r = Renderer::new(theme, width);
     let mut depth = 0usize;
@@ -132,7 +188,12 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
         if depth == 0
             && let Event::Start(tag) = &ev
             && r.neutral()
-            && let Some(at) = block_line(rest, range.start, matches!(tag, Tag::Table(_)))
+            && let Some(at) = block_line(
+                rest,
+                range.start,
+                matches!(tag, Tag::Table(_)) || rest[range.start..].starts_with('|'),
+            )
+            && (found.is_empty() || at >= defs_end && blank_line_before(rest, at))
         {
             cut = Some((at, r.out.len()));
         }
@@ -146,6 +207,16 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
     r.flush();
     let mut tail = r.out;
     if let Some((at, n)) = cut {
+        for (_, label, dest, title) in found {
+            cache.defs.insert(UniCase::new(label), (dest, title));
+        }
+        cache.unmatched.extend(
+            unmatched
+                .into_inner()
+                .into_iter()
+                .filter(|(start, _)| *start < at)
+                .map(|(_, label)| label),
+        );
         cache.lines.extend(tail.drain(..n));
         cache.done += at;
         let from = md[..cache.done]
@@ -171,11 +242,19 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
     Streamed { kept, tail, reset }
 }
 
+/// Whether the line before the one starting at byte `at` is blank.
+fn blank_line_before(md: &str, at: usize) -> bool {
+    md[..at.saturating_sub(1)]
+        .rsplit('\n')
+        .next()
+        .is_some_and(|l| l.trim_matches([' ', '\t', '\r']).is_empty())
+}
+
 /// Where a top-level block starting at byte `start` can be cut from what is before it: the
 /// start of its line, when only spaces come before it on that line and the line is complete
 /// (a line still arriving can turn into another block: `2` into `2. item` of a list above). A
-/// table also waits for its delimiter row (`|-` may still turn out not to be one, and then the
-/// table was a paragraph's last lines).
+/// table, or any line starting with `|`, also waits for the next line (`|-` may still turn out
+/// not to be a delimiter row, and then those lines were the end of the paragraph above).
 fn block_line(md: &str, start: usize, table: bool) -> Option<usize> {
     let line = md[..start].rfind('\n')? + 1;
     let indent_only = md[line..start].bytes().all(|b| b == b' ' || b == b'\t');
@@ -685,6 +764,10 @@ mod tests {
         "label]: https://example.com",
         "see [ref] here",
         "see [ref label] here",
+        "see [REF] and [ref  label] and [1]",
+        "[1]: https://one.example \"title\"",
+        "[1]: https://other.example",
+        "- [enter]: submit the form",
         "  [key: string]: number;",
         "|-",
         "|-x",
@@ -766,6 +849,23 @@ mod tests {
             frames(&[head, &format!("{head}{def}")], 40);
         }
         frames(&["\r[x]: /u\na", "\r[x]: /u\na[x]: /u\na"], 8);
+        // The URL of a definition after a cut is still arriving.
+        let md = "see [ref] here\n>\n[ref]: https://example.com\n";
+        let steps: Vec<&str> = (1..=md.len()).map(|i| &md[..i]).collect();
+        frames(&steps, 8);
+        // A definition whose URL is still arriving is not cut off from what refers to it.
+        let md = "see [ref] here\n\n>\n\n[ref]: https://example.com\n\nend\n";
+        let steps: Vec<&str> = (1..=md.len()).map(|i| &md[..i]).collect();
+        frames(&steps, 8);
+        // A label defined twice: the parser's map shows the first only, and the lines after
+        // the second still belong to its paragraph.
+        let md = "> [ref]: https://x.y\n\nsee [ref]\n\n   [ref]: https://x.y\n2. two\n    more";
+        let steps: Vec<&str> = (1..=md.len()).map(|i| &md[..i]).collect();
+        frames(&steps, 8);
+        // The lines right after a definition still belong to its paragraph.
+        let md = "[ref\nlabel]: https://example.com\n    indented code\ns";
+        let steps: Vec<&str> = (1..=md.len()).map(|i| &md[..i]).collect();
+        frames(&steps, 40);
     }
 
     /// A code block that looks like a definition (a TypeScript index signature) does not turn
@@ -779,11 +879,37 @@ mod tests {
         assert!(!cache.whole && cache.done > 0, "{cache:?}");
     }
 
+    /// Footnote-style definitions ("[1]: url") keep the cache on: the references after them
+    /// are resolved from the kept definitions, and a definition still arriving holds the cut.
+    #[test]
+    fn definitions_keep_the_cache_on() {
+        let t = ChatTheme::plain();
+        let md = "see [1] here\n\n>\n\n[1]: https://example.com\n\n- [enter]: submit\n\nand [1] again\n\nend\n";
+        let mut cache = Stream::default();
+        for i in 1..=md.len() {
+            let f = render_stream(&mut cache, &md[..i], 8, &t);
+            let mut got = cache.lines()[..f.kept].to_vec();
+            got.extend(f.tail);
+            assert_eq!(
+                plain(&got),
+                plain(&render(&md[..i], 8, &t, &[], &[])),
+                "{:?}",
+                &md[..i]
+            );
+        }
+        assert!(
+            !cache.whole && cache.done == md.rfind("end").unwrap_or(0),
+            "{cache:?}"
+        );
+    }
+
     /// A row that may still become a table's delimiter does not cut the paragraph above it.
     #[test]
     fn a_table_waits_for_its_delimiter_row() {
         frames(&["Intro\n| col |\n|-", "Intro\n| col |\n|-x\n"], 40);
         frames(&["=\n|a\n-|", "=\n|a\n-|a"], 8);
+        // A row ending in a backslash starts a paragraph, not a table, yet still waits.
+        frames(&["para\n|x\\\n|-", "para\n|x\\\n|-x\n"], 40);
     }
 
     /// A text that changed instead of growing starts over (the app only ever appends, but the

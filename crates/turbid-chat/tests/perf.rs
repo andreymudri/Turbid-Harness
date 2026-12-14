@@ -121,11 +121,15 @@ fn typing_stays_fast_while_claude_streams() {
 }
 
 /// A long answer shaped like Claude's: paragraphs, headings, lists, code fences (one with a
-/// TypeScript index signature) and tables,
+/// TypeScript index signature), link reference definitions and tables,
 /// lower-case only (the keys typed are capitals).
 fn answer(chars: usize) -> String {
     // Code that reads like a link reference definition must not cost every frame the answer.
-    let mut s = String::from("```ts\ninterface m {\n  [key: string]: number;\n}\n```\n\n");
+    // Nor must link reference definitions: a footnote and a key list the parser reads as ones.
+    let mut s = String::from(
+        "```ts\ninterface m {\n  [key: string]: number;\n}\n```\n\nsee the docs [1].\n\n\
+         [1]: https://example.com/docs\n\n- [enter]: submit the form\n- [esc]: cancel\n\n",
+    );
     let mut n = 0usize;
     while s.len() < chars {
         match n % 6 {
