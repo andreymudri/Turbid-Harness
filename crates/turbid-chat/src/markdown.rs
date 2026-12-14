@@ -85,10 +85,21 @@ pub struct Stream {
     /// References in `text[..done]` no definition matched: a definition arriving later for
     /// one of them changes a kept block, so the cache starts over.
     unmatched: Vec<String>,
-    /// A label was defined twice across `done`: the first wins in the whole text but the
-    /// second would in the rest, so every frame lays out the whole text.
+    /// `]` in `text[..done]` and the longest definition (URL and title) kept: together they
+    /// bound how much the references can expand (see `EXPANSION`).
+    brackets: usize,
+    longest: usize,
+    /// A label was defined twice across `done` (the first wins in the whole text but the
+    /// second would in the rest), or references may expand past `EXPANSION`: every frame lays
+    /// out the whole text.
     whole: bool,
 }
+
+/// pulldown-cmark stops resolving references once they have expanded to more than
+/// `max(text length, 100,000)` bytes in one parse. Parsing the rest alone starts that count
+/// again, so the cache is only used while no parse can get there: every reference ends in a
+/// `]`, and each expands at most to the longest definition.
+const EXPANSION: usize = 100_000;
 
 /// One frame of a streaming text: the first `kept` lines of the cache, then `tail`.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,6 +186,19 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
             (d.span.end, label.to_owned(), d.dest.to_string(), title)
         })
         .collect();
+    let longest = found
+        .iter()
+        .map(|(_, _, dest, title)| dest.len() + title.len())
+        .fold(cache.longest, usize::max);
+    let brackets = rest.bytes().filter(|&b| b == b']').count();
+    if longest > 0 && (cache.brackets + brackets).saturating_mul(longest) >= EXPANSION {
+        cache.whole = true;
+        return Streamed {
+            kept: 0,
+            tail: render(md, width, theme, &[], &[]),
+            reset,
+        };
+    }
     // A definition after a cut could still change the blocks kept before it (its URL may
     // still be arriving): cut only after every one. And with definitions about (a label
     // defined twice shows once in the parser's map), cut only after a blank line: the lines
@@ -210,6 +234,8 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
         for (_, label, dest, title) in found {
             cache.defs.insert(UniCase::new(label), (dest, title));
         }
+        cache.longest = longest;
+        cache.brackets += rest[..at].bytes().filter(|&b| b == b']').count();
         cache.unmatched.extend(
             unmatched
                 .into_inner()
@@ -901,6 +927,24 @@ mod tests {
             !cache.whole && cache.done == md.rfind("end").unwrap_or(0),
             "{cache:?}"
         );
+    }
+
+    /// References stop resolving past pulldown-cmark's expansion limit in the whole text: the
+    /// rest parsed alone must not resolve them either.
+    #[test]
+    fn references_stop_where_the_whole_text_stops_them() {
+        // 1,000 bytes a reference: the 100th uses up the limit, long after the definition and
+        // the first references were kept.
+        let mut md = format!("[a]: /{}\n\n", "u".repeat(1_000));
+        let mut steps = vec![md.clone()];
+        for _ in 0..120 {
+            md.push_str("![x][a]\n\n");
+            steps.push(md.clone());
+        }
+        md.push_str("end\n");
+        steps.push(md);
+        let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+        frames(&steps, 80);
     }
 
     /// A row that may still become a table's delimiter does not cut the paragraph above it.
