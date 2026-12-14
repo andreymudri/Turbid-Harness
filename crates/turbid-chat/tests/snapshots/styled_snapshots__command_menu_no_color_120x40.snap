@@ -1,0 +1,44 @@
+---
+source: crates/turbid-chat/tests/styled_snapshots.rs
+expression: styled(&b)
+---
+⟦-/- b⟧◆ turbid⟦-/-⟧                                                                          session 45ec326a · ↑0 ↓78 · 0s · $0.00
+⟦-/-⟧                                                                                       ╭─ ⟦-/- b⟧plan⟦-/-⟧ ────────────────────────╮
+⟦-/-⟧                                                                                       │ no plan yet                   │
+⟦-/-⟧                                                                                       ╰───────────────────────────────╯
+⟦-/-⟧
+⟦-/-⟧                                                                                       ╭─ ⟦-/- b⟧routes⟦-/-⟧ ──────────── session ─╮
+⟦-/-⟧                                                                                       │ ░░░░░░░░░░░░░░░██████████████ │
+⟦-/-⟧── 1 · claude · 0s · $0.00 ─────────────────────────────────────────────────────────── │ ■ local 51%      ■ claude 49% │
+⟦-/-⟧◉ ⟦-/- b⟧Create hello.txt with hi⟦-/-⟧                                                             │ by tokens · 1 local, 1 claude │
+⟦-/-⟧┃                                                                                      ╰───────────────────────────────╯
+⟦-/-⟧┃ I'll create the file.
+⟦-/-⟧┃                                                                                      ╭─ ⟦-/- b⟧pace⟦-/-⟧ ────────────────────────╮
+⟦-/-⟧┃ ⟦-/- b⟧▸ 1 tool⟦-/-⟧  ✓ Write hello.txt +1 −0                                                    │ █⟦-/- u⟧▂⟦-/-⟧                   ⟦-/- b⟧50 tok/s⟦-/-⟧ │
+⟦-/-⟧┃                                                                                      │ last 2 turns         peak 500 │
+⟦-/-⟧┃ Done. ⟦-/- b⟧hi⟦-/-⟧ written.                                                                    ╰───────────────────────────────╯
+⟦-/-⟧
+⟦-/-⟧· Switching to local:qwen; the conversation continues                                  ╭─ ⟦-/- b⟧context⟦-/-⟧ ───────────── local ─╮
+⟦-/-⟧                                                                                       │ ⟦-/- b⟧12.0k⟦-/-⟧ in context              │
+⟦-/-⟧── 2 · local qwen · 0s · free · ⟦-/- b⟧switched from claude, same session⟦-/-⟧ ─────────────────── │ window not reported           │
+⟦-/-⟧◉ ⟦-/- b⟧summarize⟦-/-⟧                                                                            ╰───────────────────────────────╯
+⟦-/-⟧┃
+⟦-/-⟧┃ ⟦-/- b⟧Summary⟦-/-⟧
+⟦-/-⟧┃
+⟦-/-⟧┃  • wrote ⟦-/- b⟧hello.txt⟦-/-⟧
+⟦-/-⟧┃  • ⟦-/- b⟧one⟦-/-⟧ line
+⟦-/-⟧┃
+⟦-/-⟧┃ ┌───────────┬───────┐
+⟦-/-⟧┃ │ ⟦-/- b⟧file⟦-/-⟧      │ ⟦-/- b⟧lines⟦-/-⟧ │
+⟦-/-⟧┃ ├───────────┼───────┤
+⟦-/-⟧┃ │ hello.txt │     1 │
+⟦-/-⟧┃ └───────────┴───────┘
+⟦-/-⟧
+⟦-/-⟧────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+⟦-/-⟧❯ /m
+⟦-/- b⟧› /model⟦-/-⟧        [model] Choose the model for this session (turbid)
+⟦-/- b⟧  ⟦-/-⟧/memory       [project | local | user] Edit a CLAUDE.md memory file in $EDITOR (turbid)
+⟦-/- b⟧  ⟦-/-⟧/permissions  [mode] Choose the permission mode (also Shift+Tab) (turbid)
+⟦-/- b⟧  ⟦-/-⟧/resume       Resume an earlier session in this folder (turbid)
+⟦-/- b⟧  ⟦-/-⟧/compact      Clear history but keep a summary
+⟦-/- br⟧ LOCAL QWEN ⟦-/-⟧ claude-sonnet-5-5  default       ^T route  ^R history  ^F find  alt+↑ tools  alt+,/. alt+p panel  F2 manage

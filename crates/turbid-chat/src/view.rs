@@ -640,7 +640,15 @@ fn placeholder(s: &ChatState) -> String {
             "Type now; it is sent as soon as Claude Code is ready".to_owned()
         }
         _ if s.busy => "Esc to interrupt · type the next message".to_owned(),
-        _ => "Message Claude · / for commands · @ for files · shift+tab for modes".to_owned(),
+        _ => {
+            // Who the message goes to: a local model is not "Claude".
+            let to = match s.target_route().strip_prefix("local:") {
+                Some(b) => format!("local {b}"),
+                None if s.target_route() == "claude" => "Claude".to_owned(),
+                None => "the model".to_owned(),
+            };
+            format!("Message {to} · / for commands · @ for files · shift+tab for modes")
+        }
     }
 }
 
