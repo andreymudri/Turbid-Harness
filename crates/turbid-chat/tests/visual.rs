@@ -1356,6 +1356,7 @@ fn gate_narrow_status_keeps_the_hint_whatever_else_is_on_it() {
         if todos {
             s.todos = (0..3)
                 .map(|i| turbid_chat::state::Todo {
+                    id: String::new(),
                     content: format!("step {i}"),
                     status: "pending".into(),
                     active_form: String::new(),

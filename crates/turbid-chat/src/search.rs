@@ -11,6 +11,9 @@ pub fn hits(t: &Transcript, query: &str) -> Vec<usize> {
     t.blocks
         .iter()
         .enumerate()
+        // Thinking is in the right column, not the conversation, unless details are on: a hit
+        // there would jump to nothing.
+        .filter(|(_, b)| t.detail || !matches!(b.kind, Kind::Thinking { .. }))
         .filter(|(_, b)| text_of(&b.kind).is_some_and(|s| s.to_lowercase().contains(&q)))
         .map(|(i, _)| i)
         .collect()

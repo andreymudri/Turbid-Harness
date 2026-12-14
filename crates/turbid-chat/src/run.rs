@@ -385,11 +385,18 @@ fn open_plan(target: &str, cwd: &Path) -> OpenPlan {
     if target.starts_with("https://") || target.starts_with("http://") {
         return OpenPlan::Url(target.to_owned());
     }
-    let (path, line) = match target.rsplit_once(':') {
-        Some((p, n)) if n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty() => {
-            (p, n.parse().ok())
-        }
-        _ => (target, None),
+    let digits = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
+    // `path:line:col` (rustc, tsc, grep -n with a column): the line counts, the column not.
+    let target_nocol = match target.rsplit_once(':') {
+        Some((head, col)) if digits(col) => match head.rsplit_once(':') {
+            Some((_, n)) if digits(n) => head,
+            _ => target,
+        },
+        _ => target,
+    };
+    let (path, line) = match target_nocol.rsplit_once(':') {
+        Some((p, n)) if digits(n) => (p, n.parse().ok()),
+        _ => (target_nocol, None),
     };
     let p = if let Some(rest) = path.strip_prefix("~/") {
         home().map_or_else(|| PathBuf::from(path), |h| h.join(rest))
@@ -660,6 +667,8 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
         tokio::select! {
             k = keys.recv() => match k {
                 Some(Input::Term(e)) => if let Some(m) = to_msg(e) {
+                    // Keys and clicks are judged against the time they arrived (the arming delay).
+                    state.now_ms = now();
                     effects = update(&mut state, m);
                     dirty = true;
                     // What the user typed shows at once; only the stream waits for the frame.
@@ -714,7 +723,11 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
             },
             ev = next_engine(&mut engine) => {
                 match ev {
-                    Some(e) => effects = update(&mut state, Msg::Engine(e)),
+                    Some(e) => {
+                        // A prompt is armed from when it arrived, not from the last frame.
+                        state.now_ms = now();
+                        effects = update(&mut state, Msg::Engine(e));
+                    }
                     None => engine = None,
                 }
                 dirty = true;
@@ -1131,6 +1144,20 @@ fn small_file(path: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_with_line_and_column_opens_at_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "fn main() {}").unwrap();
+        let want = OpenPlan::File(dir.path().join("src/a.rs"), Some(12));
+        assert_eq!(open_plan("src/a.rs:12:5", dir.path()), want);
+        assert_eq!(open_plan("src/a.rs:12", dir.path()), want);
+        assert_eq!(
+            open_plan("src/a.rs", dir.path()),
+            OpenPlan::File(dir.path().join("src/a.rs"), None)
+        );
+    }
 
     #[test]
     fn small_file_refuses_empty_and_proc_files() {

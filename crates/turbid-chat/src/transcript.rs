@@ -1220,6 +1220,15 @@ pub fn tool_arg(name: &str, input: &Value) -> String {
         "WebFetch" => s("url").map(str::to_owned),
         "WebSearch" => s("query").map(str::to_owned),
         "Task" | "Agent" => s("description").map(str::to_owned),
+        "TaskCreate" => s("subject").map(str::to_owned),
+        "TaskUpdate" | "TaskGet" => input.get("taskId").map(|id| {
+            let id = id.as_str().map_or_else(|| id.to_string(), str::to_owned);
+            match s("status") {
+                Some(st) => format!("#{} → {}", id.trim_start_matches('#'), st.replace('_', " ")),
+                None => format!("#{}", id.trim_start_matches('#')),
+            }
+        }),
+        "TaskList" => Some(String::new()),
         "TodoWrite" => input
             .get("todos")
             .and_then(Value::as_array)

@@ -411,8 +411,15 @@ pub struct ChatState {
     pub local_only: bool,
     /// The sessions last listed for `/resume`.
     sessions: Vec<SessionInfo>,
-    /// Claude's todo list, as its last `TodoWrite` left it.
+    /// Claude's task list: as its last `TodoWrite` left it, or built from `TaskCreate`,
+    /// `TaskUpdate` and `TaskList`.
     pub todos: Vec<Todo>,
+    /// `TaskCreate` calls waiting for their result, which says the new task's id.
+    task_creates: Vec<(String, Todo)>,
+    /// `TaskList` calls waiting for their result, which holds the whole list.
+    task_lists: Vec<String>,
+    /// Output tokens of the running turn, from each message's usage.
+    pub turn_out_tokens: u64,
     /// Esc was pressed on an empty, idle input; a second Esc opens the rewind list.
     esc_armed: bool,
     /// The route a relaunch asked for, until it attaches or fails.
@@ -466,6 +473,9 @@ pub struct ChatState {
     side_drag: bool,
     /// What can be clicked, as last drawn.
     pub hits: Vec<Hit>,
+    /// The last frame showed the working line and the task list above the input, so the
+    /// status bar does not repeat it.
+    pub work_shown: bool,
     /// Bumped on every relaunch, so a context answer for an old child is dropped.
     pub context_epoch: u64,
     /// The right column's thinking box shows the whole text (a click toggles it).
@@ -474,6 +484,8 @@ pub struct ChatState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Todo {
+    /// The task's id from `TaskCreate` (`#3`); empty for a `TodoWrite` item.
+    pub id: String,
     pub content: String,
     /// `pending`, `in_progress` or `completed`.
     pub status: String,
@@ -495,6 +507,7 @@ impl Todo {
             .map(|a| {
                 a.iter()
                     .map(|t| Self {
+                        id: String::new(),
                         content: get(t, "content"),
                         status: get(t, "status"),
                         active_form: get(t, "activeForm"),
@@ -545,6 +558,9 @@ impl ChatState {
             local_only: false,
             sessions: Vec::new(),
             todos: Vec::new(),
+            task_creates: Vec::new(),
+            task_lists: Vec::new(),
+            turn_out_tokens: 0,
             esc_armed: false,
             pending_route: None,
             ever_attached: false,
@@ -570,6 +586,7 @@ impl ChatState {
             side_hidden: false,
             side_at: None,
             hits: Vec::new(),
+            work_shown: false,
             context_epoch: 0,
             thinking_open: false,
             side_drag: false,
@@ -661,6 +678,9 @@ impl ChatState {
                 Level::Warn,
             );
         } else if self.attached {
+            if !self.busy {
+                self.turn_out_tokens = 0;
+            }
             self.busy = true;
             self.busy_since_ms = self.now_ms;
             effects.push(Effect::Send(o));
@@ -727,6 +747,17 @@ impl ChatState {
     }
 }
 
+/// Take the prompt at the front off the queue. The next one is armed from now: it only now
+/// takes the place where the user's eyes and pointer are, so a double click or a repeated key
+/// meant for the answered prompt never answers it.
+fn pop_prompt(s: &mut ChatState) -> Option<Prompt> {
+    let p = s.prompts.pop_front();
+    if let Some(next) = s.prompts.front_mut() {
+        next.shown_ms = s.now_ms;
+    }
+    p
+}
+
 pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
     let mut fx = Vec::new();
     match msg {
@@ -782,6 +813,9 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             }
             for o in std::mem::take(&mut s.queue) {
                 s.transcript.sent();
+                if !s.busy {
+                    s.turn_out_tokens = 0;
+                }
                 s.busy = true;
                 s.busy_since_ms = s.now_ms;
                 fx.push(Effect::Send(o));
@@ -2184,7 +2218,7 @@ pub(crate) fn finish_ask(s: &mut ChatState, outcome: crate::ask::Outcome, fx: &m
     match outcome {
         Outcome::Stay => {}
         Outcome::Dismiss => {
-            let Some(p) = s.prompts.pop_front() else {
+            let Some(p) = pop_prompt(s) else {
                 return;
             };
             set_tool_status(s, &p, ToolStatus::Denied);
@@ -2197,7 +2231,7 @@ pub(crate) fn finish_ask(s: &mut ChatState, outcome: crate::ask::Outcome, fx: &m
             });
         }
         Outcome::Submit => {
-            let Some(p) = s.prompts.pop_front() else {
+            let Some(p) = pop_prompt(s) else {
                 return;
             };
             set_tool_status(s, &p, ToolStatus::Running);
@@ -2220,7 +2254,7 @@ pub(crate) fn finish_ask(s: &mut ChatState, outcome: crate::ask::Outcome, fx: &m
 
 /// Reject the plan: Claude stays in plan mode and waits for what to change.
 fn keep_planning(s: &mut ChatState, fx: &mut Vec<Effect>) {
-    let Some(p) = s.prompts.pop_front() else {
+    let Some(p) = pop_prompt(s) else {
         return;
     };
     set_tool_status(s, &p, ToolStatus::Denied);
@@ -2234,7 +2268,7 @@ fn keep_planning(s: &mut ChatState, fx: &mut Vec<Effect>) {
 }
 
 fn remember(s: &mut ChatState, fx: &mut Vec<Effect>) {
-    if let Some(p) = s.prompts.pop_front() {
+    if let Some(p) = pop_prompt(s) {
         set_tool_status(s, &p, ToolStatus::Running);
         for sug in &p.ask.permission_suggestions {
             if sug.get("type").and_then(Value::as_str) == Some("setMode")
@@ -2254,7 +2288,7 @@ fn remember(s: &mut ChatState, fx: &mut Vec<Effect>) {
 }
 
 fn answer(s: &mut ChatState, allow: bool, fx: &mut Vec<Effect>) {
-    let Some(p) = s.prompts.pop_front() else {
+    let Some(p) = pop_prompt(s) else {
         return;
     };
     let answer = if allow {
@@ -2390,6 +2424,163 @@ fn old_line_kept(s: &ChatState, l: &Inbound) -> bool {
     }
 }
 
+/// Claude's task tools: `TodoWrite` replaces the list, `TaskCreate` waits for its id,
+/// `TaskUpdate` changes or removes a task, `TaskList` waits for the list.
+fn on_task_tool(s: &mut ChatState, id: &str, name: &str, input: &Value) {
+    let text = |k: &str| {
+        input
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    match name {
+        "TodoWrite" => s.todos = Todo::list(input),
+        "TaskCreate" => s.task_creates.push((
+            id.to_owned(),
+            Todo {
+                id: String::new(),
+                content: text("subject"),
+                status: "pending".to_owned(),
+                active_form: text("activeForm"),
+            },
+        )),
+        "TaskUpdate" => {
+            let task = input
+                .get("taskId")
+                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+                .unwrap_or_default()
+                .trim_start_matches('#')
+                .to_owned();
+            let Some(at) = s
+                .todos
+                .iter()
+                .position(|t| !t.id.is_empty() && t.id == task)
+            else {
+                return;
+            };
+            match input.get("status").and_then(Value::as_str) {
+                Some("deleted") => {
+                    s.todos.remove(at);
+                    return;
+                }
+                Some(st) => s.todos[at].status = st.to_owned(),
+                None => {}
+            }
+            let t = &mut s.todos[at];
+            if let Some(v) = input.get("subject").and_then(Value::as_str) {
+                v.clone_into(&mut t.content);
+            }
+            if let Some(v) = input.get("activeForm").and_then(Value::as_str) {
+                v.clone_into(&mut t.active_form);
+            }
+        }
+        "TaskList" => s.task_lists.push(id.to_owned()),
+        _ => {}
+    }
+}
+
+/// The results of `TaskCreate` (the new id) and `TaskList` (the whole list).
+fn on_task_results(s: &mut ChatState, u: &turbid_engine::protocol::UserMsg) {
+    for b in &u.message.content {
+        let ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } = b
+        else {
+            continue;
+        };
+        if let Some(at) = s.task_creates.iter().position(|(i, _)| i == tool_use_id) {
+            let (_, mut todo) = s.task_creates.remove(at);
+            if *is_error {
+                continue;
+            }
+            // The structured result says the id; else the text (`Task #3 created …`); else
+            // the next number, the way Claude Code counts.
+            todo.id = u
+                .tool_use_result
+                .as_ref()
+                .and_then(|r| r.pointer("/task/id"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .or_else(|| task_number(&result_text(content)))
+                .unwrap_or_else(|| {
+                    let top = s
+                        .todos
+                        .iter()
+                        .filter_map(|t| t.id.parse::<u64>().ok())
+                        .max();
+                    (top.unwrap_or(0) + 1).to_string()
+                });
+            // A `TodoWrite` list and a task list do not mix.
+            s.todos.retain(|t| !t.id.is_empty());
+            s.todos.push(todo);
+        } else if let Some(at) = s.task_lists.iter().position(|i| i == tool_use_id) {
+            s.task_lists.remove(at);
+            let Some(tasks) = u
+                .tool_use_result
+                .as_ref()
+                .and_then(|r| r.get("tasks"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            let old = std::mem::take(&mut s.todos);
+            s.todos = tasks
+                .iter()
+                .filter_map(|t| {
+                    let id = t.get("id").and_then(Value::as_str)?.to_owned();
+                    let active_form = old
+                        .iter()
+                        .find(|o| o.id == id)
+                        .map(|o| o.active_form.clone())
+                        .unwrap_or_default();
+                    Some(Todo {
+                        content: t
+                            .get("subject")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        status: t
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .to_owned(),
+                        id,
+                        active_form,
+                    })
+                })
+                .collect();
+        }
+    }
+}
+
+fn result_text(content: &Value) -> String {
+    match content {
+        Value::String(t) => t.clone(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The `N` of the first `#N` in a text.
+fn task_number(text: &str) -> Option<String> {
+    let at = text.find('#')?;
+    let n: String = text[at + 1..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    (!n.is_empty()).then_some(n)
+}
+
 fn drop_prompts(s: &mut ChatState) {
     for p in std::mem::take(&mut s.prompts) {
         set_tool_status(s, &p, ToolStatus::Failed);
@@ -2447,16 +2638,15 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
         Inbound::Assistant(a) => {
             if a.parent_tool_use_id.is_none() {
                 for b in &a.message.content {
-                    if let ContentBlock::ToolUse { name, input, .. } = b
-                        && name == "TodoWrite"
-                    {
-                        s.todos = Todo::list(input);
+                    if let ContentBlock::ToolUse { id, name, input } = b {
+                        on_task_tool(s, id, name, input);
                     }
                 }
             }
             if let Some(u) = &a.message.usage
                 && a.parent_tool_use_id.is_none()
             {
+                s.turn_out_tokens += u.output_tokens;
                 // What the next request starts from; Claude Code's own count replaces it at
                 // the end of the turn.
                 s.status.context_tokens =
@@ -2473,6 +2663,9 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
         }
         Inbound::User(u) => {
             if !u.is_replay {
+                if u.parent_tool_use_id.is_none() {
+                    on_task_results(s, &u);
+                }
                 s.transcript.on_user(&u);
             } else if u.parent_tool_use_id.is_none()
                 && let Some(id) = &u.uuid

@@ -447,3 +447,290 @@ fn tools_without_a_summary_never_show_raw_json() {
     let nested = tool_arg("Unknown", &json!({"a": {"b": 1}, "c": [1, 2]}));
     assert_eq!(nested, "a: 1 field, c: 2 items");
 }
+
+fn bash_request(id: &str, cmd: &str) -> Msg {
+    line(
+        json!({"type": "control_request", "request_id": id, "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash",
+        "input": {"command": cmd}, "tool_use_id": format!("t{id}")}}),
+    )
+}
+
+#[test]
+fn a_double_click_never_allows_the_next_queued_prompt() {
+    let mut s = on();
+    send(&mut s, "go");
+    update(&mut s, bash_request("r1", "ls"));
+    update(&mut s, bash_request("r2", "rm -rf ~/important"));
+    update(&mut s, bash_request("r3", "pwd"));
+    let t = s.now_ms + 1_000;
+    update(&mut s, Msg::Tick(t));
+    draw(&mut s, 120, 40);
+    let first = click(&mut s, &Click::Choice(0));
+    assert!(
+        first
+            .iter()
+            .any(|e| matches!(e, Effect::Permission { request_id, .. } if request_id == "r1")),
+        "{first:?}"
+    );
+    // The second click of the double click, 150 ms later, lands where r2 now is.
+    let t = s.now_ms + 150;
+    update(&mut s, Msg::Tick(t));
+    draw(&mut s, 120, 40);
+    let second = click(&mut s, &Click::Choice(0));
+    assert!(
+        !second
+            .iter()
+            .any(|e| matches!(e, Effect::Permission { .. })),
+        "the next prompt was answered before it could be read: {second:?}"
+    );
+    // Once it has been on screen long enough, it takes a click.
+    let t = s.now_ms + 1_000;
+    update(&mut s, Msg::Tick(t));
+    draw(&mut s, 120, 40);
+    let third = click(&mut s, &Click::Choice(0));
+    assert!(
+        third
+            .iter()
+            .any(|e| matches!(e, Effect::Permission { request_id, .. } if request_id == "r2")),
+        "{third:?}"
+    );
+}
+
+#[test]
+fn the_picker_leaves_the_input_and_status_bar_on_a_short_terminal() {
+    let mut s = on();
+    asking(&mut s);
+    let b = draw(&mut s, 40, 11);
+    let shown = text(&b);
+    let rows: Vec<&str> = shown.lines().collect();
+    assert!(rows[10].contains("enter pick"), "status bar gone:\n{shown}");
+    assert!(rows[9].starts_with('╰'), "input box cut:\n{shown}");
+    assert!(
+        shown.contains("❯ 1."),
+        "the cursor row is off screen:\n{shown}"
+    );
+    assert!(shown.contains("Claude has a question"), "{shown}");
+    assert!(s.hits.iter().all(|h| h.y < 11), "{:?}", s.hits);
+    // Moving down keeps the cursor row in view.
+    for _ in 0..2 {
+        update(&mut s, key(KeyCode::Down));
+    }
+    let shown = text(&draw(&mut s, 40, 11));
+    assert!(shown.contains("❯ 3. Other"), "{shown}");
+    assert!(shown.lines().nth(9).unwrap().starts_with('╰'), "{shown}");
+}
+
+#[test]
+fn find_skips_thinking_that_is_not_in_the_conversation() {
+    let mut s = on();
+    send(&mut s, "hi");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "a1", "content": [
+            {"type": "thinking", "thinking": "zebraword deep thought"},
+            {"type": "text", "text": "hello"}]}}),
+        ),
+    );
+    assert!(turbid_chat::search::hits(&s.transcript, "zebraword").is_empty());
+    s.transcript.detail = true;
+    assert_eq!(
+        turbid_chat::search::hits(&s.transcript, "zebraword").len(),
+        1
+    );
+}
+
+fn tool_use(id: &str, name: &str, input: Value) -> Msg {
+    line(
+        json!({"type": "assistant", "message": {"id": format!("m{id}"), "content": [
+        {"type": "tool_use", "id": id, "name": name, "input": input}]}}),
+    )
+}
+
+fn tool_result(id: &str, text: &str, structured: Value) -> Msg {
+    line(json!({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": id, "content": text}]},
+        "tool_use_result": structured}))
+}
+
+/// Claude creates `n` tasks with the task tools, numbered from 558 like a long session.
+fn tasks(s: &mut ChatState, n: usize) {
+    for i in 0..n {
+        let id = format!("c{i}");
+        let num = 558 + i;
+        update(
+            s,
+            tool_use(
+                &id,
+                "TaskCreate",
+                json!({"subject": format!("task {num}"), "description": "d",
+                       "activeForm": format!("Doing task {num}")}),
+            ),
+        );
+        // Half the results carry the structured output, half only the text.
+        let structured = if i % 2 == 0 {
+            json!({"task": {"id": num.to_string(), "subject": format!("task {num}")}})
+        } else {
+            Value::Null
+        };
+        update(
+            s,
+            tool_result(
+                &id,
+                &format!("Task #{num} created successfully: task {num}"),
+                structured,
+            ),
+        );
+    }
+}
+
+#[test]
+fn task_tools_build_the_list_and_todo_write_still_does() {
+    let mut s = on();
+    send(&mut s, "work");
+    tasks(&mut s, 3);
+    let ids: Vec<&str> = s.todos.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["558", "559", "560"]);
+    update(
+        &mut s,
+        tool_use(
+            "u1",
+            "TaskUpdate",
+            json!({"taskId": "558", "status": "completed"}),
+        ),
+    );
+    update(
+        &mut s,
+        tool_use(
+            "u2",
+            "TaskUpdate",
+            json!({"taskId": "559", "status": "in_progress", "subject": "task 559 renamed"}),
+        ),
+    );
+    update(
+        &mut s,
+        tool_use(
+            "u3",
+            "TaskUpdate",
+            json!({"taskId": "560", "status": "deleted"}),
+        ),
+    );
+    let got: Vec<(&str, &str)> = s
+        .todos
+        .iter()
+        .map(|t| (t.content.as_str(), t.status.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("task 558", "completed"),
+            ("task 559 renamed", "in_progress")
+        ]
+    );
+    // A failed create adds nothing.
+    update(
+        &mut s,
+        tool_use(
+            "bad",
+            "TaskCreate",
+            json!({"subject": "x", "description": "y"}),
+        ),
+    );
+    update(
+        &mut s,
+        line(json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "bad", "content": "boom", "is_error": true}]}})),
+    );
+    assert_eq!(s.todos.len(), 2);
+    // TaskList puts the whole list back as Claude Code has it.
+    update(&mut s, tool_use("l1", "TaskList", json!({})));
+    update(
+        &mut s,
+        tool_result(
+            "l1",
+            "…",
+            json!({"tasks": [
+            {"id": "559", "subject": "task 559 renamed", "status": "completed", "blockedBy": []},
+            {"id": "561", "subject": "from elsewhere", "status": "pending", "blockedBy": []}]}),
+        ),
+    );
+    let got: Vec<(&str, &str)> = s
+        .todos
+        .iter()
+        .map(|t| (t.id.as_str(), t.status.as_str()))
+        .collect();
+    assert_eq!(got, [("559", "completed"), ("561", "pending")]);
+    // TodoWrite replaces it.
+    update(
+        &mut s,
+        tool_use(
+            "w1",
+            "TodoWrite",
+            json!({"todos": [
+            {"content": "one", "status": "pending", "activeForm": "Doing one"}]}),
+        ),
+    );
+    assert_eq!(s.todos.len(), 1);
+    assert!(s.todos[0].id.is_empty());
+}
+
+#[test]
+fn the_task_list_sits_under_the_working_line() {
+    let mut s = on();
+    send(&mut s, "work");
+    tasks(&mut s, 12);
+    for (id, st) in [
+        ("558", "completed"),
+        ("559", "completed"),
+        ("560", "in_progress"),
+    ] {
+        update(
+            &mut s,
+            tool_use(
+                &format!("u{id}"),
+                "TaskUpdate",
+                json!({"taskId": id, "status": st}),
+            ),
+        );
+    }
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "z", "content": [],
+            "usage": {"input_tokens": 1, "output_tokens": 23_600}}}),
+        ),
+    );
+    let t = s.busy_since_ms + 444_000;
+    update(&mut s, Msg::Tick(t));
+    let shown = text(&draw(&mut s, 120, 40));
+    assert!(
+        shown.contains("Doing task 560… (7m 24s · ↓ 23.6k tokens)"),
+        "{shown}"
+    );
+    let rows: Vec<&str> = shown.lines().collect();
+    let at = rows
+        .iter()
+        .position(|r| r.contains("Doing task 560…"))
+        .unwrap();
+    assert!(rows[at + 1].contains("⎿ ✓ #559 task 559"), "{shown}");
+    assert!(rows[at + 2].contains("■ #560 task 560"), "{shown}");
+    assert!(rows[at + 3].contains("☐ #561 task 561"), "{shown}");
+    assert!(shown.contains("… +7 tasks (6 open, 1 done)"), "{shown}");
+    // Not twice: the right column and the status bar leave it to the working line.
+    assert!(!shown.contains("╭ plan"), "{shown}");
+    assert!(!rows[39].contains("Doing"), "{shown}");
+    assert!(!shown.contains("working…"), "{shown}");
+
+    // Idle again: the working line goes, the plan goes back to the right column.
+    update(
+        &mut s,
+        line(
+            json!({"type": "result", "subtype": "success", "is_error": false,
+            "duration_ms": 1, "num_turns": 1, "session_id": "x"}),
+        ),
+    );
+    let shown = text(&draw(&mut s, 120, 40));
+    assert!(!shown.contains("Doing task 560…"), "{shown}");
+    assert!(shown.contains("plan"), "{shown}");
+}

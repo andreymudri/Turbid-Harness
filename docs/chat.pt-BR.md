@@ -33,8 +33,14 @@ Um resultado de busca dentro de um grupo dobrado abre o grupo.
 ao vivo numa caixa *thinking* na coluna da direita; um clique abre o bloco inteiro, outro dobra.
 Ctrl+O devolve os blocos de raciocínio à conversa.
 
+**Enquanto o Claude trabalha**, uma linha acima do campo de texto diz o que ele está fazendo, há
+quanto tempo e quantos tokens escreveu (`✻ Running the tests… (7m 24s · ↓ 23.6k tokens ·
+thinking)`), com a lista de tarefas do Claude embaixo: a última concluída (riscada), a em
+andamento, as próximas e `… +N tasks (X open, Y done)` para o resto. A lista acompanha o
+`TodoWrite` e as ferramentas de tarefas (`TaskCreate`, `TaskUpdate`, `TaskList`).
+
 **A coluna da direita** (120 colunas ou mais) mostra só as caixas que têm algo a dizer:
-*thinking*, *plan* (a lista de todos, com o passo em andamento destacado), *routes* (só depois de
+*thinking*, *plan* (a lista de tarefas, quando o Claude não está trabalhando), *routes* (só depois de
 usar as duas rotas, por tokens), *pace* (tokens por segundo dos turnos locais recentes) e
 *context*. Sem nada para mostrar, a coluna fecha e a conversa ocupa a largura. A caixa de contexto
 vem do próprio Claude Code (o mesmo pedido `get_context_usage` por trás do `/context`): a janela,

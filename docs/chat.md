@@ -32,8 +32,14 @@ fold opens it.
 in a *thinking* box in the right column; click it to read the whole block, click again to fold
 it. Ctrl+O puts the thinking blocks back in the conversation.
 
+**While Claude works**, a line above the input says what it is doing, for how long and how
+many tokens it wrote (`✻ Running the tests… (7m 24s · ↓ 23.6k tokens · thinking)`), with
+Claude's task list under it: the last task done (struck through), the one in progress, the
+next ones, and `… +N tasks (X open, Y done)` for the rest. The list follows `TodoWrite` and the
+task tools (`TaskCreate`, `TaskUpdate`, `TaskList`).
+
 **The right column** (120 columns or more) shows only the boxes that have something to say:
-*thinking*, *plan* (the todo list, the step in progress highlighted), *routes* (only once both
+*thinking*, *plan* (the task list, while Claude is not working), *routes* (only once both
 routes were used, by tokens), *pace* (tokens per second of recent local turns) and *context*.
 With nothing to show, the column closes and the conversation takes the width. The context box
 comes from Claude Code itself (the same `get_context_usage` request behind `/context`): the

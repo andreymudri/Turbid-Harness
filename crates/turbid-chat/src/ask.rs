@@ -249,8 +249,13 @@ impl Ask {
     }
 
     pub fn type_char(&mut self, c: char) {
-        if let Some(t) = self.other.get_mut(self.tab) {
+        let q = self.tab;
+        if let Some(t) = self.other.get_mut(q) {
             t.push(c);
+            // One answer to a single-choice question: typing your own replaces the pick.
+            if !self.questions[q].multi {
+                self.picked[q].clear();
+            }
         }
     }
 
@@ -261,6 +266,7 @@ impl Ask {
     }
 
     /// The answer for question `q`: labels (multi joined with ", "), then the "Other" text.
+    /// A single-choice question has one or the other, never both.
     pub fn answer(&self, q: usize) -> String {
         let mut parts: Vec<String> = self.picked[q]
             .iter()
@@ -387,5 +393,24 @@ mod tests {
     fn not_a_question_is_none() {
         assert!(Ask::parse(&json!({"command": "ls"})).is_none());
         assert!(Ask::parse(&json!({"questions": []})).is_none());
+    }
+
+    #[test]
+    fn single_choice_never_sends_a_pick_and_own_text_together() {
+        let mut a = Ask::parse(&json!({"questions": [
+            {"question": "Which first?", "header": "Next", "multiSelect": false,
+             "options": [{"label": "A", "description": ""}, {"label": "B", "description": ""}]},
+            {"question": "Which sides?", "header": "Sides", "multiSelect": false,
+             "options": [{"label": "Left", "description": ""}]}
+        ]}))
+        .unwrap();
+        assert_eq!(a.choose(1), Outcome::Stay);
+        a.prev_tab();
+        a.choose(2);
+        a.type_char('m');
+        a.type_char('e');
+        a.next_tab();
+        assert_eq!(a.answer(0), "me");
+        assert_eq!(a.shown_answer(0), "me");
     }
 }

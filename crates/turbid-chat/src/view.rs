@@ -70,7 +70,9 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
         } else {
             h * 2 / 5
         };
-        prompt_lines(s, p, w, max.max(8))
+        // Never more than leaves the input and the status bar their rows.
+        let fits = h.saturating_sub(usize::from(h >= 16) + 1 + input_h);
+        prompt_lines(s, p, w, max.max(8).min(fits))
     });
     let (panel, panel_hits) = match panel {
         Some((l, hits)) => (Some(l), hits),
@@ -80,7 +82,18 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
     let (below, below_hits) = below_lines(s, w, (h / 3).max(3));
     let below_h = below.len();
     let header_h = usize::from(h >= 16);
-    let used = header_h + 1 + input_h + panel_h + below_h;
+    // While Claude works: what it is doing and its task list, above the input.
+    s.work_shown = s.busy
+        && s.prompts.is_empty()
+        && h >= 12
+        && matches!(s.status.engine, crate::state::EngineState::Ready);
+    let work = if s.work_shown {
+        work_lines(s, w, (h / 4).clamp(2, 7))
+    } else {
+        Vec::new()
+    };
+    let work_h = work.len();
+    let used = header_h + 1 + input_h + panel_h + below_h + work_h;
     let trans_h = h.saturating_sub(used);
     if header_h == 1 {
         f.render_widget(
@@ -154,6 +167,17 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
         }
     }
     y = u16::try_from(trans_h).unwrap_or(0);
+
+    if work_h > 0 {
+        let r = Rect::new(
+            area.x,
+            area.y + y,
+            area.width,
+            u16::try_from(work_h).unwrap_or(0),
+        );
+        f.render_widget(Paragraph::new(work), r);
+        y += u16::try_from(work_h).unwrap_or(0);
+    }
 
     if let Some(panel) = panel {
         let r = Rect::new(
@@ -475,6 +499,128 @@ pub fn latest_thinking(s: &ChatState) -> Option<(String, bool)> {
 }
 
 /// Whether the right column has anything to show: it closes when it has nothing.
+/// `7m 24s`, `45s`.
+fn elapsed(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, secs % 3600 / 60)
+    } else if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// The working line and the task list under it, the way Claude Code shows them:
+/// `✻ Running the tests… (7m 24s · ↓ 23.6k tokens · thinking)`, then the last task done, the
+/// one in progress and the next ones, and `… +N tasks (X open, Y done)` for the rest.
+pub fn work_lines(s: &ChatState, w: usize, max: usize) -> Vec<Line<'static>> {
+    use ratatui::style::Modifier;
+    let t = &s.theme;
+    let route = route_style(s);
+    let spin = SPINNER[usize::try_from(s.now_ms / 120).unwrap_or(0) % SPINNER.len()];
+    let current = s.todos.iter().find(|x| x.status == "in_progress");
+    let activity = s.status.activity.clone();
+    let (what, extra) = match current {
+        Some(c) if !c.active_form.is_empty() => (c.active_form.clone(), activity),
+        _ => {
+            let a = activity.unwrap_or_else(|| "working".to_owned());
+            let mut c = a.chars();
+            let cap = c
+                .next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default();
+            (cap, None)
+        }
+    };
+    let mut facts = vec![elapsed(s.now_ms.saturating_sub(s.busy_since_ms) / 1000)];
+    if s.turn_out_tokens > 0 {
+        facts.push(format!("↓ {} tokens", tokens(s.turn_out_tokens)));
+    }
+    facts.extend(extra);
+    let what = truncate(
+        &format!("{}…", what.trim_end_matches('…')),
+        w.saturating_sub(4),
+    );
+    let facts = format!(" ({})", facts.join(" · "));
+    let mut out = vec![Line::from(vec![
+        Span::styled(format!("{spin} "), route),
+        Span::styled(what.clone(), route.add_modifier(Modifier::BOLD)),
+        Span::styled(
+            truncate(&facts, w.saturating_sub(2 + width(&what))),
+            t.base.dim,
+        ),
+    ])];
+    if s.todos.is_empty() || max < 2 {
+        return out;
+    }
+    let n = s.todos.len();
+    // A window over the list: the last one done before the task at hand, then onwards.
+    let focus = s
+        .todos
+        .iter()
+        .position(|x| x.status == "in_progress")
+        .or_else(|| s.todos.iter().position(|x| x.status != "completed"))
+        .unwrap_or(n.saturating_sub(1));
+    let rows = (max - 1).min(n);
+    let rows = if rows < n {
+        rows.saturating_sub(1).max(1)
+    } else {
+        rows
+    };
+    let start = focus.saturating_sub(1).min(n - rows);
+    let shown = &s.todos[start..start + rows];
+    for (i, todo) in shown.iter().enumerate() {
+        let lead = if i == 0 { "  ⎿ " } else { "    " };
+        let (mark, mark_style, style) = match todo.status.as_str() {
+            "completed" => (
+                "✓ ",
+                t.base.ok,
+                t.base.dim.add_modifier(Modifier::CROSSED_OUT),
+            ),
+            "in_progress" => ("■ ", route, t.base.bright.add_modifier(Modifier::BOLD)),
+            _ => ("☐ ", t.base.dim, t.base.text),
+        };
+        let id = if todo.id.is_empty() {
+            String::new()
+        } else {
+            format!("#{} ", todo.id)
+        };
+        let room = w.saturating_sub(width(lead) + 2);
+        out.push(Line::from(vec![
+            Span::styled(lead, t.base.dim),
+            Span::styled(mark, mark_style),
+            Span::styled(truncate(&format!("{id}{}", todo.content), room), style),
+        ]));
+    }
+    let hidden: Vec<_> = s.todos[..start]
+        .iter()
+        .chain(&s.todos[start + rows..])
+        .collect();
+    if !hidden.is_empty() {
+        let done = hidden.iter().filter(|x| x.status == "completed").count();
+        let open = hidden.len() - done;
+        let lead = if shown.is_empty() { "  ⎿ " } else { "    " };
+        out.push(Line::from(vec![
+            Span::styled(lead, t.base.dim),
+            Span::styled(
+                format!(
+                    "… +{} task{} ({open} open, {done} done)",
+                    hidden.len(),
+                    if hidden.len() == 1 { "" } else { "s" }
+                ),
+                t.base.dim,
+            ),
+        ]));
+    }
+    out
+}
+
+/// The plan box shows in the right column while nothing else shows the list: when Claude is
+/// working, the list is under the working line instead.
+fn plan_in_side(s: &ChatState) -> bool {
+    !s.todos.is_empty() && !s.work_shown
+}
+
 pub fn side_has_content(s: &ChatState) -> bool {
     let (mut l, mut c, mut local_rate) = (false, false, false);
     for t in s.transcript.turns() {
@@ -485,7 +631,7 @@ pub fn side_has_content(s: &ChatState) -> bool {
             c = true;
         }
     }
-    !s.todos.is_empty()
+    plan_in_side(s)
         || (l && c)
         || local_rate
         || s.status.context_usage.is_some()
@@ -505,7 +651,8 @@ fn side_lines(s: &ChatState, w: usize, h: usize) -> (Vec<Line<'static>>, Vec<(us
     // Plan: each task on up to two lines.
     let done = s.todos.iter().filter(|x| x.status == "completed").count();
     let mut rows: Vec<Line<'static>> = Vec::new();
-    for todo in &s.todos {
+    let plan: &[crate::state::Todo] = if plan_in_side(s) { &s.todos } else { &[] };
+    for todo in plan {
         let (mark, mark_style, style, text) = match todo.status.as_str() {
             "completed" => ("✓ ", t.base.ok, t.base.dim, &todo.content),
             "in_progress" => (
@@ -549,7 +696,7 @@ fn side_lines(s: &ChatState, w: usize, h: usize) -> (Vec<Line<'static>>, Vec<(us
         }
         rows.extend(lines);
     }
-    let plan_right = if s.todos.is_empty() {
+    let plan_right = if plan.is_empty() {
         String::new()
     } else {
         format!("{done} of {}", s.todos.len())
@@ -1120,7 +1267,8 @@ fn prompt_lines(
     max_h: usize,
 ) -> (Vec<Line<'static>>, Vec<RowHit>) {
     if let Some(a) = &p.picker {
-        return ask_lines(s, a, w, max_h);
+        let (lines, hits) = ask_lines(s, a, w, max_h);
+        return fit_picker(lines, hits, a, max_h);
     }
     let t = &s.theme;
     let mut hits: Vec<RowHit> = Vec::new();
@@ -1307,6 +1455,54 @@ fn prompt_lines(
 
 /// The `AskUserQuestion` picker: tabs, the question, its options with their descriptions,
 /// and "Other"; or, on the last tab, the answers to send.
+/// The picker cut to `max_h` rows on a short terminal, so the input and the status bar keep
+/// their place: the title and tabs stay, and the rest scrolls to keep the cursor in view.
+fn fit_picker(
+    lines: Vec<Line<'static>>,
+    hits: Vec<RowHit>,
+    a: &crate::ask::Ask,
+    max_h: usize,
+) -> (Vec<Line<'static>>, Vec<RowHit>) {
+    if lines.len() <= max_h || max_h == 0 {
+        return (lines, hits);
+    }
+    let keep = if a.tabs() > 1 { 2 } else { 1 }.min(max_h);
+    let room = max_h - keep;
+    let row = if a.on_submit() { 0 } else { a.cursor[a.tab] };
+    let at = hits
+        .iter()
+        .find(|h| h.3 == Click::AskRow(row))
+        .map_or(lines.len() - 1, |h| h.0);
+    // The window over the scrolling part: ends at the cursor's row when it would not show.
+    let start = if room == 0 {
+        lines.len()
+    } else {
+        (at + 1)
+            .saturating_sub(room)
+            .max(keep)
+            .min(lines.len() - room)
+    };
+    let mut out: Vec<Line<'static>> = lines[..keep].to_vec();
+    out.extend(
+        lines[start..(start + room).min(lines.len())]
+            .iter()
+            .cloned(),
+    );
+    let hits = hits
+        .into_iter()
+        .filter_map(|(r, x0, x1, c)| {
+            if r < keep {
+                Some((r, x0, x1, c))
+            } else if r >= start && r < start + room {
+                Some((r - start + keep, x0, x1, c))
+            } else {
+                None
+            }
+        })
+        .collect();
+    (out, hits)
+}
+
 fn ask_lines(
     s: &ChatState,
     a: &crate::ask::Ask,
@@ -1620,7 +1816,7 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
         }
         EngineState::Dead(_) => Some(("Claude Code stopped".to_owned(), t.base.fail)),
         EngineState::Stopped => Some(("stopped".to_owned(), t.base.dim)),
-        EngineState::Ready if s.busy => {
+        EngineState::Ready if s.busy && !s.work_shown => {
             let secs = s.now_ms.saturating_sub(s.busy_since_ms) / 1000;
             let what = s
                 .status
