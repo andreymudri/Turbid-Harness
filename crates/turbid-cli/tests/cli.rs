@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use turbid_core::client::ControlClient;
@@ -2750,4 +2750,171 @@ fn doctor_reports_claude_plugins() {
         "{text}"
     );
     assert!(text.contains("largest: big"), "{text}");
+}
+
+// ---------------------------------------------------------------------------------------
+// turbid update
+
+/// A fake npm install of turbid: an executable under `node_modules/@andreymudri/turbid`
+/// that reports `version`.
+fn npm_install(env: &Env, version: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = env
+        .dir
+        .path()
+        .join("prefix/lib/node_modules/@andreymudri/turbid/bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("turbid");
+    std::fs::write(&exe, format!("#!/bin/sh\necho turbid {version}\n")).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    exe
+}
+
+/// A fake `npm` whose registry has `latest`; `install` logs its arguments and, when
+/// `install_ok`, rewrites `exe` to report `latest`.
+fn fake_npm(env: &Env, latest: &str, exe: &Path, install_ok: bool) -> PathBuf {
+    let log = env.dir.path().join("npm.log");
+    let install = if install_ok {
+        format!(
+            "printf '#!/bin/sh\\necho turbid {latest}\\n' > '{}'; exit 0",
+            exe.display()
+        )
+    } else {
+        "echo 'npm error code EACCES' >&2; exit 243".to_owned()
+    };
+    env.script(
+        "npm",
+        &format!(
+            "echo \"$@\" >> '{}'\ncase \"$1\" in\n  view) echo {latest} ;;\n  install) {install} ;;\nesac",
+            log.display()
+        ),
+    );
+    log
+}
+
+#[test]
+fn update_says_up_to_date_when_npm_has_nothing_newer() {
+    let env = Env::new();
+    let exe = npm_install(&env, "0.0.1");
+    fake_npm(&env, "0.0.1", &exe, true);
+    let out = env
+        .cmd(&["update"])
+        .env("TURBID_UPDATE_EXE", &exe)
+        .output()
+        .unwrap();
+    let out = Out(out);
+    assert_eq!(out.code(), 0, "{}{}", out.stdout(), out.stderr());
+    assert!(out.stdout().contains("up to date"), "{}", out.stdout());
+}
+
+#[test]
+fn update_check_reports_a_newer_version_without_installing() {
+    let env = Env::new();
+    let exe = npm_install(&env, "0.0.1");
+    let log = fake_npm(&env, "99.0.0", &exe, true);
+    let out = Out(env
+        .cmd(&["update", "--check"])
+        .env("TURBID_UPDATE_EXE", &exe)
+        .output()
+        .unwrap());
+    assert_eq!(out.code(), 0, "{}{}", out.stdout(), out.stderr());
+    assert!(out.stdout().contains("-> 99.0.0"), "{}", out.stdout());
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(!calls.contains("install"), "{calls}");
+}
+
+#[test]
+fn update_leaves_a_binary_npm_does_not_own_alone() {
+    let env = Env::new();
+    let exe = env.script("turbid-from-cargo", "echo turbid 0.0.1");
+    let log = fake_npm(&env, "99.0.0", &exe, true);
+    let out = Out(env
+        .cmd(&["update"])
+        .env("TURBID_UPDATE_EXE", &exe)
+        .output()
+        .unwrap());
+    assert_eq!(out.code(), 1, "{}{}", out.stdout(), out.stderr());
+    assert!(
+        out.stdout().contains("npm i -g @andreymudri/turbid"),
+        "{}",
+        out.stdout()
+    );
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(!calls.contains("install"), "{calls}");
+}
+
+#[test]
+fn update_without_npm_fails_with_a_reason() {
+    let env = Env::new();
+    let exe = npm_install(&env, "0.0.1");
+    let out = Out(env
+        .cmd(&["update"])
+        .env("TURBID_UPDATE_EXE", &exe)
+        .output()
+        .unwrap());
+    assert_eq!(out.code(), 1, "{}{}", out.stdout(), out.stderr());
+    assert!(
+        out.stdout().contains("npm is not installed"),
+        "{}",
+        out.stdout()
+    );
+}
+
+#[test]
+fn update_reports_a_failed_install() {
+    let env = Env::new();
+    let exe = npm_install(&env, "0.0.1");
+    fake_npm(&env, "99.0.0", &exe, false);
+    let out = Out(env
+        .cmd(&["update"])
+        .env("TURBID_UPDATE_EXE", &exe)
+        .output()
+        .unwrap());
+    assert_eq!(out.code(), 1, "{}{}", out.stdout(), out.stderr());
+    assert!(out.stdout().contains("never"), "{}", out.stdout());
+    assert!(out.stderr().contains("EACCES"), "{}", out.stderr());
+}
+
+#[test]
+fn update_installs_the_latest_version_from_npm() {
+    let env = Env::new();
+    let exe = npm_install(&env, "0.0.1");
+    let log = fake_npm(&env, "99.0.0", &exe, true);
+    let out = Out(env
+        .cmd(&["update"])
+        .env("TURBID_UPDATE_EXE", &exe)
+        .output()
+        .unwrap());
+    assert_eq!(out.code(), 0, "{}{}", out.stdout(), out.stderr());
+    assert!(
+        out.stdout().contains("updated turbid to 99.0.0"),
+        "{}",
+        out.stdout()
+    );
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(
+        calls.contains("install -g @andreymudri/turbid@99.0.0"),
+        "{calls}"
+    );
+}
+
+#[tokio::test]
+async fn update_stops_an_idle_daemon_after_installing() {
+    let env = Env::new();
+    env.quiet_config();
+    let mut daemon = env.daemon().await;
+    let exe = npm_install(&env, "0.0.1");
+    fake_npm(&env, "99.0.0", &exe, true);
+    let mut cmd = env.cmd(&["update"]);
+    cmd.env("TURBID_UPDATE_EXE", &exe);
+    let out = run_async(cmd).await.ok();
+    assert!(out.contains("stopping the idle daemon"), "{out}");
+    let status = tokio::task::spawn_blocking(move || {
+        let s = daemon.child.wait().unwrap();
+        (s, daemon)
+    })
+    .await
+    .unwrap()
+    .0;
+    assert!(status.success());
 }

@@ -8,6 +8,7 @@ mod improve;
 mod init;
 mod plugins;
 mod run;
+mod update;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -102,6 +103,12 @@ enum Command {
     Improve(improve::ImproveArgs),
     /// Replay captured Claude requests against a local target and score the agreement
     Shadow(commands::ShadowArgs),
+    /// Update an npm install of turbid to the latest version
+    Update {
+        /// Only report whether a newer version exists
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -235,6 +242,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Incidents { action }) => commands::incidents(action).await,
         Some(Command::Improve(args)) => improve::run(args).await,
         Some(Command::Shadow(args)) => commands::shadow(args).await,
+        Some(Command::Update { check }) => update::run(check).await,
         Some(Command::Mcp) => {
             let paths = Paths::resolve()?;
             turbid_mcp::serve_stdio(turbid_mcp::McpOptions {
@@ -252,6 +260,17 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn update_parses_with_and_without_check() {
+        let cli = Cli::try_parse_from(["turbid", "update"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Update { check: false })
+        ));
+        let cli = Cli::try_parse_from(["turbid", "update", "--check"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Update { check: true })));
+    }
 
     #[test]
     fn cli_definition_is_valid() {
