@@ -16,6 +16,7 @@ use anyhow::Context as _;
 use serde::de::DeserializeOwned;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -24,7 +25,16 @@ pub struct ControlClient {
     pub socket: PathBuf,
     client: String,
     next_id: AtomicU64,
+    /// Connecting plus `hello`.
+    open_timeout: Duration,
+    /// The reply to a quick request (not `infer`, `probe`, `tune` or `shadow`).
+    reply_timeout: Duration,
 }
+
+/// How long connecting to the daemon and its `hello` may take.
+pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the daemon may take to answer a quick request such as `status`.
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The uid this client runs as: the owner of its data directory, else of `$HOME`. `None`
 /// when neither exists.
@@ -67,15 +77,36 @@ struct Conn {
 }
 
 impl ControlClient {
-    /// Connect and exchange `hello`. Errors if no daemon listens.
+    /// Connect and exchange `hello`. Errors if no daemon listens, or if it does not answer
+    /// within [`OPEN_TIMEOUT`].
     pub async fn connect(socket: PathBuf, client: &str) -> anyhow::Result<Self> {
+        Self::connect_with(socket, client, OPEN_TIMEOUT, REPLY_TIMEOUT).await
+    }
+
+    /// [`ControlClient::connect`] with other limits.
+    pub async fn connect_with(
+        socket: PathBuf,
+        client: &str,
+        open_timeout: Duration,
+        reply_timeout: Duration,
+    ) -> anyhow::Result<Self> {
         let this = Self {
             socket,
             client: client.to_owned(),
             next_id: AtomicU64::new(1),
+            open_timeout,
+            reply_timeout,
         };
         this.open().await?;
         Ok(this)
+    }
+
+    fn silent(&self, limit: Duration) -> anyhow::Error {
+        anyhow::anyhow!(
+            "the turbid daemon on {} did not answer within {} s; it may be stuck: restart it with `turbid stop` and `turbid daemon`",
+            self.socket.display(),
+            limit.as_secs_f64().round()
+        )
     }
     pub async fn status(&self) -> anyhow::Result<StatusReport> {
         self.call(Method::Status).await
@@ -149,7 +180,7 @@ impl ControlClient {
     }
     /// Runs the admission suite against `target` and returns the stored scorecard.
     pub async fn probe(&self, target: Target) -> anyhow::Result<Scorecard> {
-        self.call(Method::Probe { target }).await
+        self.call_long(Method::Probe { target }).await
     }
     /// The latest scorecard of every target.
     pub async fn scorecards(&self) -> anyhow::Result<Vec<Scorecard>> {
@@ -169,7 +200,7 @@ impl ControlClient {
     }
     /// Runs the tuner now; returns the proposals it created.
     pub async fn tune(&self) -> anyhow::Result<Vec<Proposal>> {
-        self.call(Method::Tune).await
+        self.call_long(Method::Tune).await
     }
     /// Incidents, newest first; only those in `state` when it is set.
     pub async fn incidents(&self, state: Option<IncidentState>) -> anyhow::Result<Vec<Incident>> {
@@ -195,7 +226,7 @@ impl ControlClient {
         class: RequestClass,
         n: Option<u32>,
     ) -> anyhow::Result<String> {
-        self.call(Method::Shadow { target, class, n }).await
+        self.call_long(Method::Shadow { target, class, n }).await
     }
     /// Every stored shadow run, newest first.
     pub async fn shadow_runs(&self) -> anyhow::Result<Vec<ShadowRun>> {
@@ -247,8 +278,15 @@ impl ControlClient {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Connects and exchanges `hello`, checking the daemon's protocol version.
+    /// Connects and exchanges `hello`, checking the daemon's protocol version, within
+    /// `open_timeout`.
     async fn open(&self) -> anyhow::Result<Conn> {
+        tokio::time::timeout(self.open_timeout, self.open_inner())
+            .await
+            .map_err(|_| self.silent(self.open_timeout))?
+    }
+
+    async fn open_inner(&self) -> anyhow::Result<Conn> {
         if let Ok(meta) = std::fs::metadata(&self.socket) {
             use std::os::unix::fs::MetadataExt as _;
             check_socket_owner(&self.socket, meta.uid(), own_uid())?;
@@ -337,17 +375,26 @@ impl ControlClient {
         )
     }
 
+    /// A quick request: its reply must come within `reply_timeout`.
     async fn call<T: DeserializeOwned>(&self, method: Method) -> anyhow::Result<T> {
+        let mut conn = self.open().await?;
+        let id = self.send(&mut conn, method).await?;
+        let reply = tokio::time::timeout(self.reply_timeout, self.wait_for(&mut conn, id))
+            .await
+            .map_err(|_| self.silent(self.reply_timeout))??;
+        decode(reply)
+    }
+
+    /// A request that runs a model (`infer`, `probe`, `tune`, `shadow`): no limit on the
+    /// reply, which comes when the work is done.
+    async fn call_long<T: DeserializeOwned>(&self, method: Method) -> anyhow::Result<T> {
         let mut conn = self.open().await?;
         let id = self.send(&mut conn, method).await?;
         decode(self.wait_for(&mut conn, id).await?)
     }
 
     async fn call_unit(&self, method: Method) -> anyhow::Result<()> {
-        let mut conn = self.open().await?;
-        let id = self.send(&mut conn, method).await?;
-        self.wait_for(&mut conn, id).await?;
-        Ok(())
+        self.call::<serde_json::Value>(method).await.map(|_| ())
     }
 }
 
@@ -359,7 +406,7 @@ fn decode<T: DeserializeOwned>(v: serde_json::Value) -> anyhow::Result<T> {
 #[async_trait::async_trait]
 impl Inference for ControlClient {
     async fn infer(&self, req: InferRequest) -> anyhow::Result<InferResponse> {
-        self.call(Method::Infer(req)).await
+        self.call_long(Method::Infer(req)).await
     }
 }
 
@@ -499,6 +546,47 @@ mod tests {
             repo_dir: None,
             body: serde_json::json!({"messages": []}),
         }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_accepts_but_never_greets_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("mute.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let started = std::time::Instant::now();
+        let err = ControlClient::connect_with(
+            socket.clone(),
+            "test",
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(200),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(err.to_string().contains("did not answer"), "{err}");
+        assert!(err.to_string().contains("mute.sock"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_quick_call_the_daemon_never_answers_times_out() {
+        let f = fake(PROTOCOL_VERSION, Arc::new(|_| (vec![], false)));
+        let c = ControlClient::connect_with(
+            f.socket.clone(),
+            "test",
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
+        let err = c.status().await.unwrap_err();
+        assert!(err.to_string().contains("did not answer"), "{err}");
     }
 
     #[tokio::test]
