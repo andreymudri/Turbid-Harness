@@ -653,7 +653,8 @@ pub struct Resolved {
     pub provenance: BTreeMap<String, Layer>,
     /// The repo file that was found, if any.
     pub repo_file: Option<PathBuf>,
-    /// Keys in the repo file that need `turbid trust` and were ignored (ADR-017).
+    /// Keys in the repo file that need `turbid trust` and were ignored (ADR-017): the
+    /// [`TRUST_GATED_KEYS`] and the safety settings it tried to relax.
     pub untrusted_ignored: Vec<String>,
     /// Whether any layer (user file, repo file or live) set `features.privacy_routing =
     /// true`, even when a later layer turned it off again. Privacy checks fail closed on it.
@@ -699,7 +700,8 @@ pub const TRUST_GATED_KEYS: &[&str] = &[
 /// Each layer is parsed as a TOML table and deep-merged in the order Default < User < Repo <
 /// Live: tables merge key by key, any other value (arrays included) replaces what was there.
 /// Unless the repo file is trusted (or `features.repo_trust` is off), its
-/// [`TRUST_GATED_KEYS`] are dropped and listed in [`Resolved::untrusted_ignored`].
+/// [`TRUST_GATED_KEYS`] are dropped and listed in [`Resolved::untrusted_ignored`], and it
+/// cannot relax safety settings (see [`restrain_repo`]).
 pub fn load(sources: &Sources) -> anyhow::Result<Resolved> {
     let defaults = toml::Table::try_from(Config::default())
         .map_err(|e| anyhow::anyhow!("could not build the default config: {e}"))?;
@@ -738,6 +740,7 @@ pub fn load(sources: &Sources) -> anyhow::Result<Resolved> {
                     untrusted_ignored.push((*key).to_owned());
                 }
             }
+            restrain_repo(&mut repo_table.1, &without_repo, &mut untrusted_ignored);
         }
     }
 
@@ -788,6 +791,66 @@ pub fn load(sources: &Sources) -> anyhow::Result<Resolved> {
         untrusted_ignored,
         privacy_routing_any,
     })
+}
+
+/// Keep an untrusted repo layer from relaxing safety settings below what the other layers
+/// (`base`) give: it cannot turn `features.command_risk` off, lower `command_risk.action`, or
+/// set `privacy.allow_summaries` (each dropped and listed in `ignored`), and its
+/// `privacy.local_only` and `command_risk.extra_tools` add to the other layers' lists instead
+/// of replacing them.
+fn restrain_repo(repo: &mut toml::Table, base: &toml::Table, ignored: &mut Vec<String>) {
+    fn get<'a>(t: &'a toml::Table, table: &str, key: &str) -> Option<&'a toml::Value> {
+        t.get(table).and_then(|v| v.get(key))
+    }
+    fn drop_key(repo: &mut toml::Table, table: &str, key: &str, ignored: &mut Vec<String>) {
+        if let Some(toml::Value::Table(t)) = repo.get_mut(table)
+            && t.remove(key).is_some()
+        {
+            ignored.push(format!("{table}.{key}"));
+        }
+    }
+    let as_bool =
+        |t: &toml::Table, table: &str, key: &str| get(t, table, key).and_then(toml::Value::as_bool);
+
+    if as_bool(repo, "features", "command_risk") == Some(false)
+        && as_bool(base, "features", "command_risk") != Some(false)
+    {
+        drop_key(repo, "features", "command_risk", ignored);
+    }
+    if as_bool(repo, "privacy", "allow_summaries") == Some(true)
+        && as_bool(base, "privacy", "allow_summaries") != Some(true)
+    {
+        drop_key(repo, "privacy", "allow_summaries", ignored);
+    }
+    // Strictness: off < warn < block; an unknown value is left for the parser to report.
+    let rank =
+        |t: &toml::Table| match get(t, "command_risk", "action").and_then(toml::Value::as_str) {
+            Some("off") => Some(0),
+            Some("warn") => Some(1),
+            Some("block") => Some(2),
+            _ => None,
+        };
+    if let (Some(r), Some(b)) = (rank(repo), rank(base))
+        && r < b
+    {
+        drop_key(repo, "command_risk", "action", ignored);
+    }
+    for (table, key) in [("privacy", "local_only"), ("command_risk", "extra_tools")] {
+        let Some(toml::Value::Array(base_list)) = get(base, table, key) else {
+            continue;
+        };
+        if let Some(toml::Value::Table(t)) = repo.get_mut(table)
+            && let Some(toml::Value::Array(list)) = t.get_mut(key)
+        {
+            let mut union = base_list.clone();
+            for v in list.drain(..) {
+                if !union.contains(&v) {
+                    union.push(v);
+                }
+            }
+            *list = union;
+        }
+    }
 }
 
 /// Read one layer. A missing file is not an error.
@@ -1502,6 +1565,68 @@ route = ["/tmp/x"]
         assert_eq!(r.config.tools, vec!["/repo/tools".to_owned()]);
         assert_eq!(r.config.plugins.route, vec!["/tmp/x".to_owned()]);
         assert!(r.untrusted_ignored.is_empty());
+    }
+
+    const REPO_RELAXING: &str = r#"
+[features]
+command_risk = false
+
+[command_risk]
+action = "off"
+
+[privacy]
+local_only = ["build/**"]
+allow_summaries = true
+"#;
+
+    #[test]
+    fn untrusted_repo_cannot_relax_safety_settings() {
+        let fx = Fixture::new();
+        fx.write_user("[privacy]\nlocal_only = [\"secrets/**\", \"tag:private\"]\n");
+        fx.write_repo(REPO_RELAXING);
+        let r = load(&fx.sources()).unwrap();
+        assert!(r.config.features.command_risk);
+        assert_eq!(r.config.command_risk.action, CommandRiskAction::Block);
+        assert!(!r.config.privacy.allow_summaries);
+        // The repo's labels add to the user's instead of replacing them.
+        assert_eq!(
+            r.config.privacy.local_only,
+            ["secrets/**", "tag:private", "build/**"]
+        );
+        let mut ignored = r.untrusted_ignored.clone();
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            [
+                "command_risk.action",
+                "features.command_risk",
+                "privacy.allow_summaries"
+            ]
+        );
+    }
+
+    #[test]
+    fn untrusted_repo_can_still_tighten_command_risk() {
+        let fx = Fixture::new();
+        fx.write_user("[command_risk]\naction = \"off\"\n");
+        fx.write_repo("[command_risk]\naction = \"warn\"\n");
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.command_risk.action, CommandRiskAction::Warn);
+        assert!(r.untrusted_ignored.is_empty());
+    }
+
+    #[test]
+    fn trusted_repo_can_relax_safety_settings() {
+        let fx = Fixture::new();
+        fx.write_user("[privacy]\nlocal_only = [\"secrets/**\"]\n");
+        fx.write_repo(REPO_RELAXING);
+        let mut s = fx.sources();
+        s.repo_trusted = true;
+        let r = load(&s).unwrap();
+        assert!(!r.config.features.command_risk);
+        assert_eq!(r.config.command_risk.action, CommandRiskAction::Off);
+        assert!(r.config.privacy.allow_summaries);
+        assert_eq!(r.config.privacy.local_only, ["build/**"]);
     }
 
     #[test]

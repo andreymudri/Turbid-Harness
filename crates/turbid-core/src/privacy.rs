@@ -160,6 +160,34 @@ impl std::fmt::Debug for FingerprintStore {
     }
 }
 
+/// How many of `hashes` each source has in `table`, looked up in batches.
+fn count_sources(
+    conn: &rusqlite::Connection,
+    table: &str,
+    hashes: &[i64],
+) -> anyhow::Result<BTreeMap<String, usize>> {
+    const BATCH: usize = 500;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for chunk in hashes.chunks(BATCH) {
+        let slots = vec!["?"; chunk.len()].join(",");
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT source FROM {table} WHERE hash IN ({slots})"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |r| r.get::<_, String>(0))?;
+        for source in rows {
+            *counts.entry(source?).or_default() += 1;
+        }
+    }
+    Ok(counts)
+}
+
+/// The source with the most matches (ties go to the first name).
+fn best(counts: BTreeMap<String, usize>) -> Option<(String, usize)> {
+    counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+}
+
 impl FingerprintStore {
     /// Open or create the database.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
@@ -261,39 +289,30 @@ impl FingerprintStore {
     /// most matches wins).
     pub fn contains(&self, text: &str) -> anyhow::Result<Option<String>> {
         let conn = self.conn();
-        {
-            let mut stmt = conn.prepare_cached("SELECT source FROM markers WHERE hash = ?1")?;
-            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-            for h in markers(text) {
-                let rows = stmt.query_map(params![h], |r| r.get::<_, String>(0))?;
-                for source in rows {
-                    *counts.entry(source?).or_default() += 1;
-                }
-            }
-            if let Some((s, _)) = counts
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-            {
-                return Ok(Some(s));
-            }
+        let empty: bool = conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM fingerprints) AND NOT EXISTS (SELECT 1 FROM markers)",
+            [],
+            |r| r.get(0),
+        )?;
+        if empty {
+            return Ok(None);
+        }
+        let marked = count_sources(&conn, "markers", &markers(text))?;
+        if let Some((s, _)) = best(marked) {
+            return Ok(Some(s));
         }
         let hashes = shingles(text);
         if hashes.len() < MIN_MATCHES {
             return Ok(None);
         }
-        let mut stmt = conn.prepare_cached("SELECT source FROM fingerprints WHERE hash = ?1")?;
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for h in hashes {
-            let rows = stmt.query_map(params![h], |r| r.get::<_, String>(0))?;
-            for source in rows {
-                *counts.entry(source?).or_default() += 1;
-            }
-        }
-        Ok(counts
-            .into_iter()
-            .filter(|(_, n)| *n >= MIN_MATCHES)
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-            .map(|(s, _)| s))
+        let counts = count_sources(&conn, "fingerprints", &hashes)?;
+        Ok(best(
+            counts
+                .into_iter()
+                .filter(|(_, n)| *n >= MIN_MATCHES)
+                .collect(),
+        )
+        .map(|(s, _)| s))
     }
 
     /// Forget fingerprints recorded more than `days` days ago; returns how many.
@@ -319,6 +338,19 @@ mod tests {
 
     fn labels(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn contains_matches_across_lookup_batches_and_skips_an_empty_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FingerprintStore::open(&dir.path().join("fp.db")).unwrap();
+        let long: String = (0..2000).map(|i| format!("word{i} ")).collect();
+        assert_eq!(store.contains(&long).unwrap(), None);
+        store.record("big.md", &long).unwrap();
+        // Windows far past the first lookup batch of 500 still match.
+        let tail: String = (1500..1600).map(|i| format!("word{i} ")).collect();
+        assert_eq!(store.contains(&tail).unwrap().as_deref(), Some("big.md"));
+        assert_eq!(store.contains("nothing like it at all here").unwrap(), None);
     }
 
     #[test]

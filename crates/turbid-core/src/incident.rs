@@ -88,7 +88,23 @@ impl IncidentLog {
         fixture: Option<serde_json::Value>,
         trace_id: Option<&str>,
     ) -> anyhow::Result<Incident> {
+        self.record_traced_with(kind, signature, title, versions, move || fixture, trace_id)
+    }
+
+    /// [`IncidentLog::record_traced`] with the fixture built only when the incident is new
+    /// (or has none yet): a repeat only bumps the count. Records are serialized across
+    /// threads and processes by a lock file in the folder, so no count is lost.
+    pub fn record_traced_with(
+        &self,
+        kind: IncidentKind,
+        signature: &str,
+        title: &str,
+        versions: Versions,
+        fixture: impl FnOnce() -> Option<serde_json::Value>,
+        trace_id: Option<&str>,
+    ) -> anyhow::Result<Incident> {
         let id = incident_id(kind, signature)?;
+        let _lock = self.lock()?;
         let path = self.path(&id);
         let now = now_ms();
         let incident = match read_incident(&path) {
@@ -97,7 +113,7 @@ impl IncidentLog {
                 existing.last_seen_ms = now.max(existing.last_seen_ms);
                 existing.versions = versions;
                 if existing.fixture.is_none() {
-                    existing.fixture = fixture;
+                    existing.fixture = fixture();
                 }
                 if existing.trace_id.is_none() {
                     existing.trace_id = trace_id.map(str::to_owned);
@@ -113,13 +129,33 @@ impl IncidentLog {
                 last_seen_ms: now,
                 count: 1,
                 versions,
-                fixture,
+                fixture: fixture(),
                 state: IncidentState::Open,
                 trace_id: trace_id.map(str::to_owned),
             },
         };
         self.write(&incident)?;
         Ok(incident)
+    }
+
+    /// An exclusive lock on the folder's `.lock` file, held until the file is dropped.
+    fn lock(&self) -> anyhow::Result<std::fs::File> {
+        crate::fsutil::create_private_dir(&self.dir).with_context(|| {
+            format!(
+                "could not create the incidents folder {}; check that it is writable",
+                self.dir.display()
+            )
+        })?;
+        let path = self.dir.join(".lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("could not open {}; check its permissions", path.display()))?;
+        file.lock()
+            .with_context(|| format!("could not lock {}", path.display()))?;
+        Ok(file)
     }
     pub fn list(&self) -> anyhow::Result<Vec<Incident>> {
         let entries = match std::fs::read_dir(&self.dir) {
@@ -174,6 +210,7 @@ impl IncidentLog {
         }
     }
     pub fn set_state(&self, id: &str, state: IncidentState) -> anyhow::Result<()> {
+        let _lock = self.lock()?;
         let path = self.path(id);
         let mut incident = read_incident(&path).map_err(|_| {
             anyhow::anyhow!(
@@ -420,9 +457,15 @@ mod tests {
         assert_eq!(b.versions, v("0.2"));
         assert_eq!(b.state, IncidentState::Drafted);
         assert_eq!(b.fixture, Some(json!({"n": 1})));
+        let id = b.id.clone();
         assert_eq!(log.list().unwrap(), vec![b]);
-        // No temp files are left behind.
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // No temp files are left behind (the lock file stays).
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".lock".to_owned(), format!("{id}.json")]);
     }
 
     fn mode(p: &Path) -> u32 {
@@ -604,6 +647,52 @@ mod tests {
             .unwrap();
         assert_eq!(log.get(&a.id).unwrap(), Some(a));
         assert!(log.get("../escape").is_err(), "ids are not paths");
+    }
+
+    #[test]
+    fn concurrent_records_of_one_signature_all_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let path = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    // A log per thread, as the daemon and the MCP servers each have their own.
+                    let log = IncidentLog::new(&path);
+                    for _ in 0..25 {
+                        log.record(IncidentKind::BackendError, "b 500", "t", v("0.3"), None)
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let all = IncidentLog::new(dir.path()).list().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].count, 200);
+    }
+
+    #[test]
+    fn the_fixture_is_built_only_for_a_new_incident() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = IncidentLog::new(dir.path());
+        let built = std::cell::Cell::new(0);
+        for _ in 0..3 {
+            log.record_traced_with(
+                IncidentKind::GuardFailure,
+                "g",
+                "t",
+                v("0.3"),
+                || {
+                    built.set(built.get() + 1);
+                    Some(serde_json::json!({"request": "shape"}))
+                },
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(built.get(), 1);
     }
 
     #[test]

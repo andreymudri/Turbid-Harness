@@ -67,6 +67,10 @@ pub(crate) struct Shared {
     pub injected: bool,
     /// Unknown response fields already recorded as incidents.
     pub seen_unknown_fields: Mutex<HashSet<String>>,
+    /// Sessions whose last answer has ended while its request still runs its bookkeeping
+    /// (`stream_end` plugins, a cool-off, the sticky target); `true` once it is done. The
+    /// session's next request waits for it, so an escalation covers that request.
+    pub settling: Mutex<HashMap<String, watch::Receiver<bool>>>,
     /// Set to `true` to ask the accept loop to stop.
     pub stop: watch::Sender<bool>,
     /// Background tasks, aborted when the daemon exits.
@@ -231,6 +235,7 @@ impl Shared {
             gpu_watcher_running: AtomicBool::new(false),
             injected: is_injected,
             seen_unknown_fields: Mutex::new(HashSet::new()),
+            settling: Mutex::new(HashMap::new()),
             stop,
             tasks: Mutex::new(Vec::new()),
             routing: crate::routing::RoutingState::default(),
@@ -531,23 +536,28 @@ impl Shared {
         title: &str,
         fixture: Option<serde_json::Value>,
     ) {
-        self.record_incident_traced(kind, signature, title, fixture, None);
+        self.record_incident_traced(kind, signature, title, move || fixture, None);
     }
 
     /// [`Shared::record_incident`] naming the trace that hit it. A repeat of a signature
     /// only bumps its count.
+    /// `fixture` is built only when the incident is new: a repeat only bumps its count.
     pub fn record_incident_traced(
         &self,
         kind: IncidentKind,
         signature: &str,
         title: &str,
-        fixture: Option<serde_json::Value>,
+        fixture: impl FnOnce() -> Option<serde_json::Value>,
         trace_id: Option<&str>,
     ) -> Option<Incident> {
-        match self
-            .incidents
-            .record_traced(kind, signature, title, versions(), fixture, trace_id)
-        {
+        match self.incidents.record_traced_with(
+            kind,
+            signature,
+            title,
+            versions(),
+            fixture,
+            trace_id,
+        ) {
             Ok(i) => {
                 self.broadcast(Event::Incident(IncidentSummary {
                     id: i.id.clone(),

@@ -126,7 +126,7 @@ A failure before the first byte retries the next candidate silently. A failure m
 
 **Decision.** Two surfaces, both language-agnostic:
 
-- **MCP server.** `turbid mcp` (stdio, registered with Claude Code by `turbid run`) exposes built-in tools (`local_ask`, `local_summarize`, `route_status`) plus every tool declared in `~/.config/turbid/tools/` or the repo's `.turbid/tools/`. A tool is a manifest (name, JSON schema, command or HTTP endpoint, optional `model = "local:..."`) so a tool can itself run on a local model.
+- **MCP server.** `turbid mcp` (stdio, registered with Claude Code by `turbid run`) exposes built-in tools (`local_ask`, `local_summarize`, `local_explore`, `local_review`, and the read-only `vault_*` tools when the vault is on) plus every tool declared in `~/.config/turbid/tools/` or the repo's `.turbid/tools/`. A tool is a manifest (name, JSON schema, command or HTTP endpoint, optional `model = "local:..."`) so a tool can itself run on a local model.
 - **Plugin hooks.** A plugin is an executable speaking JSON-RPC over stdio, started once by the daemon. Hooks: `route` (see request metadata and candidates, return a reordered list or a veto), `request` (rewrite the body), `stream_end` (see the guard verdict, request escalation), and `event` (read-only trace feed). Hot-path hooks have a 20 ms budget and fail open.
 
 **Consequences.** Any language works and a crashing plugin cannot take down the daemon. Per-call IPC costs \~0.1 ms, which is acceptable at request granularity but rules out per-token hooks.
@@ -147,7 +147,7 @@ A failure before the first byte retries the next candidate silently. A failure m
 
 **Status:** proposed.
 
-**Decision.** One row per request in `~/.local/share/turbid/traces.db` with class, agent type, rule, reason, target, tokens in and out, time to first token, duration, guard verdict, escalation and estimated cost against Claude pricing. Retention defaults to 30 days. Prompt and response bodies are never stored unless `turbid capture` is on, which records redacted traffic as fixtures for the conformance suite.
+**Decision.** One row per request in `~/.local/share/turbid/traces.db` with class, agent type, rule, reason, target, tokens in and out, time to first token, duration, guard verdict, escalation and estimated cost against Claude pricing. Retention defaults to 30 days. Prompt and response bodies are never stored unless `capture.enabled` is on, which saves Claude-served requests and answers for shadow replay (`turbid shadow`).
 
 **Consequences.** Savings and failure rates per model and class are queryable from day one without storing code.
 
@@ -261,7 +261,7 @@ Proposals appear on a sixth TUI screen, **Proposals**, and with `/turbid:proposa
 
 ## ADR-022: Signed releases and self-update
 
-**Status:** accepted. Toggle `self_update`, default notify only.
+**Status:** deferred. `self_update` is accepted in config but has no effect yet; releases are not signed and there is no `turbid update`. Reopens when a second user installs Turbid from a release.
 
 **Decision.** Releases are built with cargo-dist, signed with Sigstore, ship an SBOM, and publish through GitHub Releases, an install script and the AUR. `turbid update` verifies the signature before replacing the binary. Dependencies are pinned and audited with `cargo deny` in CI.
 
@@ -356,7 +356,10 @@ The first matching route wins. A target only receives a class once its probe sco
 | `turbid mcp` | Run the MCP server on stdio (registered by `turbid run`) |
 | `turbid statusline` | Print the Claude Code status line |
 | `turbid daemon` | Run the daemon in the foreground, for systemd user units |
-| `turbid capture on\|off` | Record redacted traffic as conformance fixtures |
+| `turbid daemon stop` / `status` | Stop the daemon, or show whether it runs |
+| `turbid plugins` | Choose which Claude Code plugins load in Claude and local-only runs |
+| `turbid trust` / `untrust` | Let a repo's `.turbid.toml` set gated keys, or revoke that |
+| `turbid shadow` | Replay captured Claude requests (`capture.enabled`) against a local target |
 
 Auto-improvement adds `turbid tune` (produce routing proposals now), `turbid proposals` (list, approve or reject), `turbid incidents` (list what Turbid failed to handle) and `turbid improve` (turn incidents into fix PRs).
 
@@ -364,7 +367,7 @@ Auto-improvement adds `turbid tune` (produce routing proposals now), `turbid pro
 
 Andrey uses both a subscription and an API key and wants subscription mode first. So the MVP proves local delegation on today's hardware with Claude Code still on its own login: Claude calls local models through turbid's MCP tools, and the per-request proxy follows in M2.
 
-1. **M0, skeleton.** Cargo workspace (`turbid-core` for config, rules and traces; `turbid-proxy`; `turbid-mcp`; `turbid-agents`; `turbid-tui`; `turbid` CLI), the config schema and `turbid config check` (ADR-024), the feature-toggle layer (ADR-015), CI with `cargo deny`, and the conformance harness.
+1. **M0, skeleton.** Cargo workspace (`turbid-core` for config, rules and traces; `turbid-proxy`, built as `turbid-daemon`; `turbid-mcp`; `turbid-agents`; `turbid-tui`; `turbid` CLI), the config schema and `turbid config check` (ADR-024), the feature-toggle layer (ADR-015), CI with `cargo deny`, and the conformance harness.
 2. **M1, MVP in subscription mode (v0.1).** Daemon with the Ollama and llama.cpp adapters and the GPU scheduler (ADR-018). MCP server with `local_ask`, `local_summarize`, local agents `local_explore` and `local_review` plus the delegation skill (ADR-016), user tool manifests behind `turbid trust` (ADR-017), and vault-mcp re-exposed with vault-grounded local calls. `turbid run` with socket activation or self-supervision (ADR-021). Trace store and incidents. `init` and `doctor`. TUI onboarding, Overview and Traffic screens. **Gate:** a full working day of Andrey's subscription use where Claude delegates exploration to a local agent with no broken sessions.
 3. **M2, API-key routing (v0.2).** The per-request proxy: Anthropic adapter, class routing, `auto` and `pin`, pings, error rewording and the `count_tokens` fallback, cache- and quota-aware routing (ADR-020), privacy routing (ADR-019), probes and scorecards, the Tuner with the Proposals screen, and signed releases with self-update (ADR-022). **Gate:** `auxiliary` and `compaction` on Qwen3 8B for a day with no broken sessions, and one approved proposal.
 4. **M3, reliability and self-repair (v0.3).** Stream guard, escalation, shadow replay, `turbid improve` with the Incidents screen, plugin hooks, `/turbid:*` slash commands, learnings filed to the vault, OpenTelemetry export (ADR-023), vLLM, SGLang and LM Studio adapters. **Gate:** one incident turned into a merged fix PR with its regression test, and a Spark-class backend (or a rented GPU) passing the `subagent` probe.
@@ -378,5 +381,6 @@ Deferred, each with what reopens it:
 | macOS and Windows | Andrey uses Linux | He or another user runs another OS |
 | Hardware-fit advisor | Little value before an upgrade decision | Andrey shops for a GPU or Spark |
 | Shared team configs | Single user | A second person uses Turbid |
+| Signed releases and self-update (ADR-022) | One user builds from source; `self_update` is accepted but does nothing | A second user installs Turbid from a release |
 
 **Trade-off accepted:** in subscription mode Claude decides when to call a local tool, so the MVP cannot offload Claude Code's own background traffic. That offload arrives with API-key routing in M2.

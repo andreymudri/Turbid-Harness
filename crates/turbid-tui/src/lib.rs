@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::mpsc;
-use turbid_core::client::ControlClient;
+use turbid_core::client::{ControlClient, OPEN_TIMEOUT, REPLY_TIMEOUT};
 use turbid_core::incident::{Incident, IncidentState};
 use turbid_core::probe::Scorecard;
 use turbid_core::protocol::{
@@ -346,17 +346,32 @@ fn apply_done(app: &mut App, done: Done) {
 
 /// One control-protocol call on its own connection: `hello`, then `method`, then the
 /// response carrying its id (events and other lines are skipped). An RPC error becomes an
-/// `Err` with the daemon's message.
+/// `Err` with the daemon's message. Connecting and `hello` must finish within
+/// [`OPEN_TIMEOUT`], and the reply within [`REPLY_TIMEOUT`] unless `method` runs a model
+/// (`probe`).
 async fn rpc<T: DeserializeOwned>(socket: &Path, method: Method) -> anyhow::Result<T> {
-    check_socket_owner(socket)?;
-    let stream = tokio::net::UnixStream::connect(socket).await.map_err(|_| {
+    let reply_limit = (!matches!(method, Method::Probe { .. })).then_some(REPLY_TIMEOUT);
+    let silent = |limit: std::time::Duration| {
         anyhow::anyhow!(
-            "no turbid daemon on {}; start one with `turbid daemon` or `turbid run`",
-            socket.display()
+            "the turbid daemon on {} did not answer within {} s; it may be stuck: restart it with `turbid stop` and `turbid daemon`",
+            socket.display(),
+            limit.as_secs()
         )
-    })?;
-    let (read, mut write) = stream.into_split();
-    let mut lines = BufReader::new(read).lines();
+    };
+    let opened = tokio::time::timeout(OPEN_TIMEOUT, async {
+        check_socket_owner(socket)?;
+        let stream = tokio::net::UnixStream::connect(socket).await.map_err(|_| {
+            anyhow::anyhow!(
+                "no turbid daemon on {}; start one with `turbid daemon` or `turbid run`",
+                socket.display()
+            )
+        })?;
+        let (read, write) = stream.into_split();
+        anyhow::Ok((BufReader::new(read).lines(), write))
+    })
+    .await
+    .map_err(|_| silent(OPEN_TIMEOUT))??;
+    let (mut lines, mut write) = opened;
     let hello = Method::Hello {
         client: CLIENT_NAME.to_owned(),
         protocol: PROTOCOL_VERSION,
@@ -366,27 +381,40 @@ async fn rpc<T: DeserializeOwned>(socket: &Path, method: Method) -> anyhow::Resu
         let mut line = serde_json::to_string(&RpcRequest { id, method })?;
         line.push('\n');
         write.write_all(line.as_bytes()).await?;
-        loop {
-            let line = lines.next_line().await?.ok_or_else(|| {
-                anyhow::anyhow!("the turbid daemon hung up; check that it is still running")
-            })?;
-            let Ok(ServerMessage::Response(RpcResponse {
-                id: got,
-                result,
-                error,
-            })) = serde_json::from_str::<ServerMessage>(&line)
-            else {
-                continue;
-            };
-            if got != id {
-                continue;
+        let limit = if id == 1 {
+            Some(OPEN_TIMEOUT)
+        } else {
+            reply_limit
+        };
+        let answer = async {
+            loop {
+                let line = lines.next_line().await?.ok_or_else(|| {
+                    anyhow::anyhow!("the turbid daemon hung up; check that it is still running")
+                })?;
+                let Ok(ServerMessage::Response(RpcResponse {
+                    id: got,
+                    result,
+                    error,
+                })) = serde_json::from_str::<ServerMessage>(&line)
+                else {
+                    continue;
+                };
+                if got != id {
+                    continue;
+                }
+                if let Some(e) = error {
+                    anyhow::bail!(e.message);
+                }
+                return Ok(result.unwrap_or(serde_json::Value::Null));
             }
-            if let Some(e) = error {
-                anyhow::bail!(e.message);
-            }
-            answers.push(result.unwrap_or(serde_json::Value::Null));
-            break;
-        }
+        };
+        let answer = match limit {
+            Some(limit) => tokio::time::timeout(limit, answer)
+                .await
+                .map_err(|_| silent(limit))??,
+            None => answer.await?,
+        };
+        answers.push(answer);
         if id == 1 {
             let hello: Hello = serde_json::from_value(answers[0].clone())?;
             if hello.protocol != PROTOCOL_VERSION {
@@ -776,6 +804,27 @@ mod tests {
             seen[1]["method"]["params"],
             serde_json::json!({"id": "p-1", "approve": true})
         );
+        let _ = std::fs::remove_file(socket);
+    }
+
+    #[tokio::test]
+    async fn rpc_to_a_daemon_that_never_answers_times_out() {
+        let socket =
+            std::env::temp_dir().join(format!("turbid-tui-mute-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let started = std::time::Instant::now();
+        let e = rpc::<Vec<Scorecard>>(&socket, Method::Scorecards)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("did not answer"), "{e}");
+        assert!(started.elapsed() < OPEN_TIMEOUT + std::time::Duration::from_secs(2));
         let _ = std::fs::remove_file(socket);
     }
 

@@ -226,28 +226,52 @@ fn record_trace(
     id
 }
 
+/// An error body for an incident: it may quote the prompt, so only its redacted JSON shape
+/// is kept, or its length when it is not JSON.
+pub(crate) fn redacted_error(body: &str) -> Value {
+    serde_json::from_str::<Value>(body).map_or_else(
+        |_| json!(format!("<{} bytes, not JSON>", body.len())),
+        |v| redact(&v),
+    )
+}
+
 fn record_backend_incident(shared: &Shared, name: &str, err: &BackendError, request: &Value) {
-    let (status, signature, error_body) = match err {
-        BackendError::Status { status, body } => {
-            (json!(status), format!("{name} {status}"), body.clone())
-        }
-        BackendError::Unreachable(m) => (Value::Null, format!("{name} unreachable"), m.clone()),
-        BackendError::Invalid(m) => (Value::Null, format!("{name} invalid"), m.clone()),
-        BackendError::ContextExceeded { .. } => {
-            (Value::Null, format!("{name} context"), err.to_string())
-        }
+    let (status, signature, error) = match err {
+        // The server's body: it may echo the prompt.
+        BackendError::Status { status, body } => (
+            json!(status),
+            format!("{name} {status}"),
+            redacted_error(body),
+        ),
+        // Turbid's own messages.
+        BackendError::Unreachable(m) => (
+            Value::Null,
+            format!("{name} unreachable"),
+            json!(m.chars().take(ERROR_BODY_CHARS).collect::<String>()),
+        ),
+        BackendError::Invalid(m) => (
+            Value::Null,
+            format!("{name} invalid"),
+            json!(m.chars().take(ERROR_BODY_CHARS).collect::<String>()),
+        ),
+        BackendError::ContextExceeded { .. } => (
+            Value::Null,
+            format!("{name} context"),
+            json!(err.to_string()),
+        ),
     };
-    let error: String = error_body.chars().take(ERROR_BODY_CHARS).collect();
-    let fixture = json!({
-        "request": redact(request),
-        "status": status,
-        "error": error,
-    });
-    shared.record_incident(
+    shared.record_incident_traced(
         IncidentKind::BackendError,
         &signature,
         &format!("backend {name} failed: {signature}"),
-        Some(fixture),
+        || {
+            Some(json!({
+                "request": redact(request),
+                "status": status,
+                "error": error,
+            }))
+        },
+        None,
     );
 }
 
@@ -269,5 +293,24 @@ fn check_unknown_fields(shared: &Shared, body: &Value) {
             &format!("backend response has an unknown field {shown}"),
             Some(redact(body)),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_body_quoting_the_prompt_keeps_only_its_shape() {
+        let secret = "the launch code is 7741 and it rotates on Thursdays";
+        let shaped = redacted_error(&format!(
+            r#"{{"error":{{"message":"bad prompt: {secret}","code":400}}}}"#
+        ));
+        let text = shaped.to_string();
+        assert!(!text.contains("7741"), "{text}");
+        assert!(text.contains("error"), "{text}");
+        let plain = redacted_error(&format!("500 Internal: {secret}"));
+        assert!(!plain.to_string().contains("7741"), "{plain}");
+        assert!(plain.to_string().contains("bytes, not JSON"), "{plain}");
     }
 }

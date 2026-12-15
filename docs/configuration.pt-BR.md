@@ -49,6 +49,14 @@ arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nes
 - `self_repair`
 - `claude_plugins`
 
+Enquanto não for confiado, um arquivo de repositório também não consegue afrouxar ajustes de
+segurança abaixo do que a sua configuração de usuário e os ajustes ao vivo definem: ele não
+desliga `features.command_risk`, não rebaixa `command_risk.action` (`off` < `warn` < `block`) e
+não liga `privacy.allow_summaries` (essas chaves são ignoradas e listadas como as de cima), e as
+listas `privacy.local_only` e `command_risk.extra_tools` dele somam às suas em vez de
+substituí-las. Desligar `features.privacy_routing` num arquivo de repositório mantém o conteúdo
+só local filtrado sempre que outra camada o ligou.
+
 A confiança é registrada sobre o conteúdo do arquivo e de cada manifesto de ferramenta que as
 entradas de `tools` trazem do repositório (um arquivo listado, ou os `*.toml` de uma pasta
 listada): quando o arquivo ou um desses manifestos muda, ou um manifesto é adicionado, ele
@@ -81,10 +89,10 @@ Toda capacidade é um toggle (ADR-015). Uma feature desligada não custa nada em
 | `cache_sticky` | `true` | Prefere o backend que já tem o cache do prompt |
 | `quota_routing` | `true` | Leva em conta a cota da assinatura (M2) |
 | `tuner` | `true` | Propõe mudanças de rota como diffs, nunca as aplica ao vivo |
-| `self_repair` | `"manual"` | `off`, `manual` ou `scheduled` |
+| `self_repair` | `"manual"` | `off` ou `manual`; `scheduled` está reservado e por enquanto age como `manual` |
 | `vault` | `true` | Reexpõe o vault-mcp só para leitura e embasa o `local_ask` nele |
 | `socket_activation` | `true` | Permite ativação do daemon por socket do systemd |
-| `self_update` | `"notify"` | `off`, `notify` ou `auto` |
+| `self_update` | `"notify"` | Reservado: aceito, mas ainda sem efeito (o ADR-022 foi adiado) |
 | `otel` | `false` | Exportação OpenTelemetry (M3) |
 | `served_context` | `true` | Descobre o contexto que o servidor local serve de verdade, limita o tamanho do prompt a ele e sinaliza respostas que parecem truncadas |
 | `command_risk` | `true` | Classifica toda chamada de `Bash` de um modelo local pelo estrago que ela pode fazer e age conforme `command_risk.action` |
@@ -132,7 +140,7 @@ Agentes locais expostos por MCP (ADR-016), como `explore` e `review`.
 | Chave | Padrão | Significado |
 | --- | --- | --- |
 | `local_only` | `[]` | Globs, `vault:<glob>` ou `tag:<nome>` que devem ficar locais (ADR-019) |
-| `allow_summaries` | `false` | Permite que `local_summarize`, e execuções de agentes locais que leram conteúdo só local, devolvam a resposta ao Claude (respostas que citam conteúdo com impressão digital continuam retidas) |
+| `allow_summaries` | `false` | Permite que `local_summarize`, e execuções de agentes locais que leram conteúdo só local, devolvam a resposta ao Claude, e permite que `local_ask` use notas só locais do vault como base da resposta (respostas que citam conteúdo com impressão digital continuam retidas) |
 
 Um glob de caminho casa com caminhos relativos ao repositório (`secrets/**`); um glob sem `/`,
 como `*.pem`, também casa com esse nome de arquivo em qualquer pasta. `vault:<glob>` casa com

@@ -116,6 +116,8 @@ pub const BUILTIN_TOOLS: &[&str] = &["read", "grep", "glob", "list"];
 pub const READ_MAX_LINES: usize = 400;
 /// Most bytes `read` returns in one call.
 pub const READ_MAX_BYTES: usize = 64 * 1024;
+/// The most `read` loads of one file, and the size above which `grep` skips a file.
+pub const FILE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Most matches `grep` prints; matches collapsed as already shown do not count.
 pub const GREP_MAX_MATCHES: usize = 200;
 /// How far up from a match `grep` looks for its enclosing definition.
@@ -201,9 +203,14 @@ pub fn definition(name: &str) -> Option<Value> {
 }
 
 /// True for paths (relative to the root) the tools never read: `.env*`, `*.pem`, `*.key`,
-/// `id_rsa*`, `id_ed25519*`, `*credentials*` and anything inside `.git/`.
+/// SSH keys (`id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`), `*credentials*`, `.netrc`,
+/// `.npmrc`, `.pypirc`, `.pgpass`, `*.p12`, `*.pfx`, `*.kdbx`, Terraform state, and anything
+/// inside `.git/` or `.ssh/`.
 pub fn is_secret(rel: &Path) -> bool {
-    if rel.components().any(|c| c.as_os_str() == ".git") {
+    if rel
+        .components()
+        .any(|c| c.as_os_str() == ".git" || c.as_os_str() == ".ssh")
+    {
         return true;
     }
     let Some(name) = rel.file_name() else {
@@ -215,7 +222,30 @@ pub fn is_secret(rel: &Path) -> bool {
         || name.ends_with(".key")
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
+        || name.starts_with("id_ecdsa")
+        || name.starts_with("id_dsa")
         || name.contains("credentials")
+        || matches!(name.as_str(), ".netrc" | ".npmrc" | ".pypirc" | ".pgpass")
+        || name.ends_with(".p12")
+        || name.ends_with(".pfx")
+        || name.ends_with(".kdbx")
+        || name.contains(".tfstate")
+}
+
+/// Up to `FILE_MAX_BYTES` of a regular file, and whether it holds more. Never opens a FIFO,
+/// socket or device, which could block or never end.
+fn read_capped(path: &Path) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::Read as _;
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(FILE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let more = bytes.len() > FILE_MAX_BYTES;
+    bytes.truncate(FILE_MAX_BYTES);
+    Ok((bytes, more))
 }
 
 /// A repo root the built-in tools are confined to.
@@ -388,6 +418,7 @@ impl Sandbox {
             .hidden(false)
             .require_git(false)
             .filter_entry(|e| e.file_name() != ".git")
+            .max_filesize(Some(FILE_MAX_BYTES as u64))
             .sort_by_file_name(|a, b| a.cmp(b))
             .build()
             .filter_map(Result::ok)
@@ -410,8 +441,8 @@ impl Sandbox {
                 "{path} is a directory; use list to see its entries"
             ));
         }
-        let bytes =
-            std::fs::read(&abs).map_err(|e| ToolError(format!("cannot read {path}: {e}")))?;
+        let (bytes, cut) =
+            read_capped(&abs).map_err(|e| ToolError(format!("cannot read {path}: {e}")))?;
         if is_binary(&bytes) {
             return err(format!(
                 "{path} is a binary file and cannot be read as text"
@@ -445,6 +476,11 @@ impl Sandbox {
             ));
         }
         self.mark_shown(&rel.to_string_lossy(), offset..=last);
+        if cut {
+            out.push_str(&format!(
+                "[{path} is larger than 8 MB; only its first 8 MB were read]\n"
+            ));
+        }
         if last < total || offset > 1 {
             out.push_str(&format!(
                 "[truncated: showed lines {offset}-{last} of {total}{}]\n",
@@ -477,7 +513,9 @@ impl Sandbox {
             if filter.as_ref().is_some_and(|m| !m.is_match(&rel)) {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&abs) else {
+            // Larger files are skipped (the walk skips them too, except a file given as the
+            // path itself).
+            let Ok((bytes, false)) = read_capped(&abs) else {
                 continue;
             };
             if is_binary(&bytes) {
@@ -818,6 +856,37 @@ mod tests {
     }
 
     #[test]
+    fn read_refuses_a_fifo_and_grep_skips_it_without_blocking() {
+        let (dir, sb) = repo();
+        let fifo = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let e = sb.call("read", &json!({"path": "pipe"})).unwrap_err();
+        assert!(e.0.contains("not a regular file"), "{}", e.0);
+        let out = sb.call("grep", &json!({"pattern": "hello"})).unwrap();
+        assert!(out.contains("src/main.rs"), "{out}");
+    }
+
+    #[test]
+    fn read_and_grep_never_load_more_than_the_file_cap() {
+        let (dir, sb) = repo();
+        let line = "needle in a very large generated file\n";
+        let big = line.repeat(FILE_MAX_BYTES / line.len() + 1000);
+        assert!(big.len() as u64 > FILE_MAX_BYTES as u64);
+        fs::write(dir.path().join("big.txt"), &big).unwrap();
+        let out = sb.call("read", &json!({"path": "big.txt"})).unwrap();
+        assert!(out.contains("needle"), "{out}");
+        assert!(out.contains("only its first 8 MB were read"), "{out}");
+        let out = sb
+            .call("grep", &json!({"pattern": "needle", "path": "big.txt"}))
+            .unwrap();
+        assert!(!out.contains("big.txt:"), "{out}");
+    }
+
+    #[test]
     fn definitions_exist_for_every_builtin() {
         for name in BUILTIN_TOOLS {
             let d = definition(name).unwrap();
@@ -914,6 +983,19 @@ mod tests {
             "id_ed25519",
             "aws_credentials.json",
             ".git/HEAD",
+            "id_ecdsa",
+            "id_dsa.pub",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".pgpass",
+            "certs/client.p12",
+            "certs/client.PFX",
+            "vault.kdbx",
+            "infra/terraform.tfstate",
+            "infra/terraform.tfstate.backup",
+            "home/.ssh/config",
+            "home/.ssh/known_hosts",
         ] {
             assert!(is_secret(Path::new(p)), "{p}");
         }

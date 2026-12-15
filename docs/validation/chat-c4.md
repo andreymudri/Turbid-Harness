@@ -71,5 +71,6 @@ clippy `-D warnings` and fmt clean.
 - The local context window (Ollama does not report it; the box says so).
 - If a switch fails, the old child's answer printed while the new route was being prepared is
   not shown (it was dropped as belonging to the conversation being left). Known, low.
-- No end-to-end test drives `run.rs` with a real launcher; the fresh-start `Switched` is covered
-  by the PTY tests (removing it turns them red).
+- Superseded: `crates/turbid-chat/tests/real_launcher.rs` now drives the real `turbid run`
+  launcher end to end (the `chat-gates` CI job). When this report was written no such test
+  existed, and the fresh-start `Switched` was covered only by the PTY tests.

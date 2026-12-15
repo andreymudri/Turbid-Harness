@@ -690,395 +690,403 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut dirty = false;
     let mut quit = false;
 
-    while !quit {
-        let wait = if dirty {
-            FRAME.saturating_sub(last_draw.elapsed())
-        } else if state.animating() {
-            TICK
-        } else {
-            Duration::from_secs(3600)
-        };
-        let mut effects = Vec::new();
-        tokio::select! {
-            k = keys.recv() => match k {
-                Some(Input::Term(e)) => if let Some(m) = to_msg(e) {
-                    // Keys and clicks are judged against the time they arrived (the arming delay).
-                    state.now_ms = now();
+    // Every way out of the loop, an error included, restores the terminal and then stops
+    // the engine and retires the launch tokens below.
+    let outcome: anyhow::Result<()> = async {
+        while !quit {
+            let wait = if dirty {
+                FRAME.saturating_sub(last_draw.elapsed())
+            } else if state.animating() {
+                TICK
+            } else {
+                Duration::from_secs(3600)
+            };
+            let mut effects = Vec::new();
+            tokio::select! {
+                k = keys.recv() => match k {
+                    Some(Input::Term(e)) => if let Some(m) = to_msg(e) {
+                        // Keys and clicks are judged against the time they arrived (the arming delay).
+                        state.now_ms = now();
+                        effects = update(&mut state, m);
+                        dirty = true;
+                        // What the user typed shows at once; only the stream waits for the frame.
+                        urgent = true;
+                    },
+                    Some(Input::Closed) | None => quit = true,
+                },
+                m = aux_rx.recv() => if let Some(m) = m {
                     effects = update(&mut state, m);
                     dirty = true;
-                    // What the user typed shows at once; only the stream waits for the frame.
-                    urgent = true;
                 },
-                Some(Input::Closed) | None => quit = true,
-            },
-            m = aux_rx.recv() => if let Some(m) = m {
-                effects = update(&mut state, m);
-                dirty = true;
-            },
-            p = prep_rx.recv() => if let Some((g, chat, resume, r)) = p {
-                if superseded(g, generation) {
-                    // A later switch superseded this launch.
-                    if let Ok(l) = r {
-                        l.guard.finish().await;
-                    }
-                    continue;
-                }
-                match r {
-                    Ok(l) => {
-                        // The previous launch's token and supervision end with it.
-                        for old in guards.drain(..) {
-                            tokio::spawn(old.finish());
+                p = prep_rx.recv() => if let Some((g, chat, resume, r)) = p {
+                    if superseded(g, generation) {
+                        // A later switch superseded this launch.
+                        if let Ok(l) = r {
+                            l.guard.finish().await;
                         }
-                        let route = l.spec.route.clone();
-                        let mut fresh = false;
-                        match &engine {
-                            None => {
-                                let journal = Journal::open(&opts.journal).or_else(|_| Journal::in_memory())?;
-                                let (handle, events) = turbid_engine::start(EngineConfig {
-                                    spec: l.spec,
-                                    chat: chat.clone(),
-                                    journal,
-                                    resume,
-                                });
-                                engine = Some(Engine { handle, events });
-                                fresh = true;
+                        continue;
+                    }
+                    match r {
+                        Ok(l) => {
+                            // The previous launch's token and supervision end with it.
+                            for old in guards.drain(..) {
+                                tokio::spawn(old.finish());
                             }
-                            Some(e) => e.handle.relaunch(l.spec, resume, &chat),
-                        }
-                        guards.push(l.guard);
-                        effects = update(&mut state, Msg::Attached { route, notes: l.notes });
-                        if fresh {
-                            // No earlier child: nothing old is left to drop.
-                            let _ = update(&mut state, Msg::Engine(EngineEvent::Switched));
-                        }
-                    }
-                    Err(e) => effects = update(&mut state, Msg::AttachFailed(e)),
-                }
-                dirty = true;
-            },
-            ev = next_engine(&mut engine) => {
-                match ev {
-                    Some(e) => {
-                        // A prompt is armed from when it arrived, not from the last frame.
-                        state.now_ms = now();
-                        effects = update(&mut state, Msg::Engine(e));
-                    }
-                    None => engine = None,
-                }
-                dirty = true;
-            },
-            _ = term_sig.recv() => quit = true,
-            _ = hup_sig.recv() => quit = true,
-            _ = job.tstp.recv() => effects = vec![Effect::Suspend],
-            _ = job.int.recv() => quit = true,
-            () = tokio::time::sleep(wait) => {
-                update(&mut state, Msg::Tick(now()));
-                dirty = dirty || state.animating();
-            },
-        }
-        // Effects can lead to more (an editor's answer updates the state).
-        let mut pending: std::collections::VecDeque<Effect> = effects.into();
-        while let Some(fx) = pending.pop_front() {
-            let mut effects_after: Vec<Effect> = Vec::new();
-            match fx {
-                Effect::Send(o) => {
-                    if let Some(e) = &engine {
-                        e.handle.send_user(o.content, &o.text);
-                    }
-                }
-                Effect::Permission { request_id, answer } => {
-                    if let Some(e) = &engine {
-                        e.handle.answer_permission(&request_id, answer);
-                    }
-                }
-                Effect::Control(c) => {
-                    if let Some(e) = &engine {
-                        drop(e.handle.request(c));
-                    }
-                }
-                Effect::AskContextUsage(epoch) => {
-                    if let Some(e) = &engine {
-                        // `full` counts like `/context` does; `summary` only estimates, and its
-                        // total can be thousands of tokens off what `/context` says.
-                        let rx = e.handle.request(ControlOut::GetContextUsage {
-                            detail: Some("full".to_owned()),
-                        });
-                        let tx = aux_tx.clone();
-                        let dump = layout_file(&opts.journal).with_file_name("context-usage.json");
-                        tokio::spawn(async move {
-                            let usage = rx.await.unwrap_or_else(|_| Err("no answer".to_owned()));
-                            // The last answer, kept for a look when the meter and `/context`
-                            // disagree (the grid is left out: it only repeats the rows).
-                            if let Ok(v) = &usage {
-                                let mut v = v.clone();
-                                if let Some(o) = v.as_object_mut() {
-                                    o.remove("gridRows");
+                            let route = l.spec.route.clone();
+                            let mut fresh = false;
+                            match &engine {
+                                None => {
+                                    let journal = Journal::open(&opts.journal).or_else(|_| Journal::in_memory())?;
+                                    let (handle, events) = turbid_engine::start(EngineConfig {
+                                        spec: l.spec,
+                                        chat: chat.clone(),
+                                        journal,
+                                        resume,
+                                    });
+                                    engine = Some(Engine { handle, events });
+                                    fresh = true;
                                 }
-                                let _ = write_private(&dump, &v.to_string());
+                                Some(e) => e.handle.relaunch(l.spec, resume, &chat),
                             }
-                            let _ = tx.send(Msg::ContextUsage { epoch, usage });
-                        });
+                            guards.push(l.guard);
+                            effects = update(&mut state, Msg::Attached { route, notes: l.notes });
+                            if fresh {
+                                // No earlier child: nothing old is left to drop.
+                                let _ = update(&mut state, Msg::Engine(EngineEvent::Switched));
+                            }
+                        }
+                        Err(e) => effects = update(&mut state, Msg::AttachFailed(e)),
                     }
-                }
-                Effect::Open(target) => match open_plan(&target, &cwd) {
-                    OpenPlan::Url(url) => {
-                        let opener = if cfg!(target_os = "macos") {
-                            "open"
-                        } else {
-                            "xdg-open"
+                    dirty = true;
+                },
+                ev = next_engine(&mut engine) => {
+                    match ev {
+                        Some(e) => {
+                            // A prompt is armed from when it arrived, not from the last frame.
+                            state.now_ms = now();
+                            effects = update(&mut state, Msg::Engine(e));
+                        }
+                        None => engine = None,
+                    }
+                    dirty = true;
+                },
+                _ = term_sig.recv() => quit = true,
+                _ = hup_sig.recv() => quit = true,
+                _ = job.tstp.recv() => effects = vec![Effect::Suspend],
+                _ = job.int.recv() => quit = true,
+                () = tokio::time::sleep(wait) => {
+                    update(&mut state, Msg::Tick(now()));
+                    dirty = dirty || state.animating();
+                },
+            }
+            // Effects can lead to more (an editor's answer updates the state).
+            let mut pending: std::collections::VecDeque<Effect> = effects.into();
+            while let Some(fx) = pending.pop_front() {
+                let mut effects_after: Vec<Effect> = Vec::new();
+                match fx {
+                    Effect::Send(o) => {
+                        if let Some(e) = &engine {
+                            e.handle.send_user(o.content, &o.text);
+                        }
+                    }
+                    Effect::Permission { request_id, answer } => {
+                        if let Some(e) = &engine {
+                            e.handle.answer_permission(&request_id, answer);
+                        }
+                    }
+                    Effect::Control(c) => {
+                        if let Some(e) = &engine {
+                            drop(e.handle.request(c));
+                        }
+                    }
+                    Effect::AskContextUsage(epoch) => {
+                        if let Some(e) = &engine {
+                            // `full` counts like `/context` does; `summary` only estimates, and its
+                            // total can be thousands of tokens off what `/context` says.
+                            let rx = e.handle.request(ControlOut::GetContextUsage {
+                                detail: Some("full".to_owned()),
+                            });
+                            let tx = aux_tx.clone();
+                            let dump = layout_file(&opts.journal).with_file_name("context-usage.json");
+                            tokio::spawn(async move {
+                                let usage = rx.await.unwrap_or_else(|_| Err("no answer".to_owned()));
+                                // The last answer, kept for a look when the meter and `/context`
+                                // disagree (the grid is left out: it only repeats the rows).
+                                if let Ok(v) = &usage {
+                                    let mut v = v.clone();
+                                    if let Some(o) = v.as_object_mut() {
+                                        o.remove("gridRows");
+                                    }
+                                    let _ = write_private(&dump, &v.to_string());
+                                }
+                                let _ = tx.send(Msg::ContextUsage { epoch, usage });
+                            });
+                        }
+                    }
+                    Effect::Open(target) => match open_plan(&target, &cwd) {
+                        OpenPlan::Url(url) => {
+                            let opener = if cfg!(target_os = "macos") {
+                                "open"
+                            } else {
+                                "xdg-open"
+                            };
+                            let spawned = std::process::Command::new(opener)
+                                .arg(&url)
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn();
+                            if let Err(e) = spawned {
+                                effects_after
+                                    .extend(update(&mut state, Msg::Notice(format!("{opener}: {e}"))));
+                            }
+                        }
+                        OpenPlan::File(path, line) => {
+                            let mut argv = editor_argv();
+                            if let Some(n) = line
+                                && argv.first().is_some_and(|p| takes_plus_line(p))
+                            {
+                                argv.push(format!("+{n}"));
+                            }
+                            if let Err(e) = hand_terminal(&reader_pause, &mut job, &argv, &path).await {
+                                effects_after.extend(update(&mut state, Msg::Notice(e)));
+                            }
+                            term.redraw_all()?;
+                            dirty = true;
+                        }
+                        OpenPlan::Missing(what) => {
+                            effects_after.extend(update(
+                                &mut state,
+                                Msg::Notice(format!("{what} is not a file here")),
+                            ));
+                        }
+                    },
+                    Effect::Quit => quit = true,
+                    Effect::SaveLayout {
+                        side_width,
+                        side_hidden,
+                    } => {
+                        if let Err(e) = save_layout(&layout_path, side_width, side_hidden) {
+                            update(
+                                &mut state,
+                                Msg::Notice(format!("Panel width not saved: {e}")),
+                            );
+                        }
+                    }
+                    Effect::Manage => {
+                        // The management screens take the terminal and the keys until closed.
+                        let (btx, mut brx) = mpsc::channel(64);
+                        let topts = turbid_tui::TuiOptions {
+                            socket: opts.socket.clone(),
+                            compact: None,
+                            no_color: opts.no_color,
                         };
-                        let spawned = std::process::Command::new(opener)
-                            .arg(&url)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn();
-                        if let Err(e) = spawned {
-                            effects_after
-                                .extend(update(&mut state, Msg::Notice(format!("{opener}: {e}"))));
-                        }
-                    }
-                    OpenPlan::File(path, line) => {
-                        let mut argv = editor_argv();
-                        if let Some(n) = line
-                            && argv.first().is_some_and(|p| takes_plus_line(p))
-                        {
-                            argv.push(format!("+{n}"));
-                        }
-                        if let Err(e) = hand_terminal(&reader_pause, &mut job, &argv, &path).await {
-                            effects_after.extend(update(&mut state, Msg::Notice(e)));
+                        let forward = async {
+                            while let Some(Input::Term(e)) = keys.recv().await {
+                                if btx.send(e).await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            r = turbid_tui::embedded(&topts, &mut brx) => {
+                                if let Err(e) = r {
+                                    tracing::warn!("management screens: {e:#}");
+                                }
+                            }
+                            () = forward => quit = true,
                         }
                         term.redraw_all()?;
                         dirty = true;
                     }
-                    OpenPlan::Missing(what) => {
-                        effects_after.extend(update(
-                            &mut state,
-                            Msg::Notice(format!("{what} is not a file here")),
-                        ));
+                    Effect::EditMemory(which) => {
+                        let path = which.path(&cwd, &claude_config_dir());
+                        if let Some(dir) = path.parent() {
+                            let _ = std::fs::create_dir_all(dir);
+                        }
+                        let before = std::fs::read(&path).ok();
+                        let r = hand_terminal(&reader_pause, &mut job, &editor_argv(), &path).await;
+                        let after = std::fs::read(&path).ok();
+                        let m = match r {
+                            Err(e) => Msg::Notice(format!("/memory: {e}")),
+                            Ok(_) if before != after => Msg::Info(format!(
+                                "Saved {}. Claude Code reads memory files when it starts: /clear or a route switch picks it up.",
+                                path.display()
+                            )),
+                            Ok(_) => Msg::Info(format!("{} unchanged", path.display())),
+                        };
+                        effects_after.extend(update(&mut state, m));
+                        term.redraw_all()?;
+                        dirty = true;
                     }
-                },
-                Effect::Quit => quit = true,
-                Effect::SaveLayout {
-                    side_width,
-                    side_hidden,
-                } => {
-                    if let Err(e) = save_layout(&layout_path, side_width, side_hidden) {
-                        update(
-                            &mut state,
-                            Msg::Notice(format!("Panel width not saved: {e}")),
-                        );
-                    }
-                }
-                Effect::Manage => {
-                    // The management screens take the terminal and the keys until closed.
-                    let (btx, mut brx) = mpsc::channel(64);
-                    let topts = turbid_tui::TuiOptions {
-                        socket: opts.socket.clone(),
-                        compact: None,
-                        no_color: opts.no_color,
-                    };
-                    let forward = async {
-                        while let Some(Input::Term(e)) = keys.recv().await {
-                            if btx.send(e).await.is_err() {
-                                break;
+                    Effect::EditInput(text) => {
+                        let m = match input_file() {
+                            Err(e) => Msg::Notice(format!("Ctrl+G: {e}")),
+                            Ok((path, mut f)) => {
+                                use std::io::Write;
+                                let _ = f.write_all(text.as_bytes());
+                                drop(f);
+                                let r =
+                                    hand_terminal(&reader_pause, &mut job, &editor_argv(), &path).await;
+                                let edited = std::fs::read_to_string(&path);
+                                let _ = std::fs::remove_file(&path);
+                                match (r, edited) {
+                                    (Err(e), _) => Msg::Notice(format!("Ctrl+G: {e}")),
+                                    (Ok(_), Ok(t)) => Msg::Edited(t.trim_end_matches('\n').to_owned()),
+                                    (Ok(_), Err(e)) => Msg::Notice(format!("Ctrl+G: {e}")),
+                                }
                             }
-                        }
-                    };
-                    tokio::select! {
-                        r = turbid_tui::embedded(&topts, &mut brx) => {
-                            if let Err(e) = r {
-                                tracing::warn!("management screens: {e:#}");
-                            }
-                        }
-                        () = forward => quit = true,
+                        };
+                        effects_after.extend(update(&mut state, m));
+                        term.redraw_all()?;
+                        dirty = true;
                     }
-                    term.redraw_all()?;
-                    dirty = true;
-                }
-                Effect::EditMemory(which) => {
-                    let path = which.path(&cwd, &claude_config_dir());
-                    if let Some(dir) = path.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    let before = std::fs::read(&path).ok();
-                    let r = hand_terminal(&reader_pause, &mut job, &editor_argv(), &path).await;
-                    let after = std::fs::read(&path).ok();
-                    let m = match r {
-                        Err(e) => Msg::Notice(format!("/memory: {e}")),
-                        Ok(_) if before != after => Msg::Info(format!(
-                            "Saved {}. Claude Code reads memory files when it starts: /clear or a route switch picks it up.",
-                            path.display()
-                        )),
-                        Ok(_) => Msg::Info(format!("{} unchanged", path.display())),
-                    };
-                    effects_after.extend(update(&mut state, m));
-                    term.redraw_all()?;
-                    dirty = true;
-                }
-                Effect::EditInput(text) => {
-                    let m = match input_file() {
-                        Err(e) => Msg::Notice(format!("Ctrl+G: {e}")),
-                        Ok((path, mut f)) => {
-                            use std::io::Write;
-                            let _ = f.write_all(text.as_bytes());
-                            drop(f);
-                            let r =
-                                hand_terminal(&reader_pause, &mut job, &editor_argv(), &path).await;
-                            let edited = std::fs::read_to_string(&path);
-                            let _ = std::fs::remove_file(&path);
-                            match (r, edited) {
-                                (Err(e), _) => Msg::Notice(format!("Ctrl+G: {e}")),
-                                (Ok(_), Ok(t)) => Msg::Edited(t.trim_end_matches('\n').to_owned()),
-                                (Ok(_), Err(e)) => Msg::Notice(format!("Ctrl+G: {e}")),
-                            }
-                        }
-                    };
-                    effects_after.extend(update(&mut state, m));
-                    term.redraw_all()?;
-                    dirty = true;
-                }
-                Effect::RunShell { epoch, cmd } => {
-                    let tx = aux_tx.clone();
-                    let dir = cwd.clone();
-                    tokio::spawn(async move {
-                        let (output, code) = run_shell(&cmd, &dir, Duration::from_secs(120)).await;
-                        let _ = tx.send(Msg::ShellDone {
-                            epoch,
-                            cmd,
-                            output,
-                            code,
-                        });
-                    });
-                }
-                Effect::Export { path, markdown } => {
-                    let target = path.map_or_else(
-                        || {
-                            let secs = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or_default();
-                            cwd.join(format!("turbid-export-{secs}.md"))
-                        },
-                        |p| crate::parity::resolve_path(&cwd, home().as_deref(), &p),
-                    );
-                    let m = match crate::parity::write_new_private(&target, markdown.as_bytes()) {
-                        Ok(()) => Msg::Info(format!(
-                            "Exported to {} (readable by you only)",
-                            target.display()
-                        )),
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            Msg::Notice(format!(
-                                "/export: {} already exists; give another file name",
-                                target.display()
-                            ))
-                        }
-                        Err(e) => Msg::Notice(format!("/export: {}: {e}", target.display())),
-                    };
-                    effects_after.extend(update(&mut state, m));
-                    dirty = true;
-                }
-                Effect::LoadHooks => {
-                    let read = |p: PathBuf| {
-                        std::fs::read_to_string(p)
-                            .ok()
-                            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                    };
-                    let files = vec![
-                        (
-                            "user".to_owned(),
-                            read(claude_config_dir().join("settings.json")),
-                        ),
-                        (
-                            "project".to_owned(),
-                            read(cwd.join(".claude/settings.json")),
-                        ),
-                        (
-                            "local".to_owned(),
-                            read(cwd.join(".claude/settings.local.json")),
-                        ),
-                    ];
-                    effects_after
-                        .extend(update(&mut state, Msg::Info(crate::parity::hooks(&files))));
-                    dirty = true;
-                }
-                Effect::Notify(text) => notify(&text),
-                Effect::Copy(text) => copy_to_clipboard(&text),
-                Effect::Relaunch { request, new_chat } => {
-                    next_launch(&mut chat_id, &mut generation, new_chat);
-                    launch(generation, chat_id.clone(), request, prep_tx.clone());
-                }
-                Effect::LoadSessions => {
-                    let dir = opts.sessions_dir.clone();
-                    let journal = opts.journal.clone();
-                    let tx = aux_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _ = tx.send(Msg::Sessions(crate::sessions::list_with_journal(
-                            &dir, &journal,
-                        )));
-                    });
-                }
-                Effect::LoadHistory(path) => {
-                    let tx = aux_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _ = tx.send(Msg::History(crate::sessions::history(&path, 200)));
-                    });
-                }
-                Effect::LoadFiles => {
-                    let tx = aux_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        // Claude Code runs in this folder and resolves `@path` against it.
-                        let files = std::env::current_dir()
-                            .map(|d| crate::mentions::files(&d))
-                            .unwrap_or_default();
-                        let _ = tx.send(Msg::Files(files));
-                    });
-                }
-                Effect::ReadClipboard => {
-                    let tx = aux_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let r = crate::images::clipboard_png()
-                            .map(|b| crate::images::block("image/png", &b))
-                            .ok_or_else(|| {
-                                "No image on the clipboard (needs wl-paste or xclip)".to_owned()
+                    Effect::RunShell { epoch, cmd } => {
+                        let tx = aux_tx.clone();
+                        let dir = cwd.clone();
+                        tokio::spawn(async move {
+                            let (output, code) = run_shell(&cmd, &dir, Duration::from_secs(120)).await;
+                            let _ = tx.send(Msg::ShellDone {
+                                epoch,
+                                cmd,
+                                output,
+                                code,
                             });
-                        let _ = tx.send(Msg::ClipboardImage(r));
-                    });
-                }
-                Effect::Suspend => {
-                    restore();
-                    if job_control() {
-                        // Stop like any job; `fg` sends SIGCONT and the chat comes back. SIGSTOP,
-                        // not SIGTSTP: this process handles SIGTSTP itself.
-                        stop_self();
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(300),
-                            job.cont.recv(),
-                        )
-                        .await;
-                    } else {
-                        // An orphaned process group (`tmux new 'turbid run'`, `kitty turbid
-                        // run`): nothing could ever continue a stopped chat.
-                        update(&mut state, Msg::Notice(
-                            "Not suspended: this terminal has no job control (nothing could resume the chat)".to_owned(),
-                        ));
+                        });
                     }
-                    enter()?;
-                    term.redraw_all()?;
-                    dirty = true;
+                    Effect::Export { path, markdown } => {
+                        let target = path.map_or_else(
+                            || {
+                                let secs = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or_default();
+                                cwd.join(format!("turbid-export-{secs}.md"))
+                            },
+                            |p| crate::parity::resolve_path(&cwd, home().as_deref(), &p),
+                        );
+                        let m = match crate::parity::write_new_private(&target, markdown.as_bytes()) {
+                            Ok(()) => Msg::Info(format!(
+                                "Exported to {} (readable by you only)",
+                                target.display()
+                            )),
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                Msg::Notice(format!(
+                                    "/export: {} already exists; give another file name",
+                                    target.display()
+                                ))
+                            }
+                            Err(e) => Msg::Notice(format!("/export: {}: {e}", target.display())),
+                        };
+                        effects_after.extend(update(&mut state, m));
+                        dirty = true;
+                    }
+                    Effect::LoadHooks => {
+                        let read = |p: PathBuf| {
+                            std::fs::read_to_string(p)
+                                .ok()
+                                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        };
+                        let files = vec![
+                            (
+                                "user".to_owned(),
+                                read(claude_config_dir().join("settings.json")),
+                            ),
+                            (
+                                "project".to_owned(),
+                                read(cwd.join(".claude/settings.json")),
+                            ),
+                            (
+                                "local".to_owned(),
+                                read(cwd.join(".claude/settings.local.json")),
+                            ),
+                        ];
+                        effects_after
+                            .extend(update(&mut state, Msg::Info(crate::parity::hooks(&files))));
+                        dirty = true;
+                    }
+                    Effect::Notify(text) => notify(&text),
+                    Effect::Copy(text) => copy_to_clipboard(&text),
+                    Effect::Relaunch { request, new_chat } => {
+                        next_launch(&mut chat_id, &mut generation, new_chat);
+                        launch(generation, chat_id.clone(), request, prep_tx.clone());
+                    }
+                    Effect::LoadSessions => {
+                        let dir = opts.sessions_dir.clone();
+                        let journal = opts.journal.clone();
+                        let tx = aux_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = tx.send(Msg::Sessions(crate::sessions::list_with_journal(
+                                &dir, &journal,
+                            )));
+                        });
+                    }
+                    Effect::LoadHistory(path) => {
+                        let tx = aux_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = tx.send(Msg::History(crate::sessions::history(&path, 200)));
+                        });
+                    }
+                    Effect::LoadFiles => {
+                        let tx = aux_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            // Claude Code runs in this folder and resolves `@path` against it.
+                            let files = std::env::current_dir()
+                                .map(|d| crate::mentions::files(&d))
+                                .unwrap_or_default();
+                            let _ = tx.send(Msg::Files(files));
+                        });
+                    }
+                    Effect::ReadClipboard => {
+                        let tx = aux_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let r = crate::images::clipboard_png()
+                                .map(|b| crate::images::block("image/png", &b))
+                                .ok_or_else(|| {
+                                    "No image on the clipboard (needs wl-paste or xclip)".to_owned()
+                                });
+                            let _ = tx.send(Msg::ClipboardImage(r));
+                        });
+                    }
+                    Effect::Suspend => {
+                        restore();
+                        if job_control() {
+                            // Stop like any job; `fg` sends SIGCONT and the chat comes back. SIGSTOP,
+                            // not SIGTSTP: this process handles SIGTSTP itself.
+                            stop_self();
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(300),
+                                job.cont.recv(),
+                            )
+                            .await;
+                        } else {
+                            // An orphaned process group (`tmux new 'turbid run'`, `kitty turbid
+                            // run`): nothing could ever continue a stopped chat.
+                            update(&mut state, Msg::Notice(
+                                "Not suspended: this terminal has no job control (nothing could resume the chat)".to_owned(),
+                            ));
+                        }
+                        enter()?;
+                        term.redraw_all()?;
+                        dirty = true;
+                    }
                 }
+                pending.extend(effects_after);
             }
-            pending.extend(effects_after);
+            if dirty && (urgent || last_draw.elapsed() >= FRAME) {
+                state.now_ms = now();
+                term.frame(&mut state)?;
+                last_draw = Instant::now();
+                dirty = false;
+                urgent = false;
+            }
         }
-        if dirty && (urgent || last_draw.elapsed() >= FRAME) {
-            state.now_ms = now();
-            term.frame(&mut state)?;
-            last_draw = Instant::now();
-            dirty = false;
-            urgent = false;
-        }
+        Ok(())
     }
+    .await;
 
+    // The terminal first: nothing below may leave the user in raw mode.
+    drop(term);
     if let Some(mut e) = engine {
         e.handle.shutdown();
         let _ = tokio::time::timeout(EXIT_WAIT, async {
@@ -1093,8 +1101,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     for g in guards {
         g.finish().await;
     }
-    drop(term);
-    Ok(())
+    outcome
 }
 
 /// Where the chat remembers its layout: beside the journal.
