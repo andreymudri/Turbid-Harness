@@ -503,3 +503,63 @@ async fn the_agents_vault_search_records_local_only_notes() {
         Some("vault:private/plan.md")
     );
 }
+
+#[tokio::test]
+async fn a_layer_that_turned_privacy_on_keeps_screening_after_a_later_layer_turns_it_off() {
+    let f = fixture();
+    let fake = Fake::new(vec![
+        tool_use("tu_1", "read", json!({"path": "secrets/db.md"})),
+        text(&format!("The file says: {SECRET}")),
+    ]);
+    // The user file turned privacy routing on and a repo file turned it off again.
+    let mut r = resolved(false, false);
+    r.privacy_routing_any = true;
+    let client = connect(server(&f, fake, r)).await;
+    let r = call(
+        &client,
+        "local_explore",
+        json!({"question": "db password?"}),
+    )
+    .await;
+    let out = result_text(&r);
+    assert_withheld(&out, "secrets/db.md");
+    assert!(!out.contains("Thursday"), "{out}");
+}
+
+#[tokio::test]
+async fn local_ask_is_not_grounded_on_local_only_notes() {
+    let f = fixture();
+    let fake = Fake::new(vec![text("no idea")]);
+    let client = connect(server(&f, fake.clone(), resolved(true, false))).await;
+    let r = call(
+        &client,
+        "local_ask",
+        json!({"prompt": "what is the warehouse acquisition plan?"}),
+    )
+    .await;
+    assert_eq!(result_text(&r), "no idea");
+    let sent = fake.requests()[0].body.to_string();
+    assert!(!sent.contains("four million"), "{sent}");
+    assert!(!sent.contains("private/plan.md"), "{sent}");
+    assert!(sent.contains("public.md"), "{sent}");
+}
+
+#[tokio::test]
+async fn local_ask_is_grounded_on_local_only_notes_with_allow_summaries() {
+    let f = fixture();
+    let fake = Fake::new(vec![text("there is a plan for the warehouse")]);
+    let client = connect(server(&f, fake.clone(), resolved(true, true))).await;
+    let r = call(
+        &client,
+        "local_ask",
+        json!({"prompt": "what is the warehouse acquisition plan?"}),
+    )
+    .await;
+    assert_eq!(result_text(&r), "there is a plan for the warehouse");
+    assert!(
+        fake.requests()[0]
+            .body
+            .to_string()
+            .contains("private/plan.md")
+    );
+}

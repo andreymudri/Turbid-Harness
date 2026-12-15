@@ -128,7 +128,7 @@ Local agents exposed over MCP (ADR-016), such as `explore` and `review`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `local_only` | `[]` | Globs, `vault:<glob>` or `tag:<name>` that must stay local (ADR-019) |
-| `allow_summaries` | `false` | Let `local_summarize`, and local agent runs that read local-only content, return their answer to Claude (answers quoting fingerprinted content are still withheld) |
+| `allow_summaries` | `false` | Let `local_summarize`, and local agent runs that read local-only content, return their answer to Claude, and let `local_ask` ground its answer in local-only vault notes (answers quoting fingerprinted content are still withheld) |
 
 A path glob matches repo-relative paths (`secrets/**`); a glob without `/`, such as `*.pem`,
 also matches that file name in any folder. `vault:<glob>` matches vault note paths and

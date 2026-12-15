@@ -4,13 +4,13 @@
 //! manifest, and the vault's read-only tools under their own names. With
 //! `features.local_agents` off only `local_ask` and `local_summarize` are offered.
 //!
-//! Privacy routing (ADR-019): with `features.privacy_routing` on and a [`PrivacyGuard`] set,
-//! no tool hands local-only content back to Claude verbatim. An answer carrying fingerprinted
+//! Privacy routing (ADR-019): with `features.privacy_routing` on (in any config layer) and a
+//! [`PrivacyGuard`] set, no tool hands local-only content back to Claude verbatim. An answer carrying fingerprinted
 //! content becomes [`withheld`]; `local_summarize` of local-only input (its label matched on
 //! the canonical path) returns the notice and, only when `privacy.allow_summaries` is on, the
 //! summary; so does a local agent run that read a local-only file or vault note, quoted or
 //! not; vault notes matching a `vault:` or `tag:` label are withheld, and search hits on them
-//! list only the path.
+//! list only the path; `local_ask` is not grounded on them unless summaries are allowed.
 
 use crate::manifest::{Manifest, load_all};
 use crate::vault::{READ_TOOLS, Vault, note_tags, parse_hits};
@@ -129,7 +129,7 @@ impl TurbidMcp {
     }
 
     fn privacy(&self) -> Option<&Arc<PrivacyGuard>> {
-        if self.resolved.config.features.privacy_routing {
+        if self.resolved.privacy_checked() {
             self.privacy.as_ref()
         } else {
             None
@@ -378,14 +378,26 @@ impl TurbidMcp {
             },
             None => Vec::new(),
         };
+        let mut hits = hits;
         if let Some(guard) = self.privacy()
             && let Some(vault) = self.vault()
         {
-            for hit in &hits {
-                if let Err(e) = note_privacy(vault, guard, &hit.path).await {
-                    tracing::warn!(error = %e, "could not check a vault hit for local-only content");
+            // A local-only hit, or one that could not be checked, does not ground the answer
+            // (the answer goes back to Claude) unless privacy.allow_summaries lets it.
+            let mut kept = Vec::with_capacity(hits.len());
+            for hit in hits {
+                let local = match note_privacy(vault, guard, &hit.path).await {
+                    Ok(local) => local,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not check a vault hit for local-only content; treating it as local-only");
+                        true
+                    }
+                };
+                if !local || self.resolved.config.privacy.allow_summaries {
+                    kept.push(hit);
                 }
             }
+            hits = kept;
         }
         if hits.is_empty() {
             return self.complete(backend, "local_ask", None, prompt).await;
@@ -906,7 +918,11 @@ impl ExternalTool for VaultSearch {
                                 .push(format!("vault:{}", hit.path)),
                             Ok(false) => {}
                             Err(e) => {
-                                tracing::warn!(error = %e, "could not check a vault hit for local-only content");
+                                tracing::warn!(error = %e, "could not check a vault hit for local-only content; treating it as local-only");
+                                self.local_only
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .push(format!("vault:{}", hit.path));
                             }
                         }
                     }
