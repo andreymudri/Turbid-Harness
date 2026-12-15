@@ -394,7 +394,10 @@ impl Engine {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(true)
+            // Its own process group: a Ctrl+C or Ctrl+Z typed while the chat lends the
+            // terminal to an editor must not reach Claude Code.
+            .process_group(0);
         for k in &self.spec.env_remove {
             cmd.env_remove(k);
         }
@@ -494,8 +497,11 @@ impl Engine {
                 }
             }
             Inbound::User(u) if u.is_replay => {
-                if let Some(id) = &u.uuid {
-                    let _ = self.journal.ack(id);
+                if let Some(id) = &u.uuid
+                    && let Err(e) = self.journal.ack(id)
+                {
+                    // It will be sent again after a restart.
+                    tracing::warn!(error = %e, "could not mark a message as echoed in the journal");
                 }
             }
             Inbound::Result(_) => self.backoff.progress(),
