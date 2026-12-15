@@ -341,6 +341,7 @@ async fn status_lists_backends_with_busy_and_queued() {
     let off = &s["backends"][1];
     assert_eq!(off["enabled"], false);
     assert_eq!(s["features"]["vault"], true);
+    assert_eq!(s["inflight"], 0);
 
     // Two infers on a one-slot backend: one runs, one waits.
     let mut a = d.conn().await;

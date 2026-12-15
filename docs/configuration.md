@@ -87,7 +87,7 @@ Every capability is a toggle (ADR-015). A feature that is off costs nothing at r
 | `self_repair` | `"manual"` | `off` or `manual`; `scheduled` is reserved and for now behaves like `manual` |
 | `vault` | `true` | Re-expose vault-mcp read-only and ground `local_ask` in it |
 | `socket_activation` | `true` | Allow systemd socket activation of the daemon |
-| `self_update` | `"notify"` | Reserved: accepted but has no effect yet (ADR-022 is deferred) |
+| `self_update` | `"notify"` | Reserved: accepted but has no effect yet; update with `turbid update` |
 | `otel` | `false` | OpenTelemetry export (M3) |
 | `served_context` | `true` | Learn the context a local server really serves, cap the prompt limit to it, and flag answers that look truncated |
 | `command_risk` | `true` | Rate every `Bash` tool call from a local model by what it could destroy, and act on `command_risk.action` |

@@ -12,7 +12,8 @@ para um modelo local ou para o Claude com uma API key da Anthropic, veja
 
 ## O que você precisa
 
-- Linux e um toolchain Rust (1.97 ou mais novo) para compilar o turbid.
+- Linux x64 com Node.js para instalar o turbid pelo npm, ou um toolchain Rust (1.97 ou mais novo)
+  para compilar do código-fonte.
 - Um servidor de modelos local: [Ollama](https://ollama.com) em `http://127.0.0.1:11434`, um
   servidor llama.cpp em `http://127.0.0.1:8080`, [vLLM](https://docs.vllm.ai) em `:8000`,
   [SGLang](https://docs.sglang.ai) em `:30000` ou [LM Studio](https://lmstudio.ai) em `:1234`,
@@ -23,10 +24,29 @@ para um modelo local ou para o Claude com uma API key da Anthropic, veja
 ## Instalação
 
 ```sh
+npm i -g @andreymudri/turbid
+```
+
+Isso instala um binário `turbid` já compilado e linkado estaticamente para Linux x64; o npm o põe
+no seu `PATH` e nenhum Node roda quando você o usa. Para compilar do código-fonte:
+
+```sh
 cargo install --path crates/turbid-cli
 ```
 
 Isso compila o binário `turbid` em `~/.cargo/bin`.
+
+### Atualizar: `turbid update`
+
+O `turbid update --check` mostra a sua versão e a mais recente no npm. O `turbid update` instala a
+mais recente com `npm install -g @andreymudri/turbid@<versão>`, confere que o binário passou a
+informá-la e então para o daemon se ele estiver ocioso, para que o próximo `turbid run` (ou o
+socket do systemd) suba a versão nova. Um daemon ainda atendendo requisições continua rodando, com
+um aviso para rodar `turbid daemon stop` quando elas terminarem.
+
+Ele só atualiza uma instalação do npm. Um binário compilado com `cargo install` não é tocado: o
+comando diz onde ele está e como trocar para o npm ou recompilar. Ele nunca roda `sudo`; quando o
+npm não consegue escrever na pasta global, ajuste o prefixo do npm.
 
 ## Configuração inicial: `turbid init`
 

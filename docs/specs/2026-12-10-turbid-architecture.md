@@ -261,7 +261,7 @@ Proposals appear on a sixth TUI screen, **Proposals**, and with `/turbid:proposa
 
 ## ADR-022: Signed releases and self-update
 
-**Status:** deferred. `self_update` is accepted in config but has no effect yet; releases are not signed and there is no `turbid update`. Reopens when a second user installs Turbid from a release.
+**Status:** partly accepted (2026-12-15, `docs/specs/2026-12-15-npm-release-design.md`). Releases publish `@andreymudri/turbid` to npm from CI with provenance (trusted publishing), and `turbid update` installs the latest one. Sigstore-signed binaries, the SBOM, the AUR and the `self_update` notify/auto modes stay deferred.
 
 **Decision.** Releases are built with cargo-dist, signed with Sigstore, ship an SBOM, and publish through GitHub Releases, an install script and the AUR. `turbid update` verifies the signature before replacing the binary. Dependencies are pinned and audited with `cargo deny` in CI.
 
@@ -355,6 +355,7 @@ The first matching route wins. A target only receives a class once its probe sco
 | `turbid config explain` | Print the effective layered policy |
 | `turbid mcp` | Run the MCP server on stdio (registered by `turbid run`) |
 | `turbid statusline` | Print the Claude Code status line |
+| `turbid update [--check]` | Update an npm install to the latest release |
 | `turbid daemon` | Run the daemon in the foreground, for systemd user units |
 | `turbid daemon stop` / `status` | Stop the daemon, or show whether it runs |
 | `turbid plugins` | Choose which Claude Code plugins load in Claude and local-only runs |
@@ -381,6 +382,6 @@ Deferred, each with what reopens it:
 | macOS and Windows | Andrey uses Linux | He or another user runs another OS |
 | Hardware-fit advisor | Little value before an upgrade decision | Andrey shops for a GPU or Spark |
 | Shared team configs | Single user | A second person uses Turbid |
-| Signed releases and self-update (ADR-022) | One user builds from source; `self_update` is accepted but does nothing | A second user installs Turbid from a release |
+| Signed binaries, SBOM and AUR (ADR-022) | npm provenance covers the one channel; `self_update` is accepted but does nothing | A second distribution channel is wanted |
 
 **Trade-off accepted:** in subscription mode Claude decides when to call a local tool, so the MVP cannot offload Claude Code's own background traffic. That offload arrives with API-key routing in M2.

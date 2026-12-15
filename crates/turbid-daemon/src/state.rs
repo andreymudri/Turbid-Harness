@@ -508,6 +508,7 @@ impl Shared {
             pins: self.routing.pins(),
             escalations: lock(&self.cooloffs).views(),
             open_incidents: self.open_incidents(),
+            inflight: self.inflight.load(Ordering::SeqCst),
         }
     }
 

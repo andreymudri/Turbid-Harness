@@ -66,16 +66,19 @@ Status: pre-release, under active development. Nothing is published yet.
 
 ## Quick start
 
-You need Linux, a Rust toolchain, a local model server (Ollama, llama.cpp, vLLM, SGLang or LM
-Studio) with a model available, and Claude Code logged in with your subscription.
+You need Linux x64 with Node.js (for npm), a local model server (Ollama, llama.cpp, vLLM, SGLang
+or LM Studio) with a model available, and Claude Code logged in with your subscription.
 
 ```sh
-cargo install --path crates/turbid-cli   # builds the `turbid` binary
+npm i -g @andreymudri/turbid              # installs the prebuilt `turbid` binary
 turbid init                               # detects your server, writes ~/.config/turbid/config.toml
 turbid doctor                             # checks backends, context, GPU, Claude Code, daemon
 turbid run                                # opens Turbid's chat over Claude Code, tools wired in
 turbid                                    # opens the dashboard (TUI)
 ```
+
+To build from source instead, use `cargo install --path crates/turbid-cli` (Rust 1.97 or newer).
+`turbid update` moves an npm install to the latest release.
 
 Use `turbid run` wherever you would type `claude`. It opens Turbid's own chat, a terminal
 interface that drives Claude Code headless with your login, plugins and tools, and switches the
@@ -97,6 +100,17 @@ is in [docs/usage.md](docs/usage.md). Every config key is in
 the bench and `cargo deny`) on your machine at low priority, so a push only goes out green:
 `scripts/ci-local.sh check` runs one job, and `CI_LOCAL_JOBS` sets cargo's `-j` (default 4).
 The `deny` job needs `cargo-deny` installed.
+
+Releases: a PR that sets a version without a suffix (`0.2.0`, not `0.2.0-dev`) in `Cargo.toml`
+releases it when it merges. `.github/workflows/release.yml` builds a static linux-x64 binary,
+publishes `@andreymudri/turbid` to npm through trusted publishing (with provenance, no token),
+then tags `v<version>` and creates the GitHub Release. Before the first release, once:
+
+1. from a real terminal (npm's passkey 2FA needs one), publish a placeholder `0.0.0`: a folder
+   with a `package.json` naming `@andreymudri/turbid` at `0.0.0` and this README, then
+   `npm publish --access public`;
+2. `npm trust github @andreymudri/turbid --file release.yml --repo andreymudri/Turbid-Harness --allow-publish`;
+3. within two days (an unused registration expires), merge the PR that bumps the version.
 
 ## License
 

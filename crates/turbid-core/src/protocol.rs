@@ -219,6 +219,10 @@ pub struct StatusReport {
     /// Incidents in the `open` state.
     #[serde(default)]
     pub open_incidents: u32,
+    /// Requests the daemon is serving now (proxied, or a shadow run); MCP calls show as
+    /// `busy` and `queued` on their backends instead.
+    #[serde(default)]
+    pub inflight: u32,
 }
 
 /// Why a request went where it did.

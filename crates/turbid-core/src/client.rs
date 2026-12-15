@@ -683,6 +683,7 @@ mod tests {
             pins: vec![],
             escalations: vec![],
             open_incidents: 0,
+            inflight: 0,
         };
         let r2 = report.clone();
         let f = fake(
