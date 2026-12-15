@@ -59,6 +59,8 @@ use crate::state::{InflightGuard, Shared, lock, now_ms};
 
 /// Silence on a local stream after which a `ping` frame is sent.
 pub(crate) const PING_EVERY: Duration = Duration::from_secs(5);
+/// How often a non-streaming request checks whether its client hung up.
+const HANGUP_CHECK: Duration = Duration::from_secs(1);
 /// Largest request body accepted.
 const BODY_LIMIT: usize = 64 * 1024 * 1024;
 /// Most bytes of a non-streaming Claude answer kept to read its usage.
@@ -855,6 +857,11 @@ impl Sink {
         self.last_sent = Instant::now();
         self.tx.send(Out::Chunk(b)).await.map_err(|_| Gone)
     }
+    /// Ends the response: what was sent still reaches the client, and the body ends
+    /// now, not when the job finishes its bookkeeping.
+    fn close(&mut self) {
+        self.tx.close_channel();
+    }
     async fn ping(&mut self) -> Result<(), Gone> {
         self.sse_head().await?;
         self.chunk(turbid_backends::sse::ping()).await
@@ -965,6 +972,21 @@ impl Usage {
         self.tokens_in
             .saturating_add(self.cache_read.unwrap_or(0))
             .saturating_add(self.cache_creation.unwrap_or(0))
+    }
+}
+
+/// An event's data, parsed only when something reads it: usage and errors always,
+/// everything else only for a capture.
+fn event_data(ev: &turbid_backends::sse::SseEvent, all: bool) -> Value {
+    if all
+        || matches!(
+            ev.event.as_str(),
+            "message_start" | "message_delta" | "error"
+        )
+    {
+        serde_json::from_str(&ev.data).unwrap_or(Value::Null)
+    } else {
+        Value::Null
     }
 }
 
@@ -1083,14 +1105,22 @@ impl Job {
             let f = f.clone();
             let _ = self.sink.fail(&f).await;
         }
+        self.sink.close();
         self.finish_failed(&failed, &usage, None);
     }
 
-    /// Waits for `fut`, sending pings every 5 s of silence when streaming.
+    /// Waits for `fut`, sending pings every 5 s of silence when streaming; without a
+    /// stream there is nothing to ping with, so the client is watched for a hang-up.
     async fn with_pings<F: std::future::Future>(&mut self, fut: F) -> Result<F::Output, Gone> {
         tokio::pin!(fut);
         if !self.stream {
-            return Ok(fut.await);
+            loop {
+                match tokio::time::timeout(HANGUP_CHECK, &mut fut).await {
+                    Ok(v) => return Ok(v),
+                    Err(_) if self.sink.tx.is_closed() => return Err(Gone),
+                    Err(_) => {}
+                }
+            }
         }
         loop {
             match tokio::time::timeout(PING_EVERY, &mut fut).await {
@@ -1205,7 +1235,8 @@ impl Job {
         let headers = self.p.headers.clone();
         let mut retried = false;
         let raw = loop {
-            let call = backend.messages_raw(body.clone(), &headers);
+            // A retry rebuilds the body, so this one can be handed over.
+            let call = backend.messages_raw(std::mem::take(&mut body), &headers);
             // `answered`: the backend answered with an error status instead of the call
             // failing; Claude Code then hears only that the model is unavailable.
             let (e, answered) = match self.with_pings(call).await {
@@ -1250,6 +1281,9 @@ impl Job {
         } else {
             self.local_json(target, raw, usage).await
         };
+        if !matches!(attempt, Attempt::Retry(_)) {
+            self.sink.close();
+        }
         self.stream_end(target, &attempt).await;
         if let Some(reuse) = prefix.as_mut() {
             if let Some(n) = usage.cache_read {
@@ -1823,7 +1857,7 @@ impl Job {
                     break;
                 };
                 for ev in parser.push(&chunk) {
-                    let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
+                    let data = event_data(&ev, answer.is_some());
                     usage.see(&ev.event, &data, self.started);
                     if let Some(a) = answer.as_mut() {
                         a.see(&ev.event, &data);
@@ -1881,7 +1915,7 @@ impl Job {
             };
             if is_sse {
                 for ev in parser.push(&chunk) {
-                    let data: Value = serde_json::from_str(&ev.data).unwrap_or(Value::Null);
+                    let data = event_data(&ev, answer.is_some());
                     usage.see(&ev.event, &data, self.started);
                     if let Some(a) = answer.as_mut() {
                         a.see(&ev.event, &data);
@@ -1897,6 +1931,7 @@ impl Job {
                 return Attempt::Gone;
             }
         }
+        self.sink.close();
         if let Some(f) = streamed_error {
             return Attempt::Broken(f);
         }

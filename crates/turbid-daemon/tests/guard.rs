@@ -1406,6 +1406,54 @@ async fn a_stream_end_plugin_asking_to_escalate_starts_a_cooloff() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_ends_before_a_slow_stream_end_plugin_returns() {
+    if !have_python() {
+        return;
+    }
+    let json_answer = message(
+        "qwen3:8b",
+        json!([{"type": "text", "text": "fine"}]),
+        "end_turn",
+    );
+    for (stream, ollama) in [
+        (true, ollama_sse(local_text("fine")).await),
+        (
+            false,
+            ollama_with(200, json_answer.to_string(), "application/json").await,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = plugin(
+            dir.path(),
+            "slow",
+            "time.sleep(4)\nreply(msg, {\"escalate\": False})",
+        );
+        let anthropic = anthropic_mock().await;
+        let p = start(&config(
+            &ollama.uri(),
+            &anthropic.uri(),
+            "",
+            &format!(
+                "[plugins]\nstream_end = [\"{slow}\"]\nbudget_ms = 8000\n\n{}",
+                route(&["main"], MAIN_LOCAL_FIRST)
+            ),
+        ))
+        .await;
+        plugin_ready(dir.path(), "slow").await;
+        let started = Instant::now();
+        let (status, body) = p.ask("main", None, &request("go", stream)).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("fine"), "stream {stream}: {body}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stream {stream}: the answer waited {:?} for the plugin",
+            started.elapsed()
+        );
+        p.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn event_plugins_receive_every_trace() {
     if !have_python() {
         return;
