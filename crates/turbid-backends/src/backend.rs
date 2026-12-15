@@ -257,11 +257,20 @@ pub(crate) fn trim_url(url: &str) -> &str {
     url.trim_end_matches('/')
 }
 
-/// The HTTP client every adapter uses: 2 s to connect, 600 s per request.
+/// The longest a backend may stay silent before its answer starts: a large prompt can take
+/// minutes to process locally.
+pub(crate) const FIRST_BYTE_LIMIT: Duration = Duration::from_secs(600);
+
+/// The longest a streamed body may stay silent once it has started.
+pub(crate) const STREAM_IDLE_LIMIT: Duration = Duration::from_secs(120);
+
+/// The HTTP client every adapter uses: 2 s to connect, and no read may wait longer than
+/// [`FIRST_BYTE_LIMIT`]. There is no deadline for a whole request, so a long answer that
+/// keeps arriving is never cut off; [`byte_stream`] catches a stream that stalls.
 pub(crate) fn http_client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(600))
+        .read_timeout(FIRST_BYTE_LIMIT)
         .build()
         .map_err(|e| anyhow::anyhow!("could not set up the HTTP client ({e}); check the TLS setup"))
 }
@@ -520,14 +529,55 @@ pub(crate) fn pick_headers(
         .collect()
 }
 
-/// The body of `resp` as a [`ByteStream`]; a broken connection mid-body is
-/// [`BackendError::Unreachable`].
+/// The body of `resp` as a [`ByteStream`]; a broken connection mid-body, or one silent for
+/// [`STREAM_IDLE_LIMIT`] after its first chunk, is [`BackendError::Unreachable`].
 pub(crate) fn byte_stream(resp: reqwest::Response) -> ByteStream {
-    Box::pin(
+    idle_stream(
         resp.bytes_stream().map(|r| {
             r.map_err(|e| BackendError::Unreachable(format!("the stream broke off ({e})")))
         }),
+        FIRST_BYTE_LIMIT,
+        STREAM_IDLE_LIMIT,
     )
+}
+
+/// `inner`, ended with an error when its first chunk takes longer than `first` or a later
+/// one longer than `idle`.
+fn idle_stream<S>(inner: S, first: Duration, idle: Duration) -> ByteStream
+where
+    S: futures::Stream<Item = Result<Bytes, BackendError>> + Send + 'static,
+{
+    struct State<S> {
+        inner: std::pin::Pin<Box<S>>,
+        started: bool,
+        done: bool,
+    }
+    let state = State {
+        inner: Box::pin(inner),
+        started: false,
+        done: false,
+    };
+    Box::pin(futures::stream::unfold(state, move |mut st| async move {
+        if st.done {
+            return None;
+        }
+        let limit = if st.started { idle } else { first };
+        match tokio::time::timeout(limit, st.inner.next()).await {
+            Ok(Some(item)) => {
+                st.started = true;
+                Some((item, st))
+            }
+            Ok(None) => None,
+            Err(_) => {
+                st.done = true;
+                let e = BackendError::Unreachable(format!(
+                    "the stream stalled: nothing arrived for {} s",
+                    limit.as_secs_f64().round()
+                ));
+                Some((Err(e), st))
+            }
+        }
+    }))
 }
 
 fn fill_defaults(
@@ -557,6 +607,40 @@ pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunk(t: &str) -> Result<Bytes, BackendError> {
+        Ok(Bytes::from(t.to_owned()))
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_goes_quiet_after_its_first_chunk_fails_after_the_idle_limit() {
+        let inner = futures::stream::iter([chunk("a")]).chain(futures::stream::pending());
+        let mut s = idle_stream(inner, Duration::from_secs(5), Duration::from_millis(50));
+        assert_eq!(s.next().await.unwrap().unwrap(), "a");
+        let started = std::time::Instant::now();
+        let e = s.next().await.unwrap().unwrap_err();
+        assert!(e.to_string().contains("stalled"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_slow_first_chunk_and_a_long_steady_stream_are_not_cut() {
+        let inner = futures::stream::unfold(0u32, |n| async move {
+            if n == 10 {
+                return None;
+            }
+            let wait = if n == 0 { 150 } else { 20 };
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            Some((chunk("x"), n + 1))
+        });
+        // The first chunk may take longer than the idle limit; the whole stream lasts far
+        // longer than it.
+        let s = idle_stream(inner, Duration::from_secs(5), Duration::from_millis(100));
+        let got: Vec<_> = s.collect().await;
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(Result::is_ok));
+    }
     use serde_json::json;
     use turbid_core::config::{BackendConfig, BackendKind};
 

@@ -323,6 +323,11 @@ não recebe. Para um servidor que exige uma API key, defina `api_key_env` no bac
 de uma variável de ambiente que guarda a chave; o Turbid então manda
 `Authorization: Bearer <chave>` (nada quando a variável não está definida ou está vazia).
 
+Todo backend, a Anthropic inclusive, tem 2 s para aceitar a conexão e até 10 minutos para
+começar a responder (um prompt grande pode levar esse tempo para ser processado localmente).
+Não há limite para a duração de uma resposta inteira: um stream que continua chegando nunca é
+cortado, e um que fica 2 minutos em silêncio depois de começar falha como stream interrompido.
+
 ## Contexto servido e truncamento
 
 O `context` de um backend na config é opcional. Sem valor, o Turbid acompanha a janela que o

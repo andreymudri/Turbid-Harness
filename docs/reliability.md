@@ -308,6 +308,11 @@ For a server that needs an API key, set `api_key_env` on the backend to the name
 environment variable holding it; Turbid then sends `Authorization: Bearer <key>` (nothing when
 the variable is unset or empty).
 
+Every backend, Anthropic included, gets 2 s to accept a connection and up to 10 minutes to
+start answering (a large prompt can take that long to process locally). There is no limit on
+how long a whole answer takes: a stream that keeps arriving is never cut off, and one that goes
+silent for 2 minutes after it started fails as a broken stream.
+
 ## Served context and truncation
 
 A backend's `context` in the config is optional. Unset, Turbid follows the window the server

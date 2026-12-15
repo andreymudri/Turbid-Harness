@@ -139,7 +139,12 @@ pub struct SseParser {
     buf: Vec<u8>,
     event: Option<String>,
     data: Vec<String>,
+    /// The rest of a line dropped for its size is still to come: ignore up to its end.
+    skip_rest: bool,
 }
+
+/// The longest SSE line kept; a longer one is dropped.
+pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 impl SseParser {
     pub fn new() -> Self {
@@ -150,36 +155,61 @@ impl SseParser {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(nl) = self.buf.iter().position(|b| *b == b'\n') {
-            let mut line: Vec<u8> = self.buf.drain(..=nl).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
+        let mut start = 0;
+        while let Some(at) = self.buf[start..].iter().position(|b| *b == b'\n') {
+            let nl = start + at;
+            let mut end = nl;
+            if end > start && self.buf[end - 1] == b'\r' {
+                end -= 1;
             }
-            let line = String::from_utf8_lossy(&line);
-            if line.is_empty() {
-                if !self.data.is_empty() || self.event.is_some() {
-                    out.push(SseEvent {
-                        event: self.event.take().unwrap_or_else(|| "message".to_owned()),
-                        data: std::mem::take(&mut self.data).join("\n"),
-                    });
-                }
-                continue;
-            }
-            if line.starts_with(':') {
-                continue;
-            }
-            let (field, value) = match line.split_once(':') {
-                Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
-                None => (line.as_ref(), ""),
-            };
-            match field {
-                "event" => self.event = Some(value.to_owned()),
-                "data" => self.data.push(value.to_owned()),
-                _ => {}
-            }
+            let line = String::from_utf8_lossy(&self.buf[start..end]).into_owned();
+            start = nl + 1;
+            self.line(&line, &mut out);
+        }
+        // One shift of the leftover partial line per push, not one per line.
+        self.buf.drain(..start);
+        if self.buf.len() > MAX_LINE_BYTES {
+            tracing::warn!(
+                bytes = self.buf.len(),
+                "an SSE line passed the size cap; dropping it"
+            );
+            self.buf.clear();
+            self.skip_rest = true;
         }
         out
+    }
+
+    /// Bytes held for a line not yet complete.
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn line(&mut self, line: &str, out: &mut Vec<SseEvent>) {
+        if std::mem::take(&mut self.skip_rest) {
+            // The tail of a line dropped for its size.
+            return;
+        }
+        if line.is_empty() {
+            if !self.data.is_empty() || self.event.is_some() {
+                out.push(SseEvent {
+                    event: self.event.take().unwrap_or_else(|| "message".to_owned()),
+                    data: std::mem::take(&mut self.data).join("\n"),
+                });
+            }
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => self.event = Some(value.to_owned()),
+            "data" => self.data.push(value.to_owned()),
+            _ => {}
+        }
     }
 }
 
@@ -194,6 +224,33 @@ mod tests {
 
     fn data(e: &SseEvent) -> Value {
         serde_json::from_str(&e.data).unwrap()
+    }
+
+    #[test]
+    fn many_lines_in_one_chunk_parse_in_order() {
+        let mut text = String::new();
+        for i in 0..5000 {
+            text.push_str(&format!("event: e{i}\r\ndata: {i}\r\n\r\n"));
+        }
+        let mut p = SseParser::new();
+        // Split mid-line so a partial line is carried over.
+        let (a, b) = text.as_bytes().split_at(text.len() / 2 + 3);
+        let mut events = p.push(a);
+        events.extend(p.push(b));
+        assert_eq!(events.len(), 5000);
+        assert_eq!(events[0].event, "e0");
+        assert_eq!(events[4999].data, "4999");
+    }
+
+    #[test]
+    fn a_line_past_the_cap_is_dropped_and_parsing_recovers() {
+        let mut p = SseParser::new();
+        let huge = vec![b'x'; MAX_LINE_BYTES + 10];
+        assert!(p.push(b"data: ").is_empty());
+        assert!(p.push(&huge).is_empty());
+        assert!(p.buffered() <= MAX_LINE_BYTES);
+        let events = p.push(b"\n\nevent: ok\ndata: 1\n\n");
+        assert_eq!(events.last().map(|e| e.event.as_str()), Some("ok"));
     }
 
     #[test]
