@@ -30,7 +30,7 @@ takes the colour of the route each turn ran on, so a switch is visible where it 
 Answers are rendered markdown (headings, lists, tables, quotes, code blocks, inline code). A
 `▌` cursor follows a streaming answer.
 
-**Tool runs fold.** Finished tool calls collapse to one line (`▸ 3 tools ✓ Read config.rs …`);
+**Tool runs fold.** Tool calls show as one line from the start, with each tool's status (`▸ 3 tools ✓ Read config.rs …`);
 an edit shows its diff when opened. Earlier sessions (for example the local turns left behind
 by a switch to Claude) fold to one line each and are never sent. Alt+↑/↓ walk the folded
 groups, Enter opens or closes the selected one, Esc stops selecting. A search hit inside a

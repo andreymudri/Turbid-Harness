@@ -42,13 +42,13 @@ expression: text(&b)
 
 
 
+
 ── 1 · claude · … ────────────────────────────────────────────────────────────────────────────────────────────────
 ◉ Create hello.txt with hi
 ┃
 ┃ I'll create the file.
 ┃
-◆ ? Write(/nonexistent/turbid-test/hello.txt)
-┃   ⎿ +1 -0 /nonexistent/turbid-test/hello.txt
+┃ ▸ 1 tool  ? Write hello.txt +1 −0
 
 ─ Edit file ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  Claude wants to use Write(/nonexistent/turbid-test/hello.txt)
