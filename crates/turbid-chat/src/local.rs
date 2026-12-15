@@ -13,6 +13,8 @@ use turbid_core::types::{Priority, RequestClass};
 pub enum Purpose {
     Review,
     Recap,
+    Btw,
+    Handoff,
 }
 
 impl Purpose {
@@ -21,6 +23,8 @@ impl Purpose {
         match self {
             Self::Review => "chat:review",
             Self::Recap => "chat:recap",
+            Self::Btw => "chat:btw",
+            Self::Handoff => "chat:handoff",
         }
     }
 }
@@ -33,6 +37,14 @@ first. No preamble and no summary. If there is nothing worth fixing, answer exac
 pub const RECAP_SYSTEM: &str = "You are given the latest part of a coding session between a user \
 and an assistant. In one sentence of at most 30 words, say what the session is working on and \
 where it stopped. No preamble.";
+
+pub const BTW_SYSTEM: &str = "You are given the latest part of a coding session between a user \
+and an assistant, then a side question from the user. Answer the question briefly and directly, \
+from the session where you can. No preamble.";
+
+pub const HANDOFF_SYSTEM: &str = "You are given the latest part of a coding session between a \
+user and an assistant. Write a handoff note for a fresh session that continues the work: the \
+goal, what is done, what is left, and the files involved. Short bullet points, no preamble.";
 
 /// Diffs larger than this are cut.
 pub const MAX_DIFF: usize = 200 * 1024;
@@ -69,9 +81,16 @@ pub fn recap_prompt(t: &Transcript) -> Option<String> {
         .blocks
         .iter()
         .any(|b| matches!(&b.kind, Kind::Assistant { text, .. } if !text.trim().is_empty()));
-    if !answered {
-        return None;
-    }
+    answered.then(|| context(t))
+}
+
+/// The prompt for `/btw`: the latest blocks, then the question.
+pub fn btw_prompt(t: &Transcript, question: &str) -> String {
+    format!("{}Question: {question}", context(t))
+}
+
+/// The latest blocks as text: user and assistant messages, tools by name.
+fn context(t: &Transcript) -> String {
     let start = t.blocks.len().saturating_sub(RECAP_BLOCKS);
     let mut out = String::new();
     for b in &t.blocks[start..] {
@@ -84,7 +103,7 @@ pub fn recap_prompt(t: &Transcript) -> Option<String> {
             _ => {}
         }
     }
-    Some(out)
+    out
 }
 
 /// One message, at most 2000 characters.

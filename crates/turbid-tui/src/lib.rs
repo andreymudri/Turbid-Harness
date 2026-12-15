@@ -658,7 +658,7 @@ pub fn day_start_ms(now_ms: i64, utc_offset_s: i32) -> i64 {
 }
 
 /// The local UTC offset from `date +%z`; 0 (UTC) when that fails.
-async fn local_utc_offset() -> i32 {
+pub async fn local_utc_offset() -> i32 {
     let output = tokio::time::timeout(
         Duration::from_millis(500),
         tokio::process::Command::new("date").arg("+%z").output(),

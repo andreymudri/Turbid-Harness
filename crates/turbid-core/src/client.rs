@@ -114,6 +114,14 @@ impl ControlClient {
     pub async fn recent_traces(&self, limit: u32) -> anyhow::Result<Vec<TraceRecord>> {
         self.call(Method::RecentTraces { limit }).await
     }
+    /// Trace totals per interval (see [`Method::DayTotals`]).
+    pub async fn day_totals(
+        &self,
+        starts_ms: Vec<i64>,
+        end_ms: i64,
+    ) -> anyhow::Result<Vec<crate::trace::Totals>> {
+        self.call(Method::DayTotals { starts_ms, end_ms }).await
+    }
     pub async fn set_live(&self, key: &str, value: serde_json::Value) -> anyhow::Result<()> {
         self.call_unit(Method::SetLive {
             key: key.to_owned(),

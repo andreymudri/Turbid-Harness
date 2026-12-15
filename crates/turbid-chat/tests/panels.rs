@@ -8,6 +8,7 @@ use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 use turbid_chat::commands::PickKind;
 use turbid_chat::state::{ChatState, Effect, Msg, PROMPT_ARM_MS, update};
+use turbid_chat::transcript::Kind;
 use turbid_chat::view;
 use turbid_engine::EngineEvent;
 use turbid_engine::protocol::{ControlOut, Inbound, PermissionAnswer};
@@ -249,4 +250,72 @@ fn the_menu_and_pickers_are_drawn() {
     let text = screen(&mut s, 80, 24);
     assert!(text.contains("Resume a session"), "{text}");
     assert!(text.contains("maybe local (unavailable)"), "{text}");
+}
+
+#[test]
+fn a_plan_can_be_approved_to_run_on_a_local_model() {
+    // Without a local route there is no such choice.
+    let mut s = ready();
+    s.status.permission_mode = "plan".into();
+    plan_ask(&mut s);
+    assert_eq!(s.prompts[0].choices().len(), 3);
+
+    let mut s = ready();
+    s.routes = vec!["claude".into(), "local:qwen".into()];
+    s.status.permission_mode = "plan".into();
+    update(
+        &mut s,
+        line(json!({"type": "system", "subtype": "init", "session_id": "sess-1", "model": "opus"})),
+    );
+    plan_ask(&mut s);
+    assert_eq!(
+        s.prompts[0].choices(),
+        vec![
+            "Yes, and auto-accept edits".to_owned(),
+            "Yes, and manually approve edits".to_owned(),
+            "Yes, and run it on local:qwen".to_owned(),
+            "No, keep planning (esc)".to_owned(),
+        ]
+    );
+    let fx = update(&mut s, key(KeyCode::Char('3')));
+    assert!(matches!(
+        &fx[0],
+        Effect::Permission {
+            answer: PermissionAnswer::Allow { .. },
+            ..
+        }
+    ));
+    let relaunch = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::Relaunch { request, new_chat } => Some((request.clone(), *new_chat)),
+            _ => None,
+        })
+        .expect("a route switch");
+    assert_eq!(
+        relaunch.0.route,
+        turbid_chat::RouteChoice::Local("qwen".into())
+    );
+    assert_eq!(relaunch.0.resume.as_deref(), Some("sess-1"));
+    assert!(!relaunch.1, "the same conversation goes on");
+    assert_eq!(s.status.permission_mode, "acceptEdits");
+    // The plan goes on with a queued message once the local child is up.
+    let queued = s.transcript.blocks.iter().any(|b| {
+        matches!(&b.kind, Kind::User { text, queued: true, .. } if text == "Go ahead with the plan.")
+    });
+    assert!(queued);
+
+    // Keep planning is still the last choice.
+    let mut s = ready();
+    s.routes = vec!["claude".into(), "local:qwen".into()];
+    s.status.permission_mode = "plan".into();
+    plan_ask(&mut s);
+    let fx = update(&mut s, key(KeyCode::Char('4')));
+    assert!(matches!(
+        &fx[..],
+        [Effect::Permission {
+            answer: PermissionAnswer::Deny { .. },
+            ..
+        }]
+    ));
 }

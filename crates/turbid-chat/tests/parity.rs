@@ -779,3 +779,197 @@ fn coming_back_after_a_long_time_away_brings_a_recap_once() {
     s.now_ms = 900_000;
     assert!(!recap(&update(&mut s, Msg::Focus(true))));
 }
+
+#[test]
+fn btw_answers_in_a_box_that_esc_closes() {
+    let mut s = on("claude");
+    assert!(enter(&mut s, "/btw").is_empty());
+    assert!(notices(&s).contains("Usage: /btw"), "{}", notices(&s));
+
+    enter(&mut s, "fix the login bug");
+    answer(&mut s, "m1", "Found it in auth.rs.");
+    let blocks = s.transcript.blocks.len();
+    match enter(&mut s, "/btw which file was it?").as_slice() {
+        [
+            Effect::AskLocal {
+                purpose: Purpose::Btw,
+                prompt,
+                ..
+            },
+        ] => {
+            assert!(prompt.contains("Found it in auth.rs."), "{prompt}");
+            assert!(prompt.ends_with("Question: which file was it?"), "{prompt}");
+        }
+        other => panic!("one AskLocal, got {other:?}"),
+    }
+    let b = s.btw.as_ref().expect("the box is open");
+    assert_eq!(b.question, "which file was it?");
+    assert!(b.answer.is_none());
+    update(
+        &mut s,
+        Msg::LocalAnswer {
+            purpose: Purpose::Btw,
+            result: Ok("auth.rs".into()),
+        },
+    );
+    assert_eq!(
+        s.btw.as_ref().and_then(|b| b.answer.clone()),
+        Some(Ok("auth.rs".into()))
+    );
+    // Nothing went into the conversation.
+    assert_eq!(s.transcript.blocks.len(), blocks);
+    // Esc closes the box, and does nothing else.
+    let fx = update(&mut s, key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(fx.is_empty(), "{fx:?}");
+    assert!(s.btw.is_none());
+    // An answer for a closed box is dropped.
+    update(
+        &mut s,
+        Msg::LocalAnswer {
+            purpose: Purpose::Btw,
+            result: Ok("late".into()),
+        },
+    );
+    assert!(s.btw.is_none());
+}
+
+#[test]
+fn handoff_starts_a_new_session_on_the_same_route_with_a_summary() {
+    let mut s = on("local:qwen");
+    assert!(enter(&mut s, "/handoff").is_empty());
+    assert!(
+        notices(&s).contains("Nothing to hand off yet"),
+        "{}",
+        notices(&s)
+    );
+
+    enter(&mut s, "fix the login bug");
+    answer(
+        &mut s,
+        "m1",
+        "Half done: the check is fixed, tests are left.",
+    );
+    assert!(matches!(
+        enter(&mut s, "/handoff").as_slice(),
+        [Effect::AskLocal {
+            purpose: Purpose::Handoff,
+            ..
+        }]
+    ));
+    let fx = update(
+        &mut s,
+        Msg::LocalAnswer {
+            purpose: Purpose::Handoff,
+            result: Ok("Goal: fix login. Left: tests.".into()),
+        },
+    );
+    let req = relaunch_of(&fx);
+    assert_eq!(req.route, RouteChoice::Local("qwen".into()));
+    assert_eq!(req.resume, None);
+    assert!(
+        matches!(fx.as_slice(), [Effect::Relaunch { new_chat: true, .. }]),
+        "{fx:?}"
+    );
+    assert_eq!(
+        s.input.text(),
+        "Continuing from an earlier session:\nGoal: fix login. Left: tests."
+    );
+    // The old conversation is gone from the screen.
+    assert!(
+        !s.transcript
+            .blocks
+            .iter()
+            .any(|b| matches!(&b.kind, Kind::Assistant { text, .. } if text.contains("Half done")))
+    );
+}
+
+use turbid_chat::panels::{DayRow, DiffView, FileDiff, Panel, StatsView};
+
+fn file(path: &str) -> FileDiff {
+    FileDiff {
+        path: path.into(),
+        added: 1,
+        removed: 0,
+        change: Some(turbid_chat::diff::Change {
+            path: path.into(),
+            hunks: vec![(String::new(), "x\n".repeat(80))],
+            first_line: Some(1),
+        }),
+        note: None,
+    }
+}
+
+#[test]
+fn diff_and_stats_open_panels_that_esc_closes() {
+    let mut s = on("claude");
+    assert_eq!(enter(&mut s, "/diff"), vec![Effect::LoadDiff]);
+    update(&mut s, Msg::Diff(Err("No changes against HEAD".into())));
+    assert!(s.panel.is_none());
+    assert!(
+        notices(&s).contains("No changes against HEAD"),
+        "{}",
+        notices(&s)
+    );
+
+    update(&mut s, Msg::Diff(Ok(vec![file("a.rs"), file("b.rs")])));
+    let sel = |s: &ChatState| match &s.panel {
+        Some(Panel::Diff(DiffView { sel, scroll, .. })) => (*sel, *scroll),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(sel(&s), (0, 0));
+    update(&mut s, key(KeyCode::Down, KeyModifiers::NONE));
+    update(&mut s, key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(sel(&s), (1, 0));
+    update(&mut s, key(KeyCode::PageDown, KeyModifiers::NONE));
+    assert!(sel(&s).1 > 0);
+    update(&mut s, key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(sel(&s), (0, 0), "another file starts at its top");
+    // Typing does not reach the input while a panel is open.
+    update(&mut s, key(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(s.input.text(), "");
+    let fx = update(&mut s, key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(fx.is_empty() && s.panel.is_none(), "{fx:?}");
+
+    assert_eq!(enter(&mut s, "/stats"), vec![Effect::LoadStats]);
+    update(
+        &mut s,
+        Msg::Stats(StatsView {
+            days: vec![DayRow {
+                label: "12-15".into(),
+                claude_in: 1000,
+                claude_out: 200,
+                local: None,
+            }],
+            note: "n".into(),
+            scroll: 0,
+        }),
+    );
+    assert!(matches!(s.panel, Some(Panel::Stats(_))));
+    update(&mut s, key(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert!(s.panel.is_none());
+}
+
+#[test]
+fn a_handoff_answer_after_a_route_switch_is_dropped() {
+    let mut s = on("local:qwen");
+    enter(&mut s, "secret local work");
+    answer(&mut s, "m1", "local answer");
+    enter(&mut s, "/handoff");
+    // Switch to Claude while the local model writes the note.
+    update(&mut s, key(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    attach(&mut s, "claude");
+    let fx = update(
+        &mut s,
+        Msg::LocalAnswer {
+            purpose: Purpose::Handoff,
+            result: Ok("SUMMARY OF LOCAL SECRET".into()),
+        },
+    );
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(s.input.text(), "");
+    assert!(
+        notices(&s).contains("handoff note was dropped"),
+        "{}",
+        notices(&s)
+    );
+}

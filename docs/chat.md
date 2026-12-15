@@ -128,6 +128,11 @@ Permission prompts take y (allow), n or Esc (deny), the number of a listed choic
 arrows and Enter. A prompt that just
 appeared ignores keys for 400 ms, so a key meant for the input never allows a tool.
 
+A plan Claude proposes on the Claude route, with a local backend enabled, can also be approved
+with "Yes, and run it on local:<backend>": the plan is allowed with edits accepted, the route
+switches to the local model in the same session, and "Go ahead with the plan." is queued for
+it. Whatever Claude was still writing is cut by the switch.
+
 ## Files and images
 
 - **`@path`**: Claude Code reads the file itself. Paths with spaces are quoted for you.
@@ -152,6 +157,10 @@ environment"), so Turbid does them itself:
 | `/rewind` | the rewind list, as Esc twice: files back to before an earlier message |
 | `/review [ref]` | a local model reviews `git diff HEAD` (or the diff against a ref) through the daemon; the findings appear in the chat and, when the input is empty, fill it as "Fix these review findings: …" to send or clear. Diffs over 200 KB are cut. Nothing goes to Claude until you press Enter |
 | `/recap` | a local model sums up where the session stopped, in one line. It also comes by itself when you come back to the terminal after `chat.recap_after_min` minutes away (15 by default; 0 turns it off) |
+| `/btw <question>` | a local model answers a side question from the recent conversation, in a box Esc closes; it works while Claude is working, and nothing goes into the conversation or to Claude |
+| `/handoff` | a local model writes a handoff note (goal, done, left, files); a fresh session starts on the same route with the note in the input, to send or edit. It never moves a local session to Claude |
+| `/diff` | a full-screen panel of the files changed against `HEAD` (`+added −removed`) and the selected file's diff: ↑↓ file, PgUp/PgDn scroll, Esc or q close. Untracked files are not listed |
+| `/stats` | a full-screen panel of the last 14 days: Claude tokens read and written (this folder's sessions that ran only on Claude, from Claude Code's own files) and local requests, tokens and cost avoided (from the daemon), with totals |
 | `/fork` | continues the conversation in a new session on the same route (`--fork-session`); the original stays in `/resume` |
 | `/rename <name>` | names the session; `/resume` and `/status` show the name |
 | `/copy [N]` | copies the last answer (or the Nth latest) to the clipboard as Markdown, through the terminal (OSC 52, works over ssh) and `wl-copy` or `xclip` when present |

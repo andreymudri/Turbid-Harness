@@ -1092,3 +1092,99 @@ fn the_usage_limit_shows_in_the_bar_and_offers_the_local_route_once() {
     update(&mut s, rate_limit("rejected", 7200, 1.0));
     assert_eq!(notice_count(&s, "Claude usage limit reached"), 2);
 }
+
+#[test]
+fn the_btw_box_draws_over_the_conversation() {
+    let mut s = on();
+    s.btw = Some(turbid_chat::state::Btw {
+        question: "which file?".into(),
+        answer: None,
+    });
+    let screen = text(&draw(&mut s, 100, 30));
+    assert!(screen.contains("btw · local model"), "{screen}");
+    assert!(screen.contains("the local model is thinking"), "{screen}");
+    s.btw = Some(turbid_chat::state::Btw {
+        question: "which file?".into(),
+        answer: Some(Ok("It was **auth.rs**.".into())),
+    });
+    let screen = text(&draw(&mut s, 100, 30));
+    assert!(screen.contains("It was auth.rs."), "{screen}");
+    assert!(screen.contains("esc closes"), "{screen}");
+}
+
+#[test]
+fn the_diff_and_stats_panels_fill_the_screen() {
+    use turbid_chat::panels::{DayRow, DiffView, FileDiff, Panel, StatsView};
+    let mut s = on();
+    s.panel = Some(Panel::Diff(DiffView {
+        files: vec![
+            FileDiff {
+                path: "src/a.rs".into(),
+                added: 1,
+                removed: 1,
+                change: Some(turbid_chat::diff::Change {
+                    path: "src/a.rs".into(),
+                    hunks: vec![("let x = 1;\n".into(), "let x = 2;\n".into())],
+                    first_line: Some(1),
+                }),
+                note: None,
+            },
+            FileDiff {
+                path: "logo.png".into(),
+                added: 0,
+                removed: 0,
+                change: None,
+                note: Some("binary".into()),
+            },
+        ],
+        sel: 0,
+        scroll: 0,
+    }));
+    let screen = text(&draw(&mut s, 100, 20));
+    assert!(screen.contains("/diff · 2 files against HEAD"), "{screen}");
+    assert!(
+        screen.contains("src/a.rs") && screen.contains("+1 −1"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("logo.png") && screen.contains("binary"),
+        "{screen}"
+    );
+    assert!(screen.contains("let x = 2;"), "{screen}");
+
+    let local = turbid_core::trace::Totals {
+        requests: 4,
+        local_requests: 3,
+        local_tokens: 9000,
+        cost_avoided_usd: 0.25,
+        escalations: 0,
+        repaired: 0,
+    };
+    s.panel = Some(Panel::Stats(StatsView {
+        days: vec![
+            DayRow {
+                label: "12-15".into(),
+                claude_in: 12_000,
+                claude_out: 3_000,
+                local: Some(local),
+            },
+            DayRow {
+                label: "12-14".into(),
+                claude_in: 0,
+                claude_out: 0,
+                local: None,
+            },
+        ],
+        note: "Claude: this folder only.".into(),
+        scroll: 0,
+    }));
+    let screen = text(&draw(&mut s, 120, 20));
+    assert!(screen.contains("/stats · last 14 days"), "{screen}");
+    assert!(
+        screen.contains("12-15") && screen.contains("12.0k") && screen.contains("$0.25"),
+        "{screen}"
+    );
+    assert!(screen.contains("12-14") && screen.contains("—"), "{screen}");
+    assert!(screen.contains("total"), "{screen}");
+    assert!(screen.contains("Claude: this folder only."), "{screen}");
+}
