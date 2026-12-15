@@ -48,7 +48,8 @@ o que a ocupa por categoria e o espaço livre. O Turbid nunca adivinha a janela 
 modelo; até o Claude Code responder, a barra de status mostra só os tokens em uso (`ctx 84.9k`).
 Ele pergunta de novo depois de cada turno, de cada compactação e de cada relançamento, com a
 contagem completa que o `/context` usa, e toma a janela que as linhas somam. A última resposta
-fica em `context-usage.json`, ao lado do journal (legível só por você), para quando o medidor e
+fica em `context-usage.json`, ao lado do journal (`~/.local/share/turbid/`, ou
+`$TURBID_HOME/data`; legível só por você), para quando o medidor e
 o `/context` discordarem.
 Alt+, e Alt+. (ou Alt+< e Alt+>) estreitam e alargam a coluna, Alt+P esconde ou mostra, e a
 borda esquerda pode ser arrastada com o mouse. A largura fica salva entre execuções
@@ -74,7 +75,13 @@ opção de permissão ou de pergunta é escolhida, uma linha do menu `/` é esco
 raciocínio abre. Na barra de status, a rota abre o seletor de rotas, o modelo abre `/model`, o
 modo avança, o medidor de contexto abre `/context`. Caminhos de arquivo e URLs nas respostas
 ficam sublinhados: um clique abre a URL no navegador e o arquivo no `$VISUAL` ou `$EDITOR` (na
-linha, quando o caminho diz `arquivo.rs:42` e o editor aceita `+N`).
+linha, quando o caminho diz `arquivo.rs:42` e o editor aceita `+N`). Um clique age quando o botão sobe sem mover.
+
+**Selecionar texto.** Arraste sobre a conversa (ou a coluna da direita) para selecionar: a seleção
+aparece invertida e é copiada quando o botão sobe, pelo terminal (OSC 52) e pelo `wl-copy` ou
+`xclip` quando existem; a barra de status diz quanto foi copiado. Ctrl+C logo depois de
+selecionar copia de novo e não interrompe nada. Shift+arrastar ainda dá a seleção do próprio
+terminal na maioria dos terminais.
 
 **A barra de status** é uma fileira de blocos: rota, modelo, modo de permissão, um medidor de
 contexto (com 100 colunas ou mais), o que o Claude Code está fazendo e as dicas. Quando uma tecla
@@ -128,7 +135,9 @@ ferramenta.
 ## Comandos
 
 Os do Turbid: `/model`, `/permissions`, `/resume`, `/route claude|local[:backend]`, `/clear`,
-`/help`, `/exit` e `/quit`. Qualquer outro `/comando` vai para o Claude Code como foi digitado.
+`/help`, `/exit` e `/quit`. `/clear`, `/resume` e uma troca de rota mantêm o modelo escolhido no
+`/model` e o modo de permissão (menos o bypass de permissões), como o `/clear` do Claude Code.
+Qualquer outro `/comando` vai para o Claude Code como foi digitado.
 
 O modo headless do Claude Code recusa alguns dos próprios comandos ("isn't available in this
 environment"), então o Turbid faz esses ele mesmo:

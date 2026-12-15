@@ -179,14 +179,24 @@ fn click(s: &mut ChatState, want: &Click) -> Vec<Effect> {
         .find(|h| &h.click == want)
         .cloned()
         .unwrap_or_else(|| panic!("no hit for {want:?}: {:?}", s.hits));
-    update(
+    // A click acts when the button comes up where it went down.
+    let mut fx = update(
         s,
         Msg::Mouse {
             kind: MouseKind::Down,
             col: hit.x,
             row: hit.y,
         },
-    )
+    );
+    fx.extend(update(
+        s,
+        Msg::Mouse {
+            kind: MouseKind::Up,
+            col: hit.x,
+            row: hit.y,
+        },
+    ));
+    fx
 }
 
 #[test]
@@ -836,4 +846,118 @@ fn the_meter_takes_the_window_its_rows_were_cut_from() {
         "categories": [{"name": "Messages", "tokens": 1, "kind": "used"}]}))
     .unwrap();
     assert_eq!((u.total, u.max), (45_400, 1_000_000));
+}
+
+fn mouse(s: &mut ChatState, kind: MouseKind, col: u16, row: u16) -> Vec<Effect> {
+    update(s, Msg::Mouse { kind, col, row })
+}
+
+fn copied(fx: &[Effect]) -> Option<String> {
+    fx.iter().find_map(|e| match e {
+        Effect::Copy(t) => Some(t.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn dragging_over_the_conversation_selects_and_copies_its_text() {
+    let mut s = on();
+    send(&mut s, "hi");
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "a1", "content": [
+            {"type": "text", "text": "first line of the answer\n\nsecond line here"}]}}),
+        ),
+    );
+    let epoch = s.context_epoch;
+    update(
+        &mut s,
+        Msg::ContextUsage {
+            epoch,
+            usage: Ok(
+                json!({"totalTokens": 9000, "maxTokens": 200_000, "categories": [
+                {"name": "Messages", "tokens": 9000, "kind": "used"},
+                {"name": "Free space", "tokens": 191_000, "kind": "free"}]}),
+            ),
+        },
+    );
+    let b = draw(&mut s, 120, 30);
+    let shown = text(&b);
+    let rows: Vec<&str> = shown.lines().collect();
+    let y0 = rows.iter().position(|r| r.contains("first line")).unwrap();
+    let y1 = rows.iter().position(|r| r.contains("second line")).unwrap();
+    let x0 = u16::try_from(rows[y0].chars().position(|c| c == 'f').unwrap()).unwrap();
+    let (y0, y1) = (u16::try_from(y0).unwrap(), u16::try_from(y1).unwrap());
+    assert!(s.side_at.is_some(), "the right column is open:\n{shown}");
+
+    assert!(mouse(&mut s, MouseKind::Down, x0, y0).is_empty());
+    mouse(&mut s, MouseKind::Drag, 119, y1);
+    let b = draw(&mut s, 120, 30);
+    // The selection shows reversed, and stops at the right column.
+    let side = s.side_at.unwrap();
+    let cell = |x: u16, y: u16| b.cell((x, y)).unwrap().modifier;
+    assert!(cell(x0, y0).contains(ratatui::style::Modifier::REVERSED));
+    assert!(!cell(side + 2, y1).contains(ratatui::style::Modifier::REVERSED));
+    let fx = mouse(&mut s, MouseKind::Up, 119, y1);
+    let got = copied(&fx).expect("copied");
+    assert_eq!(got, "first line of the answer\n\nsecond line here");
+    let shown = text(&draw(&mut s, 120, 30));
+    assert!(shown.contains("copied 42 characters"), "{shown}");
+
+    // Ctrl+C right after selecting is "copy": a running turn is not interrupted.
+    send(&mut s, "next");
+    assert!(s.busy);
+    mouse(&mut s, MouseKind::Down, x0, y0);
+    mouse(&mut s, MouseKind::Drag, x0 + 4, y0);
+    draw(&mut s, 120, 30);
+    mouse(&mut s, MouseKind::Up, x0 + 4, y0);
+    let fx = update(
+        &mut s,
+        Msg::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+    );
+    assert!(fx.is_empty(), "{fx:?}");
+    assert!(s.selection.is_none());
+    // A click that does not move copies nothing.
+    let fx = mouse(&mut s, MouseKind::Down, x0, y0);
+    let fx2 = mouse(&mut s, MouseKind::Up, x0, y0);
+    assert!(copied(&fx).is_none() && copied(&fx2).is_none());
+}
+
+#[test]
+fn clear_keeps_the_model_and_the_permission_mode() {
+    use turbid_engine::protocol::ControlOut;
+    let mut s = on();
+    send(&mut s, "/model claude-opus-5-5[400k]");
+    update(&mut s, key(KeyCode::BackTab));
+    let mode = s.status.permission_mode.clone();
+    assert_ne!(mode, "default");
+    send(&mut s, "/clear");
+    update(
+        &mut s,
+        Msg::Attached {
+            route: "claude".into(),
+            notes: vec![],
+        },
+    );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
+    // The new child starts in its default mode.
+    let mut info: Box<turbid_engine::protocol::InitInfo> = Box::default();
+    info.current_permission_mode = Some("default".into());
+    let fx = update(&mut s, Msg::Engine(EngineEvent::Ready(info)));
+    let model_at = fx.iter().position(|e| {
+        matches!(e, Effect::Control(ControlOut::SetModel { model: Some(m) }) if m == "claude-opus-5-5[400k]")
+    });
+    let usage_at = fx
+        .iter()
+        .position(|e| matches!(e, Effect::AskContextUsage(_)));
+    assert!(model_at.is_some(), "{fx:?}");
+    // The meter asks after the model is back, so it reads that model's window.
+    assert!(model_at < usage_at, "{fx:?}");
+    assert!(
+        fx.iter().any(|e| matches!(e, Effect::Control(ControlOut::SetPermissionMode { mode: m }) if *m == mode)),
+        "{fx:?}"
+    );
+    assert_eq!(s.status.permission_mode, mode);
+    assert_eq!(s.status.model, "claude-opus-5-5[400k]");
 }

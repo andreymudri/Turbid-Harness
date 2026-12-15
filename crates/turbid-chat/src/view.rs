@@ -42,6 +42,40 @@ pub fn route_style(s: &ChatState) -> Style {
 }
 
 pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
+    draw_screen(f, s);
+    // A selection shows reversed; while it is being made, the screen is kept so the text under
+    // it can be copied when the button comes up.
+    if let Some(sel) = s.selection.clone().filter(|x| x.moved) {
+        let area = f.area();
+        let buf = f.buffer_mut();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                if sel.covers(x, y)
+                    && let Some(c) = buf.cell_mut(Position::new(x, y))
+                {
+                    c.modifier |= ratatui::style::Modifier::REVERSED;
+                }
+            }
+        }
+    }
+    if s.selection.as_ref().is_some_and(|x| !x.done) {
+        let area = f.area();
+        let buf: &ratatui::buffer::Buffer = f.buffer_mut();
+        s.screen = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| {
+                        buf.cell(Position::new(x, y))
+                            .map(|c| c.symbol().to_owned())
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .collect();
+    }
+}
+
+fn draw_screen(f: &mut Frame<'_>, s: &mut ChatState) {
     let area = f.area();
     f.render_widget(Clear, area);
     let w = usize::from(area.width);
@@ -1834,7 +1868,14 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
         left.push(Span::raw(" "));
         left.push(Span::styled(text, st));
     }
-    let hint = if s.quit_armed() {
+    let flash = s
+        .flash
+        .as_ref()
+        .filter(|(_, until)| s.now_ms < *until)
+        .map(|(t, _)| t.clone());
+    let hint = if let Some(f) = flash {
+        f
+    } else if s.quit_armed() {
         "ctrl+c again to quit".to_owned()
     } else if s.prompts.front().is_some_and(|p| p.picker.is_some()) {
         "↑↓ move · enter pick · ←→ questions · esc dismiss".to_owned()

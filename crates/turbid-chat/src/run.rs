@@ -440,6 +440,41 @@ fn claude_config_dir() -> PathBuf {
 }
 
 /// A notification through the terminal (see [`crate::parity::notification`]).
+/// Put text on the clipboard: through the terminal (OSC 52, which also reaches a local
+/// clipboard over ssh and in most terminals), and through `wl-copy` or `xclip` when they are
+/// there, for terminals that ignore OSC 52.
+fn copy_to_clipboard(text: &str) {
+    use base64::Engine as _;
+    use std::io::Write;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let mut out = stdout();
+    let _ = write!(out, "\x1b]52;c;{b64}\x07");
+    let _ = out.flush();
+    let tools: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
+    } else {
+        &[("xclip", &["-selection", "clipboard"]), ("wl-copy", &[])]
+    };
+    for (prog, args) in tools {
+        let child = std::process::Command::new(prog)
+            .args(*args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Ok(mut c) = child {
+            if let Some(mut stdin) = c.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            // xclip and wl-copy stay to serve the selection; reap them in the background.
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+            return;
+        }
+    }
+}
+
 fn notify(text: &str) {
     use std::io::Write;
     let term = std::env::var("TERM").unwrap_or_default();
@@ -968,6 +1003,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     dirty = true;
                 }
                 Effect::Notify(text) => notify(&text),
+                Effect::Copy(text) => copy_to_clipboard(&text),
                 Effect::Relaunch { request, new_chat } => {
                     next_launch(&mut chat_id, &mut generation, new_chat);
                     launch(generation, chat_id.clone(), request, prep_tx.clone());
