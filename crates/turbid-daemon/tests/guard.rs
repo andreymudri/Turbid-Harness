@@ -1394,12 +1394,13 @@ async fn a_stream_end_plugin_asking_to_escalate_starts_a_cooloff() {
     let (status, body) = p.ask("main", Some("s9"), &request("go", true)).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(streamed_text(&body), "fine");
+    // The answer ends before the plugin is asked; the session's next request waits for it.
+    let (_, body) = p.ask("main", Some("s9"), &request("go", true)).await;
+    assert_eq!(streamed_text(&body), "from claude");
     let out = dir.path().join("escalate.out");
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "ok\n");
     let s = p.status().await;
     assert_eq!(s["escalations"][0]["session"], "s9", "{s}");
-    let (_, body) = p.ask("main", Some("s9"), &request("go", true)).await;
-    assert_eq!(streamed_text(&body), "from claude");
     let t = &p.traces(2).await[0];
     assert_eq!(t.rule.as_deref(), Some("escalation"), "{t:?}");
     p.stop().await;
@@ -1451,6 +1452,45 @@ async fn the_answer_ends_before_a_slow_stream_end_plugin_returns() {
         );
         p.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_escalation_still_covers_the_sessions_next_request() {
+    if !have_python() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let slow = plugin(
+        dir.path(),
+        "slow",
+        "time.sleep(2)\nreply(msg, {\"escalate\": True})",
+    );
+    let ollama = ollama_sse(local_text("fine")).await;
+    let anthropic = anthropic_mock().await;
+    let p = start(&config(
+        &ollama.uri(),
+        &anthropic.uri(),
+        "",
+        &format!(
+            "[plugins]\nstream_end = [\"{slow}\"]\nbudget_ms = 8000\n\n{}",
+            route(&["main"], MAIN_LOCAL_FIRST)
+        ),
+    ))
+    .await;
+    plugin_ready(dir.path(), "slow").await;
+    let started = Instant::now();
+    let (status, body) = p.ask("main", Some("s7"), &request("go", true)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(streamed_text(&body), "fine");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    // Sent at once, as Claude Code sends a tool result: the plugin has not answered yet.
+    let (_, body) = p.ask("main", Some("s7"), &request("go", true)).await;
+    assert_eq!(streamed_text(&body), "from claude");
+    p.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -74,6 +74,9 @@ use usage::*;
 pub(crate) const PING_EVERY: Duration = Duration::from_secs(5);
 /// How often a non-streaming request checks whether its client hung up.
 const HANGUP_CHECK: Duration = Duration::from_secs(1);
+/// How much longer than its `stream_end` plugins' budget a session's next request waits
+/// for the previous one's bookkeeping.
+const SETTLE_MARGIN: Duration = Duration::from_secs(1);
 /// Largest request body accepted.
 const BODY_LIMIT: usize = 64 * 1024 * 1024;
 /// Most bytes of a non-streaming Claude answer kept to read its usage.
@@ -345,6 +348,7 @@ async fn messages(
     };
     let trace_id = uuid::Uuid::new_v4().simple().to_string();
     record_unknown_fields(&shared, &p.body, &trace_id, kept_local(&shared, &p));
+    settle(&shared, &p).await;
     let decision = match route(&shared, &p, true) {
         Ok(d) => d,
         Err(e) => {
@@ -405,6 +409,7 @@ async fn messages(
         guard_note: None,
         repaired: false,
         escalated: None,
+        settling: None,
         signals: Signals::default(),
     };
     // The handler's panic is recorded once, here through its join error with the trace id;
@@ -625,6 +630,42 @@ impl Sink {
     }
 }
 
+/// Waits, within the `stream_end` plugins' budget, for the session's previous request to
+/// finish what it does after its answer ended (see [`Shared::settling`]).
+async fn settle(shared: &Shared, p: &Parsed) {
+    let Some(session) = &p.session else {
+        return;
+    };
+    let rx = lock(&shared.settling).get(session).cloned();
+    let Some(mut rx) = rx else {
+        return;
+    };
+    let hooks = u64::try_from(p.cfg.plugins.stream_end.len()).unwrap_or(u64::MAX);
+    let limit = Duration::from_millis(u64::from(p.cfg.plugins.budget_ms).saturating_mul(hooks))
+        + SETTLE_MARGIN;
+    let _ = tokio::time::timeout(limit, rx.wait_for(|done| *done)).await;
+}
+
+/// Marks a session settled when the request that ended its answer finishes.
+struct Settling {
+    shared: Arc<Shared>,
+    session: String,
+    done: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for Settling {
+    fn drop(&mut self) {
+        let _ = self.done.send(true);
+        let mut settling = lock(&self.shared.settling);
+        if settling
+            .get(&self.session)
+            .is_some_and(|rx| rx.same_channel(&self.done.subscribe()))
+        {
+            settling.remove(&self.session);
+        }
+    }
+}
+
 /// How one attempt at one target ended.
 enum Attempt {
     /// Served; the answer's status (2xx, or an Anthropic error passed through).
@@ -656,6 +697,8 @@ struct Job {
     escalated: Option<Target>,
     /// What the jcode-derived checks found about the local attempt, for the trace.
     signals: Signals,
+    /// Set once the answer ended; the session counts as settled when the job ends.
+    settling: Option<Settling>,
 }
 
 /// What forwarding guard output decided.
@@ -678,6 +721,23 @@ fn failure_phrase(f: &GuardFailure) -> &'static str {
 }
 
 impl Job {
+    /// Ends the client's response now, and holds the session's next request until this
+    /// job's bookkeeping is done.
+    fn end_answer(&mut self) {
+        self.sink.close();
+        if self.settling.is_none()
+            && let Some(session) = &self.p.session
+        {
+            let (done, rx) = tokio::sync::watch::channel(false);
+            lock(&self.shared.settling).insert(session.clone(), rx);
+            self.settling = Some(Settling {
+                shared: self.shared.clone(),
+                session: session.clone(),
+                done,
+            });
+        }
+    }
+
     async fn run(mut self) {
         let _inflight = InflightGuard::new(&self.shared);
         let mut candidates = vec![self.decision.target.clone()];
@@ -749,7 +809,7 @@ impl Job {
             let f = f.clone();
             let _ = self.sink.fail(&f).await;
         }
-        self.sink.close();
+        self.end_answer();
         self.finish_failed(&failed, &usage, None);
     }
 

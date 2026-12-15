@@ -169,7 +169,7 @@ impl Job {
             self.local_json(target, raw, usage).await
         };
         if !matches!(attempt, Attempt::Retry(_)) {
-            self.sink.close();
+            self.end_answer();
         }
         self.stream_end(target, &attempt).await;
         if let Some(reuse) = prefix.as_mut() {

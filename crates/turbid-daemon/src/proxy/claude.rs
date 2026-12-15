@@ -169,7 +169,7 @@ impl Job {
                 return Attempt::Gone;
             }
         }
-        self.sink.close();
+        self.end_answer();
         if let Some(f) = streamed_error {
             return Attempt::Broken(f);
         }

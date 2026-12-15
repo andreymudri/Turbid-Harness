@@ -67,6 +67,10 @@ pub(crate) struct Shared {
     pub injected: bool,
     /// Unknown response fields already recorded as incidents.
     pub seen_unknown_fields: Mutex<HashSet<String>>,
+    /// Sessions whose last answer has ended while its request still runs its bookkeeping
+    /// (`stream_end` plugins, a cool-off, the sticky target); `true` once it is done. The
+    /// session's next request waits for it, so an escalation covers that request.
+    pub settling: Mutex<HashMap<String, watch::Receiver<bool>>>,
     /// Set to `true` to ask the accept loop to stop.
     pub stop: watch::Sender<bool>,
     /// Background tasks, aborted when the daemon exits.
@@ -231,6 +235,7 @@ impl Shared {
             gpu_watcher_running: AtomicBool::new(false),
             injected: is_injected,
             seen_unknown_fields: Mutex::new(HashSet::new()),
+            settling: Mutex::new(HashMap::new()),
             stop,
             tasks: Mutex::new(Vec::new()),
             routing: crate::routing::RoutingState::default(),
