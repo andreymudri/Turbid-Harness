@@ -19,6 +19,8 @@ env:
   TARGET: x86_64-unknown-linux-musl
 jobs:
   plan:
+    # Only main releases: a dispatch from another branch would publish unmerged code.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -48,12 +50,20 @@ jobs:
           elif [[ "$version" == *-* ]]; then
             echo "release=false" >> "$GITHUB_OUTPUT"
             echo "$version is a pre-release version: nothing to publish"
-          elif git -c http.extraheader="$auth" ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
-            echo "release=false" >> "$GITHUB_OUTPUT"
-            echo "v$version is already tagged: nothing to publish"
           else
-            echo "release=true" >> "$GITHUB_OUTPUT"
-            echo "releasing $version"
+            # --exit-code: 0 the tag exists, 2 it does not; anything else is an error, not "no tag".
+            rc=0
+            git -c http.extraheader="$auth" ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              echo "v$version is already tagged: nothing to publish"
+            elif [ "$rc" -eq 2 ]; then
+              echo "release=true" >> "$GITHUB_OUTPUT"
+              echo "releasing $version"
+            else
+              echo "::error::git ls-remote failed ($rc)"
+              exit 1
+            fi
           fi
   build:
     needs: plan
