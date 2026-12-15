@@ -733,16 +733,20 @@ fn record_unknown_fields(shared: &Shared, body: &Value, trace_id: &str, local: b
     if fields.is_empty() {
         return;
     }
-    let mut fixture = redact(body);
-    if local && let Some(obj) = fixture.as_object_mut() {
-        obj.insert("local_only".into(), Value::Bool(true));
-    }
+    let fixture = std::cell::OnceCell::new();
+    let build = || {
+        let mut f = redact(body);
+        if local && let Some(obj) = f.as_object_mut() {
+            obj.insert("local_only".into(), Value::Bool(true));
+        }
+        f
+    };
     for field in fields {
         shared.record_incident_traced(
             IncidentKind::UnknownField,
             &field,
             &format!("a Claude Code request has the unknown field {field}"),
-            Some(fixture.clone()),
+            || Some(fixture.get_or_init(build).clone()),
             Some(trace_id),
         );
     }
@@ -807,7 +811,7 @@ fn record_handler_panic(
         IncidentKind::Panic,
         "proxy request handler",
         "a proxy request handler panicked",
-        Some(json!({"message": message, "task": "proxy request handler"})),
+        || Some(json!({"message": message, "task": "proxy request handler"})),
         Some(&trace.id),
     );
     trace.verdict = Verdict::Failed;
@@ -1303,13 +1307,15 @@ impl Job {
             IncidentKind::ContextTruncated,
             &format!("{name} context_truncated"),
             &format!("local model {name}: a local server cut a prompt to its served context"),
-            Some(json!({
-                "estimate": estimate,
-                "input_tokens": input_tokens,
-                "served": served,
-                "configured": configured,
-                "local_only": self.kept_local(),
-            })),
+            || {
+                Some(json!({
+                    "estimate": estimate,
+                    "input_tokens": input_tokens,
+                    "served": served,
+                    "configured": configured,
+                    "local_only": self.kept_local(),
+                }))
+            },
             Some(&self.trace_id),
         );
     }
@@ -1325,20 +1331,19 @@ impl Job {
             BackendError::Invalid(m) => (Value::Null, format!("{name} invalid"), m.as_str()),
         };
         // Error bodies may quote the prompt: only their redacted JSON shape is kept.
-        let error = serde_json::from_str::<Value>(error).map_or_else(
-            |_| json!(format!("<{} bytes, not JSON>", error.len())),
-            |v| redact(&v),
-        );
+        let error = crate::infer::redacted_error(error);
         self.shared.record_incident_traced(
             IncidentKind::BackendError,
             &signature,
             &format!("local backend {name} failed: {signature}"),
-            Some(json!({
-                "request": redact(&self.p.body),
-                "status": status,
-                "error": error,
-                "local_only": self.kept_local(),
-            })),
+            || {
+                Some(json!({
+                    "request": redact(&self.p.body),
+                    "status": status,
+                    "error": error,
+                    "local_only": self.kept_local(),
+                }))
+            },
             Some(&self.trace_id),
         );
     }
@@ -1475,11 +1480,13 @@ impl Job {
             IncidentKind::GuardFailure,
             &format!("{name}: {f}"),
             &format!("local model {name}: {f}"),
-            Some(json!({
-                "request": redact(&self.p.body),
-                "failure": serde_json::to_value(&f).unwrap_or(Value::Null),
-                "local_only": self.kept_local(),
-            })),
+            || {
+                Some(json!({
+                    "request": redact(&self.p.body),
+                    "failure": serde_json::to_value(&f).unwrap_or(Value::Null),
+                    "local_only": self.kept_local(),
+                }))
+            },
             Some(&self.trace_id),
         );
         let what = failure_phrase(&f);
@@ -1616,11 +1623,13 @@ impl Job {
                         IncidentKind::UnparsedEvent,
                         &format!("{name} sse {shown}"),
                         &format!("local backend {name} sent the unknown SSE event {shown}"),
-                        Some(json!({
-                            "event": shown,
-                            "data": redact(&data),
-                            "local_only": self.kept_local(),
-                        })),
+                        || {
+                            Some(json!({
+                                "event": shown,
+                                "data": redact(&data),
+                                "local_only": self.kept_local(),
+                            }))
+                        },
                         Some(&self.trace_id),
                     );
                 }

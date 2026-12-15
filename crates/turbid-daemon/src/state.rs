@@ -531,23 +531,28 @@ impl Shared {
         title: &str,
         fixture: Option<serde_json::Value>,
     ) {
-        self.record_incident_traced(kind, signature, title, fixture, None);
+        self.record_incident_traced(kind, signature, title, move || fixture, None);
     }
 
     /// [`Shared::record_incident`] naming the trace that hit it. A repeat of a signature
     /// only bumps its count.
+    /// `fixture` is built only when the incident is new: a repeat only bumps its count.
     pub fn record_incident_traced(
         &self,
         kind: IncidentKind,
         signature: &str,
         title: &str,
-        fixture: Option<serde_json::Value>,
+        fixture: impl FnOnce() -> Option<serde_json::Value>,
         trace_id: Option<&str>,
     ) -> Option<Incident> {
-        match self
-            .incidents
-            .record_traced(kind, signature, title, versions(), fixture, trace_id)
-        {
+        match self.incidents.record_traced_with(
+            kind,
+            signature,
+            title,
+            versions(),
+            fixture,
+            trace_id,
+        ) {
             Ok(i) => {
                 self.broadcast(Event::Incident(IncidentSummary {
                     id: i.id.clone(),

@@ -444,9 +444,8 @@ async fn backend_error_is_unavailable_and_records_an_incident() {
     assert_eq!(i.signature, "fake 500");
     let fixture = i.fixture.as_ref().unwrap();
     assert_eq!(fixture["status"], 500);
-    let err = fixture["error"].as_str().unwrap();
-    assert_eq!(err.chars().count(), 500);
-    assert!(err.starts_with("internal failure"));
+    // The body may quote the prompt: only its size is kept when it is not JSON.
+    assert_eq!(fixture["error"], "<617 bytes, not JSON>");
     let text = fixture.to_string();
     assert!(!text.contains("secret prompt text"), "{text}");
     assert!(fixture["request"]["messages"].is_array());
