@@ -1,0 +1,160 @@
+name: release
+# Publishes @andreymudri/turbid to npm when main carries a version with no v<version> tag.
+# A version with a pre-release suffix (0.1.0-dev) never publishes. Order: build without any
+# identity, publish through npm trusted publishing (OIDC, provenance), and only then tag and
+# create the GitHub Release, so a tag never names code npm does not serve. Every step checks
+# whether it already happened, so "Re-run failed jobs" finishes a stopped release.
+permissions:
+  contents: read
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: release
+  cancel-in-progress: false
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGE: "@andreymudri/turbid"
+  TARGET: x86_64-unknown-linux-musl
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      # The repo uses SHA-256 object IDs, which actions/checkout cannot fetch.
+      - name: Checkout (sha256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - id: plan
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          if [ -z "$version" ]; then
+            echo "::error::no version in Cargo.toml"
+            exit 1
+          elif [[ "$version" == *-* ]]; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "$version is a pre-release version: nothing to publish"
+          elif git -c http.extraheader="$auth" ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "v$version is already tagged: nothing to publish"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "releasing $version"
+          fi
+  build:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Checkout (sha256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+          targets: x86_64-unknown-linux-musl
+      - run: cargo build --locked --release --target "$TARGET" -p turbid-cli
+      - name: Check the binary
+        run: |
+          bin="target/$TARGET/release/turbid"
+          file "$bin"
+          file "$bin" | grep -Eq 'static(ally|-pie) linked'
+          test "$("$bin" --version)" = "turbid $VERSION"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Pack
+        run: |
+          mkdir -p dist
+          scripts/npm-pack.sh "target/$TARGET/release/turbid" dist
+          tar -C "target/$TARGET/release" -czf "dist/turbid-$VERSION-linux-x64.tar.gz" turbid
+          (cd dist && sha256sum "turbid-$VERSION-linux-x64.tar.gz" > "turbid-$VERSION-linux-x64.tar.gz.sha256")
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Whoever holds id-token can publish: this job checks out nothing, installs no project
+    # dependency and runs no project code; it only publishes the tarball build made.
+    permissions:
+      id-token: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - run: npm install -g npm@^11.5.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Publish
+        run: |
+          tgz="dist/andreymudri-turbid-$VERSION.tgz"
+          mine="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"
+          theirs=$(npm view "$PACKAGE@$VERSION" dist.integrity 2>/dev/null || true)
+          if [ -n "$theirs" ]; then
+            if [ "$theirs" = "$mine" ]; then
+              echo "$PACKAGE@$VERSION is already on npm with these bytes"
+              exit 0
+            fi
+            echo "::error::$PACKAGE@$VERSION is already on npm with other bytes ($theirs, this build is $mine)"
+            exit 1
+          fi
+          npm publish "$tgz" --access public
+  release:
+    needs: [plan, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Tag and GitHub Release
+        run: |
+          assets=("dist/turbid-$VERSION-linux-x64.tar.gz" "dist/turbid-$VERSION-linux-x64.tar.gz.sha256")
+          if gh release view "v$VERSION" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "v$VERSION" "${assets[@]}" --repo "$REPO" --clobber
+          else
+            gh release create "v$VERSION" "${assets[@]}" --repo "$REPO" \
+              --target "$GITHUB_SHA" --title "v$VERSION" \
+              --notes "Install or update: \`npm i -g $PACKAGE@$VERSION\` (Linux x64), or \`turbid update\`."
+          fi
