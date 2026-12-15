@@ -36,6 +36,12 @@ impl Backoff {
 /// `args` with any `--resume`/`--continue`/`--session-id` removed and, when `session` is set,
 /// `--resume <session>` added.
 pub fn with_resume(args: &[String], session: Option<&str>) -> Vec<String> {
+    with_resume_fork(args, session, false)
+}
+
+/// [`with_resume`], plus `--fork-session` when `fork` and there is a session to fork from:
+/// Claude Code then continues that conversation under a new session id.
+pub fn with_resume_fork(args: &[String], session: Option<&str>, fork: bool) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len() + 2);
     let mut skip_value = false;
     for a in args {
@@ -45,7 +51,7 @@ pub fn with_resume(args: &[String], session: Option<&str>) -> Vec<String> {
         }
         match a.as_str() {
             "--resume" | "-r" | "--session-id" => skip_value = true,
-            "--continue" | "-c" => {}
+            "--continue" | "-c" | "--fork-session" => {}
             s if s.starts_with("--resume=") || s.starts_with("--session-id=") => {}
             _ => out.push(a.clone()),
         }
@@ -53,6 +59,9 @@ pub fn with_resume(args: &[String], session: Option<&str>) -> Vec<String> {
     if let Some(s) = session {
         out.push("--resume".to_owned());
         out.push(s.to_owned());
+        if fork {
+            out.push("--fork-session".to_owned());
+        }
     }
     out
 }
@@ -84,5 +93,20 @@ mod tests {
             v(&["--model", "x", "--resume", "new"])
         );
         assert_eq!(with_resume(&args, None), v(&["--model", "x"]));
+    }
+
+    #[test]
+    fn a_fork_resumes_into_a_new_session_once() {
+        let args = v(&["--model", "x", "--fork-session"]);
+        assert_eq!(
+            with_resume_fork(&args, Some("s"), true),
+            v(&["--model", "x", "--resume", "s", "--fork-session"])
+        );
+        assert_eq!(
+            with_resume_fork(&args, Some("s"), false),
+            v(&["--model", "x", "--resume", "s"])
+        );
+        // Nothing to fork from: no flag.
+        assert_eq!(with_resume_fork(&args, None, true), v(&["--model", "x"]));
     }
 }

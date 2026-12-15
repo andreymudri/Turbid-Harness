@@ -1898,6 +1898,26 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
             None => {}
         }
     }
+    if let Some(u) = &s.status.usage {
+        match u.status.as_str() {
+            "rejected" => {
+                let when = u.resets_at_ms.map_or_else(String::new, |at| {
+                    format!(
+                        " · resets in {}",
+                        crate::state::until(at.saturating_sub(s.now_ms))
+                    )
+                });
+                left.push(Span::styled(format!(" limit{when} "), t.base.fail));
+            }
+            "allowed_warning" => {
+                let pct = u
+                    .utilization
+                    .map_or_else(String::new, |f| format!(" {:.0}%", f * 100.0));
+                left.push(Span::styled(format!(" usage{pct} "), t.base.warn));
+            }
+            _ => {}
+        }
+    }
     let spin = SPINNER[usize::try_from(s.now_ms / 120).unwrap_or(0) % SPINNER.len()];
     let state: Option<(String, Style)> = match &s.status.engine {
         EngineState::Preparing => Some((format!("{spin} preparing route"), t.base.dim)),

@@ -45,6 +45,7 @@ impl Fake {
             env_remove: vec![],
             cwd: Some(self.dir.path().to_path_buf()),
             route: "claude".into(),
+            fork: false,
         }
     }
 
@@ -628,4 +629,64 @@ async fn a_relaunch_during_a_restart_wait_says_switched() {
     .await;
     h.shutdown();
     assert!(switched_first, "the new child started with no Switched");
+}
+
+#[tokio::test]
+async fn a_fork_passes_fork_session_until_the_new_session_is_known() {
+    let fake = Fake::new(&[]);
+    let (h, mut rx) = fake.start("c");
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Ready(_)).then_some(())
+    })
+    .await;
+    // The forked child dies once after taking a message; its restart resumes, without forking
+    // again.
+    write_scenario(
+        &fake.path("scenario.jsonl"),
+        &[
+            json!({"expect": "user"}),
+            json!({"die_once": {"code": 9, "key": "fork"}}),
+        ],
+    );
+    let mut spec = fake.spec(&["--model", "m"]);
+    spec.fork = true;
+    h.relaunch(spec, Some("fake-session-1".into()), "c");
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Ready(_)).then_some(())
+    })
+    .await;
+    h.send_user(vec![out::text("after the fork")], "after the fork");
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Spawned { resumed: Some(_) }).then_some(())
+    })
+    .await;
+    let mut argvs = fake.argvs();
+    for _ in 0..200 {
+        if argvs.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        argvs = fake.argvs();
+    }
+    h.shutdown();
+    until(&mut rx, |e| matches!(e, EngineEvent::Exited).then_some(())).await;
+    assert!(
+        !argvs[0].iter().any(|a| a == "--fork-session"),
+        "{:?}",
+        argvs[0]
+    );
+    assert!(
+        argvs[1].iter().any(|a| a == "--fork-session")
+            && argvs[1]
+                .windows(2)
+                .any(|w| w[0] == "--resume" && w[1] == "fake-session-1"),
+        "{:?}",
+        argvs[1]
+    );
+    assert_eq!(argvs.len(), 3, "{argvs:?}");
+    assert!(
+        !argvs[2].iter().any(|a| a == "--fork-session"),
+        "{:?}",
+        argvs[2]
+    );
 }

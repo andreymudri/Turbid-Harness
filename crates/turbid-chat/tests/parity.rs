@@ -249,6 +249,7 @@ fn add_dir_restarts_on_the_same_route_and_session_and_sticks() {
             route: RouteChoice::Local("qwen".into()),
             resume: Some("sess-1".into()),
             add_dirs: vec!["../shared".into()],
+            fork: false,
         }
     );
     attach(&mut s, "local:qwen");
@@ -314,6 +315,7 @@ fn a_folder_added_on_a_local_route_never_reaches_claude() {
             modified: std::time::SystemTime::UNIX_EPOCH,
             custom_endpoint: false,
             route: turbid_chat::sessions::SessionRoute::Claude,
+            name: None,
         }]),
     );
     let fx = update(
@@ -521,4 +523,259 @@ fn rewind_by_name_opens_the_rewind_picker() {
     let fx = enter(&mut s, "/rewind");
     assert!(sent_text(&fx).is_none(), "not sent to Claude Code");
     assert!(s.picker.is_some(), "the rewind picker is open");
+}
+
+fn answer(s: &mut ChatState, id: &str, text: &str) {
+    update(
+        s,
+        line(
+            json!({"type": "assistant", "message": {"id": id, "role": "assistant", "model": "opus",
+                    "content": [{"type": "text", "text": text}]}}),
+        ),
+    );
+    update(
+        s,
+        line(json!({"type": "result", "subtype": "success", "session_id": "sess-1"})),
+    );
+}
+
+#[test]
+fn copy_puts_an_answer_on_the_clipboard() {
+    let mut s = on("claude");
+    assert!(enter(&mut s, "/copy").is_empty());
+    assert!(notices(&s).contains("Nothing to copy"), "{}", notices(&s));
+
+    enter(&mut s, "first");
+    answer(&mut s, "m1", "the **first** answer");
+    enter(&mut s, "second");
+    answer(&mut s, "m2", "the second answer");
+
+    assert_eq!(
+        enter(&mut s, "/copy"),
+        vec![Effect::Copy("the second answer".into())]
+    );
+    assert!(notices(&s).contains("Copied"), "{}", notices(&s));
+    assert_eq!(
+        enter(&mut s, "/copy 2"),
+        vec![Effect::Copy("the **first** answer".into())]
+    );
+    assert!(enter(&mut s, "/copy 3").is_empty());
+    assert!(notices(&s).contains("Usage: /copy"), "{}", notices(&s));
+    assert!(enter(&mut s, "/copy x").is_empty());
+
+    let names: Vec<String> = turbid_chat::commands::entries(None)
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(names.contains(&"copy".to_owned()), "{names:?}");
+}
+
+#[test]
+fn fork_resumes_the_session_into_a_new_one() {
+    let mut s = ChatState::new(ChatTheme::plain(), "claude");
+    s.routes = vec!["claude".into()];
+    attach(&mut s, "claude");
+    assert!(enter(&mut s, "/fork").is_empty());
+    assert!(
+        notices(&s).contains("Nothing to fork yet"),
+        "{}",
+        notices(&s)
+    );
+
+    let mut s = on("claude");
+    enter(&mut s, "first");
+    answer(&mut s, "m1", "an answer");
+    let fx = enter(&mut s, "/fork");
+    let req = relaunch_of(&fx);
+    assert!(req.fork, "{req:?}");
+    assert_eq!(req.resume.as_deref(), Some("sess-1"));
+    assert_eq!(req.route, RouteChoice::Claude);
+    assert!(
+        matches!(
+            fx.as_slice(),
+            [Effect::Relaunch {
+                new_chat: false,
+                ..
+            }]
+        ),
+        "{fx:?}"
+    );
+    assert!(notices(&s).contains("Forked"), "{}", notices(&s));
+    // The conversation stays on screen.
+    assert!(
+        s.transcript
+            .blocks
+            .iter()
+            .any(|b| matches!(&b.kind, Kind::Assistant { text, .. } if text == "an answer"))
+    );
+}
+
+#[test]
+fn rename_names_the_session() {
+    let mut s = ChatState::new(ChatTheme::plain(), "claude");
+    s.routes = vec!["claude".into()];
+    attach(&mut s, "claude");
+    assert!(enter(&mut s, "/rename later").is_empty());
+    assert!(
+        notices(&s).contains("Nothing to rename yet"),
+        "{}",
+        notices(&s)
+    );
+
+    let mut s = on("claude");
+    assert!(enter(&mut s, "/rename").is_empty());
+    assert!(notices(&s).contains("Usage: /rename"), "{}", notices(&s));
+    assert_eq!(
+        enter(&mut s, "/rename  auth refactor "),
+        vec![Effect::Rename {
+            session: "sess-1".into(),
+            name: "auth refactor".into()
+        }]
+    );
+    assert!(
+        notices(&s).contains("Renamed to \"auth refactor\""),
+        "{}",
+        notices(&s)
+    );
+    enter(&mut s, "/status");
+    assert!(notices(&s).contains("auth refactor"), "{}", notices(&s));
+}
+
+use turbid_chat::local::Purpose;
+
+#[test]
+fn review_asks_the_local_model_and_prefills_the_findings() {
+    let mut s = on("claude");
+    assert_eq!(
+        enter(&mut s, "/review"),
+        vec![Effect::Review {
+            base: "HEAD".into()
+        }]
+    );
+    assert!(
+        notices(&s).contains("Reviewing the changes against HEAD"),
+        "{}",
+        notices(&s)
+    );
+    assert_eq!(
+        enter(&mut s, "/review main"),
+        vec![Effect::Review {
+            base: "main".into()
+        }]
+    );
+
+    update(
+        &mut s,
+        Msg::LocalAnswer {
+            purpose: Purpose::Review,
+            result: Ok("high src/a.rs:3 — unwrap on None — use ?".into()),
+        },
+    );
+    assert!(
+        notices(&s).contains("Local review:\nhigh src/a.rs:3"),
+        "{}",
+        notices(&s)
+    );
+    assert_eq!(
+        s.input.text(),
+        "Fix these review findings:\nhigh src/a.rs:3 — unwrap on None — use ?"
+    );
+
+    // Nothing found, or something typed already: the input is left alone.
+    s.input.clear();
+    update(
+        &mut s,
+        Msg::LocalAnswer {
+            purpose: Purpose::Review,
+            result: Ok("no findings".into()),
+        },
+    );
+    assert_eq!(s.input.text(), "");
+    update(
+        &mut s,
+        Msg::LocalAnswer {
+            purpose: Purpose::Review,
+            result: Err("Nothing to review: no changes against HEAD".into()),
+        },
+    );
+    assert!(notices(&s).contains("Nothing to review"), "{}", notices(&s));
+}
+
+#[test]
+fn recap_sums_up_the_session_on_the_local_model() {
+    let mut s = on("claude");
+    assert!(enter(&mut s, "/recap").is_empty());
+    assert!(
+        notices(&s).contains("Nothing to recap yet"),
+        "{}",
+        notices(&s)
+    );
+
+    enter(&mut s, "fix the login bug");
+    answer(
+        &mut s,
+        "m1",
+        "Found it in auth.rs; the token check was inverted.",
+    );
+    match enter(&mut s, "/recap").as_slice() {
+        [
+            Effect::AskLocal {
+                purpose: Purpose::Recap,
+                prompt,
+                ..
+            },
+        ] => {
+            assert!(prompt.contains("fix the login bug"), "{prompt}");
+            assert!(prompt.contains("token check was inverted"), "{prompt}");
+        }
+        other => panic!("one AskLocal, got {other:?}"),
+    }
+    update(
+        &mut s,
+        Msg::LocalAnswer {
+            purpose: Purpose::Recap,
+            result: Ok("Fixing an inverted token check in auth.rs.".into()),
+        },
+    );
+    assert!(
+        notices(&s).contains("Recap: Fixing an inverted token check"),
+        "{}",
+        notices(&s)
+    );
+}
+
+#[test]
+fn coming_back_after_a_long_time_away_brings_a_recap_once() {
+    let mut s = on("claude");
+    s.recap_after_ms = 60_000;
+    enter(&mut s, "fix the login bug");
+    answer(&mut s, "m1", "Done.");
+    let recap = |fx: &[Effect]| {
+        fx.iter().any(|e| {
+            matches!(
+                e,
+                Effect::AskLocal {
+                    purpose: Purpose::Recap,
+                    ..
+                }
+            )
+        })
+    };
+
+    s.now_ms = 1_000;
+    update(&mut s, Msg::Focus(false));
+    s.now_ms = 30_000;
+    assert!(!recap(&update(&mut s, Msg::Focus(true))), "a short break");
+
+    update(&mut s, Msg::Focus(false));
+    s.now_ms = 200_000;
+    assert!(recap(&update(&mut s, Msg::Focus(true))));
+    // Focus reported again without leaving: no second recap.
+    assert!(!recap(&update(&mut s, Msg::Focus(true))));
+
+    // Off.
+    s.recap_after_ms = 0;
+    update(&mut s, Msg::Focus(false));
+    s.now_ms = 900_000;
+    assert!(!recap(&update(&mut s, Msg::Focus(true))));
 }

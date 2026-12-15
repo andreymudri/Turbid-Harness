@@ -20,6 +20,7 @@ use turbid_tui::theme::ChatTheme;
 mod engine;
 mod route;
 
+pub use engine::until;
 use engine::*;
 pub use route::maybe_local;
 use route::*;
@@ -79,6 +80,19 @@ pub struct Status {
     /// What Claude Code says fills the context (`get_context_usage`, the source of its own
     /// `/context`): the only window and total the chat trusts.
     pub context_usage: Option<ContextUsage>,
+    /// The Claude subscription's usage limit, from Claude Code's `rate_limit_event`.
+    pub usage: Option<UsageLimit>,
+}
+
+/// Claude Code's `rate_limit_info`: how much of the current window is used.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UsageLimit {
+    /// `allowed`, `allowed_warning` or `rejected`.
+    pub status: String,
+    /// The fraction of the window used (0 to 1, above 1 past the cap).
+    pub utilization: Option<f64>,
+    /// When the window resets, on the [`ChatState::now_ms`] clock.
+    pub resets_at_ms: Option<u64>,
 }
 
 /// Claude Code's answer to `get_context_usage`.
@@ -344,6 +358,11 @@ pub struct Outgoing {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
+    /// A local model's answer to an [`Effect::AskLocal`] or [`Effect::Review`].
+    LocalAnswer {
+        purpose: crate::local::Purpose,
+        result: Result<String, String>,
+    },
     Key(KeyEvent),
     Paste(String),
     Resize(u16, u16),
@@ -422,6 +441,22 @@ pub enum Effect {
     Quit,
     /// Put text on the clipboard.
     Copy(String),
+    /// `/review`: diff against `base` and ask a local model to review it (answered with
+    /// [`Msg::LocalAnswer`]).
+    Review {
+        base: String,
+    },
+    /// Ask a local model, through the daemon (answered with [`Msg::LocalAnswer`]).
+    AskLocal {
+        purpose: crate::local::Purpose,
+        system: String,
+        prompt: String,
+    },
+    /// `/rename`: record a name for a Claude Code session in the journal.
+    Rename {
+        session: String,
+        name: String,
+    },
     Suspend,
     /// Prepare `request` and restart Claude Code on it. With `new_chat`, the engine drops
     /// whatever the old chat still had pending (a local → Claude switch, `/clear`, a resume).
@@ -524,6 +559,8 @@ pub struct ChatState {
     undrained: std::collections::VecDeque<bool>,
     /// Folders added with `/add-dir`, passed to every later launch as `--add-dir`.
     pub add_dirs: Vec<String>,
+    /// Session names from `/rename` and the session list, for `/status`.
+    session_names: std::collections::HashMap<String, String>,
     /// Those of [`Self::add_dirs`] added on a route that may be local: never passed to a
     /// launch that is not known to be local (the privacy rule).
     local_dirs: Vec<String>,
@@ -536,6 +573,10 @@ pub struct ChatState {
     shell_epoch: u64,
     /// Whether the terminal has focus, once it said (focus reporting); `None` before.
     pub focused: Option<bool>,
+    /// Away for this long (focus lost, then gained), a local model sums up the session; 0: off.
+    pub recap_after_ms: u64,
+    /// When the terminal lost focus, until it comes back.
+    away_since: Option<u64>,
     /// The project's files for `@`, once listed.
     pub files: Option<Vec<String>>,
     pub mention_sel: usize,
@@ -637,6 +678,7 @@ impl ChatState {
                 version: None,
                 cwd: String::new(),
                 context_usage: None,
+                usage: None,
             },
             prompts: VecDeque::new(),
             queue: Vec::new(),
@@ -668,11 +710,14 @@ impl ChatState {
             busy_before_switch: false,
             undrained: std::collections::VecDeque::new(),
             add_dirs: Vec::new(),
+            session_names: std::collections::HashMap::new(),
             local_dirs: Vec::new(),
             held_dirs: Vec::new(),
             shell_context: Vec::new(),
             shell_epoch: 0,
             focused: None,
+            recap_after_ms: 0,
+            away_since: None,
             files: None,
             mention_sel: 0,
             mention_dismissed: false,
@@ -1070,7 +1115,19 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 ));
             }
         }
-        Msg::Focus(f) => s.focused = Some(f),
+        Msg::Focus(f) => {
+            s.focused = Some(f);
+            if !f {
+                s.away_since.get_or_insert(s.now_ms);
+            } else if let Some(since) = s.away_since.take()
+                && s.recap_after_ms > 0
+                && s.now_ms.saturating_sub(since) >= s.recap_after_ms
+                && !s.busy
+            {
+                recap(s, false, &mut fx);
+            }
+        }
+        Msg::LocalAnswer { purpose, result } => local_answer(s, purpose, result),
         Msg::ContextUsage { epoch, usage } => {
             if epoch == s.context_epoch
                 && let Ok(v) = usage
@@ -1435,6 +1492,20 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         KeyCode::Char('a') if ctrl => s.input.home(),
         KeyCode::Char('e') if ctrl => s.input.end(),
         KeyCode::Char('u') if ctrl => s.input.kill_line(),
+        KeyCode::Char('k') if ctrl => s.input.kill_to_end(),
+        KeyCode::Char('y') if ctrl => s.input.yank(),
+        // Ctrl+_ (also Ctrl+/ and Ctrl+7: terminals send the same byte for all three).
+        KeyCode::Char('_' | '/' | '7') if ctrl => s.input.undo(),
+        KeyCode::Char('s') if ctrl => {
+            if s.input.unstash() {
+                s.flash = Some(("draft restored".into(), s.now_ms + 3_000));
+            } else if s.input.stash() {
+                s.flash = Some((
+                    "draft stashed · ctrl+s on an empty input restores it".into(),
+                    s.now_ms + 3_000,
+                ));
+            }
+        }
         KeyCode::Char('w') if ctrl => s.input.delete_word(),
         KeyCode::Char('b') if alt => s.input.word_left(),
         KeyCode::Char('f') if alt => s.input.word_right(),
@@ -1469,9 +1540,9 @@ const HELP: &str = "Keys: Enter send · Shift+Enter or Ctrl+J or \\ newline · E
 Ctrl+C clear, interrupt, then twice to quit · Ctrl+D quit · Ctrl+O details · Shift+Tab permission \
 mode · Ctrl+T switch route · PgUp/PgDn scroll · Ctrl+Z suspend · @ attach a file · Ctrl+V paste \
 an image · Ctrl+R earlier prompts · Ctrl+F find in the conversation · Ctrl+G edit the input in \
-$EDITOR · !command runs it here and sends its output with the next message.\n\
+$EDITOR · Ctrl+K cut to line end, Ctrl+Y paste it · Ctrl+_ undo · Ctrl+S stash the draft · !command runs it here and sends its output with the next message.\n\
 Commands: /model, /permissions, /resume, /route claude|local[:backend], /clear, /memory, \
-/add-dir, /export, /status, /hooks, /rewind, /help, /exit or /quit; any other /command goes to Claude Code (built-ins, \
+/add-dir, /copy, /fork, /rename, /review [ref], /recap, /export, /status, /hooks, /rewind, /help, /exit or /quit; any other /command goes to Claude Code (built-ins, \
 your commands, plugin skills).\n\
 Privacy: switching from a local route to Claude starts a fresh session; nothing from the local \
 session is sent.";
@@ -1561,11 +1632,134 @@ fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
             path: (!args.trim().is_empty()).then(|| args.trim().to_owned()),
             markdown: crate::parity::export(&s.transcript),
         }),
+        "copy" => copy_answer(s, args.trim(), fx),
+        "fork" => fork(s, fx),
+        "rename" => rename(s, args.trim(), fx),
+        "review" => {
+            let base = match args.trim() {
+                "" => "HEAD",
+                b => b,
+            };
+            s.transcript.notice(
+                format!("Reviewing the changes against {base} on the local model…"),
+                Level::Info,
+            );
+            fx.push(Effect::Review {
+                base: base.to_owned(),
+            });
+        }
+        "recap" => recap(s, true, fx),
         "hooks" => fx.push(Effect::LoadHooks),
         "rewind" => open_rewind(s),
         "status" => s.transcript.notice(status_text(s), Level::Info),
         "add-dir" => add_dir(s, args.trim(), fx),
         _ => {}
+    }
+}
+
+/// `/recap`, or coming back after a while away: a local model sums up the session.
+fn recap(s: &mut ChatState, asked: bool, fx: &mut Vec<Effect>) {
+    match crate::local::recap_prompt(&s.transcript) {
+        Some(prompt) => fx.push(Effect::AskLocal {
+            purpose: crate::local::Purpose::Recap,
+            system: crate::local::RECAP_SYSTEM.to_owned(),
+            prompt,
+        }),
+        None if asked => s.transcript.notice("Nothing to recap yet", Level::Info),
+        None => {}
+    }
+}
+
+/// A local model answered `/review` or `/recap`.
+fn local_answer(s: &mut ChatState, purpose: crate::local::Purpose, result: Result<String, String>) {
+    use crate::local::Purpose;
+    match (purpose, result) {
+        (Purpose::Review, Ok(text)) => {
+            s.transcript
+                .notice(format!("Local review:\n{text}"), Level::Info);
+            let found = !text.trim().eq_ignore_ascii_case("no findings");
+            if found && s.input.is_empty() {
+                s.input.set(&format!("Fix these review findings:\n{text}"));
+            }
+        }
+        (Purpose::Recap, Ok(text)) => s.transcript.notice(format!("Recap: {text}"), Level::Info),
+        (Purpose::Review, Err(e)) => s
+            .transcript
+            .notice(format!("Local review: {e}"), Level::Warn),
+        (Purpose::Recap, Err(e)) => s.transcript.notice(format!("Recap: {e}"), Level::Warn),
+    }
+}
+
+/// `/rename <name>`: name this session; `/resume` lists it by that name.
+fn rename(s: &mut ChatState, name: &str, fx: &mut Vec<Effect>) {
+    let Some(session) = s.status.session.clone().filter(|id| !id.is_empty()) else {
+        s.transcript.notice("Nothing to rename yet", Level::Warn);
+        return;
+    };
+    if name.is_empty() {
+        s.transcript.notice("Usage: /rename <name>", Level::Warn);
+        return;
+    }
+    let name = crate::text::truncate(name, 80);
+    s.session_names.insert(session.clone(), name.clone());
+    s.transcript
+        .notice(format!("Renamed to \"{name}\""), Level::Info);
+    fx.push(Effect::Rename { session, name });
+}
+
+/// `/fork`: continue this conversation in a new session, on the same route; the original
+/// session stays as it was, in `/resume`.
+fn fork(s: &mut ChatState, fx: &mut Vec<Effect>) {
+    let Some(session) = s.status.session.clone().filter(|id| !id.is_empty()) else {
+        s.transcript.notice("Nothing to fork yet", Level::Warn);
+        return;
+    };
+    let route = s.target_route().to_owned();
+    relaunch(s, &route, Some(session), false, fx);
+    for e in fx.iter_mut() {
+        if let Effect::Relaunch { request, .. } = e {
+            request.fork = true;
+        }
+    }
+    s.transcript.notice(
+        "Forked: this conversation goes on in a new session; the original is still in /resume",
+        Level::Info,
+    );
+}
+
+/// `/copy [N]`: the Nth latest answer (1: the last), as the Markdown it arrived in.
+fn copy_answer(s: &mut ChatState, args: &str, fx: &mut Vec<Effect>) {
+    let n = if args.is_empty() {
+        Some(1)
+    } else {
+        args.parse::<usize>().ok().filter(|n| *n > 0)
+    };
+    let answers = s
+        .transcript
+        .blocks
+        .iter()
+        .rev()
+        .filter_map(|b| match &b.kind {
+            Kind::Assistant { text, .. } if !text.trim().is_empty() => Some(text),
+            _ => None,
+        });
+    match n.and_then(|n| answers.clone().nth(n - 1)) {
+        Some(text) => {
+            let text = text.clone();
+            let lines = text.lines().count();
+            fx.push(Effect::Copy(text));
+            s.transcript.notice(
+                format!("Copied the answer to the clipboard ({lines} lines)"),
+                Level::Info,
+            );
+        }
+        None if answers.clone().next().is_none() => {
+            s.transcript.notice("Nothing to copy yet", Level::Warn);
+        }
+        None => s.transcript.notice(
+            format!("Usage: /copy [N], N from 1 to {}", answers.count()),
+            Level::Warn,
+        ),
     }
 }
 
@@ -1595,7 +1789,13 @@ fn status_text(s: &ChatState) -> String {
             &s.status.model
         },
         s.status.permission_mode,
-        s.status.session.as_deref().unwrap_or("none yet"),
+        match s.status.session.as_deref() {
+            Some(id) => match s.session_names.get(id) {
+                Some(n) => format!("{id} \"{n}\""),
+                None => id.to_owned(),
+            },
+            None => "none yet".to_owned(),
+        },
         s.status.context_tokens,
         s.status.cost_usd,
     )
@@ -1702,6 +1902,11 @@ fn select_fold(s: &mut ChatState, older: bool) {
 }
 
 fn open_sessions(s: &mut ChatState, list: Vec<SessionInfo>) {
+    for si in &list {
+        if let Some(n) = &si.name {
+            s.session_names.insert(si.id.clone(), n.clone());
+        }
+    }
     let now = std::time::SystemTime::now();
     let has_local = s.routes.iter().any(|r| r.starts_with("local:"));
     let items: Vec<PickItem> = list

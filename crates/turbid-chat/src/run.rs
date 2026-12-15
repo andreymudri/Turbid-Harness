@@ -42,6 +42,8 @@ pub struct RelaunchRequest {
     pub resume: Option<String>,
     /// Folders added with `/add-dir`, each passed as `--add-dir`.
     pub add_dirs: Vec<String>,
+    /// `/fork`: resume `resume` into a new session (`--fork-session`).
+    pub fork: bool,
 }
 
 /// What must happen when a launch is over (withdraw the proxy token, stop supervising).
@@ -72,8 +74,12 @@ pub struct ChatOptions {
     pub local_only: bool,
     /// Where Claude Code keeps this folder's sessions (`~/.claude/projects/<slug>`).
     pub sessions_dir: PathBuf,
-    /// The daemon's control socket, for the F2 management screens.
+    /// The daemon's control socket, for the F2 management screens and local answers.
     pub socket: PathBuf,
+    /// The local backend that answers `/review` and `/recap`.
+    pub local_backend: Option<String>,
+    /// Away from the terminal this long, a local model sums up the session; `None`: off.
+    pub recap_after: Option<Duration>,
 }
 
 // Signal numbers differ between Linux and the BSDs (macOS): SIGCONT 18/19, SIGTSTP 20/18.
@@ -627,6 +633,11 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut state = ChatState::new(ChatTheme::pick(opts.no_color), "…");
     state.routes = opts.routes.clone();
     state.local_only = opts.local_only;
+    // With no local backend the automatic recap could only fail: it stays off.
+    state.recap_after_ms = opts
+        .recap_after
+        .filter(|_| opts.local_backend.is_some())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let layout_path = layout_file(&opts.journal);
     if let Some((w, hidden)) = load_layout(&layout_path) {
         state.side_width = w;
@@ -656,8 +667,12 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let launch =
         |generation: u64, chat: String, req: RelaunchRequest, tx: mpsc::UnboundedSender<Prep>| {
             let fut = (opts.launcher)(req.clone());
+            let fork = req.fork;
             tokio::spawn(async move {
-                let r = fut.await;
+                let r = fut.await.map(|mut l| {
+                    l.spec.fork = fork;
+                    l
+                });
                 let _ = tx.send((generation, chat, req.resume, r));
             });
         };
@@ -1007,6 +1022,62 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     }
                     Effect::Notify(text) => notify(&text),
                     Effect::Copy(text) => copy_to_clipboard(&text),
+                    Effect::AskLocal {
+                        purpose,
+                        system,
+                        prompt,
+                    } => {
+                        let tx = aux_tx.clone();
+                        let socket = opts.socket.clone();
+                        let backend = opts.local_backend.clone();
+                        let repo = Some(cwd.clone());
+                        tokio::spawn(async move {
+                            let result =
+                                crate::local::ask(socket, backend, purpose, &system, prompt, repo)
+                                    .await;
+                            let _ = tx.send(Msg::LocalAnswer { purpose, result });
+                        });
+                    }
+                    Effect::Review { base } => {
+                        let tx = aux_tx.clone();
+                        let socket = opts.socket.clone();
+                        let backend = opts.local_backend.clone();
+                        let dir = cwd.clone();
+                        tokio::spawn(async move {
+                            let purpose = crate::local::Purpose::Review;
+                            let d = dir.clone();
+                            let b = base.clone();
+                            let diff = tokio::task::spawn_blocking(move || {
+                                crate::local::git_diff(&d, &b)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("git diff failed: {e}")));
+                            let result = match diff {
+                                Ok(diff) => {
+                                    crate::local::ask(
+                                        socket,
+                                        backend,
+                                        purpose,
+                                        crate::local::REVIEW_SYSTEM,
+                                        crate::local::review_prompt(&diff, &base),
+                                        Some(dir),
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = tx.send(Msg::LocalAnswer { purpose, result });
+                        });
+                    }
+                    Effect::Rename { session, name } => {
+                        let journal = opts.journal.clone();
+                        tokio::task::spawn_blocking(move || {
+                            match Journal::open(&journal).and_then(|j| j.set_name(&session, &name)) {
+                                Ok(()) => {}
+                                Err(e) => tracing::warn!(error = %e, "could not save the session name"),
+                            }
+                        });
+                    }
                     Effect::Relaunch { request, new_chat } => {
                         next_launch(&mut chat_id, &mut generation, new_chat);
                         launch(generation, chat_id.clone(), request, prep_tx.clone());

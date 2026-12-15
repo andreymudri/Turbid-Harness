@@ -36,6 +36,27 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
         "<path>",
         "Let Claude Code work in another folder too (same session)",
     ),
+    ("rename", "<name>", "Name this session (shown in /resume)"),
+    (
+        "review",
+        "[ref]",
+        "A local model reviews your uncommitted changes (or the diff against a ref)",
+    ),
+    (
+        "recap",
+        "",
+        "A local model sums up where this session stopped",
+    ),
+    (
+        "fork",
+        "",
+        "Continue this conversation in a new session (the original stays in /resume)",
+    ),
+    (
+        "copy",
+        "[N]",
+        "Copy the last answer (or the Nth latest) to the clipboard",
+    ),
     (
         "export",
         "[file]",

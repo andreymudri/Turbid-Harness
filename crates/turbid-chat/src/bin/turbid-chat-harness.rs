@@ -55,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
         env_remove: vec![],
         cwd: Some(dir.clone()),
         route: "claude".into(),
+        fork: false,
     };
     let launcher: Launcher = Arc::new(move |_req: RelaunchRequest| {
         let spec = spec.clone();
@@ -75,11 +76,14 @@ async fn main() -> anyhow::Result<()> {
             route: RouteChoice::Default,
             resume: None,
             add_dirs: Vec::new(),
+            fork: false,
         },
         routes: vec!["claude".into()],
         local_only: false,
         sessions_dir: PathBuf::new(),
         socket: dir.join("no-daemon.sock"),
+        local_backend: None,
+        recap_after: None,
     };
     if let Some(after) = ms("HARNESS_PANIC_MS") {
         // A panic on another thread while the chat holds the terminal: only the panic hook can

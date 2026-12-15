@@ -910,6 +910,7 @@ impl Prepared {
             env_remove: env_remove.into_iter().map(Into::into).collect(),
             cwd: Some(cwd.to_path_buf()),
             route: self.route_name(),
+            fork: false,
         }
     }
 }
@@ -2127,6 +2128,7 @@ mod chat_launch_tests {
                 route: choice.clone(),
                 resume: None,
                 add_dirs: Vec::new(),
+                fork: false,
             };
             let p = crate::chat::prepared(&c, &a, &req, true)
                 .await
@@ -2137,6 +2139,7 @@ mod chat_launch_tests {
             route: RouteChoice::Local("nope".into()),
             resume: None,
             add_dirs: Vec::new(),
+            fork: false,
         };
         assert!(crate::chat::prepared(&c, &a, &req, true).await.is_err());
     }
@@ -2164,6 +2167,7 @@ mod chat_launch_tests {
             route: RouteChoice::Claude,
             resume: None,
             add_dirs: Vec::new(),
+            fork: false,
         };
         let err = crate::chat::prepared(&c, &a, &req, true)
             .await

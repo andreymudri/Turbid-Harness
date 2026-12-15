@@ -255,3 +255,22 @@ fn resuming_clears_the_screen_and_echoes_never_land_on_history() {
         "history has no echo id"
     );
 }
+
+#[test]
+fn a_renamed_session_is_listed_by_its_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    session(d, "s-named", None, "first question", "an answer");
+    session(d, "s-plain", None, "other question", "ok");
+    let journal = d.join("journal.db");
+    turbid_engine::Journal::open(&journal)
+        .unwrap()
+        .set_name("s-named", "auth refactor")
+        .unwrap();
+    let list = sessions::list_with_journal(d, &journal);
+    let by = |id: &str| list.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(by("s-named").title, "auth refactor");
+    assert_eq!(by("s-named").name.as_deref(), Some("auth refactor"));
+    assert_eq!(by("s-plain").title, "other question");
+    assert_eq!(by("s-plain").name, None);
+}
