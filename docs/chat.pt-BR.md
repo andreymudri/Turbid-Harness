@@ -118,7 +118,7 @@ na fila e sai quando o Claude Code estiver pronto.
 | F2 | telas de gestão do Turbid; q, F2 ou Ctrl+C voltam |
 | Ctrl+Z | suspende; `fg` retoma |
 | Ctrl+G | edita o campo no `$VISUAL` ou `$EDITOR` (senão `vi`), rodado pelo `sh` como o git faz; Ctrl+C lá é do editor, Ctrl+Z suspende o editor e o chat juntos |
-| `!comando` | roda o comando na pasta do projeto, sem o terminal (um pedido de senha falha em vez de ler suas teclas); é parado junto com tudo o que iniciou após 120 s; a saída vai junto com a sua próxima mensagem |
+| `!comando` | roda o comando na pasta do projeto, sem o terminal (um pedido de senha falha em vez de ler suas teclas); é parado junto com tudo o que iniciou após 120 s; a saída vai junto com a sua próxima mensagem. Enquanto a entrada começa com `!`, a caixa fica roxa e mostra `bash mode`; apague o `!` para sair |
 
 Pedidos de permissão aceitam y (permite), n ou Esc (nega), o número de uma opção listada, ou as
 setas e Enter. Um pedido que acabou de
