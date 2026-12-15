@@ -22,6 +22,7 @@ similar.workspace = true
 syntect.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+turbid-core.workspace = true
 turbid-engine.workspace = true
 turbid-tui.workspace = true
 unicode-width.workspace = true

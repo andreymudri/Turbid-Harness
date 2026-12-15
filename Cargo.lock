@@ -3744,6 +3744,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "turbid-core",
  "turbid-engine",
  "turbid-tui",
  "unicase",

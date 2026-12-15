@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
+use turbid_engine::protocol::ControlOut;
 use turbid_engine::{EngineConfig, EngineEvent, EngineHandle, Journal, LaunchSpec};
 use turbid_tui::theme::ChatTheme;
 
@@ -370,6 +371,59 @@ fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// What a click on a link or a path does.
+#[derive(Debug, PartialEq)]
+enum OpenPlan {
+    Url(String),
+    File(PathBuf, Option<u32>),
+    Missing(String),
+}
+
+/// `https://…` opens in the browser; `path` or `path:line`, relative to the project folder
+/// or absolute (`~/` too), opens in the editor when it is a file.
+fn open_plan(target: &str, cwd: &Path) -> OpenPlan {
+    if target.starts_with("https://") || target.starts_with("http://") {
+        return OpenPlan::Url(target.to_owned());
+    }
+    let digits = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
+    // `path:line:col` (rustc, tsc, grep -n with a column): the line counts, the column not.
+    let target_nocol = match target.rsplit_once(':') {
+        Some((head, col)) if digits(col) => match head.rsplit_once(':') {
+            Some((_, n)) if digits(n) => head,
+            _ => target,
+        },
+        _ => target,
+    };
+    let (path, line) = match target_nocol.rsplit_once(':') {
+        Some((p, n)) if digits(n) => (p, n.parse().ok()),
+        _ => (target_nocol, None),
+    };
+    let p = if let Some(rest) = path.strip_prefix("~/") {
+        home().map_or_else(|| PathBuf::from(path), |h| h.join(rest))
+    } else if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        cwd.join(path)
+    };
+    if p.is_file() {
+        OpenPlan::File(p, line)
+    } else {
+        OpenPlan::Missing(target.to_owned())
+    }
+}
+
+/// Editors that take `+N` to open at line N.
+fn takes_plus_line(prog: &str) -> bool {
+    let name = Path::new(prog)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(prog);
+    matches!(
+        name,
+        "vi" | "vim" | "nvim" | "nano" | "emacs" | "micro" | "kak" | "mg" | "joe"
+    )
+}
+
 fn editor_argv() -> Vec<String> {
     let v = std::env::var("VISUAL").ok();
     let e = std::env::var("EDITOR").ok();
@@ -427,14 +481,17 @@ fn to_msg(e: Event) -> Option<Msg> {
             MouseEventKind::Down(_) => Some(Msg::Mouse {
                 kind: MouseKind::Down,
                 col: m.column,
+                row: m.row,
             }),
             MouseEventKind::Drag(_) => Some(Msg::Mouse {
                 kind: MouseKind::Drag,
                 col: m.column,
+                row: m.row,
             }),
             MouseEventKind::Up(_) => Some(Msg::Mouse {
                 kind: MouseKind::Up,
                 col: m.column,
+                row: m.row,
             }),
             _ => None,
         },
@@ -610,6 +667,8 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
         tokio::select! {
             k = keys.recv() => match k {
                 Some(Input::Term(e)) => if let Some(m) = to_msg(e) {
+                    // Keys and clicks are judged against the time they arrived (the arming delay).
+                    state.now_ms = now();
                     effects = update(&mut state, m);
                     dirty = true;
                     // What the user typed shows at once; only the stream waits for the frame.
@@ -664,7 +723,11 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
             },
             ev = next_engine(&mut engine) => {
                 match ev {
-                    Some(e) => effects = update(&mut state, Msg::Engine(e)),
+                    Some(e) => {
+                        // A prompt is armed from when it arrived, not from the last frame.
+                        state.now_ms = now();
+                        effects = update(&mut state, Msg::Engine(e));
+                    }
                     None => engine = None,
                 }
                 dirty = true;
@@ -698,6 +761,56 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                         drop(e.handle.request(c));
                     }
                 }
+                Effect::AskContextUsage(epoch) => {
+                    if let Some(e) = &engine {
+                        let rx = e.handle.request(ControlOut::GetContextUsage {
+                            detail: Some("summary".to_owned()),
+                        });
+                        let tx = aux_tx.clone();
+                        tokio::spawn(async move {
+                            let usage = rx.await.unwrap_or_else(|_| Err("no answer".to_owned()));
+                            let _ = tx.send(Msg::ContextUsage { epoch, usage });
+                        });
+                    }
+                }
+                Effect::Open(target) => match open_plan(&target, &cwd) {
+                    OpenPlan::Url(url) => {
+                        let opener = if cfg!(target_os = "macos") {
+                            "open"
+                        } else {
+                            "xdg-open"
+                        };
+                        let spawned = std::process::Command::new(opener)
+                            .arg(&url)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                        if let Err(e) = spawned {
+                            effects_after
+                                .extend(update(&mut state, Msg::Notice(format!("{opener}: {e}"))));
+                        }
+                    }
+                    OpenPlan::File(path, line) => {
+                        let mut argv = editor_argv();
+                        if let Some(n) = line
+                            && argv.first().is_some_and(|p| takes_plus_line(p))
+                        {
+                            argv.push(format!("+{n}"));
+                        }
+                        if let Err(e) = hand_terminal(&reader_pause, &mut job, &argv, &path).await {
+                            effects_after.extend(update(&mut state, Msg::Notice(e)));
+                        }
+                        term.redraw_all()?;
+                        dirty = true;
+                    }
+                    OpenPlan::Missing(what) => {
+                        effects_after.extend(update(
+                            &mut state,
+                            Msg::Notice(format!("{what} is not a file here")),
+                        ));
+                    }
+                },
                 Effect::Quit => quit = true,
                 Effect::SaveLayout {
                     side_width,
@@ -1031,6 +1144,20 @@ fn small_file(path: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_with_line_and_column_opens_at_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "fn main() {}").unwrap();
+        let want = OpenPlan::File(dir.path().join("src/a.rs"), Some(12));
+        assert_eq!(open_plan("src/a.rs:12:5", dir.path()), want);
+        assert_eq!(open_plan("src/a.rs:12", dir.path()), want);
+        assert_eq!(
+            open_plan("src/a.rs", dir.path()),
+            OpenPlan::File(dir.path().join("src/a.rs"), None)
+        );
+    }
 
     #[test]
     fn small_file_refuses_empty_and_proc_files() {

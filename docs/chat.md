@@ -28,12 +28,47 @@ by a switch to Claude) fold to one line each and are never sent. Alt+↑/↓ wal
 groups, Enter opens or closes the selected one, Esc stops selecting. A search hit inside a
 fold opens it.
 
-**The right column** (120 columns or more) holds four boxes: *plan* (the todo list, the step
-in progress highlighted), *routes* (how the session split between local and Claude, by tokens),
-*pace* (tokens per second of recent turns) and *context* (how full the window is; a local route
-shows the tokens in context and says the window is not reported). Alt+, and Alt+. (or Alt+<
+**Thinking stays out of the conversation.** While Claude thinks, its latest thoughts show live
+in a *thinking* box in the right column; click it to read the whole block, click again to fold
+it. Ctrl+O puts the thinking blocks back in the conversation.
+
+**While Claude works**, a line above the input says what it is doing, for how long and how
+many tokens it wrote (`✻ Running the tests… (7m 24s · ↓ 23.6k tokens · thinking)`), with
+Claude's task list under it: the last task done (struck through), the one in progress, the
+next ones, and `… +N tasks (X open, Y done)` for the rest. The list follows `TodoWrite` and the
+task tools (`TaskCreate`, `TaskUpdate`, `TaskList`).
+
+**The right column** (120 columns or more) shows only the boxes that have something to say:
+*thinking*, *plan* (the task list, while Claude is not working), *routes* (only once both
+routes were used, by tokens), *pace* (tokens per second of recent local turns) and *context*.
+With nothing to show, the column closes and the conversation takes the width. The context box
+comes from Claude Code itself (the same `get_context_usage` request behind `/context`): the
+window, what fills it by category, and the free space. Turbid never guesses the window from the
+model name; until Claude Code answers, the status bar shows only the tokens in use (`ctx
+84.9k`). It asks again after each turn, after a compaction and after every relaunch. Alt+, and Alt+. (or Alt+<
 and Alt+>) narrow and widen it, Alt+P hides or shows it, and its left edge can be dragged with
 the mouse. The width is kept between runs (`chat-layout.json` next to the journal).
+
+**The input** sits in a box in the route's colour. While a prompt or question is open above it,
+the box dims and says `answer above`.
+
+**Questions.** When Claude asks with AskUserQuestion, the panel is a picker, not a permission:
+one tab per question, ↑↓ to move, Enter or a click to pick (Space toggles in a multi-select
+question), `Other` to type your own answer, ←→ between questions, and a last tab to review and
+submit. Esc dismisses the question and Claude carries on. The answer goes back to Claude Code as
+the tool's `answers`, and the conversation keeps a line with what you chose.
+
+**Commands** show as steps: a Bash call reads its description, then the command split at
+`&&`, `||`, `;` and `|`, one `$` line per step. The permission panel adds a risk badge
+(safe, caution, destructive). Tools with no summary of their own (MCP tools, for example) show
+as `server › tool` with their first fields, never as raw JSON.
+
+**Clicks.** Most things on screen take a click: a folded tool run or session opens, a permission
+choice or a question option is picked, a slash-menu row is chosen, the thinking box opens. In the
+status bar the route opens the route picker, the model opens `/model`, the mode cycles, the
+context meter opens `/context`. File paths and URLs in answers are underlined: a click opens a
+URL in the browser and a file in `$VISUAL` or `$EDITOR` (at its line when the path says
+`file.rs:42` and the editor takes `+N`).
 
 **The status bar** is a row of blocks: route, model, permission mode, a context meter (at 100
 columns or more), what Claude Code is doing, then the hints. When a key does something right

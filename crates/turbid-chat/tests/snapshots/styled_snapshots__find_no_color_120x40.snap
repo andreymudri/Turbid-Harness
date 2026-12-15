@@ -3,25 +3,24 @@ source: crates/turbid-chat/tests/styled_snapshots.rs
 expression: styled(&b)
 ---
 ⟦-/- b⟧◆ turbid⟦-/-⟧                                                                          session 45ec326a · ↑0 ↓78 · 0s · $0.00
-⟦-/-⟧                                                                                       ╭─ ⟦-/- b⟧plan⟦-/-⟧ ────────────────────────╮
-⟦-/-⟧                                                                                       │ no plan yet                   │
-⟦-/-⟧                                                                                       ╰───────────────────────────────╯
-⟦-/-⟧
 ⟦-/-⟧                                                                                       ╭─ ⟦-/- b⟧routes⟦-/-⟧ ──────────── session ─╮
 ⟦-/-⟧                                                                                       │ ░░░░░░░░░░░░░░░██████████████ │
 ⟦-/-⟧                                                                                       │ ■ local 51%      ■ claude 49% │
 ⟦-/-⟧                                                                                       │ by tokens · 1 local, 1 claude │
 ⟦-/-⟧                                                                                       ╰───────────────────────────────╯
 ⟦-/-⟧
-⟦-/-⟧                                                                                       ╭─ ⟦-/- b⟧pace⟦-/-⟧ ────────────────────────╮
-⟦-/-⟧── 1 · claude · 0s · $0.00 ─────────────────────────────────────────────────────────── │ █⟦-/- u⟧▂⟦-/-⟧                   ⟦-/- b⟧50 tok/s⟦-/-⟧ │
-⟦-/-⟧◉ ⟦-/- b⟧Create hello.txt with hi⟦-/-⟧                                                             │ last 2 turns         peak 500 │
-⟦-/-⟧┃                                                                                      ╰───────────────────────────────╯
+⟦-/-⟧                                                                                       ╭─ ⟦-/- b⟧pace⟦-/-⟧ ──────────────── local ─╮
+⟦-/-⟧                                                                                       │ ⟦-/- u⟧█⟦-/-⟧                    ⟦-/- b⟧50 tok/s⟦-/-⟧ │
+⟦-/-⟧                                                                                       │ last turn             peak 50 │
+⟦-/-⟧                                                                                       ╰───────────────────────────────╯
+⟦-/-⟧── 1 · claude · 0s · $0.00 ───────────────────────────────────────────────────────────
+⟦-/-⟧◉ ⟦-/- b⟧Create hello.txt with hi⟦-/-⟧
+⟦-/-⟧┃
 ⟦-/-⟧┃ I'll create the file.
-⟦-/-⟧┃                                                                                      ╭─ ⟦-/- b⟧context⟦-/-⟧ ───────────── local ─╮
-⟦-/-⟧┃ ⟦-/- b⟧▸ 1 tool⟦-/-⟧  ✓ Write hello.txt +1 −0                                                    │ ⟦-/- b⟧12.0k⟦-/-⟧ in context              │
-⟦-/-⟧┃                                                                                      │ window not reported           │
-⟦-/-⟧┃ Done. ⟦-/- b⟧hi⟦-/-⟧ written.                                                                    ╰───────────────────────────────╯
+⟦-/-⟧┃
+⟦-/-⟧┃ ⟦-/- b⟧▸ 1 tool⟦-/-⟧  ✓ Write hello.txt +1 −0
+⟦-/-⟧┃
+⟦-/-⟧┃ Done. ⟦-/- b⟧hi⟦-/-⟧ written.
 ⟦-/-⟧
 ⟦-/-⟧· Switching to local:qwen; the conversation continues
 ⟦-/-⟧
@@ -38,7 +37,8 @@ expression: styled(&b)
 ⟦-/-⟧┃ ├───────────┼───────┤
 ⟦-/-⟧┃ │ hello.txt │     1 │
 ⟦-/-⟧┃ └───────────┴───────┘
-⟦-/-⟧────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-⟦-/-⟧❯ Message local qwen · / for commands · @ for files · shift+tab for modes
+⟦-/-⟧╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+⟦-/-⟧│ ⟦-/- b⟧❯ ⟦-/-⟧ Message local qwen · / for commands · @ for files · shift+tab for modes                                           │
+⟦-/-⟧╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ⟦-/- b⟧ find hello⟦-/-⟧  1/3  · enter older · shift+enter newer · esc close
-⟦-/- br⟧ LOCAL QWEN ⟦-/-⟧ claude-sonnet-5-5  default       ^T route  ^R history  ^F find  alt+↑ tools  alt+,/. alt+p panel  F2 manage
+⟦-/- br⟧ LOCAL QWEN ⟦-/-⟧ claude-sonnet-5-5  default  ctx 12.0k  ^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel…

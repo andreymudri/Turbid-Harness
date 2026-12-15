@@ -539,7 +539,12 @@ pub enum ControlOut {
     RewindFiles {
         user_message_id: String,
     },
-    GetContextUsage,
+    /// What fills the context, the data of Claude Code's `/context`. `detail`: `summary`
+    /// answers from the last response's usage without extra token-count calls.
+    GetContextUsage {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
 }
 
 /// The host's answer to a `can_use_tool` request.
