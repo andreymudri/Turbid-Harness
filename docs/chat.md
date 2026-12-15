@@ -45,7 +45,10 @@ With nothing to show, the column closes and the conversation takes the width. Th
 comes from Claude Code itself (the same `get_context_usage` request behind `/context`): the
 window, what fills it by category, and the free space. Turbid never guesses the window from the
 model name; until Claude Code answers, the status bar shows only the tokens in use (`ctx
-84.9k`). It asks again after each turn, after a compaction and after every relaunch. Alt+, and Alt+. (or Alt+<
+84.9k`). It asks again after each turn, after a compaction and after every relaunch, with
+the full count `/context` uses, and takes the window its rows add up to. The last answer is kept
+in `context-usage.json` next to the journal (readable by you only), for when the meter and
+`/context` disagree. Alt+, and Alt+. (or Alt+<
 and Alt+>) narrow and widen it, Alt+P hides or shows it, and its left edge can be dragged with
 the mouse. The width is kept between runs (`chat-layout.json` next to the journal).
 
@@ -119,7 +122,7 @@ appeared ignores keys for 400 ms, so a key meant for the input never allows a to
 ## Commands
 
 Turbid's own: `/model`, `/permissions`, `/resume`, `/route claude|local[:backend]`, `/clear`,
-`/help`. Any other `/command` goes to Claude Code as typed.
+`/help`, `/exit` and `/quit`. Any other `/command` goes to Claude Code as typed.
 
 Claude Code's headless mode refuses some of its own commands ("isn't available in this
 environment"), so Turbid does them itself:
