@@ -84,6 +84,13 @@ pub struct Status {
     pub usage: Option<UsageLimit>,
 }
 
+/// A `/btw` question and its answer (`None` while the local model thinks).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Btw {
+    pub question: String,
+    pub answer: Option<Result<String, String>>,
+}
+
 /// Claude Code's `rate_limit_info`: how much of the current window is used.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageLimit {
@@ -286,6 +293,8 @@ pub struct Prompt {
     pub shown_ms: u64,
     /// `AskUserQuestion`: the picker that answers it, instead of allow and deny.
     pub picker: Option<crate::ask::Ask>,
+    /// A plan asked for on Claude: the local route its approval can switch to, to run it there.
+    pub run_local: Option<String>,
 }
 
 impl Prompt {
@@ -301,8 +310,15 @@ impl Prompt {
             return vec![
                 "Yes, and auto-accept edits".to_owned(),
                 "Yes, and manually approve edits".to_owned(),
-                "No, keep planning (esc)".to_owned(),
-            ];
+            ]
+            .into_iter()
+            .chain(
+                self.run_local
+                    .as_ref()
+                    .map(|r| format!("Yes, and run it on {r}")),
+            )
+            .chain(["No, keep planning (esc)".to_owned()])
+            .collect();
         }
         let mut c = vec!["Yes".to_owned()];
         if !self.ask.permission_suggestions.is_empty() {
@@ -358,6 +374,10 @@ pub struct Outgoing {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
+    /// The changes `/diff` shows, or why there are none.
+    Diff(Result<Vec<crate::panels::FileDiff>, String>),
+    /// What `/stats` shows.
+    Stats(crate::panels::StatsView),
     /// A local model's answer to an [`Effect::AskLocal`] or [`Effect::Review`].
     LocalAnswer {
         purpose: crate::local::Purpose,
@@ -441,6 +461,10 @@ pub enum Effect {
     Quit,
     /// Put text on the clipboard.
     Copy(String),
+    /// `/diff`: gather the changes against `HEAD` (answered with [`Msg::Diff`]).
+    LoadDiff,
+    /// `/stats`: gather 14 days of use (answered with [`Msg::Stats`]).
+    LoadStats,
     /// `/review`: diff against `base` and ask a local model to review it (answered with
     /// [`Msg::LocalAnswer`]).
     Review {
@@ -577,6 +601,14 @@ pub struct ChatState {
     pub recap_after_ms: u64,
     /// When the terminal lost focus, until it comes back.
     away_since: Option<u64>,
+    /// `/btw`: a side question and the local model's answer, in a box Esc closes.
+    pub btw: Option<Btw>,
+    /// `/handoff` asked and not answered yet: the route and session it sums up. An answer
+    /// that comes after either changed is dropped, so a local session's note never lands in
+    /// a Claude input.
+    handoff_from: Option<(String, Option<String>)>,
+    /// `/diff` or `/stats`, over the conversation until Esc.
+    pub panel: Option<crate::panels::Panel>,
     /// The project's files for `@`, once listed.
     pub files: Option<Vec<String>>,
     pub mention_sel: usize,
@@ -718,6 +750,9 @@ impl ChatState {
             focused: None,
             recap_after_ms: 0,
             away_since: None,
+            btw: None,
+            handoff_from: None,
+            panel: None,
             files: None,
             mention_sel: 0,
             mention_dismissed: false,
@@ -1127,7 +1162,15 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 recap(s, false, &mut fx);
             }
         }
-        Msg::LocalAnswer { purpose, result } => local_answer(s, purpose, result),
+        Msg::Diff(Ok(files)) => {
+            s.panel = Some(crate::panels::Panel::Diff(crate::panels::DiffView {
+                files,
+                ..Default::default()
+            }));
+        }
+        Msg::Diff(Err(e)) => s.transcript.notice(e, Level::Info),
+        Msg::Stats(v) => s.panel = Some(crate::panels::Panel::Stats(v)),
+        Msg::LocalAnswer { purpose, result } => local_answer(s, purpose, result, &mut fx),
         Msg::ContextUsage { epoch, usage } => {
             if epoch == s.context_epoch
                 && let Ok(v) = usage
@@ -1259,6 +1302,12 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
     let alt = k.modifiers.contains(KeyModifiers::ALT);
     let shift = k.modifiers.contains(KeyModifiers::SHIFT);
 
+    // An open panel takes the keys, but Ctrl and Alt chords still work.
+    if s.panel.is_some() && s.prompts.is_empty() && !ctrl && !alt {
+        panel_key(s, k);
+        return;
+    }
+
     // Keys that work everywhere.
     match k.code {
         KeyCode::Char('c') if ctrl => {
@@ -1328,6 +1377,10 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
     }
     s.quit_armed = None;
 
+    if k.code == KeyCode::Esc && s.btw.is_some() && s.prompts.is_empty() {
+        s.btw = None;
+        return;
+    }
     if !s.prompts.is_empty() {
         prompt_key(s, k, fx);
         return;
@@ -1542,7 +1595,7 @@ mode · Ctrl+T switch route · PgUp/PgDn scroll · Ctrl+Z suspend · @ attach a 
 an image · Ctrl+R earlier prompts · Ctrl+F find in the conversation · Ctrl+G edit the input in \
 $EDITOR · Ctrl+K cut to line end, Ctrl+Y paste it · Ctrl+_ undo · Ctrl+S stash the draft · !command runs it here and sends its output with the next message.\n\
 Commands: /model, /permissions, /resume, /route claude|local[:backend], /clear, /memory, \
-/add-dir, /copy, /fork, /rename, /review [ref], /recap, /export, /status, /hooks, /rewind, /help, /exit or /quit; any other /command goes to Claude Code (built-ins, \
+/add-dir, /copy, /fork, /rename, /review [ref], /recap, /btw, /handoff, /diff, /stats, /export, /status, /hooks, /rewind, /help, /exit or /quit; any other /command goes to Claude Code (built-ins, \
 your commands, plugin skills).\n\
 Privacy: switching from a local route to Claude starts a fresh session; nothing from the local \
 session is sent.";
@@ -1649,6 +1702,37 @@ fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
             });
         }
         "recap" => recap(s, true, fx),
+        "diff" => fx.push(Effect::LoadDiff),
+        "stats" => fx.push(Effect::LoadStats),
+        "btw" => {
+            let q = args.trim();
+            if q.is_empty() {
+                s.transcript.notice("Usage: /btw <question>", Level::Warn);
+            } else {
+                s.btw = Some(Btw {
+                    question: q.to_owned(),
+                    answer: None,
+                });
+                fx.push(Effect::AskLocal {
+                    purpose: crate::local::Purpose::Btw,
+                    system: crate::local::BTW_SYSTEM.to_owned(),
+                    prompt: crate::local::btw_prompt(&s.transcript, q),
+                });
+            }
+        }
+        "handoff" => match crate::local::recap_prompt(&s.transcript) {
+            Some(prompt) => {
+                s.handoff_from = Some((s.target_route().to_owned(), s.status.session.clone()));
+                s.transcript
+                    .notice("Writing a handoff note on the local model…", Level::Info);
+                fx.push(Effect::AskLocal {
+                    purpose: crate::local::Purpose::Handoff,
+                    system: crate::local::HANDOFF_SYSTEM.to_owned(),
+                    prompt,
+                });
+            }
+            None => s.transcript.notice("Nothing to hand off yet", Level::Info),
+        },
         "hooks" => fx.push(Effect::LoadHooks),
         "rewind" => open_rewind(s),
         "status" => s.transcript.notice(status_text(s), Level::Info),
@@ -1671,9 +1755,43 @@ fn recap(s: &mut ChatState, asked: bool, fx: &mut Vec<Effect>) {
 }
 
 /// A local model answered `/review` or `/recap`.
-fn local_answer(s: &mut ChatState, purpose: crate::local::Purpose, result: Result<String, String>) {
+fn local_answer(
+    s: &mut ChatState,
+    purpose: crate::local::Purpose,
+    result: Result<String, String>,
+    fx: &mut Vec<Effect>,
+) {
     use crate::local::Purpose;
     match (purpose, result) {
+        // Closed before the answer came: dropped.
+        (Purpose::Btw, result) => {
+            if let Some(b) = &mut s.btw {
+                b.answer = Some(result);
+            }
+        }
+        (Purpose::Handoff, Ok(text)) => {
+            let route = s.target_route().to_owned();
+            let asked = s.handoff_from.take();
+            if asked != Some((route.clone(), s.status.session.clone())) {
+                s.transcript.notice(
+                    "The handoff note was dropped: the route or session changed while it was written",
+                    Level::Info,
+                );
+                return;
+            }
+            s.transcript.clear();
+            relaunch(s, &route, None, true, fx);
+            s.transcript.notice(
+                "Fresh session: the handoff note is in the input; send it or edit it",
+                Level::Info,
+            );
+            s.input
+                .set(&format!("Continuing from an earlier session:\n{text}"));
+        }
+        (Purpose::Handoff, Err(e)) => {
+            s.handoff_from = None;
+            s.transcript.notice(format!("Handoff: {e}"), Level::Warn);
+        }
         (Purpose::Review, Ok(text)) => {
             s.transcript
                 .notice(format!("Local review:\n{text}"), Level::Info);
@@ -2221,6 +2339,11 @@ fn confirm(s: &mut ChatState, fx: &mut Vec<Effect>) {
     };
     let last = p.choices().len() - 1;
     if p.is_plan() {
+        let run_local = p.run_local.clone().filter(|_| p.choice == 2);
+        if let Some(route) = run_local {
+            plan_on_local(s, &route, fx);
+            return;
+        }
         let mode = match p.choice {
             0 => "acceptEdits",
             1 => "default",
@@ -2241,6 +2364,51 @@ fn confirm(s: &mut ChatState, fx: &mut Vec<Effect>) {
         c if c == last => answer(s, false, fx),
         _ => remember(s, fx),
     }
+}
+
+/// Keys while `/diff` or `/stats` is open: Esc or q closes, the arrows move, PgUp/PgDn scroll.
+fn panel_key(s: &mut ChatState, k: KeyEvent) {
+    use crate::panels::Panel;
+    let page = usize::from(s.size.1 / 2).max(1);
+    match (&mut s.panel, k.code) {
+        (_, KeyCode::Esc | KeyCode::Char('q')) => s.panel = None,
+        (Some(Panel::Diff(d)), KeyCode::Up) => {
+            d.sel = d.sel.saturating_sub(1);
+            d.scroll = 0;
+        }
+        (Some(Panel::Diff(d)), KeyCode::Down) => {
+            d.sel = (d.sel + 1).min(d.files.len().saturating_sub(1));
+            d.scroll = 0;
+        }
+        (Some(Panel::Diff(d)), KeyCode::PageDown) => d.scroll += page,
+        (Some(Panel::Diff(d)), KeyCode::PageUp) => d.scroll = d.scroll.saturating_sub(page),
+        (Some(Panel::Stats(v)), KeyCode::Down | KeyCode::PageDown) => v.scroll += 1,
+        (Some(Panel::Stats(v)), KeyCode::Up | KeyCode::PageUp) => {
+            v.scroll = v.scroll.saturating_sub(1);
+        }
+        _ => {}
+    }
+}
+
+/// A plan approved to run on a local model: allow it with edits accepted, switch to the local
+/// route in the same session, and queue the message that carries the work on there (the
+/// relaunch cuts whatever Claude was still writing).
+fn plan_on_local(s: &mut ChatState, route: &str, fx: &mut Vec<Effect>) {
+    answer(s, true, fx);
+    s.status.permission_mode = "acceptEdits".to_owned();
+    switch_route(s, route, fx);
+    s.transcript.notice(
+        format!("Plan approved; it runs on {route} with edits accepted"),
+        Level::Info,
+    );
+    let text = "Go ahead with the plan.".to_owned();
+    s.send(
+        Outgoing {
+            content: vec![out::text(&text)],
+            text,
+        },
+        fx,
+    );
 }
 
 /// What a click does.

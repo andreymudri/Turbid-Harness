@@ -42,6 +42,22 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
         "[ref]",
         "A local model reviews your uncommitted changes (or the diff against a ref)",
     ),
+    ("diff", "", "Changed files against HEAD, with their diffs"),
+    (
+        "stats",
+        "",
+        "Claude and local use over 14 days (Claude: this folder only)",
+    ),
+    (
+        "btw",
+        "<question>",
+        "Ask a local model a side question; the answer stays out of the conversation",
+    ),
+    (
+        "handoff",
+        "",
+        "Start a fresh session from a local model's handoff note",
+    ),
     (
         "recap",
         "",

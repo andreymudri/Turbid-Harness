@@ -13,6 +13,7 @@ pub mod input;
 pub mod local;
 pub mod markdown;
 pub mod mentions;
+pub mod panels;
 pub mod parity;
 pub mod run;
 pub mod search;

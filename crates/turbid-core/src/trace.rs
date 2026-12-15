@@ -155,6 +155,11 @@ impl TraceStore {
     }
     /// Totals since `since_ms`, for the TUI "Today" panel.
     pub fn totals(&self, since_ms: i64) -> anyhow::Result<Totals> {
+        self.totals_between(since_ms, i64::MAX)
+    }
+
+    /// Totals of the traces at or after `from_ms` and before `to_ms` (one day of `/stats`).
+    pub fn totals_between(&self, from_ms: i64, to_ms: i64) -> anyhow::Result<Totals> {
         let t = self.conn.query_row(
             "SELECT
                 COUNT(*),
@@ -163,8 +168,8 @@ impl TraceStore {
                 COALESCE(SUM(cost_avoided_usd), 0.0),
                 COALESCE(SUM(verdict = 'escalated'), 0),
                 COALESCE(SUM(verdict = 'repaired'), 0)
-             FROM traces WHERE ts_ms >= ?1",
-            [since_ms],
+             FROM traces WHERE ts_ms >= ?1 AND ts_ms < ?2",
+            [from_ms, to_ms],
             |r| {
                 Ok(Totals {
                     requests: r.get::<_, i64>(0)? as u64,
@@ -254,7 +259,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<TraceRecord> {
     })
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct Totals {
     pub requests: u64,
     pub local_requests: u64,
@@ -538,5 +543,17 @@ mod tests {
             }
         );
         assert_eq!(store.totals(1000).unwrap(), Totals::default());
+    }
+
+    #[test]
+    fn totals_between_counts_one_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TraceStore::open(&dir.path().join("t.db")).unwrap();
+        for (id, ts) in [("a", 100), ("b", 199), ("c", 200), ("d", 250)] {
+            store.insert(&rec(id, ts, "local:x", Verdict::Ok)).unwrap();
+        }
+        assert_eq!(store.totals_between(100, 200).unwrap().requests, 2);
+        assert_eq!(store.totals_between(200, 300).unwrap().requests, 2);
+        assert_eq!(store.totals_between(300, 400).unwrap(), Totals::default());
     }
 }

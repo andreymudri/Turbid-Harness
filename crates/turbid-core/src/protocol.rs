@@ -15,6 +15,9 @@ use serde_json::Value;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// The most intervals one [`Method::DayTotals`] may ask for.
+pub const MAX_DAY_TOTALS: usize = 400;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcRequest {
     pub id: u64,
@@ -33,6 +36,10 @@ pub enum Method {
     Infer(InferRequest),
     /// -> `Vec<TraceRecord>`, newest first
     RecentTraces { limit: u32 },
+    /// -> `Vec<crate::trace::Totals>`, one per interval: from each start to the next, the last
+    /// to `end_ms`. Starts must increase (at most [`MAX_DAY_TOTALS`]); the client picks the
+    /// boundaries, so the daemon needs no time zone.
+    DayTotals { starts_ms: Vec<i64>, end_ms: i64 },
     /// -> `()`; sets a live-layer key such as `features.vault` or `mode`
     SetLive { key: String, value: Value },
     /// -> `()`; then the connection receives [`Event`]s until it closes

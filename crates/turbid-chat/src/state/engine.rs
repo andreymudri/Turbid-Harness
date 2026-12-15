@@ -469,12 +469,17 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
                 let picker = (ask.tool_name == "AskUserQuestion")
                     .then(|| crate::ask::Ask::parse(&ask.input))
                     .flatten();
+                let run_local = (ask.tool_name == "ExitPlanMode"
+                    && !crate::state::maybe_local(s.target_route()))
+                .then(|| s.routes.iter().find(|r| r.starts_with("local:")).cloned())
+                .flatten();
                 s.prompts.push_back(Prompt {
                     request_id: req.request_id,
                     ask,
                     choice: 0,
                     shown_ms: s.now_ms,
                     picker,
+                    run_local,
                 });
             }
         }

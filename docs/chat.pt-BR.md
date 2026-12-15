@@ -133,6 +133,11 @@ setas e Enter. Um pedido que acabou de
 aparecer ignora teclas por 400 ms, para que uma tecla digitada para o campo nunca libere uma
 ferramenta.
 
+Um plano que o Claude propõe na rota Claude, com um backend local ativo, também pode ser
+aprovado com "Yes, and run it on local:<backend>": o plano é aprovado com edições aceitas, a
+rota passa para o modelo local na mesma sessão, e "Go ahead with the plan." entra na fila para
+ele. O que o Claude ainda estava escrevendo é cortado pela troca.
+
 ## Arquivos e imagens
 
 - **`@caminho`**: o próprio Claude Code lê o arquivo. Caminhos com espaço são postos entre aspas
@@ -159,6 +164,10 @@ environment"), então o Turbid faz esses ele mesmo:
 | `/rewind` | a lista de rewind, como Esc duas vezes: arquivos de volta para antes de uma mensagem |
 | `/review [ref]` | um modelo local revisa o `git diff HEAD` (ou o diff contra um ref) pelo daemon; os achados aparecem no chat e, com o campo vazio, preenchem o campo com "Fix these review findings: …" para você enviar ou apagar. Diffs acima de 200 KB são cortados. Nada vai para o Claude até você apertar Enter |
 | `/recap` | um modelo local resume em uma linha onde a sessão parou. Também aparece sozinho quando você volta ao terminal depois de `chat.recap_after_min` minutos fora (15 por padrão; 0 desliga) |
+| `/btw <pergunta>` | um modelo local responde uma pergunta paralela a partir da conversa recente, numa caixa que o Esc fecha; funciona com o Claude trabalhando, e nada entra na conversa nem vai para o Claude |
+| `/handoff` | um modelo local escreve uma nota de passagem (objetivo, feito, falta, arquivos); uma sessão nova começa na mesma rota com a nota no campo, para enviar ou editar. Nunca leva uma sessão local para o Claude |
+| `/diff` | um painel de tela cheia com os arquivos alterados contra o `HEAD` (`+adicionadas −removidas`) e o diff do arquivo escolhido: ↑↓ arquivo, PgUp/PgDn rola, Esc ou q fecha. Arquivos não rastreados não aparecem |
+| `/stats` | um painel de tela cheia com os últimos 14 dias: tokens lidos e escritos pelo Claude (sessões desta pasta que rodaram só no Claude, dos arquivos do próprio Claude Code) e pedidos, tokens e custo evitado locais (do daemon), com totais |
 | `/fork` | continua a conversa numa sessão nova, na mesma rota (`--fork-session`); a original continua no `/resume` |
 | `/rename <nome>` | dá um nome à sessão; o `/resume` e o `/status` mostram o nome |
 | `/copy [N]` | copia a última resposta (ou a N-ésima mais recente) para a área de transferência, em Markdown, pelo terminal (OSC 52, funciona por ssh) e pelo `wl-copy` ou `xclip` quando existem |
