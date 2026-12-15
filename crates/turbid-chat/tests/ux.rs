@@ -798,3 +798,42 @@ fn the_task_list_never_pushes_the_input_off_a_short_screen() {
     assert!(rows[10].starts_with('╰'), "{shown}");
     assert!(rows[11].contains("esc to interrupt"), "{shown}");
 }
+
+#[test]
+fn exit_and_quit_end_the_chat() {
+    for cmd in ["/exit", "/quit"] {
+        let mut s = on();
+        for c in cmd.chars() {
+            update(&mut s, key(KeyCode::Char(c)));
+        }
+        // The menu is open on the typed command; Enter runs it.
+        let fx = update(&mut s, key(KeyCode::Enter));
+        assert!(
+            fx.iter().any(|e| matches!(e, Effect::Quit)),
+            "{cmd}: {fx:?}"
+        );
+    }
+}
+
+#[test]
+fn the_meter_takes_the_window_its_rows_were_cut_from() {
+    // `/context` said 37.5k / 400k while `maxTokens` said 1M: the rows add up to 400k.
+    let u = turbid_chat::state::ContextUsage::parse(&json!({
+        "totalTokens": 45_400, "maxTokens": 1_000_000, "rawMaxTokens": 1_000_000,
+        "percentage": 5,
+        "categories": [
+            {"name": "System prompt", "tokens": 3_600, "kind": "used"},
+            {"name": "System tools", "tokens": 13_200, "kind": "used"},
+            {"name": "Messages", "tokens": 20_700, "kind": "used"},
+            {"name": "MCP tools (deferred)", "tokens": 7_900, "kind": "deferred"},
+            {"name": "Autocompact buffer", "tokens": 33_000, "kind": "buffer"},
+            {"name": "Free space", "tokens": 329_500, "kind": "free"}]}))
+    .unwrap();
+    assert_eq!((u.total, u.max), (37_500, 400_000));
+    // Without a free row the answer's own numbers stand.
+    let u = turbid_chat::state::ContextUsage::parse(&json!({
+        "totalTokens": 45_400, "maxTokens": 1_000_000,
+        "categories": [{"name": "Messages", "tokens": 1, "kind": "used"}]}))
+    .unwrap();
+    assert_eq!((u.total, u.max), (45_400, 1_000_000));
+}

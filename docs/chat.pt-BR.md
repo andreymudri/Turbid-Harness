@@ -46,7 +46,10 @@ usar as duas rotas, por tokens), *pace* (tokens por segundo dos turnos locais re
 vem do próprio Claude Code (o mesmo pedido `get_context_usage` por trás do `/context`): a janela,
 o que a ocupa por categoria e o espaço livre. O Turbid nunca adivinha a janela pelo nome do
 modelo; até o Claude Code responder, a barra de status mostra só os tokens em uso (`ctx 84.9k`).
-Ele pergunta de novo depois de cada turno, de cada compactação e de cada relançamento.
+Ele pergunta de novo depois de cada turno, de cada compactação e de cada relançamento, com a
+contagem completa que o `/context` usa, e toma a janela que as linhas somam. A última resposta
+fica em `context-usage.json`, ao lado do journal (legível só por você), para quando o medidor e
+o `/context` discordarem.
 Alt+, e Alt+. (ou Alt+< e Alt+>) estreitam e alargam a coluna, Alt+P esconde ou mostra, e a
 borda esquerda pode ser arrastada com o mouse. A largura fica salva entre execuções
 (`chat-layout.json`, ao lado do journal).
@@ -125,7 +128,7 @@ ferramenta.
 ## Comandos
 
 Os do Turbid: `/model`, `/permissions`, `/resume`, `/route claude|local[:backend]`, `/clear`,
-`/help`. Qualquer outro `/comando` vai para o Claude Code como foi digitado.
+`/help`, `/exit` e `/quit`. Qualquer outro `/comando` vai para o Claude Code como foi digitado.
 
 O modo headless do Claude Code recusa alguns dos próprios comandos ("isn't available in this
 environment"), então o Turbid faz esses ele mesmo:

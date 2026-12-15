@@ -24,6 +24,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ),
     ("clear", "", "Start a fresh session"),
     ("help", "", "Keys and commands"),
+    ("exit", "", "Quit the chat (also Ctrl+D)"),
+    ("quit", "", "Quit the chat"),
     (
         "memory",
         "[project | local | user]",

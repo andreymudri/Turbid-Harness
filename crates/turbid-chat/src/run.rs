@@ -763,12 +763,24 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                 }
                 Effect::AskContextUsage(epoch) => {
                     if let Some(e) = &engine {
+                        // `full` counts like `/context` does; `summary` only estimates, and its
+                        // total can be thousands of tokens off what `/context` says.
                         let rx = e.handle.request(ControlOut::GetContextUsage {
-                            detail: Some("summary".to_owned()),
+                            detail: Some("full".to_owned()),
                         });
                         let tx = aux_tx.clone();
+                        let dump = layout_file(&opts.journal).with_file_name("context-usage.json");
                         tokio::spawn(async move {
                             let usage = rx.await.unwrap_or_else(|_| Err("no answer".to_owned()));
+                            // The last answer, kept for a look when the meter and `/context`
+                            // disagree (the grid is left out: it only repeats the rows).
+                            if let Ok(v) = &usage {
+                                let mut v = v.clone();
+                                if let Some(o) = v.as_object_mut() {
+                                    o.remove("gridRows");
+                                }
+                                let _ = write_private(&dump, &v.to_string());
+                            }
                             let _ = tx.send(Msg::ContextUsage { epoch, usage });
                         });
                     }
@@ -1078,9 +1090,14 @@ pub fn save_layout(
     side_width: usize,
     side_hidden: bool,
 ) -> std::io::Result<()> {
-    use std::io::Write;
     let body =
         serde_json::json!({"side_width": side_width, "side_hidden": side_hidden}).to_string();
+    write_private(path, &body)
+}
+
+/// Write a file readable by the user only, replacing it in one rename.
+fn write_private(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension("json.tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut o = std::fs::OpenOptions::new();
