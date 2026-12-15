@@ -81,12 +81,22 @@ pub struct ChatConfig {
     /// Minutes away from the terminal after which, on return, a local model sums up where the
     /// session stopped (`/recap`). 0 turns it off.
     pub recap_after_min: u32,
+    /// Which status bar items show, in order (see [`crate::chat_keys::STATUS_ITEMS`]).
+    pub status_items: Vec<String>,
+    /// Keys for chat actions, by action, on top of the defaults
+    /// (see [`crate::chat_keys::ACTIONS`]).
+    pub keys: BTreeMap<String, String>,
 }
 
 impl Default for ChatConfig {
     fn default() -> Self {
         Self {
             recap_after_min: 15,
+            status_items: crate::chat_keys::STATUS_ITEMS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            keys: BTreeMap::new(),
         }
     }
 }
@@ -1066,6 +1076,12 @@ pub fn check(config: &Config) -> Vec<String> {
             config.quota.threshold
         ));
     }
+    problems.extend(crate::chat_keys::check_status_items(
+        &config.chat.status_items,
+    ));
+    if let Err(e) = crate::chat_keys::keymap(&config.chat.keys) {
+        problems.extend(e);
+    }
     if config.probes.max_age_days < 1 {
         problems.push("probes.max_age_days: must be at least 1".to_owned());
     }
@@ -1528,6 +1544,31 @@ route = ["/tmp/x"]
         );
         c.escalation.loop_window = 0;
         assert!(!check(&c).iter().any(|p| p.contains("loop_window")));
+    }
+
+    #[test]
+    fn chat_status_items_and_keys_check() {
+        let c: Config = toml::from_str(
+            "[chat]\nstatus_items = [\"model\", \"route\"]\n[chat.keys]\nroute = \"f5\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.chat.status_items, ["model", "route"]);
+        assert_eq!(c.chat.keys.get("route").map(String::as_str), Some("f5"));
+        assert!(check(&c).is_empty());
+        let bad: Config = toml::from_str(
+            "[chat]\nstatus_items = [\"weather\"]\n[chat.keys]\nfind = \"ctrl+t\"\n",
+        )
+        .unwrap();
+        let problems = check(&bad);
+        assert!(
+            problems.iter().any(|p| p.contains("weather")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("chat.keys.find")),
+            "{problems:?}"
+        );
+        assert_eq!(Config::default().chat.status_items.len(), 7);
     }
 
     #[test]

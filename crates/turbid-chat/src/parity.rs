@@ -44,11 +44,6 @@ pub const NOT_IN_TURBID: &[(&str, &str)] = &[
         "Vim keys for the input are not in Turbid; the input has Emacs keys (Ctrl+A/E/U/W, Alt+B/F).",
     ),
     (
-        "statusline",
-        "Turbid draws its own status bar (route, model, mode, context); Claude Code's status line \
-         command does not run in the chat.",
-    ),
-    (
         "terminal-setup",
         "Nothing to set up: Turbid reads Shift+Enter from terminals with the kitty keyboard \
          protocol, and Ctrl+J or a trailing \\ make a new line everywhere.",

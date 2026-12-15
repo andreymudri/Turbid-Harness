@@ -84,6 +84,11 @@ async fn main() -> anyhow::Result<()> {
         socket: dir.join("no-daemon.sock"),
         local_backend: None,
         recap_after: None,
+        status_items: turbid_core::chat_keys::STATUS_ITEMS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        keys: std::collections::BTreeMap::new(),
     };
     if let Some(after) = ms("HARNESS_PANIC_MS") {
         // A panic on another thread while the chat holds the terminal: only the panic hook can

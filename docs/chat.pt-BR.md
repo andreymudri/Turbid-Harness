@@ -10,6 +10,13 @@ seus modelos locais.
 ambiente e configurações. Use se o chat se comportar mal com uma versão do Claude Code fora da
 faixa testada (o `turbid doctor` confere: `>=2.1.346,<2.2`).
 
+`turbid run --worktree [nome]` trabalha numa worktree git nova, `.turbid/worktrees/<nome>` no
+branch `turbid/<nome>` (um nome `wt-…` aleatório quando nenhum é dado), criada a partir do
+`HEAD`. O chat, o Claude Code, o `/diff` e o `/review` rodam todos lá; a pasta tem um
+`.gitignore`, então o seu checkout fica limpo. Quando a execução termina, uma worktree sem
+mudanças, sem arquivos novos (nem ignorados) e sem commits novos é removida junto com o branch; qualquer outra fica, e o Turbid
+mostra o caminho, o branch e como removê-la.
+
 ## A tela
 
 De cima para baixo: um cabeçalho (projeto, branch, sessão, tokens, tempo, custo), a conversa, um
@@ -128,6 +135,11 @@ na fila e sai quando o Claude Code estiver pronto.
 | Ctrl+G | edita o campo no `$VISUAL` ou `$EDITOR` (senão `vi`), rodado pelo `sh` como o git faz; Ctrl+C lá é do editor, Ctrl+Z suspende o editor e o chat juntos |
 | `!comando` | roda o comando na pasta do projeto, sem o terminal (um pedido de senha falha em vez de ler suas teclas); é parado junto com tudo o que iniciou após 120 s; a saída vai junto com a sua próxima mensagem. Enquanto a entrada começa com `!`, a caixa fica roxa e mostra `bash mode`; apague o `!` para sair |
 
+Ctrl+T, Ctrl+R, Ctrl+F, Ctrl+O, Alt+P, Ctrl+S, Ctrl+_, Ctrl+K, Ctrl+Y, Ctrl+G, F2 e Ctrl+V
+podem ir para outras teclas em `[chat.keys]` (veja [configuration.pt-BR.md](configuration.pt-BR.md#chat));
+o `/help` lista as teclas em uso. Enter, Esc, Ctrl+C, Ctrl+D, Ctrl+Z, as setas, as teclas Emacs
+do campo e o painel de permissão ficam como estão.
+
 Pedidos de permissão aceitam y (permite), n ou Esc (nega), o número de uma opção listada, ou as
 setas e Enter. Um pedido que acabou de
 aparecer ignora teclas por 400 ms, para que uma tecla digitada para o campo nunca libere uma
@@ -175,7 +187,8 @@ environment"), então o Turbid faz esses ele mesmo:
 | `/status` | versão do Claude Code, rota, modelo, modo, sessão, contexto e pastas adicionadas |
 | `/hooks` | lista os hooks das suas configurações de usuário, projeto e locais (só leitura) |
 
-`/vim`, `/statusline`, `/terminal-setup` e `/bashes` respondem por que o Turbid não tem esses comandos.
+`/statusline` mostra quais itens a barra de status tem e como mudar (`[chat] status_items`).
+`/vim`, `/terminal-setup` e `/bashes` respondem por que o Turbid não tem esses comandos.
 
 Quando um turno termina, ou o Claude pede uma permissão, com o terminal sem foco, o Turbid toca o
 sino e manda uma notificação de desktop (OSC 777 no foot e rxvt, OSC 9 nos demais; terminais ignoram o

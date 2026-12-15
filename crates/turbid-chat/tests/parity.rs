@@ -213,7 +213,7 @@ fn memory_export_hooks_status_and_the_refused_ones() {
         "{n}"
     );
 
-    for c in ["vim", "statusline", "terminal-setup", "bashes"] {
+    for c in ["vim", "terminal-setup", "bashes"] {
         let fx = enter(&mut s, &format!("/{c}"));
         assert!(fx.is_empty(), "/{c} is not sent to Claude Code: {fx:?}");
         assert!(notices(&s).contains(&format!("/{c}:")));

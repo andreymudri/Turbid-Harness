@@ -601,6 +601,10 @@ pub struct ChatState {
     pub recap_after_ms: u64,
     /// When the terminal lost focus, until it comes back.
     away_since: Option<u64>,
+    /// The keys of the remappable actions (`[chat.keys]`).
+    pub keys: crate::keys::Keys,
+    /// Which status bar items show, in order (`[chat] status_items`).
+    pub status_items: Vec<String>,
     /// `/btw`: a side question and the local model's answer, in a box Esc closes.
     pub btw: Option<Btw>,
     /// `/handoff` asked and not answered yet: the route and session it sums up. An answer
@@ -750,6 +754,11 @@ impl ChatState {
             focused: None,
             recap_after_ms: 0,
             away_since: None,
+            keys: crate::keys::Keys::default(),
+            status_items: turbid_core::chat_keys::STATUS_ITEMS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
             btw: None,
             handoff_from: None,
             panel: None,
@@ -1308,7 +1317,25 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         return;
     }
 
+    let action = s.keys.action(&k);
+
     // Keys that work everywhere.
+    match action {
+        Some("details") => {
+            s.transcript.toggle_detail();
+            return;
+        }
+        Some("manage") => {
+            fx.push(Effect::Manage);
+            return;
+        }
+        Some("panel") => {
+            s.side_hidden = !s.side_hidden;
+            fx.push(save_layout(s));
+            return;
+        }
+        _ => {}
+    }
     match k.code {
         KeyCode::Char('c') if ctrl => {
             if !s.prompts.is_empty() {
@@ -1332,14 +1359,6 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
             fx.push(Effect::Suspend);
             return;
         }
-        KeyCode::Char('o') if ctrl => {
-            s.transcript.toggle_detail();
-            return;
-        }
-        KeyCode::F(2) => {
-            fx.push(Effect::Manage);
-            return;
-        }
         KeyCode::Char(',' | '<') if alt && !ctrl => {
             set_side_width(s, s.side_width.saturating_sub(2));
             s.side_hidden = false;
@@ -1349,11 +1368,6 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         KeyCode::Char('.' | '>') if alt && !ctrl => {
             set_side_width(s, s.side_width + 2);
             s.side_hidden = false;
-            fx.push(save_layout(s));
-            return;
-        }
-        KeyCode::Char('p') if alt && !ctrl => {
-            s.side_hidden = !s.side_hidden;
             fx.push(save_layout(s));
             return;
         }
@@ -1393,26 +1407,29 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         search_key(s, k);
         return;
     }
-    if k.code == KeyCode::Char('t') && ctrl {
-        cycle_route(s, fx);
-        return;
-    }
-    if k.code == KeyCode::Char('g') && ctrl {
-        fx.push(Effect::EditInput(s.input.text().to_owned()));
-        return;
-    }
-    if k.code == KeyCode::Char('r') && ctrl {
-        open_history(s);
-        return;
-    }
-    if k.code == KeyCode::Char('f') && ctrl {
-        s.search = Some(crate::search::Search::default());
-        return;
-    }
-    if k.code == KeyCode::Char('v') && ctrl {
-        s.clipboard_pending = true;
-        fx.push(Effect::ReadClipboard);
-        return;
+    match action {
+        Some("route") => {
+            cycle_route(s, fx);
+            return;
+        }
+        Some("editor") => {
+            fx.push(Effect::EditInput(s.input.text().to_owned()));
+            return;
+        }
+        Some("history") => {
+            open_history(s);
+            return;
+        }
+        Some("find") => {
+            s.search = Some(crate::search::Search::default());
+            return;
+        }
+        Some("image") => {
+            s.clipboard_pending = true;
+            fx.push(Effect::ReadClipboard);
+            return;
+        }
+        _ => {}
     }
     if let Some((start, matches)) = s.mentions() {
         let n = matches.len();
@@ -1497,76 +1514,78 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         _ => {}
     }
 
-    match k.code {
-        KeyCode::Enter if shift || alt => s.input.insert("\n"),
-        KeyCode::Char('j') if ctrl => s.input.insert("\n"),
-        KeyCode::Enter => {
-            if s.input.text()[..s.input.cursor()].ends_with('\\') {
-                s.input.backspace();
-                s.input.insert("\n");
-            } else {
-                s.submit(fx);
-            }
-        }
-        KeyCode::Esc => {
-            if s.busy {
-                interrupt(s, fx);
-            } else if s.input.is_empty() && s.esc_armed {
-                s.esc_armed = false;
-                open_rewind(s);
-            } else if s.input.is_empty() {
-                s.esc_armed = true;
-                return;
-            }
-        }
-        KeyCode::BackTab => cycle_mode(s, fx),
-        KeyCode::Tab if shift => cycle_mode(s, fx),
-        KeyCode::Backspace if alt || ctrl => s.input.delete_word(),
-        KeyCode::Backspace => s.input.backspace(),
-        KeyCode::Delete => s.input.delete(),
-        KeyCode::Left if ctrl || alt => s.input.word_left(),
-        KeyCode::Right if ctrl || alt => s.input.word_right(),
-        KeyCode::Left => s.input.left(),
-        KeyCode::Right => s.input.right(),
-        KeyCode::Up | KeyCode::Down => {
-            let before = s.input.text().to_owned();
-            if k.code == KeyCode::Up {
-                s.input.up();
-            } else {
-                s.input.down();
-            }
-            // A recalled prompt is other text: chips in it name nothing attached now.
-            if s.input.text() != before {
-                s.images.clear();
-            }
-        }
-        KeyCode::Home => s.input.home(),
-        KeyCode::End => s.input.end(),
-        KeyCode::Char('a') if ctrl => s.input.home(),
-        KeyCode::Char('e') if ctrl => s.input.end(),
-        KeyCode::Char('u') if ctrl => s.input.kill_line(),
-        KeyCode::Char('k') if ctrl => s.input.kill_to_end(),
-        KeyCode::Char('y') if ctrl => s.input.yank(),
-        // Ctrl+_ (also Ctrl+/ and Ctrl+7: terminals send the same byte for all three).
-        KeyCode::Char('_' | '/' | '7') if ctrl => s.input.undo(),
-        KeyCode::Char('s') if ctrl => {
+    match action {
+        Some("cut_to_end") => s.input.kill_to_end(),
+        Some("paste_cut") => s.input.yank(),
+        Some("undo") => s.input.undo(),
+        Some("stash") => {
             if s.input.unstash() {
                 s.flash = Some(("draft restored".into(), s.now_ms + 3_000));
             } else if s.input.stash() {
+                let key = s.keys.key("stash");
                 s.flash = Some((
-                    "draft stashed · ctrl+s on an empty input restores it".into(),
+                    format!("draft stashed · {key} on an empty input restores it"),
                     s.now_ms + 3_000,
                 ));
             }
         }
-        KeyCode::Char('w') if ctrl => s.input.delete_word(),
-        KeyCode::Char('b') if alt => s.input.word_left(),
-        KeyCode::Char('f') if alt => s.input.word_right(),
-        KeyCode::Char(c) if !ctrl => {
-            let mut b = [0u8; 4];
-            s.input.insert(c.encode_utf8(&mut b));
-        }
-        _ => {}
+        _ => match k.code {
+            KeyCode::Enter if shift || alt => s.input.insert("\n"),
+            KeyCode::Char('j') if ctrl => s.input.insert("\n"),
+            KeyCode::Enter => {
+                if s.input.text()[..s.input.cursor()].ends_with('\\') {
+                    s.input.backspace();
+                    s.input.insert("\n");
+                } else {
+                    s.submit(fx);
+                }
+            }
+            KeyCode::Esc => {
+                if s.busy {
+                    interrupt(s, fx);
+                } else if s.input.is_empty() && s.esc_armed {
+                    s.esc_armed = false;
+                    open_rewind(s);
+                } else if s.input.is_empty() {
+                    s.esc_armed = true;
+                    return;
+                }
+            }
+            KeyCode::BackTab => cycle_mode(s, fx),
+            KeyCode::Tab if shift => cycle_mode(s, fx),
+            KeyCode::Backspace if alt || ctrl => s.input.delete_word(),
+            KeyCode::Backspace => s.input.backspace(),
+            KeyCode::Delete => s.input.delete(),
+            KeyCode::Left if ctrl || alt => s.input.word_left(),
+            KeyCode::Right if ctrl || alt => s.input.word_right(),
+            KeyCode::Left => s.input.left(),
+            KeyCode::Right => s.input.right(),
+            KeyCode::Up | KeyCode::Down => {
+                let before = s.input.text().to_owned();
+                if k.code == KeyCode::Up {
+                    s.input.up();
+                } else {
+                    s.input.down();
+                }
+                // A recalled prompt is other text: chips in it name nothing attached now.
+                if s.input.text() != before {
+                    s.images.clear();
+                }
+            }
+            KeyCode::Home => s.input.home(),
+            KeyCode::End => s.input.end(),
+            KeyCode::Char('a') if ctrl => s.input.home(),
+            KeyCode::Char('e') if ctrl => s.input.end(),
+            KeyCode::Char('u') if ctrl => s.input.kill_line(),
+            KeyCode::Char('w') if ctrl => s.input.delete_word(),
+            KeyCode::Char('b') if alt => s.input.word_left(),
+            KeyCode::Char('f') if alt => s.input.word_right(),
+            KeyCode::Char(c) if !ctrl => {
+                let mut b = [0u8; 4];
+                s.input.insert(c.encode_utf8(&mut b));
+            }
+            _ => {}
+        },
     }
     if s.input.text() != before {
         s.menu_dismissed = false;
@@ -1590,10 +1609,9 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
 pub const NOTIFY_AFTER_MS: u64 = 30_000;
 
 const HELP: &str = "Keys: Enter send · Shift+Enter or Ctrl+J or \\ newline · Esc interrupt · \
-Ctrl+C clear, interrupt, then twice to quit · Ctrl+D quit · Ctrl+O details · Shift+Tab permission \
-mode · Ctrl+T switch route · PgUp/PgDn scroll · Ctrl+Z suspend · @ attach a file · Ctrl+V paste \
-an image · Ctrl+R earlier prompts · Ctrl+F find in the conversation · Ctrl+G edit the input in \
-$EDITOR · Ctrl+K cut to line end, Ctrl+Y paste it · Ctrl+_ undo · Ctrl+S stash the draft · !command runs it here and sends its output with the next message.\n\
+Ctrl+C clear, interrupt, then twice to quit · Ctrl+D quit · Shift+Tab permission mode · \
+PgUp/PgDn scroll · Ctrl+Z suspend · @ attach a file · !command runs it here and sends its \
+output with the next message.\n\
 Commands: /model, /permissions, /resume, /route claude|local[:backend], /clear, /memory, \
 /add-dir, /copy, /fork, /rename, /review [ref], /recap, /btw, /handoff, /diff, /stats, /export, /status, /hooks, /rewind, /help, /exit or /quit; any other /command goes to Claude Code (built-ins, \
 your commands, plugin skills).\n\
@@ -1603,7 +1621,14 @@ session is sent.";
 /// One of Turbid's own commands.
 fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
     match name {
-        "help" => s.transcript.notice(HELP, Level::Info),
+        "help" => {
+            let (keys, rest) = HELP.split_once('\n').unwrap_or((HELP, ""));
+            let text = format!(
+                "{keys}\nYour keys ([chat.keys]): {}\n{rest}",
+                s.keys.listing()
+            );
+            s.transcript.notice(&text, Level::Info);
+        }
         // Claude Code's own `/exit` ends nothing in a headless child: the chat is what quits.
         "exit" | "quit" => fx.push(Effect::Quit),
         "clear" => {
@@ -1704,6 +1729,16 @@ fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
         "recap" => recap(s, true, fx),
         "diff" => fx.push(Effect::LoadDiff),
         "stats" => fx.push(Effect::LoadStats),
+        "statusline" => {
+            let text = format!(
+                "Status bar: {}.\nItems: {}.\nChange it in the config: [chat] status_items = \
+                 [\"route\", \"model\", …] (turbid config check validates it). Claude Code's \
+                 status line command does not run in the chat.",
+                s.status_items.join(", "),
+                turbid_core::chat_keys::STATUS_ITEMS.join(", ")
+            );
+            s.transcript.notice(text, Level::Info);
+        }
         "btw" => {
             let q = args.trim();
             if q.is_empty() {

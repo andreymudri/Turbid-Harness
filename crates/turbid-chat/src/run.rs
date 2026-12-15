@@ -80,6 +80,10 @@ pub struct ChatOptions {
     pub local_backend: Option<String>,
     /// Away from the terminal this long, a local model sums up the session; `None`: off.
     pub recap_after: Option<Duration>,
+    /// `[chat] status_items`: which status bar items show, in order.
+    pub status_items: Vec<String>,
+    /// `[chat.keys]`: keys for chat actions, on top of the defaults.
+    pub keys: std::collections::BTreeMap<String, String>,
 }
 
 // Signal numbers differ between Linux and the BSDs (macOS): SIGCONT 18/19, SIGTSTP 20/18.
@@ -690,6 +694,23 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
         .recap_after
         .filter(|_| opts.local_backend.is_some())
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    // A config problem leaves the defaults in place and says so; `turbid config check` names it too.
+    let (keys, mut problems) = crate::keys::Keys::from_config(&opts.keys);
+    state.keys = keys;
+    problems.extend(turbid_core::chat_keys::check_status_items(
+        &opts.status_items,
+    ));
+    state.status_items = opts
+        .status_items
+        .iter()
+        .filter(|i| turbid_core::chat_keys::STATUS_ITEMS.contains(&i.as_str()))
+        .cloned()
+        .collect();
+    for p in problems {
+        state
+            .transcript
+            .notice(format!("Config: {p}"), crate::transcript::Level::Warn);
+    }
     let layout_path = layout_file(&opts.journal);
     if let Some((w, hidden)) = load_layout(&layout_path) {
         state.side_width = w;
