@@ -97,11 +97,7 @@ impl ContextUsage {
         let n = |k: &str| v.get(k).and_then(Value::as_u64);
         let max = n("maxTokens").filter(|m| *m > 0)?;
         let total = n("totalTokens").unwrap_or(0);
-        let percentage = v
-            .get("percentage")
-            .and_then(Value::as_f64)
-            .unwrap_or(total as f64 * 100.0 / max as f64);
-        let parts = v
+        let parts: Vec<ContextPart> = v
             .get("categories")
             .and_then(Value::as_array)
             .map(|cs| {
@@ -130,6 +126,20 @@ impl ContextUsage {
                     .collect()
             })
             .unwrap_or_default();
+        // The rows say which window they were cut from: what is used, the compaction reserve
+        // and the free space add up to it. `/context` prints that window, which can be lower
+        // than `maxTokens` (a window the CLI gives the next request); so the meter takes the
+        // rows whenever they add up to something.
+        let sum = |k: &str| -> u64 { parts.iter().filter(|p| p.kind == k).map(|p| p.tokens).sum() };
+        let used = sum("used");
+        let window = used + sum("buffer") + sum("free");
+        let has_free = parts.iter().any(|p| p.kind == "free");
+        let (total, max) = if has_free && window > 0 {
+            (used, window)
+        } else {
+            (total, max)
+        };
+        let percentage = total as f64 * 100.0 / max as f64;
         Some(Self {
             total,
             max,
@@ -1310,6 +1320,8 @@ session is sent.";
 fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
     match name {
         "help" => s.transcript.notice(HELP, Level::Info),
+        // Claude Code's own `/exit` ends nothing in a headless child: the chat is what quits.
+        "exit" | "quit" => fx.push(Effect::Quit),
         "clear" => {
             let route = s.target_route().to_owned();
             s.transcript.clear();
