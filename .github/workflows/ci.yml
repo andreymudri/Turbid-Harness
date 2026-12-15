@@ -6,12 +6,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+# A newer push to the same pull request cancels the run it supersedes; runs on main finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       # The repo uses SHA-256 object IDs, which actions/checkout cannot fetch.
       - name: Checkout (sha256 repo)
@@ -29,12 +34,13 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
   bench:
     # Performance regression gate: proxy overhead, daemon RSS growth and CLI startup against
     # bench/baseline.json (see bench/README.md).
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       # The repo uses SHA-256 object IDs, which actions/checkout cannot fetch.
       - name: Checkout (sha256 repo)
@@ -50,8 +56,8 @@ jobs:
         with:
           toolchain: "1.97"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p turbid-cli
-      - run: cargo test --release -p turbid-daemon --test bench -- --ignored --nocapture
+      - run: cargo build --locked --release -p turbid-cli
+      - run: cargo test --locked --release -p turbid-daemon --test bench -- --ignored --nocapture
         env:
           # A missing turbid binary fails the bench instead of skipping the startup metric.
           TURBID_BENCH_REQUIRE_CLI: "1"
@@ -60,6 +66,7 @@ jobs:
     # first frame, key to frame while streaming, 10,000-message scroll, memory, and the
     # terminal restored after SIGTERM, SIGHUP, a panic and Ctrl+Z (docs/chat.md).
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       # The repo uses SHA-256 object IDs, which actions/checkout cannot fetch.
       - name: Checkout (sha256 repo)
@@ -75,14 +82,15 @@ jobs:
         with:
           toolchain: "1.97"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p turbid-engine -p turbid-chat -p turbid-cli --bins
-      - run: cargo test --release -p turbid-chat --test pty --test perf --test theme_lint --test real_launcher -- --include-ignored --test-threads=1 --nocapture
+      - run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins
+      - run: cargo test --locked --release -p turbid-chat --test pty --test perf --test theme_lint --test real_launcher -- --include-ignored --test-threads=1 --nocapture
       # The route-switch privacy model, far past the 3,000 sequences of the normal suite.
-      - run: cargo test --release -p turbid-chat --test privacy_model
+      - run: cargo test --locked --release -p turbid-chat --test privacy_model
         env:
           PROPTEST_CASES: "200000"
   deny:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       # The repo uses SHA-256 object IDs, which actions/checkout cannot fetch.
       - name: Checkout (sha256 repo)
@@ -143,13 +151,13 @@ jobs:
         env:
           TURBID_E2E_OLLAMA_URL: ${{ env.TURBID_E2E_OLLAMA }}
           TURBID_E2E_MODEL: ${{ env.TURBID_E2E_MODEL }}
-        run: cargo test -p turbid-backends --test ollama_served_context -- --ignored --nocapture
+        run: cargo test --locked -p turbid-backends --test ollama_served_context -- --ignored --nocapture
       - name: Real-model e2e
-        run: cargo test -p turbid-cli --test e2e -- --ignored --nocapture
+        run: cargo test --locked -p turbid-cli --test e2e -- --ignored --nocapture
       - name: Real-model proxy e2e
-        run: cargo test -p turbid-cli --test proxy_e2e -- --ignored --nocapture
+        run: cargo test --locked -p turbid-cli --test proxy_e2e -- --ignored --nocapture
       - name: Real-model guard e2e
-        run: cargo test -p turbid-cli --test guard_e2e -- --ignored --nocapture
+        run: cargo test --locked -p turbid-cli --test guard_e2e -- --ignored --nocapture
       # The two ways to set Ollama's window, each followed in full and kept after a
       # /v1/messages request: OLLAMA_CONTEXT_LENGTH, then a Modelfile num_ctx (which wins).
       - name: Served context set by OLLAMA_CONTEXT_LENGTH
@@ -180,7 +188,7 @@ jobs:
             sleep 1
           done
           ollama list
-          cargo test -p turbid-backends --test ollama_served_context -- --ignored --nocapture
+          cargo test --locked -p turbid-backends --test ollama_served_context -- --ignored --nocapture
       - name: Served context set by a Modelfile num_ctx
         env:
           TURBID_E2E_OLLAMA_URL: ${{ env.TURBID_E2E_OLLAMA }}
@@ -188,7 +196,7 @@ jobs:
         run: |
           printf 'FROM %s\nPARAMETER num_ctx 10240\n' "$TURBID_E2E_MODEL" > "$RUNNER_TEMP/Modelfile"
           ollama create turbid-e2e-ctx -f "$RUNNER_TEMP/Modelfile"
-          TURBID_E2E_MODEL=turbid-e2e-ctx:latest cargo test -p turbid-backends --test ollama_served_context -- --ignored --nocapture
+          TURBID_E2E_MODEL=turbid-e2e-ctx:latest cargo test --locked -p turbid-backends --test ollama_served_context -- --ignored --nocapture
       - name: Upload daemon log and traces
         if: failure()
         uses: actions/upload-artifact@v4

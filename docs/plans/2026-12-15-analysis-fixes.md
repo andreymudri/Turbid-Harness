@@ -28,7 +28,7 @@ the two file splits (`proxy.rs`, chat `state.rs`).
 - The daemon stays supervised and the current token re-registered after `/clear` or a route switch.
 - The engine journal waits on a busy database, logs failed acks, and prunes old rows.
 - Selecting wide characters copies them without inserted spaces.
-- CI uses `--locked`, cancels superseded runs, has timeouts on every job and one checkout action;
+- CI uses `--locked`, cancels superseded PR runs and has timeouts on every job;
   `scripts/ci-local.sh` runs the always-on jobs locally.
 - Docs no longer describe `self_update`/`scheduled` as working, README and spec match the code,
   EN and pt-BR stay in sync.
@@ -202,10 +202,11 @@ one branch, with tests for each behavior change.
 
 **Files:**
 - Modify: `.github/workflows/ci.yml`
-- Create: `.github/actions/checkout-sha256/action.yml`
 - Create: `scripts/ci-local.sh`
 
-- [ ] Composite checkout action; `--locked`; `concurrency` with cancel-in-progress for PRs; `timeout-minutes` on every job.
+- [ ] `--locked`; `concurrency` with cancel-in-progress for PRs; `timeout-minutes` on every job.
+- [ ] The shared checkout stays copied per job: a local composite action cannot run before the
+  checkout it would perform, and YAML anchors cannot be validated locally.
 - [ ] `scripts/ci-local.sh`: check, bench, chat-gates, deny in sequence under `nice -n 19` with a job limit.
 
 ### Task 14: Docs drift
