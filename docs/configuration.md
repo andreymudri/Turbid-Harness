@@ -46,6 +46,13 @@ until you run `turbid trust` in that repo (ADR-017):
 - `self_repair`
 - `claude_plugins`
 
+Until it is trusted, a repo file also cannot relax safety settings below what your user config
+and live settings give: it cannot turn `features.command_risk` off, lower `command_risk.action`
+(`off` < `warn` < `block`) or turn `privacy.allow_summaries` on (those keys are ignored and
+listed like the ones above), and its `privacy.local_only` and `command_risk.extra_tools` lists
+add to yours instead of replacing them. Turning `features.privacy_routing` off in a repo file
+leaves local-only content screened whenever another layer turned it on.
+
 Trust is recorded against the file's content plus every tool manifest its `tools` entries pull
 in from the repo (a listed file, or the `*.toml` files of a listed folder): when the file or one
 of those manifests changes, or a manifest is added, it needs trusting again. The daemon checks

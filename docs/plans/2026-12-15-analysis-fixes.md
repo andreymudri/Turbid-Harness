@@ -78,7 +78,7 @@ one branch, with tests for each behavior change.
 **Files:**
 - Modify: `crates/turbid-core/src/config.rs`
 
-- [ ] In `load`, when the repo is untrusted and the gate is on, rewrite the repo table before merging: drop `features.command_risk = false`, keep the stricter of the repo and lower-layer `command_risk.action` (Off < Warn < Block), union `privacy.local_only` with the lower layers, drop `privacy.allow_summaries = true`; list each in `untrusted_ignored`.
+- [ ] In `load`, when the repo is untrusted and the gate is on, rewrite the repo table before merging: drop `features.command_risk = false`, keep the stricter of the repo and lower-layer `command_risk.action` (Off < Warn < Block), union `privacy.local_only` and `command_risk.extra_tools` with the lower layers, drop `privacy.allow_summaries = true`; list each in `untrusted_ignored`.
 - [ ] Tests for each rule, and that a trusted repo can still set them.
 
 ### Task 3: command_risk bypasses
@@ -156,9 +156,10 @@ one branch, with tests for each behavior change.
 
 **Files:**
 - Modify: `crates/turbid-core/src/client.rs`
+- Modify: `crates/turbid-tui/src/lib.rs`
 - Modify: `crates/turbid-chat/src/run.rs`
 
-- [ ] Timeout on every `call`; a clear error naming the socket.
+- [ ] Timeout on every `call`, and on the TUI's own `rpc()`; a clear error naming the socket.
 - [ ] Chat: run the loop in an inner function; restore the terminal first, then shut the engine and finish guards on every exit, errors included.
 - [ ] Test: a socket that accepts but never answers makes `status()` fail within the timeout.
 

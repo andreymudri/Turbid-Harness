@@ -49,6 +49,14 @@ arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nes
 - `self_repair`
 - `claude_plugins`
 
+Enquanto não for confiado, um arquivo de repositório também não consegue afrouxar ajustes de
+segurança abaixo do que a sua configuração de usuário e os ajustes ao vivo definem: ele não
+desliga `features.command_risk`, não rebaixa `command_risk.action` (`off` < `warn` < `block`) e
+não liga `privacy.allow_summaries` (essas chaves são ignoradas e listadas como as de cima), e as
+listas `privacy.local_only` e `command_risk.extra_tools` dele somam às suas em vez de
+substituí-las. Desligar `features.privacy_routing` num arquivo de repositório mantém o conteúdo
+só local filtrado sempre que outra camada o ligou.
+
 A confiança é registrada sobre o conteúdo do arquivo e de cada manifesto de ferramenta que as
 entradas de `tools` trazem do repositório (um arquivo listado, ou os `*.toml` de uma pasta
 listada): quando o arquivo ou um desses manifestos muda, ou um manifesto é adicionado, ele
