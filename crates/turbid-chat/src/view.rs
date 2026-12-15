@@ -65,17 +65,29 @@ pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
         let area = f.area();
         let buf: &ratatui::buffer::Buffer = f.buffer_mut();
         s.screen = (area.top()..area.bottom())
-            .map(|y| {
-                (area.left()..area.right())
-                    .map(|x| {
-                        buf.cell(Position::new(x, y))
-                            .map(|c| c.symbol().to_owned())
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            })
+            .map(|y| screen_row(buf, area, y))
             .collect();
     }
+}
+
+/// One row of the screen, one string per cell. The cells a wide glyph covers after its
+/// first hold `""` (the buffer keeps a blank there), so copied text gets no extra spaces.
+pub fn screen_row(buf: &ratatui::buffer::Buffer, area: Rect, y: u16) -> Vec<String> {
+    let mut hidden = 0;
+    (area.left()..area.right())
+        .map(|x| {
+            if hidden > 0 {
+                hidden -= 1;
+                return String::new();
+            }
+            let sym = buf
+                .cell(Position::new(x, y))
+                .map(|c| c.symbol().to_owned())
+                .unwrap_or_default();
+            hidden = unicode_width::UnicodeWidthStr::width(sym.as_str()).saturating_sub(1);
+            sym
+        })
+        .collect()
 }
 
 fn draw_screen(f: &mut Frame<'_>, s: &mut ChatState) {

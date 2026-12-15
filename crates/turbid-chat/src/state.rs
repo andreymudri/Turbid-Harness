@@ -472,6 +472,8 @@ pub struct ChatState {
     pub busy_since_ms: u64,
     quit_armed: Option<u64>,
     pub init: Option<InitInfo>,
+    /// A Claude Code version outside the tested range was already pointed out.
+    version_noted: bool,
     /// Unknown line types already shown once.
     unknown_seen: std::collections::HashSet<String>,
     /// An open picker (model, permission mode, route, session).
@@ -639,6 +641,7 @@ impl ChatState {
             busy_since_ms: 0,
             quit_armed: None,
             init: None,
+            version_noted: false,
             unknown_seen: std::collections::HashSet::new(),
             picker: None,
             menu_sel: 0,
@@ -1461,7 +1464,7 @@ mode · Ctrl+T switch route · PgUp/PgDn scroll · Ctrl+Z suspend · @ attach a 
 an image · Ctrl+R earlier prompts · Ctrl+F find in the conversation · Ctrl+G edit the input in \
 $EDITOR · !command runs it here and sends its output with the next message.\n\
 Commands: /model, /permissions, /resume, /route claude|local[:backend], /clear, /memory, \
-/add-dir, /export, /status, /hooks, /rewind, /help; any other /command goes to Claude Code (built-ins, \
+/add-dir, /export, /status, /hooks, /rewind, /help, /exit or /quit; any other /command goes to Claude Code (built-ins, \
 your commands, plugin skills).\n\
 Privacy: switching from a local route to Claude starts a fresh session; nothing from the local \
 session is sent.";
@@ -2512,6 +2515,15 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
                 s.status.permission_mode = m.clone();
             }
             s.status.version = info.claude_code_version.clone();
+            if !s.version_noted
+                && let Some(note) = info
+                    .claude_code_version
+                    .as_deref()
+                    .and_then(turbid_engine::untested_claude_note)
+            {
+                s.version_noted = true;
+                s.transcript.notice(note, Level::Warn);
+            }
             // Until the first turn's init names the model, show what "default" resolves to.
             if s.status.model.is_empty()
                 && let Some(m) = info
