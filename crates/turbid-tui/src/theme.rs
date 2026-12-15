@@ -180,6 +180,8 @@ pub struct ChatTheme {
     pub seg_ctx: Style,
     /// The empty part of a meter.
     pub meter_empty: Style,
+    /// The input box in bash mode (the input starts with `!`).
+    pub bash: Style,
     /// Whether code gets syntax colours (off for `NO_COLOR`).
     pub syntax: bool,
 }
@@ -205,6 +207,7 @@ impl ChatTheme {
             seg_mode: Style::new().fg(GREY).bg(SEG2),
             seg_ctx: Style::new().fg(GREY).bg(SEG3),
             meter_empty: Style::new().fg(RULE).bg(SEG3),
+            bash: Style::new().fg(INLINE_CODE),
             syntax: true,
         }
     }
@@ -230,6 +233,7 @@ impl ChatTheme {
             seg_mode: none,
             seg_ctx: none,
             meter_empty: none,
+            bash: none.add_modifier(Modifier::BOLD),
             syntax: false,
         }
     }

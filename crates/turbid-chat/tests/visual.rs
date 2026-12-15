@@ -13,7 +13,7 @@ use turbid_chat::state::{ChatState, Msg, update};
 use turbid_chat::view;
 use turbid_engine::EngineEvent;
 use turbid_engine::protocol::Inbound;
-use turbid_tui::theme::{AMBER, ChatTheme, TEAL};
+use turbid_tui::theme::{AMBER, ChatTheme, INLINE_CODE, TEAL};
 
 fn key(code: KeyCode, m: KeyModifiers) -> Msg {
     Msg::Key(KeyEvent::new(code, m))
@@ -1624,4 +1624,21 @@ fn the_context_meter_follows_the_window_claude_code_reports() {
     );
     let shown = text(&draw(&mut s, 140, 40));
     assert!(!shown.contains("of 400.0k"), "stale window kept:\n{shown}");
+}
+
+#[test]
+fn a_leading_bang_puts_the_input_in_bash_mode() {
+    let mut s = on(ChatTheme::dark(), "claude");
+    for c in "!ls".chars() {
+        update(&mut s, key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let b = draw(&mut s, 80, 24);
+    let all = text(&b);
+    assert!(all.contains("bash mode"), "{all}");
+    assert_eq!(cell_in_row(&b, "bash mode", 0).fg, INLINE_CODE);
+    for _ in 0..3 {
+        update(&mut s, key(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    let all = text(&draw(&mut s, 80, 24));
+    assert!(!all.contains("bash mode"), "{all}");
 }

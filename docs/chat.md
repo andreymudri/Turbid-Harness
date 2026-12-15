@@ -114,7 +114,7 @@ goes out when Claude Code is ready.
 | F2 | Turbid's management screens; q, F2 or Ctrl+C come back |
 | Ctrl+Z | suspend; `fg` resumes |
 | Ctrl+G | edit the input in `$VISUAL` or `$EDITOR` (else `vi`), run through `sh` like git does; Ctrl+C there is the editor's, Ctrl+Z stops the editor and the chat together |
-| `!command` | run it in the project folder, without the terminal (a password prompt fails instead of reading your keys); stopped with everything it started after 120 s; its output goes with your next message |
+| `!command` | run it in the project folder, without the terminal (a password prompt fails instead of reading your keys); stopped with everything it started after 120 s; its output goes with your next message. While the input starts with `!`, the box turns purple and reads `bash mode`; delete the `!` to leave it |
 
 Permission prompts take y (allow), n or Esc (deny), the number of a listed choice, or the
 arrows and Enter. A prompt that just

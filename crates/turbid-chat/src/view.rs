@@ -255,21 +255,41 @@ fn draw_screen(f: &mut Frame<'_>, s: &mut ChatState) {
 
     // The input: a box in the route's colour while it has the keys, dim while a panel does.
     let asking = !s.prompts.is_empty();
+    // `!command` runs in the shell: the box says so, in its own colour.
+    let bash = !asking && s.input.text().starts_with('!');
     let frame_style = if asking {
         theme.base.border
+    } else if bash {
+        s.theme.bash
     } else {
         s.theme.side(crate::state::maybe_local(s.target_route()))
     };
-    let prompt_style = s.theme.side(crate::state::maybe_local(s.target_route()));
+    let prompt_style = if bash {
+        s.theme.bash
+    } else {
+        s.theme.side(crate::state::maybe_local(s.target_route()))
+    };
     let mut input_lines: Vec<Line<'static>> = Vec::new();
     let inner = w.saturating_sub(2);
     if boxed_input {
-        let label = if asking { " answer above " } else { "" };
+        let (label, label_style) = if asking {
+            (" answer above ", theme.base.dim)
+        } else if bash {
+            (" bash mode ", s.theme.bash)
+        } else {
+            ("", theme.base.dim)
+        };
         input_lines.push(Line::from(vec![
             Span::styled("╭", frame_style),
-            Span::styled(label.to_owned(), theme.base.dim),
+            Span::styled(label.to_owned(), label_style),
             Span::styled("─".repeat(inner.saturating_sub(width(label))), frame_style),
             Span::styled("╮", frame_style),
+        ]));
+    } else if bash {
+        let label = " bash mode ";
+        input_lines.push(Line::from(vec![
+            Span::styled(label, s.theme.bash),
+            Span::styled("─".repeat(w.saturating_sub(width(label))), frame_style),
         ]));
     } else {
         input_lines.push(Line::from(Span::styled("─".repeat(w), frame_style)));
