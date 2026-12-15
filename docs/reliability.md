@@ -308,6 +308,11 @@ For a server that needs an API key, set `api_key_env` on the backend to the name
 environment variable holding it; Turbid then sends `Authorization: Bearer <key>` (nothing when
 the variable is unset or empty).
 
+Every backend, Anthropic included, gets 2 s to accept a connection and up to 10 minutes to
+start answering (a large prompt can take that long to process locally). There is no limit on
+how long a whole answer takes: a stream that keeps arriving is never cut off, and one that goes
+silent for 2 minutes after it started fails as a broken stream.
+
 ## Served context and truncation
 
 A backend's `context` in the config is optional. Unset, Turbid follows the window the server
@@ -372,7 +377,8 @@ on (the default), every `Bash` call in a local answer, and every call to a tool 
 checked.
 
 The check reads only the command text: it splits it into simple commands (`;`, `&&`, `||`,
-`|`), looks through `sudo`, `env`, `xargs` and similar wrappers, and checks the inner text of
+`|`), looks through `sudo`, `pkexec`, `env` (also `env -S`), `xargs`, `nsenter`, `taskset`,
+`firejail`, `bwrap`, `coproc` and similar wrappers, and checks the inner text of
 `sh -c`, `bash -c`, `eval`, `$(…)`, backticks and `<(…)` too, up to four levels deep (deeper
 counts as destructive). Paths are resolved, without touching the disk, against the working
 directory Claude Code names in its system prompt; `~` and `$HOME` are taken from that path when
@@ -381,8 +387,8 @@ it is under `/home/<user>`, `/Users/<user>` or `/root`. A target it cannot resol
 
 | Level | Examples |
 | --- | --- |
-| Destructive | `rm -rf ~`, `rm -rf /`, deleting outside the workspace (`rm -rf ../other`, `rm /etc/hosts`, `rm -rf /tmp` itself or `rm -rf /tmp/*`), `rm -rf .` (the whole workspace), `find / -delete`, `dd` onto a disk, `mkfs`, `echo hi > /etc/hosts`, `git reset --hard`, `git clean -fdx`, `git push --force`, `git branch -D`, `chmod -R 777 /`, `curl … \| sh`, a fork bomb, and `sudo` around any command that would otherwise be caution, such as `sudo apt install jq` or `sudo rm /tmp/x` |
-| Caution | Deleting inside the workspace (`rm -rf target`), deleting a named path under `/tmp` or `/var/tmp` (`rm -rf /tmp/build`), installing packages (`pip install`, `apt-get install`), `kill -9` and `pkill`, `git checkout -- .`, `git stash drop`, a command that does not parse |
+| Destructive | `rm -rf ~`, `rm -rf /`, deleting outside the workspace (`rm -rf ../other`, `rm /etc/hosts`, `rm -rf /tmp` itself or `rm -rf /tmp/*`), `rm -rf .` (the whole workspace), `find / -delete`, `dd` onto a disk, `mkfs`, `echo hi > /etc/hosts`, `git reset --hard`, `git clean -fdx`, `git push --force`, `git branch -D`, `chmod -R 777 /`, `curl … \| sh` or `source <(curl …)`, a command word built by brace expansion (`{rm,-rf,~}`), git running a program from its arguments or config (`git -c core.sshCommand='rm -rf ~' fetch`, `git fetch --upload-pack=…`, `git clone -u …`, `git config core.hooksPath …`), a fork bomb, and `sudo` around any command that would otherwise be caution, such as `sudo apt install jq` or `sudo rm /tmp/x` |
+| Caution | Deleting inside the workspace (`rm -rf target`), deleting a named path under `/tmp` or `/var/tmp` (`rm -rf /tmp/build`), installing packages (`pip install`, `apt-get install`), `kill -9` and `pkill`, `git checkout -- .`, `git stash drop`, moving files in from outside the workspace (`mv ../other-project/src ./vendored`), a command that does not parse |
 | Safe | Everything else, including look-alikes such as `echo rm -rf /`, `grep -r "rm -rf" .`, `ls > /tmp/listing.txt` and `sudo ls` |
 
 What happens depends on `command_risk.action`:

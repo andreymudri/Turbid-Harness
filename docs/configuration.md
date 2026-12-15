@@ -46,6 +46,13 @@ until you run `turbid trust` in that repo (ADR-017):
 - `self_repair`
 - `claude_plugins`
 
+Until it is trusted, a repo file also cannot relax safety settings below what your user config
+and live settings give: it cannot turn `features.command_risk` off, lower `command_risk.action`
+(`off` < `warn` < `block`) or turn `privacy.allow_summaries` on (those keys are ignored and
+listed like the ones above), and its `privacy.local_only` and `command_risk.extra_tools` lists
+add to yours instead of replacing them. Turning `features.privacy_routing` off in a repo file
+leaves local-only content screened whenever another layer turned it on.
+
 Trust is recorded against the file's content plus every tool manifest its `tools` entries pull
 in from the repo (a listed file, or the `*.toml` files of a listed folder): when the file or one
 of those manifests changes, or a manifest is added, it needs trusting again. The daemon checks
@@ -77,10 +84,10 @@ Every capability is a toggle (ADR-015). A feature that is off costs nothing at r
 | `cache_sticky` | `true` | Prefer the backend that already holds the prompt cache |
 | `quota_routing` | `true` | Take subscription quota into account (M2) |
 | `tuner` | `true` | Propose routing changes as diffs, never apply them live |
-| `self_repair` | `"manual"` | `off`, `manual` or `scheduled` |
+| `self_repair` | `"manual"` | `off` or `manual`; `scheduled` is reserved and for now behaves like `manual` |
 | `vault` | `true` | Re-expose vault-mcp read-only and ground `local_ask` in it |
 | `socket_activation` | `true` | Allow systemd socket activation of the daemon |
-| `self_update` | `"notify"` | `off`, `notify` or `auto` |
+| `self_update` | `"notify"` | Reserved: accepted but has no effect yet (ADR-022 is deferred) |
 | `otel` | `false` | OpenTelemetry export (M3) |
 | `served_context` | `true` | Learn the context a local server really serves, cap the prompt limit to it, and flag answers that look truncated |
 | `command_risk` | `true` | Rate every `Bash` tool call from a local model by what it could destroy, and act on `command_risk.action` |
@@ -128,7 +135,7 @@ Local agents exposed over MCP (ADR-016), such as `explore` and `review`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `local_only` | `[]` | Globs, `vault:<glob>` or `tag:<name>` that must stay local (ADR-019) |
-| `allow_summaries` | `false` | Let `local_summarize`, and local agent runs that read local-only content, return their answer to Claude (answers quoting fingerprinted content are still withheld) |
+| `allow_summaries` | `false` | Let `local_summarize`, and local agent runs that read local-only content, return their answer to Claude, and let `local_ask` ground its answer in local-only vault notes (answers quoting fingerprinted content are still withheld) |
 
 A path glob matches repo-relative paths (`secrets/**`); a glob without `/`, such as `*.pem`,
 also matches that file name in any folder. `vault:<glob>` matches vault note paths and

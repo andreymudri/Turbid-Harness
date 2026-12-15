@@ -704,21 +704,7 @@ async fn check_claude(report: &mut Report) {
     }
 }
 
-/// The Claude Code versions Turbid's chat was tested against: `>=2.1.346,<2.2`.
-pub const CLAUDE_TESTED: ((u64, u64, u64), (u64, u64)) = ((2, 1, 346), (2, 2));
-
-/// `major.minor.patch` at the start of `claude --version` output (`2.1.346 (Claude Code)`).
-pub fn parse_claude_version(out: &str) -> Option<(u64, u64, u64)> {
-    let word = out.split_whitespace().next()?;
-    let mut parts = word.split('.').map(|p| {
-        p.chars()
-            .take_while(char::is_ascii_digit)
-            .collect::<String>()
-            .parse::<u64>()
-            .ok()
-    });
-    Some((parts.next()??, parts.next()??, parts.next()??))
-}
+pub use turbid_engine::{CLAUDE_TESTED, parse_claude_version};
 
 fn claude_version_finding(claude: &std::path::Path, version: &str) -> Finding {
     let ((lmaj, lmin, lpat), (umaj, umin)) = CLAUDE_TESTED;

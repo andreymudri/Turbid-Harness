@@ -466,8 +466,12 @@ impl Launch {
         local_only: bool,
     ) -> Self {
         let exe = exe.display().to_string();
-        let mcp_path = paths.runtime_dir.join("mcp.json");
-        let settings_path = paths.runtime_dir.join("settings.json");
+        // Files of their own: the `env` of a `--settings` file overrides claude's environment,
+        // so a launch reading another launch's file would use its proxy token (and, from a
+        // `--local` run, could reach the normal routes).
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let mcp_path = paths.runtime_dir.join(format!("mcp-{id}.json"));
+        let settings_path = paths.runtime_dir.join(format!("settings-{id}.json"));
         let mut argv = vec![
             "--mcp-config".to_owned(),
             mcp_path.display().to_string(),
@@ -606,10 +610,38 @@ impl Launch {
                 runtime_dir.display()
             )
         })?;
+        sweep_launch_files(runtime_dir);
         for (path, text) in self.files()? {
             commands::write_private(path, &format!("{text}\n"))?;
         }
         Ok(())
+    }
+
+    /// The files [`Launch::write_files`] writes, for [`RunGuard::finish`] to remove.
+    fn file_paths(&self) -> Vec<PathBuf> {
+        vec![self.mcp_path.clone(), self.settings_path.clone()]
+    }
+}
+
+/// Removes launch files older than a day: those of runs that ended without
+/// [`RunGuard::finish`].
+fn sweep_launch_files(runtime_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ours =
+            (name.starts_with("settings-") || name.starts_with("mcp-")) && name.ends_with(".json");
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(24 * 3600));
+        if ours && old {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -882,33 +914,66 @@ impl Prepared {
     }
 }
 
-/// The lifecycle around one launch: the daemon supervisor this run started and the proxy
-/// token it must withdraw. [`RunGuard::finish`] withdraws the token; dropping the guard only
-/// stops the supervisor.
+/// The lifecycle around one launch: the proxy token it must withdraw and the files it
+/// wrote. [`RunGuard::finish`] withdraws the token (the daemon supervisor stops
+/// re-registering it) and removes the files.
 #[derive(Default)]
 pub struct RunGuard {
-    supervisor: Option<tokio::task::JoinHandle<()>>,
     token: Option<String>,
     socket: PathBuf,
+    files: Vec<PathBuf>,
 }
 
 impl RunGuard {
     pub async fn finish(mut self) {
-        if let Some(task) = self.supervisor.take() {
-            task.abort();
-        }
         if let Some(token) = self.token.take() {
+            if let Some(tx) = lock_supervision().as_ref() {
+                retire_token(tx, &token);
+            }
             forget_token(&self.socket, &token).await;
+        }
+        for f in self.files.drain(..) {
+            let _ = std::fs::remove_file(f);
         }
     }
 }
 
-impl Drop for RunGuard {
-    fn drop(&mut self) {
-        if let Some(task) = self.supervisor.take() {
-            task.abort();
+/// The token (and local-only target) the daemon supervisor registers again after a restart:
+/// the newest launch's, or none.
+type CurrentToken = Option<(String, Option<Target>)>;
+
+/// The supervisor of the daemon this process started, fed the current token. It outlives
+/// each launch: a chat's `/clear` or route switch replaces the launch, not the daemon.
+static SUPERVISION: std::sync::Mutex<Option<tokio::sync::watch::Sender<CurrentToken>>> =
+    std::sync::Mutex::new(None);
+
+fn lock_supervision()
+-> std::sync::MutexGuard<'static, Option<tokio::sync::watch::Sender<CurrentToken>>> {
+    SUPERVISION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A new launch's token becomes the one to register again.
+fn track_token(
+    tx: &tokio::sync::watch::Sender<CurrentToken>,
+    token: Option<String>,
+    local: Option<Target>,
+) {
+    tx.send_replace(token.map(|t| (t, local)));
+}
+
+/// A finished launch's token is no longer registered again, unless a newer launch already
+/// replaced it.
+fn retire_token(tx: &tokio::sync::watch::Sender<CurrentToken>, token: &str) {
+    tx.send_if_modified(|cur| {
+        if cur.as_ref().is_some_and(|(t, _)| t == token) {
+            *cur = None;
+            true
+        } else {
+            false
         }
-    }
+    });
 }
 
 /// Whether `turbid run` opens Turbid's chat: not with `--claude-ui`, not when claude is asked
@@ -1076,24 +1141,40 @@ pub async fn prepare(
     }
 
     let token = launch.api_key.as_ref().map(|a| a.token.clone());
-    let supervisor = daemon.map(|child| {
-        tokio::spawn(supervise(
-            child,
-            paths.clone(),
-            exe.clone(),
-            cwd.clone(),
-            ctx.verbose,
-            token.clone().map(|t| (t, local.clone())),
-        ))
-    });
+    {
+        let mut supervision = lock_supervision();
+        match daemon {
+            // This launch started the daemon: supervise it for the rest of the process.
+            Some(child) => {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                track_token(&tx, token.clone(), local.clone());
+                tokio::spawn(supervise(
+                    child,
+                    paths.clone(),
+                    exe.clone(),
+                    cwd.clone(),
+                    ctx.verbose,
+                    rx,
+                ));
+                *supervision = Some(tx);
+            }
+            // A relaunch on the daemon an earlier launch started.
+            None => {
+                if let Some(tx) = supervision.as_ref() {
+                    track_token(tx, token.clone(), local.clone());
+                }
+            }
+        }
+    }
+    let files = launch.file_paths();
     Ok(Prepared {
         launch,
         local,
         notes,
         guard: RunGuard {
-            supervisor,
             token,
             socket: paths.control_socket(),
+            files,
         },
     })
 }
@@ -1151,8 +1232,23 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     let _int = ignore_signal(tokio::signal::unix::SignalKind::interrupt());
     let _quit = ignore_signal(tokio::signal::unix::SignalKind::quit());
 
+    // Closing the terminal (SIGHUP) or `kill` (SIGTERM) must not end turbid before claude:
+    // the signal is passed on, and the token is withdrawn once claude has exited.
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
     let Prepared { launch, guard, .. } = prepared;
-    let status = launch.command().status().await.with_context(|| {
+    let status = match launch.command().spawn() {
+        Ok(mut child) => loop {
+            tokio::select! {
+                s = child.wait() => break s,
+                _ = hup.recv() => pass_signal(&child, "HUP"),
+                _ = term.recv() => pass_signal(&child, "TERM"),
+            }
+        },
+        Err(e) => Err(e),
+    }
+    .with_context(|| {
         format!(
             "could not start {}; check that it is an executable Claude Code binary",
             launch.claude.display()
@@ -1160,6 +1256,18 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     });
     guard.finish().await;
     Ok(exit_code(status?))
+}
+
+/// Sends `signal` (a name such as `HUP`) to `child`, if it still runs.
+fn pass_signal(child: &tokio::process::Child, signal: &str) {
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args([format!("-{signal}"), pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// Tells the daemon to refuse this run's token from now on; a daemon that is gone has
@@ -1325,16 +1433,17 @@ fn spawn_daemon(
     })
 }
 
-/// Restarts the daemon this launch started whenever it dies with a failure, recording a
+/// Restarts the daemon this process started whenever it dies with a failure, recording a
 /// `panic` incident each time. A clean exit (a requested stop) is left alone. In API-key
-/// mode (`token` set) the restarted daemon gets its proxy started and the token again.
+/// mode the restarted daemon gets its proxy started and the current launch's token
+/// (`token`) again.
 async fn supervise(
     mut child: tokio::process::Child,
     paths: Paths,
     exe: PathBuf,
     cwd: PathBuf,
     verbose: bool,
-    token: Option<(String, Option<Target>)>,
+    token: tokio::sync::watch::Receiver<CurrentToken>,
 ) {
     let incidents = IncidentLog::new(&paths.incidents_dir());
     let mut restarts: Vec<Instant> = Vec::new();
@@ -1385,8 +1494,9 @@ async fn supervise(
                 return;
             }
         };
-        if let Some((token, local)) = &token {
-            reopen_proxy(&paths.control_socket(), token, &cwd, local.as_ref()).await;
+        let current = token.borrow().clone();
+        if let Some((token, local)) = current {
+            reopen_proxy(&paths.control_socket(), &token, &cwd, local.as_ref()).await;
         }
     }
 }
@@ -1437,6 +1547,49 @@ mod tests {
         assert_eq!(mode(&paths.runtime_dir), 0o700);
         assert_eq!(mode(&launch.mcp_path), 0o600);
         assert_eq!(mode(&launch.settings_path), 0o600);
+    }
+
+    #[tokio::test]
+    async fn each_launch_has_its_own_files_and_finish_removes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().to_path_buf());
+        let new = || {
+            Launch::new(
+                &paths,
+                Path::new("/bin/turbid"),
+                "claude".into(),
+                false,
+                None,
+                &[],
+                false,
+            )
+        };
+        let (a, b) = (new(), new());
+        assert_ne!(a.settings_path, b.settings_path);
+        assert_ne!(a.mcp_path, b.mcp_path);
+        assert!(a.argv.contains(&a.settings_path.display().to_string()));
+        a.write_files(&paths.runtime_dir).unwrap();
+        b.write_files(&paths.runtime_dir).unwrap();
+        let guard = RunGuard {
+            files: vec![a.settings_path.clone(), a.mcp_path.clone()],
+            ..RunGuard::default()
+        };
+        guard.finish().await;
+        assert!(!a.settings_path.exists());
+        assert!(!a.mcp_path.exists());
+        assert!(b.settings_path.exists(), "another launch's files stay");
+    }
+
+    #[test]
+    fn the_supervisor_follows_the_current_token() {
+        let (tx, rx) = tokio::sync::watch::channel(Some(("t1".to_owned(), None)));
+        // A relaunch registers its token; retiring the old one afterwards changes nothing.
+        track_token(&tx, Some("t2".to_owned()), None);
+        retire_token(&tx, "t1");
+        assert_eq!(rx.borrow().as_ref().map(|c| c.0.as_str()), Some("t2"));
+        // Retiring the current token leaves nothing to re-register.
+        retire_token(&tx, "t2");
+        assert!(rx.borrow().is_none());
     }
 
     #[test]

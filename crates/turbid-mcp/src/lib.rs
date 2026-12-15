@@ -114,7 +114,9 @@ pub async fn serve_stdio(opts: McpOptions) -> anyhow::Result<()> {
     };
 
     // Privacy routing records into the same fingerprint store the daemon's proxy reads.
-    let privacy = if resolved.config.features.privacy_routing {
+    // Any layer that turned it on keeps it on (`privacy_checked`), so a repo file cannot
+    // switch the screening off.
+    let privacy = if resolved.privacy_checked() {
         let path = turbid_agents::PrivacyGuard::store_path(&opts.paths);
         let guard =
             turbid_agents::PrivacyGuard::open(resolved.config.privacy.local_only.clone(), &path)

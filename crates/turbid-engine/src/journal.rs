@@ -65,6 +65,8 @@ impl Journal {
     }
 
     fn init(db: Connection) -> anyhow::Result<Self> {
+        // Several chats share the file: wait for another writer instead of failing at once.
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -91,7 +93,27 @@ impl Journal {
                  updated_ms INTEGER NOT NULL
              );",
         )?;
-        Ok(Self { db })
+        let this = Self { db };
+        if let Err(e) = this.prune(now_ms()) {
+            tracing::warn!(error = %e, "could not prune the chat journal");
+        }
+        Ok(this)
+    }
+
+    /// Keep the journal from growing without end: a message echoed or dropped more than a
+    /// day ago no longer needs its body (only `text` serves history), and one older than 90
+    /// days is forgotten. Messages still pending are kept whole.
+    pub fn prune(&self, now_ms: i64) -> anyhow::Result<()> {
+        const DAY_MS: i64 = 24 * 3600 * 1000;
+        self.db.execute(
+            "UPDATE messages SET body = '' WHERE (acked = 1 OR dropped = 1) AND body != '' AND sent_ms < ?1",
+            params![now_ms - DAY_MS],
+        )?;
+        self.db.execute(
+            "DELETE FROM messages WHERE (acked = 1 OR dropped = 1) AND sent_ms < ?1",
+            params![now_ms - 90 * DAY_MS],
+        )?;
+        Ok(())
     }
 
     /// Record a message before it is sent. `text` is what history search shows.
@@ -204,6 +226,76 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn prune_empties_old_bodies_and_forgets_old_settled_messages() {
+        let j = Journal::in_memory().unwrap();
+        let body = serde_json::json!({"image": "x".repeat(1000)});
+        for id in ["old-acked", "old-pending", "day-acked", "new-acked"] {
+            j.append("c", id, &body, id).unwrap();
+        }
+        for id in ["old-acked", "day-acked", "new-acked"] {
+            j.ack(id).unwrap();
+        }
+        let now = now_ms();
+        let day = 24 * 3600 * 1000;
+        let age = |id: &str, ms: i64| {
+            j.db.execute(
+                "UPDATE messages SET sent_ms = ?1 WHERE uuid = ?2",
+                params![now - ms, id],
+            )
+            .unwrap();
+        };
+        age("old-acked", 100 * day);
+        age("old-pending", 100 * day);
+        age("day-acked", 2 * day);
+        j.prune(now).unwrap();
+        let rows: Vec<(String, i64)> = {
+            let mut st =
+                j.db.prepare("SELECT uuid, length(body) FROM messages ORDER BY seq")
+                    .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        // Pending messages are kept whole however old; settled ones lose their body after a
+        // day and are forgotten after 90.
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0].0, "old-pending");
+        assert!(rows[0].1 > 1000);
+        assert_eq!(rows[1], ("day-acked".to_owned(), 0));
+        assert_eq!(rows[2].0, "new-acked");
+        assert!(rows[2].1 > 1000);
+        // History still has the text.
+        let texts: Vec<String> = j.prompts(10).unwrap().into_iter().map(|p| p.text).collect();
+        assert!(texts.contains(&"day-acked".to_owned()));
+    }
+
+    #[test]
+    fn two_writers_on_one_journal_both_succeed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("chat.db");
+        Journal::open(&db).unwrap();
+        let writers: Vec<_> = (0..2)
+            .map(|w| {
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    let j = Journal::open(&db).unwrap();
+                    for i in 0..200 {
+                        let id = format!("{w}-{i}");
+                        j.append("c", &id, &serde_json::json!({}), &id).unwrap();
+                        j.ack(&id).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let j = Journal::open(&db).unwrap();
+        assert_eq!(j.prompts(1000).unwrap().len(), 400);
     }
 
     #[test]

@@ -472,3 +472,63 @@ fn the_quit_window_expires() {
     update(&mut s, Msg::Tick(1_000 + 2_001));
     assert!(!s.quit_armed());
 }
+
+fn notices(s: &ChatState) -> Vec<String> {
+    s.transcript
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            Kind::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ready_with_version(s: &mut ChatState, version: &str) {
+    let info = turbid_engine::protocol::InitInfo {
+        claude_code_version: Some(version.to_owned()),
+        ..Default::default()
+    };
+    update(s, Msg::Engine(EngineEvent::Ready(Box::new(info))));
+}
+
+#[test]
+fn an_untested_claude_version_is_noted_once() {
+    let mut s = ready();
+    ready_with_version(&mut s, "2.1.400");
+    assert!(
+        !notices(&s).iter().any(|n| n.contains("tested")),
+        "{:?}",
+        notices(&s)
+    );
+    ready_with_version(&mut s, "2.0.1");
+    ready_with_version(&mut s, "2.0.1");
+    let warned: Vec<String> = notices(&s)
+        .into_iter()
+        .filter(|n| n.contains("2.0.1"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains(">=2.1.346,<2.2"), "{warned:?}");
+}
+
+#[test]
+fn help_lists_exit_and_quit() {
+    let mut s = ready();
+    typed(&mut s, "/help");
+    update(&mut s, key(KeyCode::Enter));
+    let help = notices(&s).join("\n");
+    assert!(help.contains("/exit"), "{help}");
+    assert!(help.contains("/quit"), "{help}");
+}
+
+#[test]
+fn copying_wide_characters_adds_no_spaces() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    let area = Rect::new(0, 0, 12, 1);
+    let mut buf = Buffer::empty(area);
+    buf.set_string(0, 0, "日本語 ok", ratatui::style::Style::default());
+    let row = turbid_chat::view::screen_row(&buf, area, 0);
+    let text: String = row.concat();
+    assert_eq!(text.trim_end(), "日本語 ok");
+}

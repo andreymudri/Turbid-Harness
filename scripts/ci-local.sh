@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Runs the always-on jobs of .github/workflows/ci.yml on this machine, one after another, at
+# low priority and with few build jobs, so a push only goes out green.
+#
+#   scripts/ci-local.sh                 # check, bench, chat-gates, deny
+#   scripts/ci-local.sh check deny      # only those jobs
+#
+# CI_LOCAL_JOBS sets cargo's -j (default 4). The e2e-ollama and delegation-check jobs need a
+# real Ollama or an API key and are not run here.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+export CARGO_TERM_COLOR=always
+export RUSTFLAGS="-D warnings"
+jobs="${CI_LOCAL_JOBS:-4}"
+cargo=(nice -n 19 cargo)
+
+step() {
+  printf '\n\033[1m== %s\033[0m\n' "$*"
+}
+
+check() {
+  step "check: fmt"
+  "${cargo[@]}" fmt --all -- --check
+  step "check: clippy"
+  "${cargo[@]}" clippy --locked -j "$jobs" --workspace --all-targets -- -D warnings
+  step "check: test"
+  "${cargo[@]}" test --locked -j "$jobs" --workspace
+}
+
+bench() {
+  step "bench: build"
+  "${cargo[@]}" build --locked -j "$jobs" --release -p turbid-cli
+  step "bench: run"
+  TURBID_BENCH_REQUIRE_CLI=1 "${cargo[@]}" test --locked -j "$jobs" --release \
+    -p turbid-daemon --test bench -- --ignored --nocapture
+}
+
+chat_gates() {
+  step "chat-gates: build"
+  "${cargo[@]}" build --locked -j "$jobs" --release \
+    -p turbid-engine -p turbid-chat -p turbid-cli --bins
+  step "chat-gates: pty, perf, theme lint, real launcher"
+  "${cargo[@]}" test --locked -j "$jobs" --release -p turbid-chat \
+    --test pty --test perf --test theme_lint --test real_launcher \
+    -- --include-ignored --test-threads=1 --nocapture
+  step "chat-gates: privacy model (200,000 cases)"
+  PROPTEST_CASES=200000 "${cargo[@]}" test --locked -j "$jobs" --release \
+    -p turbid-chat --test privacy_model
+}
+
+deny() {
+  step "deny"
+  if ! command -v cargo-deny >/dev/null; then
+    echo "cargo-deny is not installed; install it with: cargo install cargo-deny --locked" >&2
+    return 1
+  fi
+  nice -n 19 cargo deny check
+}
+
+selected=("$@")
+if [ ${#selected[@]} -eq 0 ]; then
+  selected=(check bench chat-gates deny)
+fi
+for job in "${selected[@]}"; do
+  case "$job" in
+    check) check ;;
+    bench) bench ;;
+    chat-gates) chat_gates ;;
+    deny) deny ;;
+    *)
+      echo "unknown job: $job (use check, bench, chat-gates or deny)" >&2
+      exit 2
+      ;;
+  esac
+done
+step "all green: ${selected[*]}"

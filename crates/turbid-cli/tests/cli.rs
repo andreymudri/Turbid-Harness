@@ -658,18 +658,20 @@ fn run_dry_run_prints_argv_and_files() {
     let claude = env.script("claude", "exit 0");
     let out = env.run(&["run", "--dry-run", "--", "--version"]).ok();
     let runtime = env.paths().runtime_dir;
-    let mcp = runtime.join("mcp.json");
-    let settings = runtime.join("settings.json");
     let first = out.lines().next().unwrap();
-    assert!(
-        first.starts_with(&format!(
-            "{} --mcp-config {} --settings {} --append-system-prompt '",
-            claude.display(),
-            mcp.display(),
-            settings.display()
-        )),
-        "{out}"
-    );
+    // Each launch has its own files: `mcp-<id>.json` and `settings-<id>.json`.
+    let words: Vec<&str> = first.split(' ').collect();
+    assert_eq!(words[0], claude.display().to_string(), "{out}");
+    assert_eq!(words[1], "--mcp-config", "{out}");
+    assert_eq!(words[3], "--settings", "{out}");
+    assert_eq!(words[5], "--append-system-prompt", "{out}");
+    let mcp = std::path::PathBuf::from(words[2]);
+    let settings = std::path::PathBuf::from(words[4]);
+    for (p, prefix) in [(&mcp, "mcp-"), (&settings, "settings-")] {
+        assert_eq!(p.parent(), Some(runtime.as_path()), "{out}");
+        let name = p.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(prefix) && name.ends_with(".json"), "{out}");
+    }
     assert!(
         out.contains("Delegating to local models with turbid"),
         "{out}"
@@ -705,7 +707,23 @@ fn run_claude_ui_dry_run_matches_run() {
     let ui = env
         .run(&["run", "--claude-ui", "--dry-run", "--", "--version"])
         .ok();
-    assert_eq!(plain, ui);
+    // The launch files carry a fresh id each time.
+    let ids = |s: &str| {
+        let mut out = s.to_owned();
+        for prefix in ["/mcp-", "/settings-"] {
+            let mut from = 0;
+            while let Some(at) = out[from..].find(prefix) {
+                let start = from + at + prefix.len();
+                let id = out.get(start..start + 32).unwrap_or("");
+                if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    out.replace_range(start..start + 32, "<id>");
+                }
+                from = start;
+            }
+        }
+        out
+    };
+    assert_eq!(ids(&plain), ids(&ui));
     // Off a terminal the chat steps aside, so neither names the headless flags.
     assert!(!plain.contains("turbid chat:"), "{plain}");
 }
@@ -762,11 +780,18 @@ async fn run_uses_a_running_daemon_and_propagates_the_exit_code() {
     env.quiet_config();
     let _daemon = env.daemon().await;
     let argv_file = env.dir.path().join("argv");
+    // The launch files are removed once claude exits: keep copies (with shell builtins
+    // only, as PATH holds just the test's bin folder).
+    let copies = env.dir.path().join("copies");
+    std::fs::create_dir_all(&copies).unwrap();
     env.script(
         "claude",
         &format!(
-            "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\nexit 7",
-            argv_file.display()
+            "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\n\
+             copy() {{ while IFS= read -r l || [ -n \"$l\" ]; do printf '%s\\n' \"$l\"; done < \"$1\" > \"$2\"; }}\n\
+             copy \"$2\" '{c}/mcp'\ncopy \"$4\" '{c}/settings'\nexit 7",
+            argv_file.display(),
+            c = copies.display()
         ),
     );
     let out = run_async(env.cmd(&["run", "--", "--resume", "abc"])).await;
@@ -774,14 +799,19 @@ async fn run_uses_a_running_daemon_and_propagates_the_exit_code() {
     let argv = std::fs::read_to_string(&argv_file).unwrap();
     let lines: Vec<&str> = argv.lines().collect();
     assert_eq!(lines[0], "--mcp-config");
-    let mcp: Value = serde_json::from_str(&std::fs::read_to_string(lines[1]).unwrap()).unwrap();
+    assert!(
+        !std::path::Path::new(lines[1]).exists(),
+        "launch files are removed"
+    );
+    let mcp: Value =
+        serde_json::from_str(&std::fs::read_to_string(copies.join("mcp")).unwrap()).unwrap();
     assert_eq!(
         mcp,
         json!({"mcpServers": {"turbid": {"command": BIN, "args": ["mcp"]}}})
     );
     assert_eq!(lines[2], "--settings");
     let settings: Value =
-        serde_json::from_str(&std::fs::read_to_string(lines[3]).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(copies.join("settings")).unwrap()).unwrap();
     assert_eq!(
         settings,
         json!({"statusLine": {"type": "command", "command": format!("{BIN} statusline")}})
@@ -2233,10 +2263,14 @@ async fn run_local_binds_the_token_to_the_local_model() {
         assert_eq!(&args[args.len() - 2..], ["-p", "hi"], "{args:?}");
         // The proxy address is also in the --settings file's env, which beats an
         // ANTHROPIC_BASE_URL in the user's or the repo's Claude Code settings.
-        let settings: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(env.paths().runtime_dir.join("settings.json")).unwrap(),
-        )
-        .unwrap();
+        // claude still runs (it waits for `go`), so its launch's own file is still there.
+        let settings_path = args[args.iter().position(|a| a == "--settings").unwrap() + 1].clone();
+        assert!(
+            settings_path.starts_with(&env.paths().runtime_dir.display().to_string()),
+            "{settings_path}"
+        );
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(
             settings["env"]["ANTHROPIC_BASE_URL"],
             base.as_str(),
