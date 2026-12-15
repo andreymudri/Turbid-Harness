@@ -839,12 +839,16 @@ fn unwrap(words: &[Word]) -> Option<Invocation<'_>> {
                     if t == "--" || !(t.starts_with('-') && t.len() > 1) {
                         break;
                     }
-                    let split = if t == "-S" || t == "--split-string" {
+                    // `-S` may close a cluster of flags that take no value (`-iS`, `-v0S`).
+                    let short = t
+                        .strip_prefix('-')
+                        .filter(|b| !b.starts_with('-'))
+                        .and_then(|b| b.split_once('S'))
+                        .filter(|(flags, _)| flags.chars().all(|c| matches!(c, 'i' | '0' | 'v')))
+                        .map(|(_, rest)| rest);
+                    let split = if t == "--split-string" || short == Some("") {
                         words.get(k + 1).cloned().map(|w| (w, k + 2))
-                    } else if let Some(v) = t
-                        .strip_prefix("--split-string=")
-                        .or_else(|| t.strip_prefix("-S").filter(|v| !v.is_empty()))
-                    {
+                    } else if let Some(v) = t.strip_prefix("--split-string=").or(short) {
                         let script = Word {
                             text: v.to_owned(),
                             ..w.clone()
@@ -2403,12 +2407,28 @@ fn rate_git(args: &[Word], ctx: &Ctx, depth: u32) -> Assessment {
     worst.raise(rate_git_programs(&sub.text, &rest, ctx, depth));
     if sub.text == "config" {
         // `git config [set] <key> <value>` (and `--add`, `--replace-all`) writes a value.
-        let operands: Vec<&str> = rest
-            .iter()
-            .copied()
-            .filter(|t| !t.starts_with('-'))
-            .skip_while(|t| matches!(*t, "set" | "--add"))
-            .collect();
+        // Options that take the next word as their value (`-f <file>`, `--type <type>`).
+        const VALUED: &[&str] = &[
+            "-f",
+            "--file",
+            "--blob",
+            "--type",
+            "--default",
+            "--comment",
+            "--value",
+        ];
+        let mut operands: Vec<&str> = Vec::new();
+        let mut words = rest.iter().copied();
+        while let Some(t) = words.next() {
+            if VALUED.contains(&t) {
+                words.next();
+            } else if !t.starts_with('-') {
+                operands.push(t);
+            }
+        }
+        if operands.first() == Some(&"set") {
+            operands.remove(0);
+        }
         let reads = rest
             .iter()
             .any(|t| t.starts_with("--get") || matches!(*t, "--list" | "-l" | "get" | "list"));
@@ -2675,6 +2695,21 @@ mod tests {
             ("git config --global core.hooksPath /tmp/hooks", Destructive),
             ("git config core.sshCommand 'rm -rf ~'", Destructive),
             ("git config alias.x '!rm -rf ~'", Destructive),
+            (
+                "git config -f .git/config core.sshCommand 'rm -rf ~'",
+                Destructive,
+            ),
+            (
+                "git config --file=.git/config core.pager 'rm -rf ~'",
+                Destructive,
+            ),
+            ("git config set --file x core.hooksPath /tmp/h", Destructive),
+            (
+                "git config --type bool core.fsmonitor 'rm -rf ~'",
+                Destructive,
+            ),
+            ("env -iS 'rm -rf ~'", Destructive),
+            ("env -v0S'rm -rf ~'", Destructive),
             ("ln -sf /dev/null ~/.bashrc", Destructive),
             ("install -m644 /dev/null ~/.bashrc", Destructive),
             ("rsync -a --delete empty/ ~/", Destructive),
@@ -2800,6 +2835,9 @@ mod tests {
             ("git -c alias.st=status st", Safe),
             ("git config core.pager", Safe),
             ("git config --get core.sshCommand", Safe),
+            ("git config -f .git/config --get core.sshCommand", Safe),
+            ("git config -f x user.name me", Safe),
+            ("env -i PATH=/bin ls", Safe),
             ("git push -u origin feature", Safe),
             ("source .venv/bin/activate", Safe),
             (". ./env.sh", Safe),
