@@ -9,6 +9,7 @@ mod init;
 mod plugins;
 mod run;
 mod update;
+mod worktree;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;

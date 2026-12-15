@@ -9,6 +9,14 @@ conversation, asks for permissions and moves the chat between Claude and your lo
 environment and settings. Use it if the chat misbehaves with a Claude Code version outside the
 tested range (`turbid doctor` checks it: `>=2.1.346,<2.2`).
 
+`turbid run --worktree [name]` works in a new git worktree, `.turbid/worktrees/<name>` on the
+branch `turbid/<name>` (a random `wt-…` name when none is given), made from `HEAD`. The chat,
+Claude Code, `/diff` and `/review` all run there; the folder has a `.gitignore`, so your
+checkout stays clean. When the run ends, a worktree with no changes, no new files (ignored
+ones included) and no new commits is
+removed with its branch; any other is kept, and Turbid prints its path, its branch and how to
+remove it.
+
 ## The screen
 
 From the top: a header (project, branch, session, tokens, time, cost), the conversation, a
@@ -124,6 +132,11 @@ goes out when Claude Code is ready.
 | Ctrl+S | set the draft aside and clear the input; Ctrl+S on an empty input brings it back |
 | `!command` | run it in the project folder, without the terminal (a password prompt fails instead of reading your keys); stopped with everything it started after 120 s; its output goes with your next message. While the input starts with `!`, the box turns purple and reads `bash mode`; delete the `!` to leave it |
 
+Ctrl+T, Ctrl+R, Ctrl+F, Ctrl+O, Alt+P, Ctrl+S, Ctrl+_, Ctrl+K, Ctrl+Y, Ctrl+G, F2 and Ctrl+V
+can be moved to other keys in `[chat.keys]` (see [configuration.md](configuration.md#chat));
+`/help` lists the keys in use. Enter, Esc, Ctrl+C, Ctrl+D, Ctrl+Z, the arrows, the input's
+Emacs keys and the permission panel stay as they are.
+
 Permission prompts take y (allow), n or Esc (deny), the number of a listed choice, or the
 arrows and Enter. A prompt that just
 appeared ignores keys for 400 ms, so a key meant for the input never allows a tool.
@@ -168,7 +181,8 @@ environment"), so Turbid does them itself:
 | `/status` | Claude Code's version, route, model, mode, session, context and added folders |
 | `/hooks` | lists the hooks in your user, project and local settings (read-only) |
 
-`/vim`, `/statusline`, `/terminal-setup` and `/bashes` answer with why Turbid does not have them.
+`/statusline` shows which items the status bar has and how to change them (`[chat]
+status_items`). `/vim`, `/terminal-setup` and `/bashes` answer with why Turbid does not have them.
 
 When a turn ends, or Claude asks for a permission, while the terminal does not have focus, Turbid
 rings the bell and sends one desktop notification (OSC 777 on foot and rxvt, OSC 9 elsewhere;

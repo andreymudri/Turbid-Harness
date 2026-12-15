@@ -436,8 +436,16 @@ fn welcome_lines(s: &ChatState, w: usize) -> Vec<Line<'static>> {
     field("mode", s.status.permission_mode.clone(), t.base.text);
     rows.push(Line::default());
     for pair in [
-        [("/", "commands"), ("@", "files"), ("^T", "route")],
-        [("^O", "details"), ("^F", "find"), ("F2", "manage")],
+        [
+            ("/".to_owned(), "commands"),
+            ("@".to_owned(), "files"),
+            (s.keys.short("route"), "route"),
+        ],
+        [
+            (s.keys.short("details"), "details"),
+            (s.keys.short("find"), "find"),
+            (s.keys.short("manage"), "manage"),
+        ],
     ] {
         let mut spans = Vec::new();
         for (k, what) in pair {
@@ -2045,23 +2053,37 @@ fn draw_btw(f: &mut Frame<'_>, s: &ChatState, b: &crate::state::Btw) {
     );
 }
 
+/// A status bar span and what a click on it does.
+type StatusSpan = (Span<'static>, Option<Click>);
+
 /// Blocks: `[ CLAUDE ][ model ][ mode ][ ctx ━━━━── 38% ]`, the engine's state, then hints.
 fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)>) {
     let t = &s.theme;
     let route = route_style(s);
     let local = crate::state::maybe_local(&s.status.route);
-    // What a click on each left block does, by its index in `left`.
-    let mut tags: Vec<(usize, Click)> = vec![(0, Click::Route)];
-    let mut left = vec![Span::styled(
-        format!(
-            " {} ",
-            s.status.route.replace("local:", "local ").to_uppercase()
-        ),
-        t.side_badge(local),
-    )];
+    // Each item's spans, with what a click on a span does; drawn in `status_items` order.
+    let mut items: Vec<(&str, Vec<StatusSpan>)> = Vec::new();
+    items.push((
+        "route",
+        vec![(
+            Span::styled(
+                format!(
+                    " {} ",
+                    s.status.route.replace("local:", "local ").to_uppercase()
+                ),
+                t.side_badge(local),
+            ),
+            Some(Click::Route),
+        )],
+    ));
     if !s.status.model.is_empty() {
-        tags.push((left.len(), Click::Model));
-        left.push(Span::styled(format!(" {} ", s.status.model), t.seg_model));
+        items.push((
+            "model",
+            vec![(
+                Span::styled(format!(" {} ", s.status.model), t.seg_model),
+                Some(Click::Model),
+            )],
+        ));
     }
     let (mode, mode_style) = match s.status.permission_mode.as_str() {
         "acceptEdits" => ("⏵⏵ accept edits", t.seg_mode.patch(t.base.warn)),
@@ -2070,8 +2092,13 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
         _ => ("default", t.seg_mode),
     };
     if w >= 100 || mode != "default" {
-        tags.push((left.len(), Click::Mode));
-        left.push(Span::styled(format!(" {mode} "), mode_style));
+        items.push((
+            "mode",
+            vec![(
+                Span::styled(format!(" {mode} "), mode_style),
+                Some(Click::Mode),
+            )],
+        ));
     }
     // Narrow: the hints matter more than the meter.
     if w >= 100 {
@@ -2087,26 +2114,37 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
                 let pct = (used.saturating_mul(100) / win).min(100);
                 let cells = 10usize;
                 let full = usize::try_from(pct).unwrap_or(0) * cells / 100;
-                for k in 0..4 {
-                    tags.push((left.len() + k, Click::Context));
-                }
-                left.push(Span::styled(" ctx ", t.seg_ctx));
-                left.push(Span::styled("━".repeat(full), t.seg_ctx.patch(route)));
-                left.push(Span::styled(
-                    meter_empty(t).repeat(cells - full),
-                    t.meter_empty,
-                ));
-                left.push(Span::styled(
-                    format!(" {pct}% of {} ", tokens(win)),
-                    t.seg_ctx,
+                let c = Some(Click::Context);
+                items.push((
+                    "context",
+                    vec![
+                        (Span::styled(" ctx ", t.seg_ctx), c.clone()),
+                        (
+                            Span::styled("━".repeat(full), t.seg_ctx.patch(route)),
+                            c.clone(),
+                        ),
+                        (
+                            Span::styled(meter_empty(t).repeat(cells - full), t.meter_empty),
+                            c.clone(),
+                        ),
+                        (
+                            Span::styled(format!(" {pct}% of {} ", tokens(win)), t.seg_ctx),
+                            c,
+                        ),
+                    ],
                 ));
             }
             // Until Claude Code says how big the window is, only the count.
             None if s.status.context_tokens > 0 => {
-                tags.push((left.len(), Click::Context));
-                left.push(Span::styled(
-                    format!(" ctx {} ", tokens(s.status.context_tokens)),
-                    t.seg_ctx,
+                items.push((
+                    "context",
+                    vec![(
+                        Span::styled(
+                            format!(" ctx {} ", tokens(s.status.context_tokens)),
+                            t.seg_ctx,
+                        ),
+                        Some(Click::Context),
+                    )],
                 ));
             }
             None => {}
@@ -2121,13 +2159,19 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
                         crate::state::until(at.saturating_sub(s.now_ms))
                     )
                 });
-                left.push(Span::styled(format!(" limit{when} "), t.base.fail));
+                items.push((
+                    "usage",
+                    vec![(Span::styled(format!(" limit{when} "), t.base.fail), None)],
+                ));
             }
             "allowed_warning" => {
                 let pct = u
                     .utilization
                     .map_or_else(String::new, |f| format!(" {:.0}%", f * 100.0));
-                left.push(Span::styled(format!(" usage{pct} "), t.base.warn));
+                items.push((
+                    "usage",
+                    vec![(Span::styled(format!(" usage{pct} "), t.base.warn), None)],
+                ));
             }
             _ => {}
         }
@@ -2153,8 +2197,23 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
         EngineState::Ready => None,
     };
     if let Some((text, st)) = state {
-        left.push(Span::raw(" "));
-        left.push(Span::styled(text, st));
+        items.push((
+            "activity",
+            vec![(Span::raw(" "), None), (Span::styled(text, st), None)],
+        ));
+    }
+    // What a click on each left block does, by its index in `left`.
+    let mut tags: Vec<(usize, Click)> = Vec::new();
+    let mut left: Vec<Span<'static>> = Vec::new();
+    for name in &s.status_items {
+        if let Some((_, spans)) = items.iter_mut().find(|(n, _)| n == name) {
+            for (sp, click) in std::mem::take(spans) {
+                if let Some(c) = click {
+                    tags.push((left.len(), c));
+                }
+                left.push(sp);
+            }
+        }
     }
     let flash = s
         .flash
@@ -2176,7 +2235,20 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
     } else if s.scroll > 0 {
         "pgdn to follow".to_owned()
     } else {
-        "^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel  F2 manage".to_owned()
+        let k = |a| s.keys.short(a);
+        if s.status_items.iter().any(|i| i == "hints") {
+            format!(
+                "{} route  {} history  {} find  {} details  alt+↑ tools  {} panel  {} manage",
+                k("route"),
+                k("history"),
+                k("find"),
+                k("details"),
+                k("panel"),
+                k("manage")
+            )
+        } else {
+            String::new()
+        }
     };
     // A hint that says what a key does right now is never cut: the left blocks give way
     // first, from the end, then the badge shrinks.

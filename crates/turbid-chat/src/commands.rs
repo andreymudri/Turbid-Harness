@@ -44,6 +44,11 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ),
     ("diff", "", "Changed files against HEAD, with their diffs"),
     (
+        "statusline",
+        "",
+        "What the status bar shows, and how to change it",
+    ),
+    (
         "stats",
         "",
         "Claude and local use over 14 days (Claude: this folder only)",

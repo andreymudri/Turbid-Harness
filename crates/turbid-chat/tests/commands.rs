@@ -184,7 +184,11 @@ fn help_and_unknown_commands() {
     let mut s = ready();
     typed(&mut s, "/help ");
     assert!(update(&mut s, key(KeyCode::Enter)).is_empty());
-    assert!(notices(&s).iter().any(|n| n.contains("Ctrl+T")));
+    assert!(
+        notices(&s)
+            .iter()
+            .any(|n| n.contains("ctrl+t switch route"))
+    );
     typed(&mut s, "/no-such-thing ");
     let fx = update(&mut s, key(KeyCode::Enter));
     assert!(

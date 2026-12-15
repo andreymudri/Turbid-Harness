@@ -310,6 +310,29 @@ O chat do `turbid run`.
 | Chave | Padrão | Significado |
 | --- | --- | --- |
 | `recap_after_min` | `15` | Minutos longe do terminal depois dos quais, na volta, um modelo local resume onde a sessão parou (`/recap`). `0` desliga |
+| `status_items` | `["route", "model", "mode", "context", "usage", "activity", "hints"]` | Quais itens a barra de status mostra, nesta ordem. Sem `hints`, as dicas de teclas somem; uma dica sobre o que uma tecla faz agora (pedido de permissão, saída) continua aparecendo. Item desconhecido ou repetido é erro |
+
+`[chat.keys]` move ações do chat para outras teclas. Cada tecla é `[ctrl+][alt+][shift+]<tecla>`,
+onde `<tecla>` é um caractere, `f1`–`f12`, `tab`, `space`, `home`, `end`, `pageup` ou `pagedown`:
+
+```toml
+[chat.keys]
+route = "f5"
+stash = "alt+s"
+```
+
+| Ação | Padrão | Ação | Padrão |
+| --- | --- | --- | --- |
+| `route` | `ctrl+t` | `stash` | `ctrl+s` |
+| `history` | `ctrl+r` | `undo` | `ctrl+_` |
+| `find` | `ctrl+f` | `cut_to_end` | `ctrl+k` |
+| `details` | `ctrl+o` | `paste_cut` | `ctrl+y` |
+| `panel` | `alt+p` | `editor` | `ctrl+g` |
+| `manage` | `f2` | `image` | `ctrl+v` |
+
+Ação desconhecida, tecla que não se lê, duas ações na mesma tecla, ou uma das teclas fixas do
+chat é erro: Ctrl+C/D/Z/J/A/E/U/W, Alt+B/F/,/./</>, e qualquer tecla sem Ctrl ou Alt exceto
+F1–F12. O `turbid config check` aponta esses erros; o chat começa com os padrões e um aviso.
 
 ### `[pricing]`
 

@@ -163,6 +163,8 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         0 => None,
         m => Some(std::time::Duration::from_secs(u64::from(m) * 60)),
     };
+    let status_items = ctx.resolved.config.chat.status_items.clone();
+    let keys = ctx.resolved.config.chat.keys.clone();
     let shared = Arc::new((ctx, args));
     let launcher: Launcher = Arc::new(move |req: RelaunchRequest| {
         let shared = Arc::clone(&shared);
@@ -188,6 +190,8 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         socket,
         local_backend,
         recap_after,
+        status_items,
+        keys,
     })
     .await?;
     Ok(ExitCode::SUCCESS)
