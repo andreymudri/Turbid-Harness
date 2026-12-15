@@ -22,13 +22,13 @@ expression: styled(&b)
 ⟦-/-⟧
 ⟦-/-⟧
 ⟦-/-⟧
+⟦-/-⟧
 ⟦-/-⟧── 1 · claude · … ────────────────────────────────────────────────────────────────────────────────────────────────
 ⟦-/-⟧◉ ⟦-/- b⟧Create hello.txt with hi⟦-/-⟧
 ⟦-/-⟧┃
 ⟦-/-⟧┃ I'll create the file.
 ⟦-/-⟧┃
-⟦-/- b⟧◆ ? Write⟦-/-⟧(⟦-/- u⟧/nonexistent/turbid-test/hello.txt⟦-/-⟧)
-⟦-/-⟧┃   ⎿ +1 -0 ⟦-/- u⟧/nonexistent/turbid-test/hello.txt⟦-/-⟧
+⟦-/-⟧┃ ⟦-/- b⟧▸ 1 tool  ? ⟦-/-⟧Write hello.txt +1 −0
 ⟦-/-⟧
 ⟦-/- b⟧─ Edit file ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ⟦-/-⟧ Claude wants to use ⟦-/- b⟧Write⟦-/-⟧(/nonexistent/turbid-test/hello.txt)

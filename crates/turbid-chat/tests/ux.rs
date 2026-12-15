@@ -38,6 +38,13 @@ fn on() -> ChatState {
     s
 }
 
+/// Opens every tool group, which start closed.
+fn open_tools(s: &mut ChatState) {
+    for start in s.transcript.foldables() {
+        s.transcript.toggle(start);
+    }
+}
+
 fn send(s: &mut ChatState, text: &str) {
     for c in text.chars() {
         update(s, key(KeyCode::Char(c)));
@@ -131,6 +138,7 @@ fn a_question_is_a_picker_not_a_permission_and_its_answer_reaches_claude() {
     );
     assert_eq!(input["questions"], questions()["questions"]);
     assert!(s.prompts.is_empty());
+    open_tools(&mut s);
     let shown = text(&draw(&mut s, 120, 40));
     assert!(
         shown.contains("you answered  Next: Fix the clock · Sides: Left, Right"),
@@ -426,6 +434,7 @@ fn bash_rows_say_what_the_command_is_for_and_show_its_steps() {
             json!({"type": "control_request", "request_id": "r1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "cd /a && git stash && make test | tail -5", "description": "Run the tests"}, "tool_use_id": "t1"}}),
         ),
     );
+    open_tools(&mut s);
     let shown = text(&draw(&mut s, 120, 40));
     assert!(shown.contains("Bash  Run the tests"), "{shown}");
     // The panel shows every step, so the end of the command shows; the conversation keeps
@@ -975,8 +984,9 @@ fn a_bash_call_takes_one_line_until_details_are_on() {
                 "cd /home/andrey/Projects/pinball-rpg && gh pr merge 41 --merge && git checkout -q main && git pull -q"}}]}}),
         ),
     );
+    open_tools(&mut s);
     let shown = text(&draw(&mut s, 120, 30));
-    let rows: Vec<&str> = shown.lines().filter(|r| r.contains("● Bash")).collect();
+    let rows: Vec<&str> = shown.lines().filter(|r| r.contains("● Bash(")).collect();
     assert_eq!(rows.len(), 1, "{shown}");
     assert!(
         rows[0].contains("Bash(cd /home/andrey/Projects/pinball-rpg &&)  +3 steps"),

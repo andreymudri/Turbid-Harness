@@ -30,7 +30,7 @@ tem a cor da rota de cada turno, então uma troca aparece onde aconteceu. As res
 markdown renderizado (títulos, listas, tabelas, citações, blocos de código, código em linha). Um
 cursor `▌` acompanha a resposta enquanto chega.
 
-**Ferramentas se dobram.** Chamadas terminadas viram uma linha (`▸ 3 tools ✓ Read config.rs …`);
+**Ferramentas se dobram.** As chamadas aparecem desde o início como uma linha, com o estado de cada uma (`▸ 3 tools ✓ Read config.rs …`);
 uma edição mostra o diff quando aberta. Sessões anteriores (por exemplo, os turnos locais
 deixados para trás numa troca para o Claude) viram uma linha cada e nunca são enviadas.
 Alt+↑/↓ percorrem os grupos dobrados, Enter abre ou fecha o selecionado, Esc para de selecionar.

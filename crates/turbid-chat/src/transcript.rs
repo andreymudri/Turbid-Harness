@@ -683,15 +683,8 @@ impl Transcript {
                         j += 1;
                     }
                     let end = last + 1;
-                    let finished = end < n
-                        && self.blocks[i..end].iter().all(|b| match &b.kind {
-                            Kind::Tool(t) => matches!(
-                                t.status,
-                                ToolStatus::Done | ToolStatus::Failed | ToolStatus::Denied
-                            ),
-                            _ => true,
-                        });
-                    let open = self.detail || self.toggles.get(&i).copied().unwrap_or(!finished);
+                    // Closed from the start: the header line names each tool and its status.
+                    let open = self.detail || self.toggles.get(&i).copied().unwrap_or(false);
                     out.push(Unit::Group {
                         start: i,
                         end,

@@ -260,7 +260,7 @@ fn finished_tool_runs_fold_and_open_with_alt_up_and_enter() {
 }
 
 #[test]
-fn a_running_tool_run_stays_open() {
+fn a_running_tool_run_starts_closed() {
     let mut s = on(ChatTheme::plain(), "claude");
     send(&mut s, "look");
     update(
@@ -271,9 +271,13 @@ fn a_running_tool_run_stays_open() {
             ]}}),
         ),
     );
+    // Closed from the start: the header names the tool; Alt+Up and Enter open it.
     let shown = text(&draw(&mut s, 100, 30));
-    assert!(shown.contains("Bash(cargo test)"), "{shown}");
-    assert!(!shown.contains("▸"), "{shown}");
+    assert!(shown.contains("▸ 1 tool"), "{shown}");
+    assert!(!shown.contains("Bash(cargo test)"), "{shown}");
+    update(&mut s, key(KeyCode::Up, KeyModifiers::ALT));
+    update(&mut s, key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(text(&draw(&mut s, 100, 30)).contains("Bash(cargo test)"));
 }
 
 #[test]
@@ -1189,14 +1193,13 @@ fn gate_alt_up_and_down_walk_the_groups_and_a_fold_closes_again() {
             json!({"type": "assistant", "message": {"id": "b1", "content": [{"type": "tool_use", "id": "t3", "name": "Glob", "input": {"pattern": "*.rs"}}]}}),
         ),
     );
-    // The newest run is still the tail: open while Claude may add tools.
     update(
         &mut s,
         line(
             json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t3", "content": "a.rs"}]}}),
         ),
     );
-    assert!(!text(&draw(&mut s, 100, 40)).contains("▸ 1 tool"));
+    assert!(text(&draw(&mut s, 100, 40)).contains("▸ 1 tool"));
     say(&mut s, "b2", "done");
     let groups = s.transcript.foldables();
     assert_eq!(groups.len(), 2);
