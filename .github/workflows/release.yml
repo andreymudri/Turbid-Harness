@@ -131,7 +131,8 @@ jobs:
           path: dist
       - name: Publish
         run: |
-          tgz="dist/andreymudri-turbid-$VERSION.tgz"
+          # "./" makes npm read a file: "dist/x.tgz" alone is GitHub shorthand for a repo.
+          tgz="./dist/andreymudri-turbid-$VERSION.tgz"
           mine="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"
           theirs=$(npm view "$PACKAGE@$VERSION" dist.integrity 2>/dev/null || true)
           if [ -n "$theirs" ]; then
