@@ -1488,7 +1488,8 @@ fn draw_tool(
         .flatten();
     let mut out = Vec::new();
     if let (Some(cmd), false) = (cmd, empty) {
-        // A command: what it is for, then its steps, one per line, so its end shows too.
+        // A command: one line, what it is for (or its first step); its steps, one per line,
+        // only with details on (Ctrl+O), so a long `cd … && … | tail` does not fill the screen.
         let steps = command_steps(cmd);
         let head_room = width.saturating_sub(pad.len() + label.len() + 4);
         let mut head = vec![
@@ -1496,34 +1497,42 @@ fn draw_tool(
             Span::styled(dot, style),
             Span::styled(label.clone(), base.bright),
         ];
-        let shown = if detail { steps.len() } else { 3 };
-        let mut rest: &[String] = &steps;
+        let more = |n: usize| {
+            Span::styled(
+                format!("  +{n} step{}", if n == 1 { "" } else { "s" }),
+                base.dim,
+            )
+        };
         if let Some(p) = purpose {
             head.push(Span::styled(
                 format!("  {}", truncate(p, head_room)),
                 base.text,
             ));
         } else if let Some(first) = steps.first() {
+            let tail = if steps.len() > 1 { 10 } else { 0 };
             head.push(Span::styled(
-                format!("({})", truncate(first, head_room)),
+                format!("({})", truncate(first, head_room.saturating_sub(tail))),
                 base.text,
             ));
-            rest = &steps[1..];
+            if steps.len() > 1 && !detail {
+                head.push(more(steps.len() - 1));
+            }
         }
         out.push(Line::from(head));
-        let inner = width.saturating_sub(pad.len() + 6);
-        for st in rest.iter().take(shown) {
-            out.push(Line::from(vec![
-                Span::raw(format!("{pad}    ")),
-                Span::styled("$ ", base.dim),
-                Span::styled(truncate(st, inner), theme.code),
-            ]));
-        }
-        if rest.len() > shown {
-            out.push(Line::from(vec![
-                Span::raw(format!("{pad}    ")),
-                Span::styled(format!("  … {} more steps", rest.len() - shown), base.dim),
-            ]));
+        if detail {
+            let inner = width.saturating_sub(pad.len() + 6);
+            let rest = if purpose.is_some() {
+                &steps[..]
+            } else {
+                steps.get(1..).unwrap_or_default()
+            };
+            for st in rest {
+                out.push(Line::from(vec![
+                    Span::raw(format!("{pad}    ")),
+                    Span::styled("$ ", base.dim),
+                    Span::styled(truncate(st, inner), theme.code),
+                ]));
+            }
         }
     } else {
         let arg = if empty {

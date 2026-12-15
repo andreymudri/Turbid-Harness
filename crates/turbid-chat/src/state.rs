@@ -191,6 +191,70 @@ impl Hit {
     }
 }
 
+/// Text being selected with the mouse, in screen cells: from where the button went down to
+/// where it is now, within the columns of the area it started in (the conversation or the
+/// right column).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selection {
+    pub from: (u16, u16),
+    pub to: (u16, u16),
+    /// The first and last-plus-one column it may cover.
+    pub cols: (u16, u16),
+    /// The pointer moved with the button down: a selection, not a click.
+    pub moved: bool,
+    /// The button came up: the text was copied, the highlight stays until the next key or click.
+    pub done: bool,
+}
+
+impl Selection {
+    /// Start and end in reading order, each `(col, row)`.
+    pub fn ordered(&self) -> ((u16, u16), (u16, u16)) {
+        let (a, b) = (self.from, self.to);
+        if (a.1, a.0) <= (b.1, b.0) {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// Whether the cell at `(col, row)` is inside.
+    pub fn covers(&self, col: u16, row: u16) -> bool {
+        let (a, b) = self.ordered();
+        if col < self.cols.0 || col >= self.cols.1 || row < a.1 || row > b.1 {
+            return false;
+        }
+        (row > a.1 || col >= a.0) && (row < b.1 || col <= b.0)
+    }
+
+    /// The selected text out of the screen's rows (one string per cell), each line's trailing
+    /// blanks dropped and the conversation's rail left out.
+    pub fn text(&self, screen: &[Vec<String>]) -> String {
+        let (a, b) = self.ordered();
+        let mut lines = Vec::new();
+        for row in a.1..=b.1 {
+            let Some(cells) = screen.get(usize::from(row)) else {
+                break;
+            };
+            let lo = if row == a.1 { a.0 } else { self.cols.0 }.max(self.cols.0);
+            let hi = if row == b.1 { b.0 + 1 } else { self.cols.1 }.min(self.cols.1);
+            let mut line: String = (lo..hi)
+                .filter_map(|c| cells.get(usize::from(c)))
+                .map(String::as_str)
+                .collect();
+            if self.cols.0 == 0 && lo == 0 {
+                for rail in ["┃ ", "│ ", "┃", "│"] {
+                    if let Some(rest) = line.strip_prefix(rail) {
+                        line = rest.to_owned();
+                        break;
+                    }
+                }
+            }
+            lines.push(line.trim_end().to_owned());
+        }
+        lines.join("\n")
+    }
+}
+
 /// A permission request waiting for an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prompt {
@@ -349,6 +413,8 @@ pub enum Effect {
     /// Open a file in the editor (`path` or `path:line`) or a URL in the browser.
     Open(String),
     Quit,
+    /// Put text on the clipboard.
+    Copy(String),
     Suspend,
     /// Prepare `request` and restart Claude Code on it. With `new_chat`, the engine drops
     /// whatever the old chat still had pending (a local → Claude switch, `/clear`, a resume).
@@ -430,6 +496,8 @@ pub struct ChatState {
     task_lists: Vec<String>,
     /// Output tokens of the running turn, from each message's usage.
     pub turn_out_tokens: u64,
+    /// Tools Claude called that have no result yet: id, what to call them, since when.
+    pub running_tools: Vec<(String, String, u64)>,
     /// Esc was pressed on an empty, idle input; a second Esc opens the rewind list.
     esc_armed: bool,
     /// The route a relaunch asked for, until it attaches or fails.
@@ -483,6 +551,17 @@ pub struct ChatState {
     side_drag: bool,
     /// What can be clicked, as last drawn.
     pub hits: Vec<Hit>,
+    /// The model picked with `/model`, kept for every later Claude launch of this chat (`/clear`,
+    /// `/resume`, a switch back from local), as Claude Code's own `/clear` keeps it.
+    pub chosen_model: Option<String>,
+    /// The permission mode when a relaunch was asked for, put back once the new child is ready.
+    keep_mode: Option<String>,
+    /// Text being selected with the mouse, or the last one copied.
+    pub selection: Option<Selection>,
+    /// The screen as last drawn, one string per cell; kept only while selecting.
+    pub screen: Vec<Vec<String>>,
+    /// A short note in the status bar until the given time (`copied 120 characters`).
+    pub flash: Option<(String, u64)>,
     /// The last frame showed the working line and the task list above the input, so the
     /// status bar does not repeat it.
     pub work_shown: bool,
@@ -571,6 +650,7 @@ impl ChatState {
             task_creates: Vec::new(),
             task_lists: Vec::new(),
             turn_out_tokens: 0,
+            running_tools: Vec::new(),
             esc_armed: false,
             pending_route: None,
             ever_attached: false,
@@ -596,6 +676,11 @@ impl ChatState {
             side_hidden: false,
             side_at: None,
             hits: Vec::new(),
+            chosen_model: None,
+            keep_mode: None,
+            selection: None,
+            screen: Vec::new(),
+            flash: None,
             work_shown: false,
             context_epoch: 0,
             thinking_open: false,
@@ -643,6 +728,10 @@ impl ChatState {
     pub fn animating(&self) -> bool {
         self.busy
             || self.quit_armed.is_some()
+            || self
+                .flash
+                .as_ref()
+                .is_some_and(|(_, until)| self.now_ms < *until)
             || !self.prompts.is_empty()
             || matches!(
                 self.status.engine,
@@ -780,7 +869,12 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::Resize(w, h) => s.size = (w, h),
-        Msg::Scroll(d) => scroll(s, d),
+        Msg::Scroll(d) => {
+            // The text moves under a selection: it ends.
+            s.selection = None;
+            s.screen.clear();
+            scroll(s, d);
+        }
         Msg::Paste(text) => {
             if s.prompts.is_empty() && s.picker.is_none() {
                 match crate::images::pasted_path(&text).map(|p| crate::images::load(&p)) {
@@ -792,7 +886,18 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 }
             }
         }
-        Msg::Key(k) => key(s, k, &mut fx),
+        Msg::Key(k) => {
+            // A key ends a selection's highlight. Ctrl+C right after selecting means "copy",
+            // as in a terminal: the text is already on the clipboard, so it interrupts nothing.
+            let copied = s.selection.take().is_some_and(|x| x.done);
+            s.screen.clear();
+            let ctrl_c =
+                k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+            if !(copied && ctrl_c) {
+                key(s, k, &mut fx);
+            }
+        }
+
         Msg::Attached { route, notes } => {
             // A question the old child asked can no longer be answered: the answer would go
             // to the new one.
@@ -805,6 +910,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             // task list (Claude Code numbers it from 1 again).
             s.task_creates.clear();
             s.task_lists.clear();
+            s.running_tools.clear();
             if s.pending_route.is_none() || !s.pending_keeps_session {
                 s.todos.clear();
             }
@@ -969,20 +1075,64 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             // The panel's edge: its blank column or the box border next to it.
             MouseKind::Down => {
                 s.side_drag = s.side_at.is_some_and(|x| col == x || col == x + 1);
-                if !s.side_drag
-                    && let Some(hit) = s.hits.iter().find(|h| h.contains(col, row)).cloned()
-                {
-                    click(s, hit.click, &mut fx);
+                s.selection = None;
+                s.screen.clear();
+                if !s.side_drag {
+                    // A click acts when the button comes up without moving; moving selects.
+                    let w = s.size.0.max(1);
+                    let cols = match s.side_at {
+                        Some(x) if col < x => (0, x),
+                        Some(x) => (x, w),
+                        None => (0, w),
+                    };
+                    s.selection = Some(Selection {
+                        from: (col, row),
+                        to: (col, row),
+                        cols,
+                        moved: false,
+                        done: false,
+                    });
                 }
             }
             MouseKind::Drag if s.side_drag => {
                 set_side_width(s, usize::from(s.size.0).saturating_sub(usize::from(col)));
             }
+            MouseKind::Drag => {
+                if let Some(sel) = s.selection.as_mut().filter(|x| !x.done) {
+                    sel.to = (col, row);
+                    sel.moved |= sel.to != sel.from;
+                }
+            }
             MouseKind::Up if s.side_drag => {
                 s.side_drag = false;
                 fx.push(save_layout(s));
             }
-            _ => {}
+            MouseKind::Up => {
+                let Some(mut sel) = s.selection.take().filter(|x| !x.done) else {
+                    return fx;
+                };
+                if sel.moved {
+                    sel.to = (col, row);
+                    sel.done = true;
+                    let text = sel.text(&s.screen);
+                    s.screen.clear();
+                    if !text.trim().is_empty() {
+                        let n = text.chars().count();
+                        s.flash = Some((
+                            format!("copied {n} character{}", if n == 1 { "" } else { "s" }),
+                            s.now_ms + 3_000,
+                        ));
+                        fx.push(Effect::Copy(text));
+                    }
+                    s.selection = Some(sel);
+                } else {
+                    s.screen.clear();
+                    let (x, y) = sel.from;
+                    if let Some(hit) = s.hits.iter().find(|h| h.contains(x, y)).cloned() {
+                        click(s, hit.click, &mut fx);
+                    }
+                }
+            }
         },
         Msg::History(items) => {
             let n = items.len();
@@ -1481,6 +1631,7 @@ fn mode_label(m: &str) -> &'static str {
 }
 
 fn set_model(s: &mut ChatState, model: &str, fx: &mut Vec<Effect>) {
+    s.chosen_model = Some(model.to_owned());
     fx.push(Effect::Control(ControlOut::SetModel {
         model: Some(model.to_owned()),
     }));
@@ -1653,6 +1804,7 @@ fn relaunch(
     s.status.session = resume.clone();
     s.pending_route = Some(route.to_owned());
     s.pending_keeps_session = !new_chat;
+    s.keep_mode = Some(s.status.permission_mode.clone());
     fx.push(Effect::Relaunch {
         request: RelaunchRequest {
             route: choice(route),
@@ -2371,7 +2523,25 @@ fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
                 set_status_model(s, m);
             }
             s.init = Some(*info);
+            // A relaunch (`/clear`, `/resume`, a switch) starts a child with the defaults: the
+            // model picked with `/model` and the permission mode carry over, as in Claude Code.
+            // Bypassing permissions is never carried: a new child starts asking again.
+            if let Some(mode) = s.keep_mode.take()
+                && mode != s.status.permission_mode
+                && mode != "bypassPermissions"
+            {
+                fx.push(Effect::Control(ControlOut::SetPermissionMode {
+                    mode: mode.clone(),
+                }));
+                s.status.permission_mode = mode;
+            }
             if !maybe_local(&s.status.route) {
+                if let Some(m) = s.chosen_model.clone() {
+                    fx.push(Effect::Control(ControlOut::SetModel {
+                        model: Some(m.clone()),
+                    }));
+                    set_status_model(s, m);
+                }
                 fx.push(Effect::AskContextUsage(s.context_epoch));
             }
         }
@@ -2659,6 +2829,25 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
                 for b in &a.message.content {
                     if let ContentBlock::ToolUse { id, name, input } = b {
                         on_task_tool(s, id, name, input);
+                        if !s.running_tools.iter().any(|(i, _, _)| i == id) {
+                            let what = input
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .filter(|d| !d.trim().is_empty())
+                                .map_or_else(
+                                    || {
+                                        let arg = crate::transcript::tool_arg(name, input);
+                                        let label = crate::transcript::tool_label(name);
+                                        if arg.is_empty() {
+                                            label
+                                        } else {
+                                            format!("{label} {arg}")
+                                        }
+                                    },
+                                    str::to_owned,
+                                );
+                            s.running_tools.push((id.clone(), what, s.now_ms));
+                        }
                     }
                 }
             }
@@ -2684,6 +2873,11 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
             if !u.is_replay {
                 if u.parent_tool_use_id.is_none() {
                     on_task_results(s, &u);
+                    for b in &u.message.content {
+                        if let ContentBlock::ToolResult { tool_use_id, .. } = b {
+                            s.running_tools.retain(|(i, _, _)| i != tool_use_id);
+                        }
+                    }
                 }
                 s.transcript.on_user(&u);
             } else if u.parent_tool_use_id.is_none()
@@ -2694,6 +2888,7 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
         }
         Inbound::Result(r) => {
             s.busy = false;
+            s.running_tools.clear();
             s.status.activity = None;
             let out = r.usage.as_ref().map_or(0, |u| u.output_tokens);
             if let Some(u) = &r.usage {
