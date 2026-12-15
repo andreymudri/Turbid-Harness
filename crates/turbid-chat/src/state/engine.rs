@@ -485,11 +485,63 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
                 .and_then(Value::as_str)
                 .unwrap_or("(no type)")
                 .to_owned();
+            if kind == "rate_limit_event" {
+                usage_limit(s, &v["rate_limit_info"]);
+            }
             // Each unknown type is shown once, so a chatty new event cannot flood the screen.
             if !QUIET_TYPES.contains(&kind.as_str()) && s.unknown_seen.insert(kind.clone()) {
                 s.transcript.push(Kind::Unsupported { kind });
             }
         }
+    }
+}
+
+/// Keep the usage limit for the status bar; reaching it on Claude says once that Ctrl+T
+/// continues on a local model. Nothing switches by itself.
+fn usage_limit(s: &mut ChatState, info: &Value) {
+    let Some(status) = info.get("status").and_then(Value::as_str) else {
+        return;
+    };
+    let wall_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let resets_at_ms = info
+        .get("resetsAt")
+        .and_then(Value::as_u64)
+        .map(|at| s.now_ms + at.saturating_sub(wall_secs).saturating_mul(1000));
+    let was_rejected = s
+        .status
+        .usage
+        .as_ref()
+        .is_some_and(|u| u.status == "rejected");
+    s.status.usage = Some(crate::state::UsageLimit {
+        status: status.to_owned(),
+        utilization: info.get("utilization").and_then(Value::as_f64),
+        resets_at_ms,
+    });
+    if status == "rejected" && !was_rejected && !crate::state::maybe_local(&s.status.route) {
+        let when = resets_at_ms.map_or_else(String::new, |at| {
+            format!("; resets in {}", until(at.saturating_sub(s.now_ms)))
+        });
+        let local = s.routes.iter().any(|r| r.starts_with("local:"));
+        s.transcript.notice(
+            if local {
+                format!("Claude usage limit reached{when} · Ctrl+T continues on a local model")
+            } else {
+                format!("Claude usage limit reached{when}")
+            },
+            Level::Warn,
+        );
+    }
+}
+
+/// `2h 5m`, `12m`: time left until a reset.
+pub fn until(ms: u64) -> String {
+    let mins = ms.div_ceil(60_000);
+    if mins >= 60 {
+        format!("{}h {}m", mins / 60, mins % 60)
+    } else {
+        format!("{mins}m")
     }
 }
 

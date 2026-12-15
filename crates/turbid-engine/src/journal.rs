@@ -91,6 +91,10 @@ impl Journal {
                  claude_session TEXT,
                  route TEXT NOT NULL,
                  updated_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS session_names (
+                 claude_session TEXT PRIMARY KEY,
+                 name TEXT NOT NULL
              );",
         )?;
         let this = Self { db };
@@ -195,6 +199,25 @@ impl Journal {
         Ok(())
     }
 
+    /// `/rename`: name a Claude Code session (a new name replaces the old one).
+    pub fn set_name(&self, claude_session: &str, name: &str) -> anyhow::Result<()> {
+        self.db.execute(
+            "INSERT INTO session_names (claude_session, name) VALUES (?1, ?2)
+             ON CONFLICT(claude_session) DO UPDATE SET name = excluded.name",
+            params![claude_session, name],
+        )?;
+        Ok(())
+    }
+
+    /// The name given to a Claude Code session with `/rename`.
+    pub fn name_of(&self, claude_session: &str) -> anyhow::Result<Option<String>> {
+        let mut st = self
+            .db
+            .prepare("SELECT name FROM session_names WHERE claude_session = ?1")?;
+        let mut rows = st.query_map(params![claude_session], |r| r.get::<_, String>(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
     /// Every route a Claude Code session has run on. A session that ran on a local route even
     /// once may hold prompts that must stay local.
     pub fn routes_of_session(&self, claude_session: &str) -> anyhow::Result<Vec<String>> {
@@ -226,6 +249,19 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_session_name_is_kept_and_replaced() {
+        let j = Journal::in_memory().unwrap();
+        assert_eq!(j.name_of("s1").unwrap(), None);
+        j.set_name("s1", "auth refactor").unwrap();
+        j.set_name("s1", "auth refactor, part 2").unwrap();
+        assert_eq!(
+            j.name_of("s1").unwrap().as_deref(),
+            Some("auth refactor, part 2")
+        );
+        assert_eq!(j.name_of("s2").unwrap(), None);
     }
 
     #[test]

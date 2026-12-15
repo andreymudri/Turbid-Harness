@@ -27,7 +27,6 @@ expression: styled(&b)
 ⟦-/-⟧
 ⟦-/-⟧
 ⟦-/-⟧
-⟦-/-⟧
 ⟦3a4555/-⟧── ⟦7d8590/-⟧1 · ⟦e8a35b/-⟧claude⟦7d8590/-⟧ · 0s · $0.00⟦-/-⟧ ⟦3a4555/-⟧───────────────────────────────────────────────────────────────────────────────────────⟦-/-⟧
 ⟦e8a35b/-⟧◉ ⟦e6edf3/- b⟧Create hello.txt with hi⟦-/-⟧
 ⟦e8a35b/-⟧┃⟦-/-⟧
@@ -60,5 +59,6 @@ expression: styled(&b)
 ⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/memory⟦-/-⟧       ⟦5fd7c9/-⟧[project | local | user]⟦-/-⟧  ⟦7d8590/-⟧Edit a CLAUDE.md memory file in $EDITOR⟦-/-⟧
 ⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/permissions⟦-/-⟧  ⟦5fd7c9/-⟧[mode]⟦-/-⟧                    ⟦7d8590/-⟧Choose the permission mode (also Shift+Tab)⟦-/-⟧
 ⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/resume⟦-/-⟧                                 ⟦7d8590/-⟧Resume an earlier session in this folder⟦-/-⟧
+⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/rename⟦-/-⟧       ⟦5fd7c9/-⟧<name>⟦-/-⟧                    ⟦7d8590/-⟧Name this session (shown in /resume)⟦-/-⟧
 ⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/compact⟦-/-⟧                                ⟦7d8590/-⟧Clear history but keep a summary⟦-/-⟧
 ⟦0d1117/5fd7c9 b⟧ LOCAL QWEN ⟦c9d1d9/222a35⟧ claude-sonnet-5-5 ⟦7d8590/1a212b⟧ default ⟦7d8590/141922⟧ ctx 12.0k ⟦-/-⟧                                                                       ⟦7d8590/-⟧^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel  F2 manage

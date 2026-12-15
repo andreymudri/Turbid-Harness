@@ -7,13 +7,12 @@ expression: styled(&b)
 ⟦-/-⟧                                                                                       │ ░░░░░░░░░░░░░░░██████████████ │
 ⟦-/-⟧                                                                                       │ ■ local 51%      ■ claude 49% │
 ⟦-/-⟧                                                                                       │ by tokens · 1 local, 1 claude │
-⟦-/-⟧                                                                                       ╰───────────────────────────────╯
-⟦-/-⟧── 1 · claude · 0s · $0.00 ───────────────────────────────────────────────────────────
-⟦-/-⟧◉ ⟦-/- b⟧Create hello.txt with hi⟦-/-⟧                                                             ╭─ ⟦-/- b⟧pace⟦-/-⟧ ──────────────── local ─╮
-⟦-/-⟧┃                                                                                      │ ⟦-/- u⟧█⟦-/-⟧                    ⟦-/- b⟧50 tok/s⟦-/-⟧ │
-⟦-/-⟧┃ I'll create the file.                                                                │ last turn             peak 50 │
-⟦-/-⟧┃                                                                                      ╰───────────────────────────────╯
-⟦-/-⟧┃ ⟦-/- b⟧▸ 1 tool⟦-/-⟧  ✓ Write hello.txt +1 −0
+⟦-/-⟧── 1 · claude · 0s · $0.00 ─────────────────────────────────────────────────────────── ╰───────────────────────────────╯
+⟦-/-⟧◉ ⟦-/- b⟧Create hello.txt with hi⟦-/-⟧
+⟦-/-⟧┃                                                                                      ╭─ ⟦-/- b⟧pace⟦-/-⟧ ──────────────── local ─╮
+⟦-/-⟧┃ I'll create the file.                                                                │ ⟦-/- u⟧█⟦-/-⟧                    ⟦-/- b⟧50 tok/s⟦-/-⟧ │
+⟦-/-⟧┃                                                                                      │ last turn             peak 50 │
+⟦-/-⟧┃ ⟦-/- b⟧▸ 1 tool⟦-/-⟧  ✓ Write hello.txt +1 −0                                                    ╰───────────────────────────────╯
 ⟦-/-⟧┃
 ⟦-/-⟧┃ Done. ⟦-/- b⟧hi⟦-/-⟧ written.
 ⟦-/-⟧
@@ -40,5 +39,6 @@ expression: styled(&b)
 ⟦-/- b⟧  ⟦-/-⟧/memory       [project | local | user]  Edit a CLAUDE.md memory file in $EDITOR
 ⟦-/- b⟧  ⟦-/-⟧/permissions  [mode]                    Choose the permission mode (also Shift+Tab)
 ⟦-/- b⟧  ⟦-/-⟧/resume                                 Resume an earlier session in this folder
+⟦-/- b⟧  ⟦-/-⟧/rename       <name>                    Name this session (shown in /resume)
 ⟦-/- b⟧  ⟦-/-⟧/compact                                Clear history but keep a summary
 ⟦-/- br⟧ LOCAL QWEN ⟦-/-⟧ claude-sonnet-5-5  default  ctx 12.0k  ^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel…

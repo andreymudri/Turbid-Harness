@@ -90,6 +90,11 @@ contexto (com 100 colunas ou mais), o que o Claude Code está fazendo e as dicas
 faz algo agora (um pedido de permissão, saída armada, uma seleção, um turno rodando), a dica
 nunca é cortada: os outros blocos cedem antes.
 
+**O limite de uso do Claude** vem do `rate_limit_event` do Claude Code. Passado um limiar de
+aviso, a barra mostra `usage 85%`; no limite, mostra `limit · resets in 2h 5m`, e o chat avisa
+uma vez que Ctrl+T continua num modelo local. Nada troca sozinho, e nada volta sozinho quando o
+limite renova.
+
 O primeiro quadro é desenhado antes de a rota ficar pronta. Digite logo: o que você enviar entra
 na fila e sai quando o Claude Code estiver pronto.
 
@@ -117,6 +122,9 @@ na fila e sai quando o Claude Code estiver pronto.
 | `/` | comandos: os do Turbid, depois os do Claude Code (embutidos, seus, skills de plugins) |
 | F2 | telas de gestão do Turbid; q, F2 ou Ctrl+C voltam |
 | Ctrl+Z | suspende; `fg` retoma |
+| Ctrl+K / Ctrl+Y | recorta do cursor até o fim da linha / cola o que foi recortado (Ctrl+U e Ctrl+W também recortam) |
+| Ctrl+_ (ou Ctrl+/) | desfaz a última edição do campo |
+| Ctrl+S | guarda o rascunho e limpa o campo; Ctrl+S com o campo vazio traz de volta |
 | Ctrl+G | edita o campo no `$VISUAL` ou `$EDITOR` (senão `vi`), rodado pelo `sh` como o git faz; Ctrl+C lá é do editor, Ctrl+Z suspende o editor e o chat juntos |
 | `!comando` | roda o comando na pasta do projeto, sem o terminal (um pedido de senha falha em vez de ler suas teclas); é parado junto com tudo o que iniciou após 120 s; a saída vai junto com a sua próxima mensagem. Enquanto a entrada começa com `!`, a caixa fica roxa e mostra `bash mode`; apague o `!` para sair |
 
@@ -149,6 +157,11 @@ environment"), então o Turbid faz esses ele mesmo:
 | `/memory [project\|local\|user]` | abre `./CLAUDE.md`, `./CLAUDE.local.md` ou `~/.claude/CLAUDE.md` no seu editor; o Claude Code lê o arquivo na próxima vez que iniciar (`/clear` ou uma troca de rota) |
 | `/add-dir <caminho>` | reinicia o Claude Code na mesma rota e sessão com `--add-dir <caminho>`; os próximos inícios mantêm a pasta, mas uma pasta adicionada numa rota local nunca vai para o Claude; uma pasta que sumiu é pulada com um aviso |
 | `/rewind` | a lista de rewind, como Esc duas vezes: arquivos de volta para antes de uma mensagem |
+| `/review [ref]` | um modelo local revisa o `git diff HEAD` (ou o diff contra um ref) pelo daemon; os achados aparecem no chat e, com o campo vazio, preenchem o campo com "Fix these review findings: …" para você enviar ou apagar. Diffs acima de 200 KB são cortados. Nada vai para o Claude até você apertar Enter |
+| `/recap` | um modelo local resume em uma linha onde a sessão parou. Também aparece sozinho quando você volta ao terminal depois de `chat.recap_after_min` minutos fora (15 por padrão; 0 desliga) |
+| `/fork` | continua a conversa numa sessão nova, na mesma rota (`--fork-session`); a original continua no `/resume` |
+| `/rename <nome>` | dá um nome à sessão; o `/resume` e o `/status` mostram o nome |
+| `/copy [N]` | copia a última resposta (ou a N-ésima mais recente) para a área de transferência, em Markdown, pelo terminal (OSC 52, funciona por ssh) e pelo `wl-copy` ou `xclip` quando existem |
 | `/export [arquivo]` | grava a conversa em Markdown (por padrão `turbid-export-<hora>.md` na pasta do projeto; `~/` funciona); o arquivo só pode ser lido por você e nunca substitui um arquivo existente |
 | `/status` | versão do Claude Code, rota, modelo, modo, sessão, contexto e pastas adicionadas |
 | `/hooks` | lista os hooks das suas configurações de usuário, projeto e locais (só leitura) |

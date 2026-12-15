@@ -12,7 +12,18 @@ pub struct Input {
     /// Position while walking history with Up/Down; `None` when editing a fresh prompt.
     walk: Option<usize>,
     draft: String,
+    /// Earlier states for undo (Ctrl+_), oldest first, at most [`UNDO_DEPTH`].
+    undo: Vec<(String, usize)>,
+    /// The last edit typed a word: the next character joins the same undo step.
+    typing: bool,
+    /// What Ctrl+K, Ctrl+U and Ctrl+W cut, for Ctrl+Y.
+    kill: String,
+    /// A draft set aside with Ctrl+S.
+    stashed: Option<String>,
 }
+
+/// How many edits Ctrl+_ can undo.
+const UNDO_DEPTH: usize = 100;
 
 impl Input {
     pub fn text(&self) -> &str {
@@ -27,7 +38,77 @@ impl Input {
         self.text.is_empty()
     }
 
+    /// Remember the state before an edit; typing a word is one step.
+    fn save(&mut self, typing: bool) {
+        if !(typing && self.typing) {
+            if self.undo.len() == UNDO_DEPTH {
+                self.undo.remove(0);
+            }
+            self.undo.push((self.text.clone(), self.cursor));
+        }
+        self.typing = typing;
+    }
+
+    /// Ctrl+_: back to the state before the last edit.
+    pub fn undo(&mut self) {
+        if let Some((text, cursor)) = self.undo.pop() {
+            self.text = text;
+            self.cursor = cursor;
+        }
+        self.typing = false;
+    }
+
+    /// Ctrl+Y: insert what was last cut.
+    pub fn yank(&mut self) {
+        if !self.kill.is_empty() {
+            let k = self.kill.clone();
+            self.save(false);
+            self.text.insert_str(self.cursor, &k);
+            self.cursor += k.len();
+        }
+    }
+
+    /// Ctrl+K: cut from the cursor to the end of the line (the line break, at its end).
+    pub fn kill_to_end(&mut self) {
+        let mut end = self.line_end();
+        if end == self.cursor && end < self.text.len() {
+            end += 1;
+        }
+        if end > self.cursor {
+            self.save(false);
+            self.kill = self.text[self.cursor..end].to_owned();
+            self.text.replace_range(self.cursor..end, "");
+        }
+    }
+
+    /// Ctrl+S with text: set the draft aside and clear the input. False when empty.
+    pub fn stash(&mut self) -> bool {
+        if self.text.trim().is_empty() {
+            return false;
+        }
+        self.save(false);
+        self.stashed = Some(std::mem::take(&mut self.text));
+        self.cursor = 0;
+        true
+    }
+
+    /// Ctrl+S on an empty input: bring the stashed draft back. False when there is none, or
+    /// when something is typed (it would be lost).
+    pub fn unstash(&mut self) -> bool {
+        if !self.text.is_empty() {
+            return false;
+        }
+        match self.stashed.take() {
+            Some(d) => {
+                self.set(&d);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn set(&mut self, text: &str) {
+        self.save(false);
         self.text = text.to_owned();
         self.cursor = self.text.len();
     }
@@ -45,6 +126,8 @@ impl Input {
         let t = std::mem::take(&mut self.text);
         self.cursor = 0;
         self.walk = None;
+        self.undo.clear();
+        self.typing = false;
         if !t.trim().is_empty() && self.history.last() != Some(&t) {
             self.history.push(t.clone());
         }
@@ -52,6 +135,9 @@ impl Input {
     }
 
     pub fn clear(&mut self) {
+        if !self.text.is_empty() {
+            self.save(false);
+        }
         self.text.clear();
         self.cursor = 0;
         self.walk = None;
@@ -60,12 +146,14 @@ impl Input {
     pub fn insert(&mut self, s: &str) {
         // Pasted text may carry CR line ends.
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        self.save(!s.is_empty() && !s.contains(char::is_whitespace));
         self.text.insert_str(self.cursor, &s);
         self.cursor += s.len();
     }
 
     pub fn backspace(&mut self) {
         if let Some(c) = self.text[..self.cursor].chars().next_back() {
+            self.save(false);
             self.cursor -= c.len_utf8();
             self.text.remove(self.cursor);
         }
@@ -73,23 +161,28 @@ impl Input {
 
     pub fn delete(&mut self) {
         if self.cursor < self.text.len() {
+            self.save(false);
             self.text.remove(self.cursor);
         }
     }
 
     pub fn left(&mut self) {
+        // A move ends the word being typed: the next edit is its own undo step.
+        self.typing = false;
         if let Some(c) = self.text[..self.cursor].chars().next_back() {
             self.cursor -= c.len_utf8();
         }
     }
 
     pub fn right(&mut self) {
+        self.typing = false;
         if let Some(c) = self.text[self.cursor..].chars().next() {
             self.cursor += c.len_utf8();
         }
     }
 
     pub fn word_left(&mut self) {
+        self.typing = false;
         let before = &self.text[..self.cursor];
         let trimmed = before.trim_end();
         let start = trimmed.rfind(|c: char| c.is_whitespace()).map_or(0, |i| {
@@ -99,6 +192,7 @@ impl Input {
     }
 
     pub fn word_right(&mut self) {
+        self.typing = false;
         let after = &self.text[self.cursor..];
         let skip_ws = after.len() - after.trim_start().len();
         let rest = &after[skip_ws..];
@@ -109,7 +203,14 @@ impl Input {
     pub fn delete_word(&mut self) {
         let end = self.cursor;
         self.word_left();
-        self.text.replace_range(self.cursor..end, "");
+        if self.cursor < end {
+            let start = self.cursor;
+            self.cursor = end;
+            self.save(false);
+            self.cursor = start;
+            self.kill = self.text[start..end].to_owned();
+            self.text.replace_range(start..end, "");
+        }
     }
 
     fn line_start(&self) -> usize {
@@ -123,18 +224,24 @@ impl Input {
     }
 
     pub fn home(&mut self) {
+        self.typing = false;
         self.cursor = self.line_start();
     }
 
     pub fn end(&mut self) {
+        self.typing = false;
         self.cursor = self.line_end();
     }
 
     /// Delete from the start of the line to the cursor.
     pub fn kill_line(&mut self) {
         let start = self.line_start();
-        self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
+        if start < self.cursor {
+            self.save(false);
+            self.kill = self.text[start..self.cursor].to_owned();
+            self.text.replace_range(start..self.cursor, "");
+            self.cursor = start;
+        }
     }
 
     fn on_first_line(&self) -> bool {
@@ -147,6 +254,7 @@ impl Input {
 
     /// Up: previous line, or the previous prompt from history on the first line.
     pub fn up(&mut self) {
+        self.typing = false;
         if !self.on_first_line() {
             let col = self.cursor - self.line_start();
             let prev_end = self.line_start() - 1;
@@ -171,6 +279,7 @@ impl Input {
 
     /// Down: next line, or the next prompt from history (back to the draft at the end).
     pub fn down(&mut self) {
+        self.typing = false;
         if !self.on_last_line() {
             let col = self.cursor - self.line_start();
             let next_start = self.line_end() + 1;
@@ -266,6 +375,84 @@ fn clamp_boundary(s: &str, mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_text_can_be_pasted_back() {
+        let mut i = Input::default();
+        i.insert("keep this\ncut me");
+        i.home();
+        i.word_right();
+        i.kill_to_end();
+        assert_eq!(i.text(), "keep this\ncut");
+        i.home();
+        i.yank();
+        assert_eq!(i.text(), "keep this\n mecut");
+        // Ctrl+U and Ctrl+W fill the same buffer.
+        i.clear();
+        i.insert("one two");
+        i.delete_word();
+        assert_eq!(i.text(), "one ");
+        i.yank();
+        i.yank();
+        assert_eq!(i.text(), "one twotwo");
+        // Ctrl+K at the end of a line takes the line break.
+        i.set("a\nb");
+        i.home();
+        i.up();
+        i.end();
+        assert_eq!(i.cursor(), 1);
+        i.kill_to_end();
+        assert_eq!(i.text(), "ab");
+    }
+
+    #[test]
+    fn undo_steps_back_through_edits() {
+        let mut i = Input::default();
+        i.insert("hello");
+        i.insert(" ");
+        i.insert("w");
+        i.insert("o");
+        i.insert("r");
+        i.insert("ld");
+        i.backspace();
+        assert_eq!(i.text(), "hello worl");
+        i.undo();
+        assert_eq!(i.text(), "hello world");
+        // Typing a word is one step.
+        i.undo();
+        assert_eq!(i.text(), "hello ");
+        i.undo();
+        i.undo();
+        assert_eq!(i.text(), "");
+        i.undo();
+        assert_eq!(i.text(), "");
+        // Bounded.
+        for n in 0..300 {
+            i.set(&n.to_string());
+        }
+        for _ in 0..300 {
+            i.undo();
+        }
+        assert_eq!(i.text(), "199");
+    }
+
+    #[test]
+    fn stash_sets_a_draft_aside_and_brings_it_back() {
+        let mut i = Input::default();
+        i.insert("a long draft");
+        assert!(i.stash());
+        assert_eq!(i.text(), "");
+        i.insert("quick question");
+        // Not empty: the stash waits.
+        assert!(!i.unstash());
+        i.take();
+        assert!(i.unstash());
+        assert_eq!(i.text(), "a long draft");
+        assert!(!i.unstash());
+        // Nothing to stash.
+        i.clear();
+        assert!(!i.stash());
+    }
 
     #[test]
     fn editing_and_word_motions() {
