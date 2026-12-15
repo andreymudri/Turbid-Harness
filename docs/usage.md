@@ -11,7 +11,8 @@ and OpenTelemetry export are in [reliability.md](reliability.md); plugins are in
 
 ## What you need
 
-- Linux and a Rust toolchain (1.97 or newer) to build turbid.
+- Linux x64 with Node.js to install turbid from npm, or a Rust toolchain (1.97 or newer) to build
+  it from source.
 - A local model server: [Ollama](https://ollama.com) on `http://127.0.0.1:11434`, a
   llama.cpp server on `http://127.0.0.1:8080`, [vLLM](https://docs.vllm.ai) on `:8000`,
   [SGLang](https://docs.sglang.ai) on `:30000` or [LM Studio](https://lmstudio.ai) on `:1234`,
@@ -22,10 +23,29 @@ and OpenTelemetry export are in [reliability.md](reliability.md); plugins are in
 ## Install
 
 ```sh
+npm i -g @andreymudri/turbid
+```
+
+This installs a prebuilt, statically linked `turbid` binary for Linux x64; npm links it on your
+`PATH` and no Node runs when you use it. To build from source instead:
+
+```sh
 cargo install --path crates/turbid-cli
 ```
 
 This builds the `turbid` binary into `~/.cargo/bin`.
+
+### Update: `turbid update`
+
+`turbid update --check` prints your version and the latest one on npm. `turbid update` installs
+the latest with `npm install -g @andreymudri/turbid@<version>`, checks that the binary now
+reports it, and then stops the daemon if it is idle, so the next `turbid run` (or the systemd
+socket) starts the new version. A daemon still serving requests is left running, with a note to
+run `turbid daemon stop` once they finish.
+
+It only updates an npm install. A binary built with `cargo install` is left alone: the command
+says where it is and how to switch to npm or rebuild. It never runs `sudo`; when npm cannot
+write its global folder, fix npm's prefix instead.
 
 ## Set up: `turbid init`
 
