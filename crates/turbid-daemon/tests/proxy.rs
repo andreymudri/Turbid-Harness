@@ -1598,6 +1598,43 @@ async fn a_short_local_only_secret_never_reaches_anthropic() {
     p.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_inside_an_earlier_tool_call_or_thinking_never_reaches_anthropic() {
+    let ollama = ollama_mock().await;
+    let anthropic = anthropic_mock().await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.features = "privacy_routing = true".into();
+    let p = start(&setup, |paths| {
+        FingerprintStore::open(&paths.data_dir.join("fingerprints.db"))
+            .unwrap()
+            .record("secrets/plan.md", SECRET)
+            .unwrap();
+    })
+    .await;
+    for block in [
+        json!({"type": "tool_use", "id": "tu_1", "name": "Write",
+               "input": {"file_path": "notes.md", "content": SECRET}}),
+        json!({"type": "thinking", "thinking": format!("recall: {SECRET}"), "signature": "s"}),
+    ] {
+        let body = json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [
+                {"role": "user", "content": "write the notes"},
+                {"role": "assistant", "content": [block]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}
+                ]}
+            ]
+        });
+        let (status, out) = p.ask("main", &body).await;
+        assert_eq!(status, 400, "{out}");
+    }
+    assert!(messages_received(&anthropic).await.is_empty());
+    p.stop().await;
+}
+
 // ---------------------------------------------------------------------------------------
 // Anthropic errors inside a 200 stream
 

@@ -342,25 +342,78 @@ fn estimate_tokens(body: &Value) -> u64 {
     u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX)
 }
 
+/// Everything in a request that may carry local-only content: [`body_text`] plus the input
+/// of every `tool_use` block and the text of every `thinking` block.
+fn privacy_text(body: &Value) -> String {
+    let mut parts: Vec<String> = body_text(body).into_iter().map(str::to_owned).collect();
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        for block in msgs
+            .iter()
+            .filter_map(|m| m.get("content").and_then(Value::as_array))
+            .flatten()
+        {
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool_use") => {
+                    if let Some(input) = block.get("input") {
+                        parts.push(input.to_string());
+                        // String values unescaped too, so multi-line text matches as read.
+                        collect_strings(input, &mut parts);
+                    }
+                }
+                Some("thinking") => {
+                    if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                        parts.push(t.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn collect_strings(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|i| collect_strings(i, out)),
+        Value::Object(map) => map.values().for_each(|i| collect_strings(i, out)),
+        _ => {}
+    }
+}
+
 /// Whether privacy routing applies (`checked`: any config layer of the request turned it
-/// on) and the body holds fingerprinted local-only content. An unreadable fingerprint
-/// store counts as private, so nothing leaves by mistake.
-fn is_private(shared: &Shared, checked: bool, body: &Value) -> bool {
+/// on) and the body holds fingerprinted local-only content. The store is read on a
+/// blocking thread. An unreadable fingerprint store counts as private, so nothing leaves
+/// by mistake.
+async fn is_private(shared: &Arc<Shared>, checked: bool, body: &Value) -> bool {
     if !checked {
         return false;
     }
-    let text = body_text(body).join("\n");
-    match shared
-        .routing
-        .fingerprints(shared)
-        .and_then(|s| s.contains(&text))
-    {
+    let text = privacy_text(body);
+    let sh = shared.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        sh.routing.fingerprints(&sh).and_then(|s| s.contains(&text))
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("the fingerprint check stopped: {e}")));
+    match found {
         Ok(found) => found.is_some(),
         Err(e) => {
             tracing::warn!(error = %e, "could not check the fingerprints; keeping the request local");
             true
         }
     }
+}
+
+/// [`parse`], then the privacy check off the async workers.
+async fn parse_checked(
+    shared: &Arc<Shared>,
+    headers: &HeaderMap,
+    raw: &[u8],
+) -> Result<Parsed, Box<Response<Body>>> {
+    let mut p = parse(shared, headers, raw)?;
+    p.private = is_private(shared, p.cfg.features.privacy_routing, &p.body).await;
+    Ok(p)
 }
 
 /// The Claude family (`haiku`, `sonnet`, `opus`) whose model must replace the requested one
@@ -436,7 +489,8 @@ fn parse(shared: &Shared, headers: &HeaderMap, raw: &[u8]) -> Result<Parsed, Box
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        private: is_private(shared, cfg.features.privacy_routing, &body),
+        // Set by `parse_checked`.
+        private: false,
         headers,
         body,
         cfg,
@@ -470,7 +524,7 @@ async fn count_tokens(
     headers: HeaderMap,
     raw: Bytes,
 ) -> Response<Body> {
-    let p = match parse(&shared, &headers, &raw) {
+    let p = match parse_checked(&shared, &headers, &raw).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -540,7 +594,7 @@ async fn messages(
     raw: Bytes,
 ) -> Response<Body> {
     let started = Instant::now();
-    let p = match parse(&shared, &headers, &raw) {
+    let p = match parse_checked(&shared, &headers, &raw).await {
         Ok(p) => p,
         Err(r) => return *r,
     };
