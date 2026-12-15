@@ -47,7 +47,8 @@ window, what fills it by category, and the free space. Turbid never guesses the 
 model name; until Claude Code answers, the status bar shows only the tokens in use (`ctx
 84.9k`). It asks again after each turn, after a compaction and after every relaunch, with
 the full count `/context` uses, and takes the window its rows add up to. The last answer is kept
-in `context-usage.json` next to the journal (readable by you only), for when the meter and
+in `context-usage.json` next to the journal (`~/.local/share/turbid/`, or `$TURBID_HOME/data`;
+readable by you only), for when the meter and
 `/context` disagree. Alt+, and Alt+. (or Alt+<
 and Alt+>) narrow and widen it, Alt+P hides or shows it, and its left edge can be dragged with
 the mouse. The width is kept between runs (`chat-layout.json` next to the journal).
@@ -61,8 +62,9 @@ question), `Other` to type your own answer, ←→ between questions, and a last
 submit. Esc dismisses the question and Claude carries on. The answer goes back to Claude Code as
 the tool's `answers`, and the conversation keeps a line with what you chose.
 
-**Commands** show as steps: a Bash call reads its description, then the command split at
-`&&`, `||`, `;` and `|`, one `$` line per step. The permission panel adds a risk badge
+**Commands** take one line: a Bash call reads its description (or its first step and `+N
+steps`); Ctrl+O shows the command split at `&&`, `||`, `;` and `|`, one `$` line per step, and
+the permission panel always does. Answers wrap at about 110 columns however wide the terminal. The permission panel adds a risk badge
 (safe, caution, destructive). Tools with no summary of their own (MCP tools, for example) show
 as `server › tool` with their first fields, never as raw JSON.
 
@@ -71,7 +73,13 @@ choice or a question option is picked, a slash-menu row is chosen, the thinking 
 status bar the route opens the route picker, the model opens `/model`, the mode cycles, the
 context meter opens `/context`. File paths and URLs in answers are underlined: a click opens a
 URL in the browser and a file in `$VISUAL` or `$EDITOR` (at its line when the path says
-`file.rs:42` and the editor takes `+N`).
+`file.rs:42` and the editor takes `+N`). A click acts when the button comes up without moving.
+
+**Selecting text.** Drag over the conversation (or the right column) to select: the selection
+shows reversed and is copied when the button comes up, through the terminal (OSC 52) and
+`wl-copy` or `xclip` when present; the status bar says how much was copied. Ctrl+C right
+after selecting copies again and interrupts nothing. Shift+drag still gives the terminal's own
+selection in most terminals.
 
 **The status bar** is a row of blocks: route, model, permission mode, a context meter (at 100
 columns or more), what Claude Code is doing, then the hints. When a key does something right
@@ -122,7 +130,9 @@ appeared ignores keys for 400 ms, so a key meant for the input never allows a to
 ## Commands
 
 Turbid's own: `/model`, `/permissions`, `/resume`, `/route claude|local[:backend]`, `/clear`,
-`/help`, `/exit` and `/quit`. Any other `/command` goes to Claude Code as typed.
+`/help`, `/exit` and `/quit`. `/clear`, `/resume` and a route switch keep the model picked with
+`/model` and the permission mode (bypassing permissions excepted), as Claude Code's `/clear`
+does. Any other `/command` goes to Claude Code as typed.
 
 Claude Code's headless mode refuses some of its own commands ("isn't available in this
 environment"), so Turbid does them itself:
