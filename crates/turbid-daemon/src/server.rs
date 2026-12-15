@@ -359,6 +359,39 @@ async fn handle(shared: Arc<Shared>, stream: UnixStream) {
                     ),
                 }
             }
+            Method::DayTotals { starts_ms, end_ms } => {
+                let mut ends: Vec<i64> = starts_ms.iter().skip(1).copied().collect();
+                ends.push(end_ms);
+                let ordered = starts_ms.len() <= turbid_core::protocol::MAX_DAY_TOTALS
+                    && starts_ms.iter().zip(&ends).all(|(a, b)| a < b);
+                if ordered {
+                    let store = lock(&shared.traces);
+                    let days: anyhow::Result<Vec<_>> = starts_ms
+                        .iter()
+                        .zip(&ends)
+                        .map(|(a, b)| store.totals_between(*a, *b))
+                        .collect();
+                    match days {
+                        Ok(d) => to_value(id, &d),
+                        Err(e) => err(
+                            id,
+                            RpcErrorCode::Internal,
+                            format!(
+                                "could not read the trace store ({e}); check the data directory"
+                            ),
+                        ),
+                    }
+                } else {
+                    err(
+                        id,
+                        RpcErrorCode::BadRequest,
+                        format!(
+                            "day_totals needs increasing starts before end_ms, at most {}",
+                            turbid_core::protocol::MAX_DAY_TOTALS
+                        ),
+                    )
+                }
+            }
             Method::SetLive { key, value } => set_live(&shared, id, &key, &value),
             Method::Subscribe => {
                 let rx = shared.events.subscribe();

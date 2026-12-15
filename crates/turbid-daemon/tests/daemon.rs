@@ -414,6 +414,35 @@ async fn infer_happy_path_writes_a_metadata_only_trace() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn day_totals_add_up_traces_per_interval() {
+    let d = start(vec![fake(|| Ok(canned()))]).await;
+    let mut c = d.conn().await;
+    c.hello().await;
+    c.call(infer_method("fake")).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let day = 86_400_000;
+    let r = c
+        .call(json!({"method": "day_totals", "params": {
+            "starts_ms": [now - 2 * day, now - day], "end_ms": now + day}}))
+        .await;
+    let days = r["result"].as_array().unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(days.len(), 2);
+    assert_eq!(days[0]["requests"], 0);
+    assert_eq!(days[1]["requests"], 1);
+    assert_eq!(days[1]["local_requests"], 1);
+    assert_eq!(days[1]["local_tokens"], 3000);
+    // Starts out of order, or too many: refused.
+    let r = c
+        .call(json!({"method": "day_totals", "params": {"starts_ms": [now, now - day], "end_ms": now + day}}))
+        .await;
+    assert!(r.get("error").is_some(), "{r}");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_backend_is_reported() {
     let d = start(vec![fake(|| Ok(canned()))]).await;
     let mut c = d.conn().await;

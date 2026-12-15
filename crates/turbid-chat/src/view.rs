@@ -45,7 +45,18 @@ pub fn route_style(s: &ChatState) -> Style {
 }
 
 pub fn draw(f: &mut Frame<'_>, s: &mut ChatState) {
+    if s.prompts.is_empty()
+        && let Some(p) = &s.panel
+    {
+        draw_panel(f, s, p);
+        return;
+    }
     draw_screen(f, s);
+    if s.prompts.is_empty()
+        && let Some(b) = &s.btw
+    {
+        draw_btw(f, s, b);
+    }
     // A selection shows reversed; while it is being made, the screen is kept so the text under
     // it can be copied when the button comes up.
     if let Some(sel) = s.selection.clone().filter(|x| x.moved) {
@@ -1829,6 +1840,209 @@ fn context_window(s: &ChatState) -> Option<u64> {
             .map(|u| u.max)
             .filter(|m| *m > 0)
     }
+}
+
+/// `/diff` or `/stats`, over the whole screen.
+fn draw_panel(f: &mut Frame<'_>, s: &ChatState, p: &crate::panels::Panel) {
+    use crate::panels::Panel;
+    let area = f.area();
+    f.render_widget(Clear, area);
+    let t = &s.theme;
+    let h = usize::from(area.height);
+    let w = usize::from(area.width);
+    let dim = t.base.dim;
+    match p {
+        Panel::Diff(d) => {
+            let head = format!(
+                " /diff · {} file{} against HEAD · ↑↓ file · PgUp/PgDn scroll · esc close",
+                d.files.len(),
+                if d.files.len() == 1 { "" } else { "s" }
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(truncate(&head, w), dim))),
+                Rect::new(area.x, area.y, area.width, 1),
+            );
+            let list_w = (w / 3).clamp(16, 48).min(w);
+            let rows = h.saturating_sub(1);
+            // The list scrolls to keep the selection in view.
+            let first = d.sel.saturating_sub(rows.saturating_sub(1));
+            let list: Vec<Line<'static>> = d
+                .files
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(rows)
+                .map(|(i, fd)| {
+                    let stat = match &fd.note {
+                        Some(n) => format!(" {n}"),
+                        None => format!(" +{} −{}", fd.added, fd.removed),
+                    };
+                    let name_w = list_w.saturating_sub(width(&stat) + 1);
+                    let mut style = Style::default();
+                    if i == d.sel {
+                        style = style.add_modifier(ratatui::style::Modifier::REVERSED);
+                    }
+                    Line::from(vec![
+                        Span::styled(format!(" {:<name_w$}", truncate(&fd.path, name_w)), style),
+                        Span::styled(stat, dim),
+                    ])
+                })
+                .collect();
+            let list_w16 = u16::try_from(list_w).unwrap_or(area.width);
+            f.render_widget(
+                Paragraph::new(list),
+                Rect::new(area.x, area.y + 1, list_w16, area.height.saturating_sub(1)),
+            );
+            let right_w = w.saturating_sub(list_w + 1);
+            let right: Vec<Line<'static>> = match d.files.get(d.sel) {
+                Some(fd) => match &fd.change {
+                    Some(c) => crate::diff::render(c, right_w, t, usize::MAX)
+                        .into_iter()
+                        .skip(d.scroll)
+                        .take(rows)
+                        .collect(),
+                    None => vec![Line::from(Span::styled(
+                        format!("{}: {}", fd.path, fd.note.clone().unwrap_or_default()),
+                        dim,
+                    ))],
+                },
+                None => Vec::new(),
+            };
+            f.render_widget(
+                Paragraph::new(right),
+                Rect::new(
+                    area.x + list_w16 + 1,
+                    area.y + 1,
+                    u16::try_from(right_w).unwrap_or(0),
+                    area.height.saturating_sub(1),
+                ),
+            );
+        }
+        Panel::Stats(v) => {
+            let mut lines: Vec<Line<'static>> = vec![
+                Line::from(Span::styled(
+                    " /stats · last 14 days · ↑↓ scroll · esc close",
+                    dim,
+                )),
+                Line::default(),
+                Line::from(Span::styled(
+                    format!(
+                        " {:<6} {:>9} {:>9} {:>9} {:>9} {:>8}  {}",
+                        "day",
+                        "claude in",
+                        "out",
+                        "local req",
+                        "tokens",
+                        "saved",
+                        "claude ▮ local ▮"
+                    ),
+                    t.heading,
+                )),
+            ];
+            let (mut ci, mut co, mut lr, mut lt, mut saved) = (0, 0, 0, 0, 0.0);
+            let bar_w = w.saturating_sub(66).clamp(4, 30);
+            for d in &v.days {
+                let claude = d.claude_in + d.claude_out;
+                let (req, tok, usd) = d.local.as_ref().map_or((None, None, None), |l| {
+                    (
+                        Some(l.local_requests),
+                        Some(l.local_tokens),
+                        Some(l.cost_avoided_usd),
+                    )
+                });
+                ci += d.claude_in;
+                co += d.claude_out;
+                lr += req.unwrap_or(0);
+                lt += tok.unwrap_or(0);
+                saved += usd.unwrap_or(0.0);
+                let total = claude + tok.unwrap_or(0);
+                let cl = claude
+                    .saturating_mul(bar_w as u64)
+                    .checked_div(total)
+                    .map_or(0, |c| usize::try_from(c).unwrap_or(0));
+                let lo = if total == 0 { 0 } else { bar_w - cl };
+                let dash = |o: Option<String>| o.unwrap_or_else(|| "—".to_owned());
+                lines.push(Line::from(vec![
+                    Span::raw(format!(
+                        " {:<6} {:>9} {:>9} {:>9} {:>9} {:>8}  ",
+                        d.label,
+                        tokens(d.claude_in),
+                        tokens(d.claude_out),
+                        dash(req.map(|r| r.to_string())),
+                        dash(tok.map(tokens)),
+                        dash(usd.map(|u| format!("${u:.2}"))),
+                    )),
+                    Span::styled("▮".repeat(cl), t.base.warn),
+                    Span::styled("▮".repeat(lo), t.base.local),
+                ]));
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " {:<6} {:>9} {:>9} {:>9} {:>9} {:>8}",
+                    "total",
+                    tokens(ci),
+                    tokens(co),
+                    lr,
+                    tokens(lt),
+                    format!("${saved:.2}")
+                ),
+                t.heading,
+            )));
+            lines.push(Line::default());
+            for l in crate::markdown::render(&v.note, w.saturating_sub(2).max(10), t, &[], &[]) {
+                lines.push(l.patch_style(dim));
+            }
+            let lines: Vec<Line<'static>> = lines.into_iter().skip(v.scroll).take(h).collect();
+            f.render_widget(Paragraph::new(lines), area);
+        }
+    }
+}
+
+/// `/btw`: a box over the lower half of the conversation, closed with Esc.
+fn draw_btw(f: &mut Frame<'_>, s: &ChatState, b: &crate::state::Btw) {
+    let area = f.area();
+    if area.width < 20 || area.height < 8 {
+        return;
+    }
+    let t = &s.theme;
+    let w = area.width.saturating_sub(4).min(100);
+    let inner = usize::from(w.saturating_sub(4));
+    let mut body: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            truncate(&format!("btw: {}", b.question), inner),
+            t.base.dim,
+        )),
+        Line::default(),
+    ];
+    match &b.answer {
+        None => body.push(Line::from(Span::styled(
+            "the local model is thinking…",
+            t.base.dim,
+        ))),
+        Some(Ok(text)) => body.extend(crate::markdown::render(text, inner, t, &[], &[])),
+        Some(Err(e)) => body.push(Line::from(Span::styled(e.clone(), t.base.warn))),
+    }
+    let max_h = area.height / 2;
+    let h = u16::try_from(body.len() + 3)
+        .unwrap_or(u16::MAX)
+        .min(max_h)
+        .max(5);
+    // Above the input and the status bar.
+    let y = area.height.saturating_sub(h + 4);
+    let r = Rect::new(area.x + (area.width - w) / 2, y, w, h);
+    let rows = usize::from(h.saturating_sub(3));
+    let mut lines: Vec<Line<'static>> = body.into_iter().take(rows).collect();
+    lines.push(Line::from(Span::styled("esc closes", t.base.dim)));
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            ratatui::widgets::Block::bordered()
+                .border_style(t.base.local)
+                .title(" btw · local model "),
+        ),
+        r,
+    );
 }
 
 /// Blocks: `[ CLAUDE ][ model ][ mode ][ ctx ━━━━── 38% ]`, the engine's state, then hints.

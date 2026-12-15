@@ -446,6 +446,58 @@ fn claude_config_dir() -> PathBuf {
 }
 
 /// A notification through the terminal (see [`crate::parity::notification`]).
+/// `/stats`: Claude tokens per day from this folder's sessions, local use per day from the
+/// daemon's traces.
+async fn load_stats(
+    socket: PathBuf,
+    sessions_dir: PathBuf,
+    journal: PathBuf,
+) -> crate::panels::StatsView {
+    use crate::panels::{DayRow, StatsView, claude_usage, day_label, day_starts};
+    let offset = turbid_tui::local_utc_offset().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let (starts, end) = day_starts(now, offset);
+    let s2 = starts.clone();
+    let claude =
+        tokio::task::spawn_blocking(move || claude_usage(&sessions_dir, &journal, &s2, end))
+            .await
+            .unwrap_or_default();
+    let local = match turbid_core::client::ControlClient::connect(socket, "turbid-chat").await {
+        Ok(c) => c
+            .day_totals(starts.clone(), end)
+            .await
+            .map_err(|e| format!("{e:#}")),
+        Err(e) => Err(format!("{e:#}")),
+    };
+    let mut note = "Claude: this folder's sessions that ran only on Claude, from Claude Code's \
+        files. Local: every request the daemon served."
+        .to_owned();
+    if let Err(e) = &local {
+        note.push_str(&format!(
+            " The daemon could not be asked ({e}); local use is not shown."
+        ));
+    }
+    let local = local.ok();
+    let mut days: Vec<DayRow> = starts
+        .iter()
+        .enumerate()
+        .map(|(i, start)| DayRow {
+            label: day_label(*start, offset),
+            claude_in: claude.get(i).map_or(0, |c| c.0),
+            claude_out: claude.get(i).map_or(0, |c| c.1),
+            local: local.as_ref().and_then(|l| l.get(i).cloned()),
+        })
+        .collect();
+    days.reverse();
+    StatsView {
+        days,
+        note,
+        scroll: 0,
+    }
+}
+
 /// Put text on the clipboard: through the terminal (OSC 52, which also reaches a local
 /// clipboard over ssh and in most terminals), and through `wl-copy` or `xclip` when they are
 /// there, for terminals that ignore OSC 52.
@@ -1036,6 +1088,22 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                                 crate::local::ask(socket, backend, purpose, &system, prompt, repo)
                                     .await;
                             let _ = tx.send(Msg::LocalAnswer { purpose, result });
+                        });
+                    }
+                    Effect::LoadDiff => {
+                        let tx = aux_tx.clone();
+                        let dir = cwd.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = tx.send(Msg::Diff(crate::panels::load_diff(&dir)));
+                        });
+                    }
+                    Effect::LoadStats => {
+                        let tx = aux_tx.clone();
+                        let socket = opts.socket.clone();
+                        let dir = opts.sessions_dir.clone();
+                        let journal = opts.journal.clone();
+                        tokio::spawn(async move {
+                            let _ = tx.send(Msg::Stats(load_stats(socket, dir, journal).await));
                         });
                     }
                     Effect::Review { base } => {
