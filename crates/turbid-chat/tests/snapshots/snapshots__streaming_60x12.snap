@@ -4,13 +4,13 @@ expression: text(&b)
 ---
 
 
-
-
 ── 1 · claude · … ──────────────────────────────────────────
 ◉ hi
 ┃
 ┃ Hello, wor▌
 
-────────────────────────────────────────────────────────────
-❯ Esc to interrupt · type the next message
- CLAUDE  ✽ working… 1s                      esc to interrupt
+✽ Working… (1s)
+╭──────────────────────────────────────────────────────────╮
+│ ❯  Esc to interrupt · type the next message              │
+╰──────────────────────────────────────────────────────────╯
+ CLAUDE                                     esc to interrupt

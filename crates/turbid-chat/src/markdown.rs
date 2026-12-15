@@ -452,11 +452,13 @@ impl<'t> Renderer<'t> {
                 self.flush();
                 self.blank();
                 let h = self.theme.heading;
-                // H1 is underlined, H2 bold, deeper levels bold and dim-free.
-                let h = if level == HeadingLevel::H1 {
-                    h.add_modifier(Modifier::UNDERLINED)
-                } else {
-                    h
+                // H1 and H2 in the accent colour (H1 underlined too), so they stand apart from
+                // bold text; deeper levels bold.
+                let accent = h.patch(self.theme.base.claude).add_modifier(Modifier::BOLD);
+                let h = match level {
+                    HeadingLevel::H1 => accent.add_modifier(Modifier::UNDERLINED),
+                    HeadingLevel::H2 => accent,
+                    _ => h,
                 };
                 self.push_style(|_| h);
             }
@@ -614,9 +616,13 @@ impl<'t> Renderer<'t> {
             format!(" {lang}")
         };
         if !label.is_empty() {
+            // The language on the block's own first row, so it reads as part of the block.
+            let full = ind + inner + 2;
+            let used = ind + width(&label) + 1;
             self.out.push(Line::from(vec![
                 Span::raw(" ".repeat(ind)),
-                Span::styled(label, self.theme.base.dim),
+                Span::styled(label, base.patch(self.theme.base.dim)),
+                Span::styled(" ".repeat(full.saturating_sub(used) + 1), base),
             ]));
         }
         for pieces in highlight::lines(code.trim_end_matches('\n'), lang, self.theme, base) {

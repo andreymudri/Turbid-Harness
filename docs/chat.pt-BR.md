@@ -29,13 +29,49 @@ deixados para trás numa troca para o Claude) viram uma linha cada e nunca são 
 Alt+↑/↓ percorrem os grupos dobrados, Enter abre ou fecha o selecionado, Esc para de selecionar.
 Um resultado de busca dentro de um grupo dobrado abre o grupo.
 
-**A coluna da direita** (120 colunas ou mais) tem quatro caixas: *plan* (a lista de todos, com o
-passo em andamento destacado), *routes* (como a sessão se dividiu entre local e Claude, por
-tokens), *pace* (tokens por segundo dos turnos recentes) e *context* (quanto da janela está
-ocupado; numa rota local mostra os tokens em contexto e diz que a janela não é informada).
+**O raciocínio fica fora da conversa.** Enquanto o Claude pensa, os últimos pensamentos aparecem
+ao vivo numa caixa *thinking* na coluna da direita; um clique abre o bloco inteiro, outro dobra.
+Ctrl+O devolve os blocos de raciocínio à conversa.
+
+**Enquanto o Claude trabalha**, uma linha acima do campo de texto diz o que ele está fazendo, há
+quanto tempo e quantos tokens escreveu (`✻ Running the tests… (7m 24s · ↓ 23.6k tokens ·
+thinking)`), com a lista de tarefas do Claude embaixo: a última concluída (riscada), a em
+andamento, as próximas e `… +N tasks (X open, Y done)` para o resto. A lista acompanha o
+`TodoWrite` e as ferramentas de tarefas (`TaskCreate`, `TaskUpdate`, `TaskList`).
+
+**A coluna da direita** (120 colunas ou mais) mostra só as caixas que têm algo a dizer:
+*thinking*, *plan* (a lista de tarefas, quando o Claude não está trabalhando), *routes* (só depois de
+usar as duas rotas, por tokens), *pace* (tokens por segundo dos turnos locais recentes) e
+*context*. Sem nada para mostrar, a coluna fecha e a conversa ocupa a largura. A caixa de contexto
+vem do próprio Claude Code (o mesmo pedido `get_context_usage` por trás do `/context`): a janela,
+o que a ocupa por categoria e o espaço livre. O Turbid nunca adivinha a janela pelo nome do
+modelo; até o Claude Code responder, a barra de status mostra só os tokens em uso (`ctx 84.9k`).
+Ele pergunta de novo depois de cada turno, de cada compactação e de cada relançamento.
 Alt+, e Alt+. (ou Alt+< e Alt+>) estreitam e alargam a coluna, Alt+P esconde ou mostra, e a
 borda esquerda pode ser arrastada com o mouse. A largura fica salva entre execuções
 (`chat-layout.json`, ao lado do journal).
+
+**O campo de texto** fica numa caixa com a cor da rota. Enquanto um pedido ou pergunta está
+aberto acima dele, a caixa escurece e diz `answer above`.
+
+**Perguntas.** Quando o Claude pergunta com AskUserQuestion, o painel é um seletor, não uma
+permissão: uma aba por pergunta, ↑↓ para mover, Enter ou um clique para escolher (Espaço marca e
+desmarca numa pergunta de múltipla escolha), `Other` para digitar a sua resposta, ←→ entre
+perguntas e uma última aba para revisar e enviar. Esc dispensa a pergunta e o Claude segue. A
+resposta volta ao Claude Code como `answers` da ferramenta, e a conversa guarda uma linha com o
+que você escolheu.
+
+**Comandos** aparecem em passos: uma chamada Bash mostra a descrição e depois o comando dividido
+em `&&`, `||`, `;` e `|`, uma linha `$` por passo. O painel de permissão acrescenta um selo de
+risco (safe, caution, destructive). Ferramentas sem resumo próprio (as de MCP, por exemplo)
+aparecem como `servidor › ferramenta` com os primeiros campos, nunca como JSON cru.
+
+**Cliques.** Quase tudo na tela aceita clique: um grupo de ferramentas ou sessão dobrada abre, uma
+opção de permissão ou de pergunta é escolhida, uma linha do menu `/` é escolhida, a caixa de
+raciocínio abre. Na barra de status, a rota abre o seletor de rotas, o modelo abre `/model`, o
+modo avança, o medidor de contexto abre `/context`. Caminhos de arquivo e URLs nas respostas
+ficam sublinhados: um clique abre a URL no navegador e o arquivo no `$VISUAL` ou `$EDITOR` (na
+linha, quando o caminho diz `arquivo.rs:42` e o editor aceita `+N`).
 
 **A barra de status** é uma fileira de blocos: rota, modelo, modo de permissão, um medidor de
 contexto (com 100 colunas ou mais), o que o Claude Code está fazendo e as dicas. Quando uma tecla

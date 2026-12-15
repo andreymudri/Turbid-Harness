@@ -6,7 +6,6 @@ expression: text(&b)
 
 
 
-
 ── 1 · claude · … ──────────────────────────────────────────────────────────────
 ◉ Create hello.txt with hi
 ┃
@@ -23,6 +22,7 @@ expression: text(&b)
  ❯ 1. Yes
    2. Yes, and allow all edits this session
    3. No, and tell Claude what to do differently (esc)
-────────────────────────────────────────────────────────────────────────────────
-❯ Esc to interrupt · type the next message
+╭ answer above ────────────────────────────────────────────────────────────────╮
+│ ❯                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
  CLAUDE  claude-sonnet-5-5  ✢ thinking… 0s         enter to choose · esc to deny

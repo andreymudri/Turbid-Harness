@@ -3,11 +3,10 @@ source: crates/turbid-chat/tests/styled_snapshots.rs
 expression: styled(&b)
 ---
 ⟦e6edf3/- b⟧◆ turbid⟦-/-⟧                                  ⟦7d8590/-⟧session 45ec326a · ↑0 ↓78 · 0s · $0.00
-⟦-/-⟧
 ⟦3a4555/-⟧── ⟦7d8590/-⟧2 · ⟦5fd7c9/-⟧local qwen⟦7d8590/-⟧ · 0s · free · ⟦e8a35b/-⟧switched from claude, same session⟦-/-⟧ ⟦3a4555/-⟧─────────────
 ⟦5fd7c9/-⟧◉ ⟦e6edf3/- b⟧summarize⟦-/-⟧
 ⟦5fd7c9/-⟧┃⟦-/-⟧
-⟦5fd7c9/-⟧┃ ⟦e6edf3/- b⟧Summary⟦-/-⟧
+⟦5fd7c9/-⟧┃ ⟦e8a35b/- b⟧Summary⟦-/-⟧
 ⟦5fd7c9/-⟧┃ ⟦-/-⟧
 ⟦5fd7c9/-⟧┃ ⟦-/-⟧ ⟦7d8590/-⟧• ⟦c9d1d9/-⟧wrote ⟦d2a8ff/1c2230⟧hello.txt⟦-/-⟧
 ⟦5fd7c9/-⟧┃ ⟦-/-⟧ ⟦7d8590/-⟧• ⟦c9d1d9/- b⟧one⟦c9d1d9/-⟧ line⟦-/-⟧
@@ -18,11 +17,12 @@ expression: styled(&b)
 ⟦5fd7c9/-⟧┃ ⟦2a313b/-⟧│⟦-/-⟧ ⟦c9d1d9/-⟧hello.txt⟦-/-⟧ ⟦2a313b/-⟧│⟦-/-⟧     ⟦c9d1d9/-⟧1⟦-/-⟧ ⟦2a313b/-⟧│⟦-/-⟧
 ⟦5fd7c9/-⟧┃ ⟦2a313b/-⟧└───────────┴───────┘⟦-/-⟧
 ⟦-/-⟧
-⟦2a313b/-⟧────────────────────────────────────────────────────────────────────────────────
-⟦5fd7c9/-⟧❯ ⟦c9d1d9/-⟧/m⟦-/-⟧
-⟦e6edf3/- b⟧› /model⟦-/-⟧        ⟦7d8590/-⟧[model] Choose the model for this session (turbid)⟦-/-⟧
-⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/memory⟦-/-⟧       ⟦7d8590/-⟧[project | local | user] Edit a CLAUDE.md memory file in $EDITO…
-⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/permissions⟦-/-⟧  ⟦7d8590/-⟧[mode] Choose the permission mode (also Shift+Tab) (turbid)⟦-/-⟧
-⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/resume⟦-/-⟧       ⟦7d8590/-⟧Resume an earlier session in this folder (turbid)⟦-/-⟧
-⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/compact⟦-/-⟧      ⟦7d8590/-⟧Clear history but keep a summary⟦-/-⟧
-⟦0d1117/5fd7c9 b⟧ LOCAL QWEN ⟦c9d1d9/222a35⟧ claude-sonnet-5-5 ⟦-/-⟧ ⟦7d8590/-⟧^T route  ^R history  ^F find  alt+↑ tools  alt…
+⟦5fd7c9/-⟧╭──────────────────────────────────────────────────────────────────────────────╮
+⟦5fd7c9/-⟧│ ⟦5fd7c9/- b⟧❯ ⟦e6edf3/- b⟧/m⟦-/-⟧                                                                        ⟦5fd7c9/-⟧ │
+⟦5fd7c9/-⟧╰──────────────────────────────────────────────────────────────────────────────╯
+⟦e6edf3/- b⟧› /model⟦-/-⟧        ⟦5fd7c9/-⟧[model]⟦-/-⟧               ⟦c9d1d9/-⟧Choose the model for this session⟦-/-⟧
+⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/memory⟦-/-⟧       ⟦5fd7c9/-⟧[project | local | …⟦-/-⟧  ⟦7d8590/-⟧Edit a CLAUDE.md memory file in $EDITOR⟦-/-⟧
+⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/permissions⟦-/-⟧  ⟦5fd7c9/-⟧[mode]⟦-/-⟧                ⟦7d8590/-⟧Choose the permission mode (also Shift+…⟦-/-⟧
+⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/resume⟦-/-⟧                             ⟦7d8590/-⟧Resume an earlier session in this folder⟦-/-⟧
+⟦e6edf3/- b⟧  ⟦c9d1d9/-⟧/compact⟦-/-⟧                            ⟦7d8590/-⟧Clear history but keep a summary⟦-/-⟧
+⟦0d1117/5fd7c9 b⟧ LOCAL QWEN ⟦c9d1d9/222a35⟧ claude-sonnet-5-5 ⟦-/-⟧ ⟦7d8590/-⟧^T route  ^R history  ^F find  ^O details  alt+…

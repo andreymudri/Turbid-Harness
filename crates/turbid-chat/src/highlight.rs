@@ -31,6 +31,20 @@ fn find(hint: &str) -> Option<&'static SyntaxReference> {
     if hint.is_empty() {
         return None;
     }
+    // Names Claude writes on fences that the bundled syntaxes know by another name.
+    let lower = hint.to_ascii_lowercase();
+    let hint = match lower.as_str() {
+        "csharp" | "c#" | "cs" => "cs",
+        "typescript" | "ts" | "tsx" | "jsx" | "javascript" | "js" | "mjs" => "js",
+        "shell" | "bash" | "zsh" | "sh" | "console" => "sh",
+        "yml" | "yaml" => "yaml",
+        "golang" | "go" => "go",
+        "py" | "python" => "py",
+        "rust" | "rs" => "rs",
+        "c++" | "cpp" | "cc" | "hpp" => "cpp",
+        "objc" | "objective-c" => "m",
+        _ => hint,
+    };
     set.find_syntax_by_token(hint)
         .or_else(|| {
             std::path::Path::new(hint)

@@ -97,6 +97,36 @@ fn tools_then_answer(s: &mut ChatState) {
     say(s, "a2", "The key is split on every dot.");
 }
 
+/// Claude Code's answer to `get_context_usage` for the current session.
+fn context(s: &mut ChatState, total: u64, max: u64) {
+    let epoch = s.context_epoch;
+    update(
+        s,
+        Msg::ContextUsage {
+            epoch,
+            usage: Ok(
+                json!({"totalTokens": total, "maxTokens": max, "rawMaxTokens": max,
+                "percentage": total as f64 * 100.0 / max as f64,
+                "categories": [
+                    {"name": "System prompt", "tokens": total / 4, "kind": "used"},
+                    {"name": "Messages", "tokens": total - total / 4, "kind": "used"},
+                    {"name": "Free space", "tokens": max - total, "kind": "free"}]}),
+            ),
+        },
+    );
+}
+
+/// A plan, so the right column has something to show.
+fn plan(s: &mut ChatState) {
+    update(
+        s,
+        line(
+            json!({"type": "assistant", "message": {"id": "p1", "content": [{"type": "tool_use", "id": "tp", "name": "TodoWrite", "input": {"todos": [
+                {"content": "one step", "status": "pending", "activeForm": "Stepping"}]}}]}}),
+        ),
+    );
+}
+
 fn draw(s: &mut ChatState, w: u16, h: u16) -> Buffer {
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
     update(s, Msg::Resize(w, h));
@@ -298,11 +328,17 @@ fn the_status_bar_is_blocks_with_a_context_meter() {
             json!({"type": "assistant", "message": {"id": "m1", "model": "claude-sonnet-5-5", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 60000, "cache_read_input_tokens": 40000, "output_tokens": 0}}}),
         ),
     );
+    // Before Claude Code says how big the window is: the count only, never a guessed percent.
+    let shown = text(&draw(&mut s, 120, 30));
+    let last = shown.lines().last().unwrap();
+    assert!(last.contains(" ctx 100.0k "), "{last}");
+    assert!(!last.contains('%'), "{last}");
+    context(&mut s, 100_000, 200_000);
     let b = draw(&mut s, 120, 30);
     let shown = text(&b);
     let last = shown.lines().last().unwrap();
     assert!(
-        last.starts_with(" CLAUDE  claude-sonnet-5-5  default  ctx ━━━━━━━━━━ 50% "),
+        last.starts_with(" CLAUDE  claude-sonnet-5-5  default  ctx ━━━━━━━━━━ 50% of 200.0k "),
         "{last}"
     );
     let badge = &b[(1, 29)];
@@ -327,7 +363,7 @@ fn a_local_route_shows_no_context_percent_it_cannot_know() {
     let shown = text(&draw(&mut s, 120, 30));
     let last = shown.lines().last().unwrap();
     assert!(last.starts_with(" LOCAL QWEN "), "{last}");
-    assert!(!last.contains("ctx"), "{last}");
+    assert!(!last.contains('%'), "{last}");
 }
 
 #[test]
@@ -383,11 +419,10 @@ fn the_right_column_shows_plan_routes_pace_and_context_in_boxes() {
             json!({"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": "x"}], "usage": {"input_tokens": 76000, "output_tokens": 0}}}),
         ),
     );
+    context(&mut s, 76_000, 200_000);
     let b = draw(&mut s, 140, 40);
     let shown = text(&b);
     for want in [
-        "╭─ plan ",
-        "no plan yet",
         "╭─ routes ",
         " session ─╮",
         "■ local 25%",
@@ -395,13 +430,15 @@ fn the_right_column_shows_plan_routes_pace_and_context_in_boxes() {
         "by tokens · 1 local, 1 claude",
         "╭─ pace ",
         "100 tok/s",
-        "peak 150",
+        "peak 100",
         "╭─ context ",
-        "38% used",
         "76.0k of 200.0k",
+        "Messages",
     ] {
         assert!(shown.contains(want), "{want:?} missing:\n{shown}");
     }
+    // No plan, no box for it.
+    assert!(!shown.contains("╭─ plan"), "{shown}");
     // Every box closes.
     assert_eq!(shown.matches("╭─").count(), shown.matches("╰─").count());
     assert!(!text(&draw(&mut s, 100, 30)).contains("╭─ plan"));
@@ -439,6 +476,7 @@ fn panel_width(s: &mut ChatState, w: u16) -> usize {
 #[test]
 fn the_panel_widens_narrows_and_hides_with_keys_and_is_saved() {
     let mut s = on(ChatTheme::plain(), "claude");
+    plan(&mut s);
     assert_eq!(panel_width(&mut s, 160), 34);
     let fx = update(&mut s, key(KeyCode::Char('.'), KeyModifiers::ALT));
     assert_eq!(panel_width(&mut s, 160), 36);
@@ -470,6 +508,7 @@ fn the_panel_widens_narrows_and_hides_with_keys_and_is_saved() {
 fn dragging_the_panel_edge_resizes_it() {
     use turbid_chat::state::MouseKind;
     let mut s = on(ChatTheme::plain(), "claude");
+    plan(&mut s);
     assert_eq!(panel_width(&mut s, 160), 34);
     let edge = s.side_at.unwrap();
     assert_eq!(edge, 160 - 34);
@@ -478,6 +517,7 @@ fn dragging_the_panel_edge_resizes_it() {
         Msg::Mouse {
             kind: MouseKind::Down,
             col: edge + 1,
+            row: 0,
         },
     );
     update(
@@ -485,6 +525,7 @@ fn dragging_the_panel_edge_resizes_it() {
         Msg::Mouse {
             kind: MouseKind::Drag,
             col: edge - 10,
+            row: 0,
         },
     );
     let fx = update(
@@ -492,6 +533,7 @@ fn dragging_the_panel_edge_resizes_it() {
         Msg::Mouse {
             kind: MouseKind::Up,
             col: edge - 10,
+            row: 0,
         },
     );
     assert_eq!(panel_width(&mut s, 160), 44);
@@ -502,6 +544,7 @@ fn dragging_the_panel_edge_resizes_it() {
         Msg::Mouse {
             kind: MouseKind::Down,
             col: 5,
+            row: 0,
         },
     );
     update(
@@ -509,6 +552,7 @@ fn dragging_the_panel_edge_resizes_it() {
         Msg::Mouse {
             kind: MouseKind::Drag,
             col: 50,
+            row: 0,
         },
     );
     assert_eq!(panel_width(&mut s, 160), 44);
@@ -931,10 +975,11 @@ fn gate_without_colour_meters_and_pace_still_read() {
         ),
     );
     result(&mut s, 1_000, 0.01, 100);
+    context(&mut s, 100_000, 200_000);
     let shown = text(&draw(&mut s, 140, 40));
     let ctx_row = shown
         .lines()
-        .find(|l| l.contains("│ ━") && l.contains('─'))
+        .find(|l| l.contains("│ █") && l.contains('─'))
         .unwrap_or_default();
     assert!(
         !ctx_row.is_empty(),
@@ -948,7 +993,7 @@ fn gate_without_colour_meters_and_pace_still_read() {
     result(&mut s, 1_000, 0.0, 300);
     let b = draw(&mut s, 140, 40);
     let shown = text(&b);
-    // The local pace bar is underlined, the Claude one is not.
+    // Pace is for local turns only, and without colour its bars are underlined.
     let pace_row = shown.lines().position(|l| l.contains("tok/s")).unwrap();
     let y = u16::try_from(pace_row).unwrap();
     let marks: Vec<bool> = (0..140)
@@ -956,12 +1001,13 @@ fn gate_without_colour_meters_and_pace_still_read() {
         .filter(|c| "▁▂▃▄▅▆▇█".contains(c.symbol()))
         .map(|c| c.modifier.contains(Modifier::UNDERLINED))
         .collect();
-    assert_eq!(marks, vec![false, true], "{shown}");
+    assert_eq!(marks, vec![true], "{shown}");
 }
 
 #[test]
 fn gate_altgr_characters_do_not_resize_the_panel() {
     let mut s = on(ChatTheme::plain(), "claude");
+    plan(&mut s);
     let before = panel_width(&mut s, 160);
     let fx = update(
         &mut s,
@@ -1007,10 +1053,12 @@ fn gate_the_local_context_box_says_the_window_is_unknown() {
             json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 9000, "output_tokens": 0}}}),
         ),
     );
+    // Claude Code does not know a local model's window: the count, never a percent.
     let shown = text(&draw(&mut s, 140, 40));
-    assert!(shown.contains("9.0k in context"), "{shown}");
-    assert!(shown.contains("window not reported"), "{shown}");
-    assert!(!shown.contains("% used"), "{shown}");
+    let bar = shown.lines().last().unwrap();
+    assert!(bar.contains("ctx 9.0k"), "{shown}");
+    assert!(!bar.contains('%'), "{shown}");
+    assert!(!shown.contains("╭─ context"), "{shown}");
 }
 
 #[test]
@@ -1025,6 +1073,7 @@ fn gate_a_long_plan_is_cut_and_the_other_boxes_stay() {
             json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "t9", "name": "TodoWrite", "input": {"todos": todos}}]}}),
         ),
     );
+    context(&mut s, 50_000, 200_000);
     let shown = text(&draw(&mut s, 140, 30));
     assert!(shown.contains("more"), "{shown}");
     assert!(shown.contains("╭─ context"), "{shown}");
@@ -1034,6 +1083,7 @@ fn gate_a_long_plan_is_cut_and_the_other_boxes_stay() {
 fn gate_a_drag_saves_only_on_release() {
     use turbid_chat::state::MouseKind;
     let mut s = on(ChatTheme::plain(), "claude");
+    plan(&mut s);
     panel_width(&mut s, 160);
     let edge = s.side_at.unwrap();
     assert!(
@@ -1041,7 +1091,8 @@ fn gate_a_drag_saves_only_on_release() {
             &mut s,
             Msg::Mouse {
                 kind: MouseKind::Down,
-                col: edge
+                col: edge,
+                row: 0,
             }
         )
         .is_empty()
@@ -1051,7 +1102,8 @@ fn gate_a_drag_saves_only_on_release() {
             &mut s,
             Msg::Mouse {
                 kind: MouseKind::Drag,
-                col: edge - 4
+                col: edge - 4,
+                row: 0,
             }
         )
         .is_empty()
@@ -1061,7 +1113,8 @@ fn gate_a_drag_saves_only_on_release() {
             &mut s,
             Msg::Mouse {
                 kind: MouseKind::Drag,
-                col: edge - 8
+                col: edge - 8,
+                row: 0,
             }
         )
         .is_empty()
@@ -1071,7 +1124,8 @@ fn gate_a_drag_saves_only_on_release() {
             &mut s,
             Msg::Mouse {
                 kind: MouseKind::Up,
-                col: edge - 8
+                col: edge - 8,
+                row: 0,
             }
         )
         .len(),
@@ -1302,6 +1356,7 @@ fn gate_narrow_status_keeps_the_hint_whatever_else_is_on_it() {
         if todos {
             s.todos = (0..3)
                 .map(|i| turbid_chat::state::Todo {
+                    id: String::new(),
                     content: format!("step {i}"),
                     status: "pending".into(),
                     active_form: String::new(),
@@ -1507,10 +1562,13 @@ fn gate_a_failed_switch_after_the_engine_died_says_so_and_is_not_busy() {
     ));
 }
 
-/// The meter follows the window Claude Code reports for the model (`modelUsage.<model>.
-/// contextWindow` on the result), not a guess from the model's name.
+/// The meter shows only what Claude Code's `get_context_usage` (its own `/context`) reports:
+/// never a window guessed from the model's name, nor `modelUsage.contextWindow`, which is the
+/// model's maximum and not the session's window (Andrey saw 200k, then 1M, while `/context`
+/// said 400k).
 #[test]
 fn the_context_meter_follows_the_window_claude_code_reports() {
+    use turbid_chat::state::Effect;
     let mut s = on(ChatTheme::dark(), "claude");
     update(
         &mut s,
@@ -1525,7 +1583,7 @@ fn the_context_meter_follows_the_window_claude_code_reports() {
             json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 100000, "output_tokens": 0}}}),
         ),
     );
-    update(
+    let fx = update(
         &mut s,
         line(
             json!({"type": "result", "subtype": "success", "duration_ms": 10, "total_cost_usd": 0.0,
@@ -1536,23 +1594,34 @@ fn the_context_meter_follows_the_window_claude_code_reports() {
             }}),
         ),
     );
+    // The result asks Claude Code; until it answers, no window is shown.
+    assert!(fx.iter().any(|e| matches!(e, Effect::AskContextUsage(_))));
     let shown = text(&draw(&mut s, 140, 40));
     assert!(
-        shown.contains("100.0k of 1.0M"),
-        "window from modelUsage:\n{shown}"
+        !shown.contains("1.0M"),
+        "modelUsage taken as the window:\n{shown}"
     );
-    assert!(shown.contains("10% used"), "{shown}");
-    // A route change forgets the reported window until the next result says it again.
+    assert!(!shown.contains("200.0k"), "window guessed:\n{shown}");
+    context(&mut s, 100_000, 400_000);
+    let shown = text(&draw(&mut s, 140, 40));
+    assert!(shown.contains("100.0k of 400.0k"), "{shown}");
+    assert!(
+        shown.lines().last().unwrap().contains("25% of 400.0k"),
+        "{shown}"
+    );
+    // An answer for the session before a relaunch is dropped, and the window is forgotten.
+    let old = s.context_epoch;
     send(&mut s, "/route local:qwen");
     attach(&mut s, "local:qwen");
     send(&mut s, "/route claude");
     attach(&mut s, "claude");
     update(
         &mut s,
-        line(
-            json!({"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": "x"}], "usage": {"input_tokens": 100000, "output_tokens": 0}}}),
-        ),
+        Msg::ContextUsage {
+            epoch: old,
+            usage: Ok(json!({"totalTokens": 1, "maxTokens": 400000})),
+        },
     );
     let shown = text(&draw(&mut s, 140, 40));
-    assert!(!shown.contains("of 1.0M"), "stale window kept:\n{shown}");
+    assert!(!shown.contains("of 400.0k"), "stale window kept:\n{shown}");
 }

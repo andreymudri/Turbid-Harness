@@ -41,6 +41,8 @@ pub struct Tool {
     pub change: Option<Change>,
     /// A subagent's messages (`parent_tool_use_id` = this tool's id).
     pub children: Vec<Block>,
+    /// What the user answered, for `AskUserQuestion`.
+    pub answer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -197,6 +199,9 @@ pub struct Transcript {
     toggles: HashMap<usize, bool>,
     /// The fold or group Alt+Up/Down selected, by its first block.
     pub selected: Option<usize>,
+    /// For each line [`Transcript::visible`] last returned: the unit's first block and the
+    /// line's index in that unit (`None` for the gaps between units).
+    pub owners: Vec<Option<(usize, usize)>>,
     /// Goes into the next turn's separator.
     note: Option<String>,
     /// Blocks from here on belong to the current session: a fold of an earlier turn ends here.
@@ -415,6 +420,13 @@ impl Transcript {
         }
     }
 
+    /// Record what the user answered to an `AskUserQuestion`.
+    pub fn set_answer(&mut self, id: &str, answer: String) {
+        if let Some(t) = self.tool_mut(id) {
+            t.answer = Some(answer);
+        }
+    }
+
     /// Append a block under `parent` (a subagent's tool) or at the top level.
     fn add(&mut self, parent: Option<&str>, kind: Kind) -> At {
         let top = parent.and_then(|p| self.tools.get(p).copied()).map(|a| a.0);
@@ -455,6 +467,7 @@ impl Transcript {
                 output: None,
                 change,
                 children: Vec::new(),
+                answer: None,
             })),
         );
         self.tools.insert(id, at);
@@ -686,6 +699,8 @@ impl Transcript {
                     });
                     i = end;
                 }
+                // Thinking lives in the right column unless every detail is shown.
+                Kind::Thinking { .. } if !self.detail => i += 1,
                 _ => {
                     out.push(Unit::Block(i));
                     i += 1;
@@ -811,11 +826,14 @@ impl Transcript {
         let need = height + scroll;
         let units = self.units();
         let mut rev: Vec<Line<'static>> = Vec::with_capacity(need);
+        let mut owners: Vec<Option<(usize, usize)>> = Vec::with_capacity(need);
         let mut reached_top = true;
         for k in (0..units.len()).rev() {
             if let Some(g) = self.gap(&units, k, theme) {
                 rev.push(g);
+                owners.push(None);
             }
+            let start = units[k].start();
             match units[k] {
                 // A block (a long answer, say) is not copied past what the view needs.
                 Unit::Block(i) if self.selected != Some(i) => {
@@ -828,7 +846,9 @@ impl Transcript {
                         self.detail_version,
                     );
                     let n = lines.len();
-                    rev.extend(lines[n.saturating_sub(room)..].iter().rev().cloned());
+                    let from = n.saturating_sub(room);
+                    rev.extend(lines[from..].iter().rev().cloned());
+                    owners.extend((from..n).rev().map(|j| Some((start, j))));
                     if n > room {
                         reached_top = false;
                         break;
@@ -836,6 +856,7 @@ impl Transcript {
                 }
                 _ => {
                     let lines = self.unit_lines(&units, k, width, theme);
+                    owners.extend((0..lines.len()).rev().map(|j| Some((start, j))));
                     rev.extend(lines.into_iter().rev());
                 }
             }
@@ -849,6 +870,9 @@ impl Transcript {
         let end = (scroll + height).min(total);
         let mut out: Vec<Line<'static>> = rev[start..end].to_vec();
         out.reverse();
+        let mut own = owners[start.min(owners.len())..end.min(owners.len())].to_vec();
+        own.reverse();
+        self.owners = own;
         let top_visible = reached_top && end >= total;
         (out, top_visible)
     }
@@ -1016,7 +1040,7 @@ fn group_line(
     );
     for t in &tools {
         let (m, st) = mark(t, theme);
-        let mut label = t.name.clone();
+        let mut label = tool_label(&t.name);
         if let Some(c) = &t.change {
             let file = tool_arg(&t.name, &t.input);
             let file = file.rsplit('/').next().unwrap_or_default().to_owned();
@@ -1196,17 +1220,145 @@ pub fn tool_arg(name: &str, input: &Value) -> String {
         "WebFetch" => s("url").map(str::to_owned),
         "WebSearch" => s("query").map(str::to_owned),
         "Task" | "Agent" => s("description").map(str::to_owned),
+        "TaskCreate" => s("subject").map(str::to_owned),
+        "TaskUpdate" | "TaskGet" => input.get("taskId").map(|id| {
+            let id = id.as_str().map_or_else(|| id.to_string(), str::to_owned);
+            match s("status") {
+                Some(st) => format!("#{} → {}", id.trim_start_matches('#'), st.replace('_', " ")),
+                None => format!("#{}", id.trim_start_matches('#')),
+            }
+        }),
+        "TaskList" => Some(String::new()),
         "TodoWrite" => input
             .get("todos")
             .and_then(Value::as_array)
             .map(|t| format!("{} items", t.len())),
+        "AskUserQuestion" => input.get("questions").and_then(Value::as_array).map(|qs| {
+            let first = qs.first().map_or(String::new(), |q| {
+                q.get("header")
+                    .and_then(Value::as_str)
+                    .filter(|h| !h.is_empty())
+                    .or_else(|| q.get("question").and_then(Value::as_str))
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+            match qs.len() {
+                0 | 1 => first,
+                n => format!("{first} +{}", n - 1),
+            }
+        }),
+        "ExitPlanMode" => Some("plan ready".to_owned()),
         _ => None,
     };
-    arg.unwrap_or_else(|| match input {
-        Value::Object(m) if m.is_empty() => String::new(),
-        Value::Null => String::new(),
-        v => v.to_string(),
+    arg.unwrap_or_else(|| {
+        input_fields(input)
+            .into_iter()
+            .take(2)
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     })
+}
+
+/// A tool's name as shown: `mcp__server__tool` becomes `server › tool`.
+pub fn tool_label(name: &str) -> String {
+    match name.strip_prefix("mcp__").and_then(|r| r.split_once("__")) {
+        Some((server, tool)) => format!("{server} › {tool}"),
+        None => name.to_owned(),
+    }
+}
+
+/// An input's fields as `(key, value)`: strings as they are (first line), anything else as
+/// compact JSON, each cut to 200 characters.
+pub fn input_fields(input: &Value) -> Vec<(String, String)> {
+    let Some(m) = input.as_object() else {
+        return match input {
+            Value::Null => Vec::new(),
+            v => vec![("input".to_owned(), truncate(&v.to_string(), 200))],
+        };
+    };
+    m.iter()
+        .map(|(k, v)| {
+            let text = match v {
+                Value::String(s) => s.lines().next().unwrap_or_default().to_owned(),
+                Value::Array(a) if a.len() == 1 => "1 item".to_owned(),
+                Value::Array(a) => format!("{} items", a.len()),
+                Value::Object(o) if o.len() == 1 => "1 field".to_owned(),
+                Value::Object(o) => format!("{} fields", o.len()),
+                other => other.to_string(),
+            };
+            (k.clone(), truncate(&text, 200))
+        })
+        .collect()
+}
+
+/// A shell command cut into its steps, at `&&`, `||`, `;`, `|` and new lines outside quotes;
+/// each step keeps the operator that ends it, so the steps read back as the command.
+pub fn command_steps(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    let push = |cur: &mut String, out: &mut Vec<String>| {
+        let t = cur.trim();
+        if !t.is_empty() {
+            out.push(t.to_owned());
+        }
+        cur.clear();
+    };
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), _) if c == q => {
+                quote = None;
+                cur.push(c);
+            }
+            (Some(_), '\\') => {
+                cur.push(c);
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            (Some(_), _) => cur.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            (None, '\\') => {
+                cur.push(c);
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            (None, '\n') => push(&mut cur, &mut out),
+            (None, ';') => {
+                cur.push(';');
+                push(&mut cur, &mut out);
+            }
+            (None, '&') if chars.peek() == Some(&'&') => {
+                chars.next();
+                let t = cur.trim_end().len();
+                cur.truncate(t);
+                cur.push_str(" &&");
+                push(&mut cur, &mut out);
+            }
+            (None, '|') if chars.peek() == Some(&'|') => {
+                chars.next();
+                let t = cur.trim_end().len();
+                cur.truncate(t);
+                cur.push_str(" ||");
+                push(&mut cur, &mut out);
+            }
+            (None, '|') => {
+                let t = cur.trim_end().len();
+                cur.truncate(t);
+                cur.push_str(" |");
+                push(&mut cur, &mut out);
+            }
+            _ => cur.push(c),
+        }
+    }
+    push(&mut cur, &mut out);
+    out
 }
 
 fn draw(
@@ -1274,11 +1426,8 @@ fn draw(
                     &[ind, Span::raw("  ")],
                 )
             } else {
-                vec![Line::from(vec![
-                    ind,
-                    Span::styled("✻ Thinking…", theme.thinking),
-                    Span::styled("  (ctrl+o to expand)", base.dim),
-                ])]
+                // Shown live in the right column; Ctrl+O brings it back here.
+                Vec::new()
             }
         }
         Kind::Notice { text, level } => {
@@ -1326,26 +1475,77 @@ fn draw_tool(
         ToolStatus::Failed => ("● ", base.fail),
         ToolStatus::Denied => ("○ ", base.dim),
     };
-    let arg =
-        if t.status == ToolStatus::Streaming && t.input.as_object().is_none_or(|m| m.is_empty()) {
+    let label = tool_label(&t.name);
+    let empty =
+        t.status == ToolStatus::Streaming && t.input.as_object().is_none_or(|m| m.is_empty());
+    let purpose = t
+        .input
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|d| !d.trim().is_empty());
+    let cmd = (t.name == "Bash")
+        .then(|| t.input.get("command").and_then(Value::as_str))
+        .flatten();
+    let mut out = Vec::new();
+    if let (Some(cmd), false) = (cmd, empty) {
+        // A command: what it is for, then its steps, one per line, so its end shows too.
+        let steps = command_steps(cmd);
+        let head_room = width.saturating_sub(pad.len() + label.len() + 4);
+        let mut head = vec![
+            Span::raw(pad.clone()),
+            Span::styled(dot, style),
+            Span::styled(label.clone(), base.bright),
+        ];
+        let shown = if detail { steps.len() } else { 3 };
+        let mut rest: &[String] = &steps;
+        if let Some(p) = purpose {
+            head.push(Span::styled(
+                format!("  {}", truncate(p, head_room)),
+                base.text,
+            ));
+        } else if let Some(first) = steps.first() {
+            head.push(Span::styled(
+                format!("({})", truncate(first, head_room)),
+                base.text,
+            ));
+            rest = &steps[1..];
+        }
+        out.push(Line::from(head));
+        let inner = width.saturating_sub(pad.len() + 6);
+        for st in rest.iter().take(shown) {
+            out.push(Line::from(vec![
+                Span::raw(format!("{pad}    ")),
+                Span::styled("$ ", base.dim),
+                Span::styled(truncate(st, inner), theme.code),
+            ]));
+        }
+        if rest.len() > shown {
+            out.push(Line::from(vec![
+                Span::raw(format!("{pad}    ")),
+                Span::styled(format!("  … {} more steps", rest.len() - shown), base.dim),
+            ]));
+        }
+    } else {
+        let arg = if empty {
             String::new()
         } else {
             tool_arg(&t.name, &t.input)
         };
-    let head_room = width.saturating_sub(pad.len() + t.name.len() + 5);
-    let mut out = vec![Line::from(vec![
-        Span::raw(pad.clone()),
-        Span::styled(dot, style),
-        Span::styled(t.name.clone(), base.bright),
-        Span::styled(
-            if arg.is_empty() {
-                String::new()
-            } else {
-                format!("({})", truncate(&arg, head_room))
-            },
-            base.text,
-        ),
-    ])];
+        let head_room = width.saturating_sub(pad.len() + label.len() + 5);
+        out.push(Line::from(vec![
+            Span::raw(pad.clone()),
+            Span::styled(dot, style),
+            Span::styled(label, base.bright),
+            Span::styled(
+                if arg.is_empty() {
+                    String::new()
+                } else {
+                    format!("({})", truncate(&arg, head_room))
+                },
+                base.text,
+            ),
+        ]));
+    }
     let elbow = || vec![Span::raw(format!("{pad}  ")), Span::styled("⎿ ", base.dim)];
     let cont = || vec![Span::raw(format!("{pad}    "))];
     let inner = width.saturating_sub(pad.len() + 4);
@@ -1369,7 +1569,15 @@ fn draw_tool(
             out.push(Line::from(spans));
         }
     }
-    if t.status == ToolStatus::Denied {
+    if let Some(answer) = &t.answer {
+        let mut spans = elbow();
+        spans.push(Span::styled("you answered  ", base.dim));
+        spans.push(Span::styled(
+            truncate(answer, inner.saturating_sub(14)),
+            base.ok,
+        ));
+        out.push(Line::from(spans));
+    } else if t.status == ToolStatus::Denied {
         let mut spans = elbow();
         spans.push(Span::styled("denied", base.dim));
         out.push(Line::from(spans));
@@ -1393,7 +1601,7 @@ fn draw_tool(
             out.push(Line::from(vec![
                 Span::raw(format!("{pad}    ")),
                 Span::styled(
-                    format!("… {} more lines (ctrl+o)", all.len() - max),
+                    format!("… {} more lines (click · ctrl+o)", all.len() - max),
                     base.dim,
                 ),
             ]));
@@ -1413,7 +1621,7 @@ fn draw_tool(
             let last = t.children.iter().rev().find_map(|c| match &c.kind {
                 Kind::Tool(ct) => Some(format!(
                     "{}({})",
-                    ct.name,
+                    tool_label(&ct.name),
                     truncate(&tool_arg(&ct.name, &ct.input), 40)
                 )),
                 _ => None,
