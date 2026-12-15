@@ -1188,3 +1188,81 @@ fn the_diff_and_stats_panels_fill_the_screen() {
     assert!(screen.contains("total"), "{screen}");
     assert!(screen.contains("Claude: this folder only."), "{screen}");
 }
+
+#[test]
+fn remapped_keys_move_the_action_and_free_the_old_key() {
+    let mut s = on();
+    let over = std::collections::BTreeMap::from([
+        ("route".to_owned(), "f5".to_owned()),
+        ("stash".to_owned(), "alt+s".to_owned()),
+    ]);
+    let (keys, problems) = turbid_chat::keys::Keys::from_config(&over);
+    assert!(problems.is_empty(), "{problems:?}");
+    s.keys = keys;
+    let screen = text(&draw(&mut s, 140, 30));
+    assert!(
+        screen.contains("F5 route"),
+        "the hints name the new key: {screen}"
+    );
+
+    let ctrl_t = Msg::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    update(&mut s, ctrl_t);
+    assert_eq!(s.target_route(), "claude", "ctrl+t no longer switches");
+    update(&mut s, key(KeyCode::F(5)));
+    assert_eq!(s.target_route(), "local:qwen", "f5 switches");
+
+    for c in "draft".chars() {
+        update(&mut s, key(KeyCode::Char(c)));
+    }
+    update(
+        &mut s,
+        Msg::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+    );
+    assert_eq!(s.input.text(), "draft", "ctrl+s no longer stashes");
+    update(
+        &mut s,
+        Msg::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT)),
+    );
+    assert_eq!(s.input.text(), "", "alt+s stashes");
+
+    // /help names the new keys.
+    send(&mut s, "/help");
+    let screen = text(&draw(&mut s, 200, 40));
+    assert!(screen.contains("f5 switch route"), "{screen}");
+}
+
+#[test]
+fn the_status_bar_follows_status_items() {
+    let mut s = on();
+    update(
+        &mut s,
+        line(
+            json!({"type": "system", "subtype": "init", "model": "opus-test",
+            "permissionMode": "default", "session_id": "s1"}),
+        ),
+    );
+    let bar = |s: &mut ChatState| {
+        let t = text(&draw(s, 140, 30));
+        t.lines().last().unwrap_or_default().to_owned()
+    };
+    let full = bar(&mut s);
+    assert!(
+        full.contains("CLAUDE") && full.contains("opus-test"),
+        "{full}"
+    );
+    assert!(full.contains("history"), "{full}");
+    assert!(full.find("CLAUDE") < full.find("opus-test"), "{full}");
+
+    s.status_items = vec!["model".into(), "route".into()];
+    let custom = bar(&mut s);
+    assert!(
+        custom.find("opus-test") < custom.find("CLAUDE"),
+        "model first: {custom}"
+    );
+    assert!(!custom.contains("history"), "no hints: {custom}");
+    assert!(!custom.contains("default"), "no mode: {custom}");
+
+    send(&mut s, "/statusline");
+    let screen = text(&draw(&mut s, 200, 40));
+    assert!(screen.contains("Status bar: model, route"), "{screen}");
+}

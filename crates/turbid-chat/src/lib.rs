@@ -10,6 +10,7 @@ pub mod diff;
 pub mod highlight;
 pub mod images;
 pub mod input;
+pub mod keys;
 pub mod local;
 pub mod markdown;
 pub mod mentions;

@@ -160,6 +160,17 @@ pub struct RunArgs {
     /// when claude is asked to print with `-p`, or when turbid is not on a terminal)
     #[arg(long)]
     pub claude_ui: bool,
+    /// Work in a new git worktree, `.turbid/worktrees/<NAME>` on the branch `turbid/<NAME>`
+    /// (a random name when none is given). At the end it is removed if nothing changed in it,
+    /// and kept otherwise
+    #[arg(
+        long,
+        value_name = "NAME",
+        num_args = 0..=1,
+        default_missing_value = "",
+        require_equals = false
+    )]
+    pub worktree: Option<String>,
     /// Arguments passed to claude unchanged; put them after `--`
     #[arg(
         trailing_var_arg = true,
@@ -1210,6 +1221,38 @@ fn print_dry_run(p: &Prepared, chat: bool) -> anyhow::Result<()> {
 }
 
 pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
+    let Some(given) = args.worktree.clone() else {
+        return run_here(args, verbose).await;
+    };
+    let cwd = std::env::current_dir().context("could not read the current folder")?;
+    let name = crate::worktree::pick_name(&given)?;
+    if args.dry_run {
+        let (_, path, branch) = crate::worktree::plan(&cwd, &name)?;
+        println!(
+            "Would create the worktree {} on branch {branch} from HEAD, and run there.",
+            path.display()
+        );
+        return run_here(args, verbose).await;
+    }
+    let wt = crate::worktree::create(&cwd, &name)?;
+    eprintln!(
+        "turbid: working in the worktree {} on branch {}",
+        wt.path.display(),
+        wt.branch
+    );
+    let result = match std::env::set_current_dir(wt.work_dir(&cwd)) {
+        Ok(()) => run_here(args, verbose).await,
+        Err(e) => Err(anyhow::anyhow!(
+            "could not enter {}: {e}",
+            wt.path.display()
+        )),
+    };
+    eprintln!("{}", wt.report(&wt.finish()));
+    result
+}
+
+/// `turbid run` in the current folder.
+async fn run_here(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     use std::io::IsTerminal as _;
     let ctx = RunContext::load(verbose)?;
     let chat = wants_chat(
@@ -1957,6 +2000,7 @@ mod chat_launch_tests {
             local: local.map(str::to_owned),
             no_plugin: true,
             claude_ui: false,
+            worktree: None,
             claude_args: vec!["--model".into(), "opus".into()],
         }
     }

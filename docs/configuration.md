@@ -302,6 +302,30 @@ The chat of `turbid run`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `recap_after_min` | `15` | Minutes away from the terminal after which, on return, a local model sums up where the session stopped (`/recap`). `0` turns it off |
+| `status_items` | `["route", "model", "mode", "context", "usage", "activity", "hints"]` | Which status bar items show, in this order. Leaving out `hints` hides the key hints; a hint about what a key does right now (a permission prompt, quitting) still shows. An unknown or repeated item is an error |
+
+`[chat.keys]` moves chat actions to other keys. Each key is `[ctrl+][alt+][shift+]<key>`, where
+`<key>` is one character, `f1`–`f12`, `tab`, `space`, `home`, `end`, `pageup` or `pagedown`:
+
+```toml
+[chat.keys]
+route = "f5"
+stash = "alt+s"
+```
+
+| Action | Default | Action | Default |
+| --- | --- | --- | --- |
+| `route` | `ctrl+t` | `stash` | `ctrl+s` |
+| `history` | `ctrl+r` | `undo` | `ctrl+_` |
+| `find` | `ctrl+f` | `cut_to_end` | `ctrl+k` |
+| `details` | `ctrl+o` | `paste_cut` | `ctrl+y` |
+| `panel` | `alt+p` | `editor` | `ctrl+g` |
+| `manage` | `f2` | `image` | `ctrl+v` |
+
+An unknown action, a key that does not parse, two actions on one key, or one of the chat's
+fixed keys is an error: Ctrl+C/D/Z/J/A/E/U/W, Alt+B/F/,/./</>, and any key without Ctrl or Alt
+except F1–F12. `turbid config check` reports these; the chat starts with the defaults and a
+warning.
 
 ### `[pricing]`
 
