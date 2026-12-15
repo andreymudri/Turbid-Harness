@@ -295,6 +295,14 @@ Tool-schema rewriting per backend kind, used when `features.schema_dialects` is 
 | --- | --- | --- |
 | `describe_dropped` | `true` | When a constraint such as `pattern`, `format` or `minItems` is dropped, append it as a hint to the property's `description`, for example `(must match pattern ^a)` |
 
+### `[chat]`
+
+The chat of `turbid run`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `recap_after_min` | `15` | Minutes away from the terminal after which, on return, a local model sums up where the session stopped (`/recap`). `0` turns it off |
+
 ### `[pricing]`
 
 What a local call would have cost on a Sonnet-class Claude model, used for the "cost avoided"

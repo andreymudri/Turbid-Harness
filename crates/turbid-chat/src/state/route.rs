@@ -121,6 +121,7 @@ pub(super) fn relaunch(
             route: choice(route),
             resume,
             add_dirs: s.add_dirs.clone(),
+            fork: false,
         },
         new_chat,
     });

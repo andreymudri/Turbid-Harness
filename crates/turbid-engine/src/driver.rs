@@ -9,7 +9,7 @@
 
 use crate::journal::Journal;
 use crate::protocol::{ControlIn, ControlOut, Inbound, InitInfo, PermissionAnswer, out};
-use crate::supervisor::{Backoff, with_resume};
+use crate::supervisor::{Backoff, with_resume_fork};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -53,6 +53,9 @@ pub struct LaunchSpec {
     pub cwd: Option<PathBuf>,
     /// The route name shown and journaled (`claude`, `local:qwen3-8b`, …).
     pub route: String,
+    /// Resume into a new session (`--fork-session`). Cleared once the child reports a session,
+    /// so a restart resumes the fork instead of forking again.
+    pub fork: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -388,7 +391,11 @@ impl Engine {
 
     async fn spawn(&mut self) -> anyhow::Result<Child> {
         let mut args: Vec<String> = HEADLESS_ARGS.iter().map(|s| (*s).to_owned()).collect();
-        args.extend(with_resume(&self.spec.args, self.session.as_deref()));
+        args.extend(with_resume_fork(
+            &self.spec.args,
+            self.session.as_deref(),
+            self.spec.fork,
+        ));
         let mut cmd = Command::new(&self.spec.program);
         cmd.args(&args)
             .stdin(Stdio::piped())
@@ -477,10 +484,13 @@ impl Engine {
         };
         if let Some(s) = inbound.session_id()
             && !s.is_empty()
-            && self.session.as_deref() != Some(s)
         {
-            self.session = Some(s.to_owned());
-            let _ = self.journal.set_chat(&self.chat, Some(s), &self.spec.route);
+            // The fork exists now: a restart resumes it.
+            self.spec.fork = false;
+            if self.session.as_deref() != Some(s) {
+                self.session = Some(s.to_owned());
+                let _ = self.journal.set_chat(&self.chat, Some(s), &self.spec.route);
+            }
         }
         match &inbound {
             Inbound::ControlResponse(r) => {

@@ -69,6 +69,26 @@ pub struct Config {
     /// Trust-gated in repo files: `local_mcp` starts programs.
     #[serde(default)]
     pub claude_plugins: ClaudePluginsConfig,
+    /// `turbid run`'s chat.
+    #[serde(default)]
+    pub chat: ChatConfig,
+}
+
+/// `turbid run`'s chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChatConfig {
+    /// Minutes away from the terminal after which, on return, a local model sums up where the
+    /// session stopped (`/recap`). 0 turns it off.
+    pub recap_after_min: u32,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            recap_after_min: 15,
+        }
+    }
 }
 
 /// How large the skill listing of a local-only run may be.

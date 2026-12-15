@@ -86,6 +86,11 @@ columns or more), what Claude Code is doing, then the hints. When a key does som
 now (a permission prompt, quit armed, a selection, a running turn) its hint is never cut: the
 other blocks give way first.
 
+**The Claude usage limit** comes from Claude Code's `rate_limit_event`. Past a warning threshold
+the bar shows `usage 85%`; at the limit it shows `limit · resets in 2h 5m`, and the chat says
+once that Ctrl+T continues on a local model. Nothing switches by itself, and nothing switches
+back when the limit resets.
+
 The first frame is drawn before the route is ready. Type at once: what you send is queued and
 goes out when Claude Code is ready.
 
@@ -114,6 +119,9 @@ goes out when Claude Code is ready.
 | F2 | Turbid's management screens; q, F2 or Ctrl+C come back |
 | Ctrl+Z | suspend; `fg` resumes |
 | Ctrl+G | edit the input in `$VISUAL` or `$EDITOR` (else `vi`), run through `sh` like git does; Ctrl+C there is the editor's, Ctrl+Z stops the editor and the chat together |
+| Ctrl+K / Ctrl+Y | cut from the cursor to the end of the line / paste what was cut (Ctrl+U and Ctrl+W cut too) |
+| Ctrl+_ (or Ctrl+/) | undo the last edit of the input |
+| Ctrl+S | set the draft aside and clear the input; Ctrl+S on an empty input brings it back |
 | `!command` | run it in the project folder, without the terminal (a password prompt fails instead of reading your keys); stopped with everything it started after 120 s; its output goes with your next message. While the input starts with `!`, the box turns purple and reads `bash mode`; delete the `!` to leave it |
 
 Permission prompts take y (allow), n or Esc (deny), the number of a listed choice, or the
@@ -142,6 +150,11 @@ environment"), so Turbid does them itself:
 | `/memory [project\|local\|user]` | opens `./CLAUDE.md`, `./CLAUDE.local.md` or `~/.claude/CLAUDE.md` in your editor; Claude Code reads it at its next start (`/clear` or a route switch) |
 | `/add-dir <path>` | restarts Claude Code on the same route and session with `--add-dir <path>`; later launches keep it, except that a folder added on a local route is never passed to Claude; a folder that is gone is skipped with a note |
 | `/rewind` | the rewind list, as Esc twice: files back to before an earlier message |
+| `/review [ref]` | a local model reviews `git diff HEAD` (or the diff against a ref) through the daemon; the findings appear in the chat and, when the input is empty, fill it as "Fix these review findings: …" to send or clear. Diffs over 200 KB are cut. Nothing goes to Claude until you press Enter |
+| `/recap` | a local model sums up where the session stopped, in one line. It also comes by itself when you come back to the terminal after `chat.recap_after_min` minutes away (15 by default; 0 turns it off) |
+| `/fork` | continues the conversation in a new session on the same route (`--fork-session`); the original stays in `/resume` |
+| `/rename <name>` | names the session; `/resume` and `/status` show the name |
+| `/copy [N]` | copies the last answer (or the Nth latest) to the clipboard as Markdown, through the terminal (OSC 52, works over ssh) and `wl-copy` or `xclip` when present |
 | `/export [file]` | writes the conversation as Markdown (default `turbid-export-<time>.md` in the project folder; `~/` works); the file is readable by you only and an existing file is never replaced |
 | `/status` | Claude Code's version, route, model, mode, session, context and added folders |
 | `/hooks` | lists the hooks in your user, project and local settings (read-only) |

@@ -335,3 +335,32 @@ fn an_image_does_not_outlive_its_input() {
     typed(&mut s, "what is it");
     assert_eq!(image_count(&update(&mut s, key(KeyCode::Enter))), 1);
 }
+
+#[test]
+fn ctrl_k_y_undo_and_stash_edit_the_input() {
+    let mut s = ready();
+    typed(&mut s, "fix the bug");
+    update(&mut s, ctrl('a'));
+    update(
+        &mut s,
+        Msg::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT)),
+    );
+    update(&mut s, ctrl('k'));
+    assert_eq!(s.input.text(), "fix");
+    update(&mut s, ctrl('a'));
+    update(&mut s, ctrl('y'));
+    assert_eq!(s.input.text(), " the bugfix");
+    // Ctrl+_ arrives as Ctrl+7 from most terminals, as Ctrl+/ with the kitty protocol.
+    update(&mut s, ctrl('7'));
+    assert_eq!(s.input.text(), "fix");
+    update(&mut s, ctrl('/'));
+    assert_eq!(s.input.text(), "fix the bug");
+
+    update(&mut s, ctrl('s'));
+    assert_eq!(s.input.text(), "");
+    typed(&mut s, "other");
+    let fx = update(&mut s, key(KeyCode::Enter));
+    assert!(!fx.is_empty());
+    update(&mut s, ctrl('s'));
+    assert_eq!(s.input.text(), "fix the bug");
+}

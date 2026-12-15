@@ -1040,3 +1040,55 @@ fn the_working_line_names_the_command_claude_waits_on() {
     let shown = text(&draw(&mut s, 120, 30));
     assert!(!shown.contains("Running Merge"), "{shown}");
 }
+
+fn rate_limit(status: &str, in_secs: i64, utilization: f64) -> Msg {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    line(
+        json!({"type": "rate_limit_event", "session_id": "s1", "rate_limit_info": {
+        "status": status, "resetsAt": now + in_secs, "utilization": utilization,
+        "rateLimitType": "five_hour"}}),
+    )
+}
+
+fn notice_count(s: &ChatState, needle: &str) -> usize {
+    s.transcript
+        .blocks
+        .iter()
+        .filter(|b| {
+            matches!(&b.kind, turbid_chat::transcript::Kind::Notice { text, .. } if text.contains(needle))
+        })
+        .count()
+}
+
+#[test]
+fn the_usage_limit_shows_in_the_bar_and_offers_the_local_route_once() {
+    let mut s = on();
+    update(&mut s, rate_limit("allowed", 9000, 0.2));
+    let bar = text(&draw(&mut s, 140, 20));
+    assert!(!bar.contains("usage"), "{bar}");
+
+    update(&mut s, rate_limit("allowed_warning", 9000, 0.85));
+    let bar = text(&draw(&mut s, 140, 20));
+    assert!(bar.contains("usage 85%"), "{bar}");
+
+    update(&mut s, rate_limit("rejected", 7230, 1.0));
+    update(&mut s, rate_limit("rejected", 7200, 1.0));
+    let bar = text(&draw(&mut s, 140, 20));
+    assert!(bar.contains("limit · resets in 2h 0m"), "{bar}");
+    assert_eq!(notice_count(&s, "Claude usage limit reached"), 1);
+    assert_eq!(notice_count(&s, "Ctrl+T continues on a local model"), 1);
+    // Nothing switched by itself.
+    assert_eq!(s.status.route, "claude");
+    // No "unsupported event" row.
+    assert_eq!(notice_count(&s, "rate_limit_event"), 0);
+
+    // Back under the limit, then over again: a new notice.
+    update(&mut s, rate_limit("allowed", 9000, 0.1));
+    let bar = text(&draw(&mut s, 140, 20));
+    assert!(!bar.contains("limit ·"), "{bar}");
+    update(&mut s, rate_limit("rejected", 7200, 1.0));
+    assert_eq!(notice_count(&s, "Claude usage limit reached"), 2);
+}

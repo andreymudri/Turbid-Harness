@@ -38,6 +38,8 @@ pub struct SessionInfo {
     /// The file names a non-Anthropic endpoint (`api-request-route` with a custom provider).
     pub custom_endpoint: bool,
     pub route: SessionRoute,
+    /// The name given with `/rename` (then also the title).
+    pub name: Option<String>,
 }
 
 /// One message to show again after a resume.
@@ -172,7 +174,16 @@ pub fn list_with_journal(dir: &Path, journal: &Path) -> Vec<SessionInfo> {
             .and_then(|j| j.routes_of_session(id).ok())
             .unwrap_or_default()
     };
-    list(dir, &route_of)
+    let mut list = list(dir, &route_of);
+    if let Some(j) = &j {
+        for si in &mut list {
+            if let Ok(Some(name)) = j.name_of(&si.id) {
+                si.title.clone_from(&name);
+                si.name = Some(name);
+            }
+        }
+    }
+    list
 }
 
 /// [`list`] with the size above which a file is not read (and counts as maybe local).
@@ -223,6 +234,7 @@ pub fn list_capped(
                 modified,
                 custom_endpoint,
                 route,
+                name: None,
             })
         })
         .collect()

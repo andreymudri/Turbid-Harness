@@ -54,6 +54,22 @@ pub fn routes(ctx: &RunContext, args: &RunArgs) -> Vec<String> {
     out
 }
 
+/// The local backend for the chat's `/review` and `/recap`: `agents.review`'s backend, else the
+/// first enabled one (as `turbid-mcp` picks).
+pub fn chat_backend(config: &turbid_core::config::Config) -> Option<String> {
+    config
+        .agents
+        .get("review")
+        .map(|a| a.backend.clone())
+        .or_else(|| {
+            config
+                .backends
+                .iter()
+                .find(|(_, b)| b.enabled)
+                .map(|(n, _)| n.clone())
+        })
+}
+
 /// `NO_COLOR` set to anything but the empty string turns colour off (no-color.org).
 pub fn no_color(var: Option<std::ffi::OsString>) -> bool {
     var.is_some_and(|v| !v.is_empty())
@@ -142,6 +158,11 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         ),
     };
     let socket = ctx.paths.control_socket();
+    let local_backend = chat_backend(&ctx.resolved.config);
+    let recap_after = match ctx.resolved.config.chat.recap_after_min {
+        0 => None,
+        m => Some(std::time::Duration::from_secs(u64::from(m) * 60)),
+    };
     let shared = Arc::new((ctx, args));
     let launcher: Launcher = Arc::new(move |req: RelaunchRequest| {
         let shared = Arc::clone(&shared);
@@ -159,14 +180,42 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
             route: RouteChoice::Default,
             resume,
             add_dirs: Vec::new(),
+            fork: false,
         },
         routes,
         local_only,
         sessions_dir,
         socket,
+        local_backend,
+        recap_after,
     })
     .await?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod chat_backend_tests {
+    use super::chat_backend;
+    use turbid_core::config::Config;
+
+    #[test]
+    fn the_first_enabled_backend_answers_without_a_review_agent() {
+        let mut c: Config = toml::from_str(
+            r#"
+            [backends.b-off]
+            kind = "ollama"
+            url = "http://localhost:1"
+            enabled = false
+            [backends.c-on]
+            kind = "ollama"
+            url = "http://localhost:2"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(chat_backend(&c).as_deref(), Some("c-on"));
+        c.backends.clear();
+        assert_eq!(chat_backend(&c), None);
+    }
 }
 
 #[cfg(test)]

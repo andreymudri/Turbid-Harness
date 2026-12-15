@@ -303,6 +303,14 @@ A reescrita dos schemas das ferramentas por tipo de backend, usada quando
 | --- | --- | --- |
 | `describe_dropped` | `true` | Quando uma restrição como `pattern`, `format` ou `minItems` é removida, acrescenta ela como dica na `description` da propriedade, por exemplo `(must match pattern ^a)` |
 
+### `[chat]`
+
+O chat do `turbid run`.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `recap_after_min` | `15` | Minutos longe do terminal depois dos quais, na volta, um modelo local resume onde a sessão parou (`/recap`). `0` desliga |
+
 ### `[pricing]`
 
 Quanto uma chamada local teria custado num modelo Claude da classe Sonnet, usado nos números de

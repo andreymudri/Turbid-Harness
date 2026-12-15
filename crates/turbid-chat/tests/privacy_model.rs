@@ -171,6 +171,7 @@ impl World {
                 route: RouteChoice::Default,
                 resume: None,
                 add_dirs: Vec::new(),
+                fork: false,
             },
         });
         w
