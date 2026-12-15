@@ -62,8 +62,9 @@ question), `Other` to type your own answer, ←→ between questions, and a last
 submit. Esc dismisses the question and Claude carries on. The answer goes back to Claude Code as
 the tool's `answers`, and the conversation keeps a line with what you chose.
 
-**Commands** show as steps: a Bash call reads its description, then the command split at
-`&&`, `||`, `;` and `|`, one `$` line per step. The permission panel adds a risk badge
+**Commands** take one line: a Bash call reads its description (or its first step and `+N
+steps`); Ctrl+O shows the command split at `&&`, `||`, `;` and `|`, one `$` line per step, and
+the permission panel always does. Answers wrap at about 110 columns however wide the terminal. The permission panel adds a risk badge
 (safe, caution, destructive). Tools with no summary of their own (MCP tools, for example) show
 as `server › tool` with their first fields, never as raw JSON.
 

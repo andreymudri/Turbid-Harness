@@ -12,6 +12,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use serde_json::Value;
 
+/// The widest the conversation wraps, rail included: about 110 characters of text a line.
+pub const READ_MAX: usize = 114;
+
 const SPINNER: [&str; 8] = ["✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳"];
 /// The prompt editor grows to this many rows, then scrolls.
 const MAX_INPUT_ROWS: usize = 8;
@@ -151,12 +154,14 @@ fn draw_screen(f: &mut Frame<'_>, s: &mut ChatState) {
     let todo_w = side_width(s, w, trans_h);
     s.side_at = (todo_w > 0).then(|| area.x + u16::try_from(w - todo_w).unwrap_or(0));
     let tw = w - todo_w;
+    // Lines wrap at a reading width: on a wide terminal a 200-column line is hard to follow.
+    let rw = tw.min(READ_MAX);
     if let Some(i) = s.scroll_to.take() {
         // A search hit: the whole block in view, or its top when it is taller than the area.
-        let rows = s.transcript.block_rows(i, tw, &theme, route);
-        s.scroll = s.transcript.rows_after(i, tw, &theme, route) + rows.saturating_sub(trans_h);
+        let rows = s.transcript.block_rows(i, rw, &theme, route);
+        s.scroll = s.transcript.rows_after(i, rw, &theme, route) + rows.saturating_sub(trans_h);
     }
-    let (mut lines, _top) = s.transcript.visible(tw, trans_h, s.scroll, &theme, route);
+    let (mut lines, _top) = s.transcript.visible(rw, trans_h, s.scroll, &theme, route);
     if s.transcript.blocks.is_empty() && trans_h >= 12 {
         // A fresh chat opens on what it runs on and the keys that matter, at the top.
         lines = welcome_lines(s, tw);
@@ -556,18 +561,33 @@ pub fn work_lines(s: &ChatState, w: usize, max: usize) -> Vec<Line<'static>> {
     let route = route_style(s);
     let spin = SPINNER[usize::try_from(s.now_ms / 120).unwrap_or(0) % SPINNER.len()];
     let current = s.todos.iter().find(|x| x.status == "in_progress");
-    let activity = s.status.activity.clone();
-    let (what, extra) = match current {
-        Some(c) if !c.active_form.is_empty() => (c.active_form.clone(), activity),
-        _ => {
-            let a = activity.unwrap_or_else(|| "working".to_owned());
-            let mut c = a.chars();
-            let cap = c
-                .next()
-                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-                .unwrap_or_default();
-            (cap, None)
-        }
+    // A tool still running (the oldest): Claude waits on it, so it is what the line says.
+    let tool = s.running_tools.first().map(|(_, what, since)| {
+        (
+            what.clone(),
+            elapsed(s.now_ms.saturating_sub(*since) / 1000),
+        )
+    });
+    let activity = if tool.is_some() {
+        None
+    } else {
+        s.status.activity.clone()
+    };
+    let cap = |a: &str| {
+        let mut c = a.chars();
+        c.next()
+            .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+            .unwrap_or_default()
+    };
+    let (what, extra) = match (current, &tool) {
+        (Some(c), _) if !c.active_form.is_empty() => (
+            c.active_form.clone(),
+            tool.as_ref()
+                .map(|(t, e)| format!("running {} {e}", truncate(t, 40)))
+                .or(activity),
+        ),
+        (_, Some((t, e))) => (format!("Running {t}"), Some(format!("for {e}"))),
+        _ => (cap(&activity.unwrap_or_else(|| "working".to_owned())), None),
     };
     let mut facts = vec![elapsed(s.now_ms.saturating_sub(s.busy_since_ms) / 1000)];
     if s.turn_out_tokens > 0 {
@@ -1354,9 +1374,11 @@ fn prompt_lines(
         )));
     } else if bash {
         let mut head = vec![
-            Span::styled(" Claude wants to run ", t.base.text),
+            Span::raw(" "),
             Span::styled(
-                purpose.clone().unwrap_or_else(|| "a command".to_owned()),
+                purpose
+                    .clone()
+                    .unwrap_or_else(|| "Claude wants to run a command".to_owned()),
                 t.base.bright,
             ),
         ];

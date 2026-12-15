@@ -496,6 +496,8 @@ pub struct ChatState {
     task_lists: Vec<String>,
     /// Output tokens of the running turn, from each message's usage.
     pub turn_out_tokens: u64,
+    /// Tools Claude called that have no result yet: id, what to call them, since when.
+    pub running_tools: Vec<(String, String, u64)>,
     /// Esc was pressed on an empty, idle input; a second Esc opens the rewind list.
     esc_armed: bool,
     /// The route a relaunch asked for, until it attaches or fails.
@@ -648,6 +650,7 @@ impl ChatState {
             task_creates: Vec::new(),
             task_lists: Vec::new(),
             turn_out_tokens: 0,
+            running_tools: Vec::new(),
             esc_armed: false,
             pending_route: None,
             ever_attached: false,
@@ -907,6 +910,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             // task list (Claude Code numbers it from 1 again).
             s.task_creates.clear();
             s.task_lists.clear();
+            s.running_tools.clear();
             if s.pending_route.is_none() || !s.pending_keeps_session {
                 s.todos.clear();
             }
@@ -2825,6 +2829,25 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
                 for b in &a.message.content {
                     if let ContentBlock::ToolUse { id, name, input } = b {
                         on_task_tool(s, id, name, input);
+                        if !s.running_tools.iter().any(|(i, _, _)| i == id) {
+                            let what = input
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .filter(|d| !d.trim().is_empty())
+                                .map_or_else(
+                                    || {
+                                        let arg = crate::transcript::tool_arg(name, input);
+                                        let label = crate::transcript::tool_label(name);
+                                        if arg.is_empty() {
+                                            label
+                                        } else {
+                                            format!("{label} {arg}")
+                                        }
+                                    },
+                                    str::to_owned,
+                                );
+                            s.running_tools.push((id.clone(), what, s.now_ms));
+                        }
                     }
                 }
             }
@@ -2850,6 +2873,11 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
             if !u.is_replay {
                 if u.parent_tool_use_id.is_none() {
                     on_task_results(s, &u);
+                    for b in &u.message.content {
+                        if let ContentBlock::ToolResult { tool_use_id, .. } = b {
+                            s.running_tools.retain(|(i, _, _)| i != tool_use_id);
+                        }
+                    }
                 }
                 s.transcript.on_user(&u);
             } else if u.parent_tool_use_id.is_none()
@@ -2860,6 +2888,7 @@ fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
         }
         Inbound::Result(r) => {
             s.busy = false;
+            s.running_tools.clear();
             s.status.activity = None;
             let out = r.usage.as_ref().map_or(0, |u| u.output_tokens);
             if let Some(u) = &r.usage {

@@ -65,8 +65,10 @@ perguntas e uma última aba para revisar e enviar. Esc dispensa a pergunta e o C
 resposta volta ao Claude Code como `answers` da ferramenta, e a conversa guarda uma linha com o
 que você escolheu.
 
-**Comandos** aparecem em passos: uma chamada Bash mostra a descrição e depois o comando dividido
-em `&&`, `||`, `;` e `|`, uma linha `$` por passo. O painel de permissão acrescenta um selo de
+**Comandos** ocupam uma linha: uma chamada Bash mostra a descrição (ou o primeiro passo e `+N
+steps`); Ctrl+O mostra o comando dividido em `&&`, `||`, `;` e `|`, uma linha `$` por passo, e o
+painel de permissão sempre mostra. As respostas quebram em cerca de 110 colunas, por mais largo
+que seja o terminal. O painel de permissão acrescenta um selo de
 risco (safe, caution, destructive). Ferramentas sem resumo próprio (as de MCP, por exemplo)
 aparecem como `servidor › ferramenta` com os primeiros campos, nunca como JSON cru.
 
