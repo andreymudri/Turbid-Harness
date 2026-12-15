@@ -71,5 +71,6 @@ testes passam, clippy `-D warnings` e fmt limpos.
 - A janela de contexto local (o Ollama não informa; a caixa diz isso).
 - Se uma troca falha, a resposta que o filho antigo imprimiu enquanto a nova rota era preparada
   não aparece (foi descartada como da conversa sendo deixada). Conhecido, baixo.
-- Nenhum teste ponta a ponta roda o `run.rs` com um launcher real; o `Switched` do início limpo é
-  coberto pelos testes PTY (removê-lo os deixa vermelhos).
+- Superado: `crates/turbid-chat/tests/real_launcher.rs` agora exercita de ponta a ponta o launcher
+  real do `turbid run` (job `chat-gates` do CI). Quando este relatório foi escrito esse teste não
+  existia, e o `Switched` do início limpo só era coberto pelos testes PTY.

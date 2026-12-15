@@ -84,10 +84,10 @@ Every capability is a toggle (ADR-015). A feature that is off costs nothing at r
 | `cache_sticky` | `true` | Prefer the backend that already holds the prompt cache |
 | `quota_routing` | `true` | Take subscription quota into account (M2) |
 | `tuner` | `true` | Propose routing changes as diffs, never apply them live |
-| `self_repair` | `"manual"` | `off`, `manual` or `scheduled` |
+| `self_repair` | `"manual"` | `off` or `manual`; `scheduled` is reserved and for now behaves like `manual` |
 | `vault` | `true` | Re-expose vault-mcp read-only and ground `local_ask` in it |
 | `socket_activation` | `true` | Allow systemd socket activation of the daemon |
-| `self_update` | `"notify"` | `off`, `notify` or `auto` |
+| `self_update` | `"notify"` | Reserved: accepted but has no effect yet (ADR-022 is deferred) |
 | `otel` | `false` | OpenTelemetry export (M3) |
 | `served_context` | `true` | Learn the context a local server really serves, cap the prompt limit to it, and flag answers that look truncated |
 | `command_risk` | `true` | Rate every `Bash` tool call from a local model by what it could destroy, and act on `command_risk.action` |

@@ -394,7 +394,8 @@ listada em `command_risk.extra_tools`, é classificada antes de chegar ao Claude
 respostas do Claude não passam por essa checagem.
 
 A checagem lê só o texto do comando: separa em comandos simples (`;`, `&&`, `||`, `|`), passa
-por cima de `sudo`, `env`, `xargs` e invólucros parecidos até chegar ao comando de dentro, e
+por cima de `sudo`, `pkexec`, `env` (também `env -S`), `xargs`, `nsenter`, `taskset`, `firejail`,
+`bwrap`, `coproc` e invólucros parecidos até chegar ao comando de dentro, e
 confere também o texto de dentro de `sh -c`, `bash -c`, `eval`, `$(…)`, crases e `<(…)`, até
 quatro níveis de profundidade (mais fundo que isso conta como destrutivo). Os caminhos são
 resolvidos, sem tocar no disco, a partir do diretório de trabalho que o Claude Code informa no
@@ -404,8 +405,8 @@ pior caso. Cada chamada recebe um de três níveis:
 
 | Nível | Exemplos |
 | --- | --- |
-| Destrutivo | `rm -rf ~`, `rm -rf /`, apagar fora do workspace (`rm -rf ../outro`, `rm /etc/hosts`, `rm -rf /tmp` em si ou `rm -rf /tmp/*`), `rm -rf .` (o workspace inteiro), `find / -delete`, `dd` em cima de um disco, `mkfs`, `echo oi > /etc/hosts`, `git reset --hard`, `git clean -fdx`, `git push --force`, `git branch -D`, `chmod -R 777 /`, `curl … \| sh`, uma fork bomb, e `sudo` em volta de qualquer comando que seria cautela, como `sudo apt install jq` ou `sudo rm /tmp/x` |
-| Cautela | Apagar dentro do workspace (`rm -rf target`), apagar um caminho com nome dentro de `/tmp` ou `/var/tmp` (`rm -rf /tmp/build`), instalar pacotes (`pip install`, `apt-get install`), `kill -9` e `pkill`, `git checkout -- .`, `git stash drop`, um comando que não dá para interpretar |
+| Destrutivo | `rm -rf ~`, `rm -rf /`, apagar fora do workspace (`rm -rf ../outro`, `rm /etc/hosts`, `rm -rf /tmp` em si ou `rm -rf /tmp/*`), `rm -rf .` (o workspace inteiro), `find / -delete`, `dd` em cima de um disco, `mkfs`, `echo oi > /etc/hosts`, `git reset --hard`, `git clean -fdx`, `git push --force`, `git branch -D`, `chmod -R 777 /`, `curl … \| sh` ou `source <(curl …)`, um nome de comando montado por expansão de chaves (`{rm,-rf,~}`), git rodando um programa vindo dos argumentos ou da config (`git -c core.sshCommand='rm -rf ~' fetch`, `git fetch --upload-pack=…`, `git clone -u …`, `git config core.hooksPath …`), uma fork bomb, e `sudo` em volta de qualquer comando que seria cautela, como `sudo apt install jq` ou `sudo rm /tmp/x` |
+| Cautela | Apagar dentro do workspace (`rm -rf target`), apagar um caminho com nome dentro de `/tmp` ou `/var/tmp` (`rm -rf /tmp/build`), instalar pacotes (`pip install`, `apt-get install`), `kill -9` e `pkill`, `git checkout -- .`, `git stash drop`, trazer arquivos de fora do workspace com `mv` (`mv ../outro-projeto/src ./vendored`), um comando que não dá para interpretar |
 | Seguro | Todo o resto, inclusive os parecidos, como `echo rm -rf /`, `grep -r "rm -rf" .`, `ls > /tmp/listing.txt` e `sudo ls` |
 
 O que acontece depende de `command_risk.action`:

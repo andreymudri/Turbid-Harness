@@ -89,10 +89,10 @@ Toda capacidade é um toggle (ADR-015). Uma feature desligada não custa nada em
 | `cache_sticky` | `true` | Prefere o backend que já tem o cache do prompt |
 | `quota_routing` | `true` | Leva em conta a cota da assinatura (M2) |
 | `tuner` | `true` | Propõe mudanças de rota como diffs, nunca as aplica ao vivo |
-| `self_repair` | `"manual"` | `off`, `manual` ou `scheduled` |
+| `self_repair` | `"manual"` | `off` ou `manual`; `scheduled` está reservado e por enquanto age como `manual` |
 | `vault` | `true` | Reexpõe o vault-mcp só para leitura e embasa o `local_ask` nele |
 | `socket_activation` | `true` | Permite ativação do daemon por socket do systemd |
-| `self_update` | `"notify"` | `off`, `notify` ou `auto` |
+| `self_update` | `"notify"` | Reservado: aceito, mas ainda sem efeito (o ADR-022 foi adiado) |
 | `otel` | `false` | Exportação OpenTelemetry (M3) |
 | `served_context` | `true` | Descobre o contexto que o servidor local serve de verdade, limita o tamanho do prompt a ele e sinaliza respostas que parecem truncadas |
 | `command_risk` | `true` | Classifica toda chamada de `Bash` de um modelo local pelo estrago que ela pode fazer e age conforme `command_risk.action` |

@@ -5,7 +5,7 @@
 O `turbid` conecta o Claude Code a LLMs locais, com uma interface de terminal no mesmo espírito
 do próprio Claude Code.
 
-O que ele faz hoje (marcos M1 e M2):
+O que ele faz hoje (marcos M1 a M3), começando pelo M1:
 
 - **Modo assinatura**: o Claude Code continua falando com a Anthropic nativamente, com o próprio
   login. O `turbid run` abre o Claude Code com um servidor MCP cujas ferramentas (`local_ask`,
@@ -96,6 +96,13 @@ O guia completo, com as teclas da TUI, as ferramentas MCP, confiança, features,
 resolução de problemas, está em [docs/usage.pt-BR.md](docs/usage.pt-BR.md). Todas as chaves de
 configuração estão em [docs/configuration.pt-BR.md](docs/configuration.pt-BR.md); overrides por
 repositório ficam em `.turbid.toml`.
+
+## Desenvolvimento
+
+O `scripts/ci-local.sh` roda na sua máquina, em prioridade baixa, os jobs do CI que sempre rodam
+(fmt, clippy, testes, os gates de release do chat, o bench e o `cargo deny`), para que um push só
+saia verde: `scripts/ci-local.sh check` roda um job só, e o `CI_LOCAL_JOBS` define o `-j` do cargo
+(padrão 4). O job `deny` precisa do `cargo-deny` instalado.
 
 ## Licença
 
