@@ -423,6 +423,9 @@ pub enum Msg {
     },
     /// The input as the editor left it (Ctrl+G).
     Edited(String),
+    /// The prompt limit the daemon enforces for the chat backend (its configured `context`
+    /// and the context its server serves), in tokens; `None` when it could not say.
+    LocalLimit(Option<u32>),
     /// Claude Code's answer to a `/rewind` (Double Esc) of the files.
     Rewound(Result<(), String>),
     /// A `!` command finished.
@@ -562,6 +565,8 @@ pub struct ChatState {
     /// Characters of session or diff the local model's context takes
     /// ([`crate::local::budget_chars`]).
     pub local_budget: usize,
+    /// The chat backend's configured `context`, in tokens.
+    pub local_context: Option<u32>,
     /// The sessions last listed for `/resume`.
     sessions: Vec<SessionInfo>,
     /// Claude's task list: as its last `TodoWrite` left it, or built from `TaskCreate`,
@@ -743,6 +748,7 @@ impl ChatState {
             routes: vec!["claude".to_owned()],
             local_only: false,
             local_budget: crate::local::MAX_DIFF,
+            local_context: None,
             sessions: Vec::new(),
             todos: Vec::new(),
             task_creates: Vec::new(),
@@ -1134,6 +1140,13 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         Msg::Notice(t) => s.transcript.notice(t, Level::Warn),
         Msg::Info(t) => s.transcript.notice(t, Level::Info),
         Msg::Edited(text) => s.input.set(&text),
+        Msg::LocalLimit(live) => {
+            let limit = match (s.local_context, live) {
+                (Some(c), Some(l)) => Some(c.min(l)),
+                (c, l) => c.or(l),
+            };
+            s.local_budget = crate::local::budget_chars(limit);
+        }
         // Only the files go back: Claude Code still has the conversation after that message,
         // so the transcript stays as it is.
         Msg::Rewound(Ok(())) => s.transcript.notice(

@@ -26,6 +26,8 @@ use turbid_mcp::vault::{DirectVault, Vault};
 struct Fake {
     replies: Mutex<VecDeque<anyhow::Result<Value>>>,
     seen: Mutex<Vec<InferRequest>>,
+    /// What `context_limit` answers: the daemon's limit, e.g. the served window.
+    limit: Option<u32>,
 }
 
 impl Fake {
@@ -33,6 +35,14 @@ impl Fake {
         Arc::new(Self {
             replies: Mutex::new(replies.into()),
             seen: Mutex::new(Vec::new()),
+            limit: None,
+        })
+    }
+    fn with_limit(replies: Vec<anyhow::Result<Value>>, limit: u32) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into()),
+            seen: Mutex::new(Vec::new()),
+            limit: Some(limit),
         })
     }
     fn requests(&self) -> Vec<InferRequest> {
@@ -64,6 +74,10 @@ impl Inference for Fake {
             trace_id: format!("t{n}"),
             truncated,
         })
+    }
+
+    async fn context_limit(&self, _backend: &str, _repo_dir: Option<String>) -> Option<u32> {
+        self.limit
     }
 }
 
@@ -600,6 +614,65 @@ async fn local_summarize_text_and_local_review_diffs_fit_the_context() {
     let content = user_content(&fake.requests()[1]);
     assert!(content.len() < 3686 + 400, "{}", content.len());
     assert!(content.contains("The diff was cut"), "{content}");
+}
+
+/// With no `context` in the config (as `turbid init` leaves Ollama), the limit the daemon
+/// enforces (the served window) sizes summaries, reviews and the agent's requests.
+#[tokio::test]
+async fn the_daemons_limit_sizes_prompts_when_the_config_has_no_context() {
+    let root = repo();
+    let fake = Fake::with_limit(vec![text("ok"), text("no findings")], 4096);
+    let server = TurbidMcp::new(
+        fake.clone(),
+        resolved(),
+        None,
+        root.path().to_path_buf(),
+        None,
+    );
+    let client = connect(server).await;
+    let big = format!("BEGIN {} END", "x".repeat(20_000));
+    call(&client, "local_summarize", json!({"text": big})).await;
+    let content = user_content(&fake.requests()[0]);
+    assert!(content.len() < 3686 + 200, "{}", content.len());
+    let diff = format!("+{}\n", "y".repeat(20_000));
+    call(&client, "local_review", json!({"diff": diff})).await;
+    let content = user_content(&fake.requests()[1]);
+    assert!(content.contains("The diff was cut"), "{content}");
+
+    let page: String = (1..=300)
+        .map(|i| format!("line {i} {}\n", "z".repeat(150)))
+        .collect();
+    fs::write(root.path().join("a.txt"), &page).unwrap();
+    fs::write(root.path().join("b.txt"), &page).unwrap();
+    let fake = Fake::with_limit(
+        vec![
+            tool_use("tu_1", "read", json!({"path": "a.txt"})),
+            tool_use("tu_2", "read", json!({"path": "b.txt"})),
+            text("a.txt:1 and b.txt:1"),
+        ],
+        16_384,
+    );
+    let server = TurbidMcp::new(
+        fake.clone(),
+        resolved(),
+        None,
+        root.path().to_path_buf(),
+        None,
+    );
+    let client = connect(server).await;
+    call(
+        &client,
+        "local_explore",
+        json!({"question": "compare a and b"}),
+    )
+    .await;
+    let last = fake.requests().pop().unwrap();
+    assert!(
+        last.body["messages"]
+            .to_string()
+            .contains("[elided to fit the context"),
+        "the agent did not fit the daemon's limit"
+    );
 }
 
 #[tokio::test]

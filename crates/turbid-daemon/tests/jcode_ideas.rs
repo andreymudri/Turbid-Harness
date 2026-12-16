@@ -475,6 +475,94 @@ async fn a_prompt_over_the_served_context_is_too_long_up_front() {
     p.stop().await;
 }
 
+/// `context_limit` answers the limit `infer` enforces (the served window here, below the
+/// configured 16384), so callers can size their prompts to it; `infer` refuses past it,
+/// and an answer whose prompt was cut makes the daemon read the served window again.
+/// A read while the model is not loaded (Ollama lists nothing) is not kept as the answer:
+/// the next `context_limit` asks again and learns the window.
+#[tokio::test]
+async fn context_limit_does_not_keep_a_miss() {
+    let local = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version": "0.12.0"})))
+        .mount(&local)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": []})))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&local)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+            {"name": "qwen3:8b", "model": "qwen3:8b", "context_length": 4096}
+        ]})))
+        .mount(&local)
+        .await;
+    let anthropic = anthropic_mock().await;
+    let p = start(toml(&local.uri(), &anthropic.uri(), "", "")).await;
+    let mut c = Conn::open(&p.paths.control_socket()).await;
+    c.hello().await;
+    let ask = json!({"method": "context_limit", "params": {"backend": "qwen"}});
+    let first = c.call(ask.clone()).await;
+    assert_eq!(first["result"], 16384, "{first}");
+    let second = c.call(ask).await;
+    assert_eq!(second["result"], 4096, "{second}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn infer_and_context_limit_follow_the_served_window() {
+    let local = ollama(4096).await;
+    answers_json(&local, text_message(4090)).await;
+    let anthropic = anthropic_mock().await;
+    let p = start(toml(&local.uri(), &anthropic.uri(), "", "")).await;
+    let mut c = Conn::open(&p.paths.control_socket()).await;
+    c.hello().await;
+    let limit = |m: Value| m["result"].clone();
+    let got = c
+        .call(json!({"method": "context_limit", "params": {"backend": "qwen"}}))
+        .await;
+    assert_eq!(limit(got.clone()), 4096, "{got}");
+    let unknown = c
+        .call(json!({"method": "context_limit", "params": {"backend": "nope"}}))
+        .await;
+    assert!(limit(unknown.clone()).is_null(), "{unknown}");
+
+    let infer = |text: String| {
+        json!({"method": "infer", "params": {
+            "backend": "qwen", "priority": "interactive", "class": "mcp",
+            "body": {"max_tokens": 64, "messages": [{"role": "user", "content": text}]}
+        }})
+    };
+    // About 5 000 tokens: under the configured 16384, over the served 4096.
+    let before = messages_received(&local).await.len();
+    let refused = c.call(infer("x".repeat(20_000))).await;
+    assert_eq!(refused["error"]["code"], "bad_request", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("4096"),
+        "{refused}"
+    );
+    assert_eq!(messages_received(&local).await.len(), before);
+
+    // An answer at the served limit was cut: the window is read again.
+    let reads = ps_reads(&local).await;
+    let cut = c.call(infer("y".repeat(8_000))).await;
+    assert_eq!(cut["result"]["truncated"], true, "{cut}");
+    c.call(json!({"method": "context_limit", "params": {"backend": "qwen"}}))
+        .await;
+    assert!(
+        ps_reads(&local).await > reads,
+        "the served window was not read again"
+    );
+    p.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_tokens_at_the_served_limit_mark_truncation_and_an_incident() {
     let local = ollama(4096).await;

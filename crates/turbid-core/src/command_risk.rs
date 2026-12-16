@@ -1343,6 +1343,13 @@ fn rate_infra(name: &str, args: &[Word]) -> Option<Assessment> {
     // The first word that is one of `verbs`, skipping options and their values.
     let verb = |verbs: &[&str]| ops.iter().position(|o| verbs.contains(o));
     let after = |i: usize| ops.get(i + 1).copied().unwrap_or("");
+    // The first word after `ops[i]` that is one of `verbs`: an option's value between a
+    // command group and its verb (`gh release -R me/x delete`) does not hide the verb.
+    let verb_after = |i: usize, verbs: &[&str]| {
+        ops.get(i + 1..)
+            .and_then(|rest| rest.iter().copied().find(|o| verbs.contains(o)))
+            .unwrap_or("")
+    };
     let d = |why: &'static str| Some(Assessment::new(Destructive, why));
     let c = |why: &'static str| Some(Assessment::new(Caution, why));
     match name {
@@ -1394,19 +1401,59 @@ fn rate_infra(name: &str, args: &[Word]) -> Option<Assessment> {
                 _ => None,
             }
         }
-        "helm" => match ops.first().copied()? {
-            "uninstall" | "delete" => d("uninstalls a Helm release"),
-            "install" | "upgrade" | "rollback" => c("changes a Helm release"),
-            _ => None,
-        },
-        "terraform" | "tofu" => match (ops.first().copied()?, ops.get(1).copied()) {
-            ("destroy", _) => d("destroys infrastructure"),
-            ("apply", _) if has("-destroy") || has("--destroy") => d("destroys infrastructure"),
-            ("apply" | "import", _) | ("state", Some("rm" | "mv")) => {
-                c("changes infrastructure or its state")
+        "helm" => {
+            // Subcommands that are not release changes: the search stops at them, so their
+            // own verbs (`helm plugin uninstall`) are not read as one.
+            const OTHERS: &[&str] = &[
+                "list",
+                "ls",
+                "status",
+                "get",
+                "history",
+                "show",
+                "search",
+                "plugin",
+                "repo",
+                "template",
+                "lint",
+                "package",
+                "pull",
+                "push",
+                "dependency",
+                "test",
+                "create",
+                "env",
+                "version",
+                "registry",
+                "verify",
+                "completion",
+            ];
+            let i = verb(
+                &[
+                    &["uninstall", "delete", "install", "upgrade", "rollback"][..],
+                    OTHERS,
+                ]
+                .concat(),
+            )?;
+            match ops[i] {
+                "uninstall" | "delete" => d("uninstalls a Helm release"),
+                "install" | "upgrade" | "rollback" => c("changes a Helm release"),
+                _ => None,
             }
-            _ => None,
-        },
+        }
+        "terraform" | "tofu" => {
+            let i = verb(&[
+                "destroy", "apply", "import", "state", "plan", "show", "output",
+            ])?;
+            match (ops[i], verb_after(i, &["rm", "mv", "list", "show", "pull"])) {
+                ("destroy", _) => d("destroys infrastructure"),
+                ("apply", _) if has("-destroy") || has("--destroy") => d("destroys infrastructure"),
+                ("apply" | "import", _) | ("state", "rm" | "mv") => {
+                    c("changes infrastructure or its state")
+                }
+                _ => None,
+            }
+        }
         "gh" => {
             let delete_method = words.iter().enumerate().any(|(k, t)| {
                 let next = words.get(k + 1).copied().unwrap_or("");
@@ -1416,7 +1463,13 @@ fn rate_infra(name: &str, args: &[Word]) -> Option<Assessment> {
                             .is_some_and(|m| m.eq_ignore_ascii_case("DELETE"))
                     })
             });
-            match (ops.first().copied()?, ops.get(1).copied().unwrap_or("")) {
+            const SUB: &[&str] = &[
+                "delete", "merge", "create", "edit", "view", "list", "status", "checkout", "diff",
+                "download", "clone", "close", "reopen", "comment", "review", "ready", "checks",
+                "upload", "fork", "sync", "rename", "archive",
+            ];
+            let i = verb(&["repo", "release", "api", "pr"])?;
+            match (ops[i], verb_after(i, SUB)) {
                 ("repo" | "release", "delete") => d("deletes a GitHub repository or release"),
                 ("api", _) if delete_method => d("sends a DELETE to the GitHub API"),
                 ("pr", "merge") | ("release", "create") | ("repo", "edit") => {
@@ -1427,7 +1480,10 @@ fn rate_infra(name: &str, args: &[Word]) -> Option<Assessment> {
         }
         "aws" => {
             let s3 = ops.iter().position(|o| *o == "s3");
-            if s3.is_some_and(|i| matches!(after(i), "rm" | "rb"))
+            const S3: &[&str] = &[
+                "rm", "rb", "cp", "mv", "ls", "mb", "sync", "presign", "website",
+            ];
+            if s3.is_some_and(|i| matches!(verb_after(i, S3), "rm" | "rb"))
                 || ops
                     .iter()
                     .any(|o| o.starts_with("delete-") || o.starts_with("terminate-"))
@@ -2780,6 +2836,33 @@ mod tests {
             ("mongosh --eval 'db.dropDatabase()'", Destructive),
             ("psql -c 'select 1'", Safe),
             ("redis-cli get key", Safe),
+            // Options with values ahead of the verb do not hide it.
+            ("helm -n prod uninstall web", Destructive),
+            ("helm --kube-context prod delete x", Destructive),
+            ("helm delete web", Destructive),
+            ("helm install web ./chart", Caution),
+            ("helm -n prod rollback web 1", Caution),
+            ("helm -n prod list", Safe),
+            // Other subcommands' own verbs are not release changes.
+            ("helm plugin uninstall diff", Safe),
+            ("helm repo add bitnami https://charts.bitnami.com", Safe),
+            ("kubectl replace -f deploy.yaml", Caution),
+            ("kubectl patch deploy web -p '{}'", Caution),
+            ("terraform state mv a.x b.x", Caution),
+            ("terraform -chdir=infra destroy", Destructive),
+            ("gh release -R me/x delete v1", Destructive),
+            ("gh pr -R me/x merge 12", Caution),
+            ("gh pr view merge", Safe),
+            ("aws s3 --region us-east-1 rm s3://b/k", Destructive),
+            ("aws s3 --profile prod rb s3://b", Destructive),
+            ("aws s3 --region us-east-1 cp a s3://b/rm", Safe),
+            ("systemctl halt", Destructive),
+            ("systemctl disable nginx", Caution),
+            ("systemctl kill nginx", Caution),
+            ("halt", Destructive),
+            ("shutdown -c", Safe),
+            ("mariadb -e 'drop database app'", Destructive),
+            ("redis-cli flushdb", Destructive),
         ];
         for (cmd, want) in table {
             assert_eq!(level(cmd), *want, "{cmd}");

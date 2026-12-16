@@ -39,6 +39,30 @@ fn rpc_error(code: RpcErrorCode, message: impl Into<String>) -> RpcError {
     }
 }
 
+/// The prompt limit [`infer`] enforces for `name`: the smaller of its configured `context`
+/// and, with `features.served_context`, the context its server serves (read now when no
+/// fresh value is known; a miss is not cached). `None` for an unknown or disabled backend, or when neither is known.
+pub(crate) async fn context_limit(
+    shared: &Arc<Shared>,
+    name: &str,
+    repo_dir: Option<&str>,
+) -> Option<u32> {
+    let resolved = shared.config_for(repo_dir).ok()?;
+    let config = &resolved.config;
+    let cfg = config.backends.get(name).filter(|b| b.enabled);
+    let backend = if shared.injected {
+        read(&shared.backends).get(name).cloned()?
+    } else {
+        shared.instance(name, cfg?).ok()?
+    };
+    let served = if config.features.served_context {
+        shared.served.peek(name, backend.as_ref()).await
+    } else {
+        None
+    };
+    crate::served_ctx::effective_limit(cfg.and_then(|b| b.context), served)
+}
+
 pub(crate) async fn infer(
     shared: &Arc<Shared>,
     req: InferRequest,

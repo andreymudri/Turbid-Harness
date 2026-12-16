@@ -124,9 +124,26 @@ pub fn run_with_timeout(
 
 /// `git args` in `cwd`, stopped at [`GIT_TIMEOUT`].
 pub fn git_run(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, String> {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = std::process::Command::new(git_program());
     cmd.args(args).current_dir(cwd);
     run_with_timeout(cmd, stdin, GIT_TIMEOUT, &format!("git {}", args.join(" ")))
+}
+
+#[cfg(not(test))]
+fn git_program() -> PathBuf {
+    PathBuf::from("git")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A stand-in for `git` on this test's thread (a wrapper that logs its calls).
+    static GIT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn git_program() -> PathBuf {
+    GIT.with(|g| g.borrow().clone())
+        .unwrap_or_else(|| PathBuf::from("git"))
 }
 
 /// The repository's top folder, or `cwd` when git cannot say.
@@ -452,14 +469,14 @@ fn usage_rows(path: &Path, first: i64, end: i64, rows: &mut Vec<(String, i64, u6
             Ok(_) => {}
         }
         let line = String::from_utf8_lossy(&buf);
-        if line.contains("customEndpoint") {
-            if let Ok(v) = serde_json::from_str::<Value>(&line)
-                && v["type"] == "api-request-route"
-                && v["provider"] == "customEndpoint"
-            {
-                return false;
-            }
-            continue;
+        // A route line ends the session's count; any other line naming the endpoint (a
+        // reply quoting it) is read as usual.
+        if line.contains("customEndpoint")
+            && let Ok(v) = serde_json::from_str::<Value>(&line)
+            && v["type"] == "api-request-route"
+            && v["provider"] == "customEndpoint"
+        {
+            return false;
         }
         if !line.contains("\"usage\"") {
             continue;
@@ -616,6 +633,47 @@ mod tests {
         assert_eq!(u, vec![(6300, 1 + 10 + 100 + 60_000)]);
     }
 
+    /// A commit that works whatever the user's git config says about signing.
+    const COMMIT: &[&str] = &[
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "x",
+    ];
+
+    /// A custom endpoint in a subagent's file drops the whole session; a reply that only
+    /// mentions the word still counts.
+    #[test]
+    fn claude_usage_drops_sessions_routed_through_a_custom_endpoint_by_a_subagent() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let d = tmp.path();
+        let ts = "2026-12-14T10:00:00Z";
+        session(d, "routed", &[reply("r1", ts, 0, 1000)]);
+        let sub = d.join("routed/subagents");
+        std::fs::create_dir_all(&sub).unwrap_or_else(|e| panic!("{e}"));
+        session(
+            &sub,
+            "agent-1",
+            &[
+                reply("r2", ts, 0, 10),
+                serde_json::json!({"type": "api-request-route", "provider": "customEndpoint"}),
+            ],
+        );
+        let mut mention = reply("k1", ts, 0, 7);
+        mention["message"]["content"][0]["text"] = "set provider to customEndpoint".into();
+        session(d, "talks", &[mention]);
+        let journal = d.join("journal.db");
+        let d14 = parse_timestamp("2026-12-14T00:00:00Z").unwrap_or_default();
+        let u = claude_usage(d, &journal, &[d14], d14 + 86_400_000);
+        assert_eq!(u, vec![(100, 7)]);
+    }
+
     #[test]
     fn the_diff_lists_changed_files_against_head() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
@@ -632,16 +690,7 @@ mod tests {
         }
         std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap_or_else(|e| panic!("{e}"));
         git(&["add", "a.txt"]);
-        git(&[
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-q",
-            "-m",
-            "x",
-        ]);
+        assert!(git(COMMIT), "the test commit failed");
         assert_eq!(load_diff(d).unwrap_err(), "No changes against HEAD");
         std::fs::write(d.join("a.txt"), "one\nTWO\nthree\n").unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(d.join("b.bin"), [0u8, 1, 2, 0]).unwrap_or_else(|e| panic!("{e}"));
@@ -701,16 +750,7 @@ mod tests {
             std::fs::write(d.join(format!("f{i:02}.txt")), "a\n").unwrap_or_else(|e| panic!("{e}"));
         }
         git(&["add", "."]);
-        git(&[
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-q",
-            "-m",
-            "x",
-        ]);
+        assert!(git(COMMIT), "the test commit failed");
         std::fs::write(d.join("big.txt"), "small now\n").unwrap_or_else(|e| panic!("{e}"));
         for i in 0..50 {
             std::fs::write(d.join(format!("f{i:02}.txt")), "b\n").unwrap_or_else(|e| panic!("{e}"));
@@ -750,5 +790,78 @@ mod tests {
         );
         assert!(files.iter().any(|f| f.path == ".gitignore"));
         assert!(!files.iter().any(|f| f.path == "ignored.txt"));
+    }
+
+    /// Fifty changed files cost two `git cat-file` calls, and an old version over
+    /// `MAX_READ` is sized but never read.
+    #[test]
+    fn the_diff_reads_old_versions_in_two_batches_and_skips_huge_blobs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let d = tmp.path().join("repo");
+        std::fs::create_dir(&d).unwrap_or_else(|e| panic!("{e}"));
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&d)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        std::fs::write(d.join("big.txt"), "x\n".repeat(1_500_000))
+            .unwrap_or_else(|e| panic!("{e}"));
+        for i in 0..50 {
+            std::fs::write(d.join(format!("f{i:02}.txt")), "a\n").unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert!(git(&["add", "."]));
+        assert!(git(COMMIT), "the test commit failed");
+        std::fs::write(d.join("big.txt"), "small now\n").unwrap_or_else(|e| panic!("{e}"));
+        for i in 0..50 {
+            std::fs::write(d.join(format!("f{i:02}.txt")), "b\n").unwrap_or_else(|e| panic!("{e}"));
+        }
+        let big_oid = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD:big.txt"])
+            .current_dir(&d)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        assert!(!big_oid.is_empty());
+
+        // A `git` that logs each call, and what `cat-file --batch` is asked to read.
+        let calls = tmp.path().join("calls");
+        let batch = tmp.path().join("batch");
+        let wrapper = tmp.path().join("git");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1 $2\" = 'cat-file --batch' ]; then\n  tee -a '{}' | exec git \"$@\"\nfi\nexec git \"$@\"\n",
+                calls.display(),
+                batch.display()
+            ),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("{e}"));
+        GIT.with(|g| *g.borrow_mut() = Some(wrapper));
+        let files = load_diff(&d);
+        GIT.with(|g| *g.borrow_mut() = None);
+        let files = files.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(files.len(), 51);
+
+        let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+        let cat_files: Vec<&str> = calls
+            .lines()
+            .filter(|l| l.starts_with("cat-file"))
+            .collect();
+        assert_eq!(
+            cat_files,
+            vec!["cat-file --batch-check", "cat-file --batch"],
+            "{calls}"
+        );
+        let batch = std::fs::read_to_string(&batch).unwrap_or_default();
+        assert_eq!(batch.lines().count(), 50, "{batch}");
+        assert!(!batch.contains(&big_oid), "the huge blob was read: {batch}");
     }
 }
