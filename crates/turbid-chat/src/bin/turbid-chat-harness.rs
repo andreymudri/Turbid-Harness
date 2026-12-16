@@ -90,6 +90,7 @@ async fn main() -> anyhow::Result<()> {
             .map(|s| (*s).to_owned())
             .collect(),
         keys: std::collections::BTreeMap::new(),
+        gates: false,
     };
     if let Some(after) = ms("HARNESS_PANIC_MS") {
         // A panic on another thread while the chat holds the terminal: only the panic hook can

@@ -87,6 +87,8 @@ pub struct ChatOptions {
     pub status_items: Vec<String>,
     /// `[chat.keys]`: keys for chat actions, on top of the defaults.
     pub keys: std::collections::BTreeMap<String, String>,
+    /// The quality gates are on (`turbid run --gates` or `features.quality_gates`).
+    pub gates: bool,
 }
 
 // Signal numbers differ between Linux and the BSDs (macOS): SIGCONT 18/19, SIGTSTP 20/18.
@@ -427,6 +429,20 @@ enum OpenPlan {
 
 /// `https://…` opens in the browser; `path` or `path:line`, relative to the project folder
 /// or absolute (`~/` too), opens in the editor when it is a file.
+/// Writes `.turbid/task.toml` at the top of the git repo holding `cwd` (where the gate hooks
+/// look for it), or in `cwd` outside one.
+fn write_task(cwd: &Path, toml: &str) -> std::io::Result<PathBuf> {
+    let root = cwd
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(cwd);
+    let dir = root.join(".turbid");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("task.toml");
+    std::fs::write(&path, toml)?;
+    Ok(path)
+}
+
 fn open_plan(target: &str, cwd: &Path) -> OpenPlan {
     if target.starts_with("https://") || target.starts_with("http://") {
         return OpenPlan::Url(target.to_owned());
@@ -806,6 +822,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     state.routes = opts.routes.clone();
     state.local_only = opts.local_only;
     state.local_context = opts.local_context;
+    state.gates = opts.gates;
     state.local_budget = crate::local::budget_chars(opts.local_context);
     // With no local backend the automatic recap could only fail: it stays off.
     state.recap_after_ms = opts
@@ -1229,6 +1246,17 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     }
                     Effect::Notify(text) => notify(&text),
                     Effect::Copy(text) => copy_to_clipboard(&text),
+                    Effect::WriteTask(toml) => {
+                        let m = match write_task(&cwd, &toml) {
+                            Ok(path) => Msg::Info(format!(
+                                "The gates hold this run to the plan's files and estimate ({})",
+                                path.display()
+                            )),
+                            Err(e) => Msg::Notice(format!("could not write the task file: {e}")),
+                        };
+                        effects_after.extend(update(&mut state, m));
+                        dirty = true;
+                    }
                     Effect::AskLocal {
                         purpose,
                         system,

@@ -21,6 +21,8 @@ use turbid_core::types::{Target, TargetKind};
 
 /// The delegation skill, frontmatter included (installed by `turbid init --install-skill`).
 pub const SKILL: &str = include_str!("../../../assets/skills/turbid-delegate/SKILL.md");
+/// The coding rules appended to Claude Code's system prompt when the quality gates are on.
+pub const CODING_RULES: &str = include_str!("../../../assets/coding-rules.md");
 
 /// The bundled Claude Code plugin with the `/turbid:*` slash commands: (path inside the
 /// plugin directory, content).
@@ -171,6 +173,14 @@ pub struct RunArgs {
         require_equals = false
     )]
     pub worktree: Option<String>,
+    /// Turn on the quality gates for this run: hooks that check scope, tests, lint and the
+    /// diff around Claude Code's writes, and coding rules in its system prompt (docs/gates.md)
+    #[arg(long)]
+    pub gates: bool,
+    /// The task the gates hold the run to: a task file (`.toml`) or a plan (`.md`) with a
+    /// `Files:` list and an `Estimate:`; default `.turbid/task.toml`
+    #[arg(long, value_name = "FILE")]
+    pub task: Option<PathBuf>,
     /// Arguments passed to claude unchanged; put them after `--`
     #[arg(
         trailing_var_arg = true,
@@ -552,6 +562,55 @@ impl Launch {
         if let Some(cap) = listing_cap {
             self.extra_env
                 .push(("SLASH_COMMAND_TOOL_CHAR_BUDGET".to_owned(), cap.to_string()));
+        }
+    }
+
+    /// The quality-gate hooks in the settings, `TURBID_GATES=1` (and the task) in the env, and
+    /// the coding rules after any other system prompt addition.
+    fn apply_gates(
+        &mut self,
+        exe: &Path,
+        gates: &turbid_core::config::GatesConfig,
+        task: Option<&Path>,
+    ) {
+        let exe = shell_quote(&exe.display().to_string());
+        let hook = |event: &str, timeout: u64| json!({"type": "command", "command": format!("{exe} hook {event}"), "timeout": timeout});
+        let long = gates.stop_timeout_s + 60;
+        let matcher = "Edit|Write|MultiEdit|NotebookEdit";
+        if let Some(obj) = self.settings.as_object_mut() {
+            obj.insert(
+                "hooks".to_owned(),
+                json!({
+                    // The first edit of a session takes the findings baseline.
+                    "PreToolUse": [{"matcher": matcher, "hooks": [hook("pre-tool", long)]}],
+                    "PostToolUse": [{"matcher": matcher, "hooks": [hook("post-tool", 2 * gates.post_timeout_s + 30)]}],
+                    "Stop": [{"hooks": [hook("stop", long)]}],
+                }),
+            );
+        }
+        self.extra_env
+            .push(("TURBID_GATES".to_owned(), "1".to_owned()));
+        if let Some(t) = task {
+            self.extra_env
+                .push(("TURBID_TASK".to_owned(), t.display().to_string()));
+        }
+        let rules = CODING_RULES.trim();
+        match self.argv[..self.user_args_at]
+            .iter()
+            .position(|a| a == "--append-system-prompt")
+        {
+            Some(at) => {
+                let prompt = &mut self.argv[at + 1];
+                *prompt = format!("{prompt}\n\n{rules}");
+            }
+            None => {
+                let at = self.user_args_at;
+                self.argv.splice(
+                    at..at,
+                    ["--append-system-prompt".to_owned(), rules.to_owned()],
+                );
+                self.user_args_at += 2;
+            }
         }
     }
 
@@ -1081,6 +1140,16 @@ pub async fn prepare(
         &args.claude_args,
         local.is_some(),
     );
+    if args.gates || config.features.quality_gates {
+        let task = match &args.task {
+            Some(t) => Some(
+                std::fs::canonicalize(cwd.join(t))
+                    .with_context(|| format!("could not find the task file {}", t.display()))?,
+            ),
+            None => None,
+        };
+        launch.apply_gates(exe, &config.gates, task.as_deref());
+    }
     let kind = if local.is_some() {
         claude_plugins::RunKind::LocalOnly
     } else if api_key {
@@ -2093,6 +2162,8 @@ mod chat_launch_tests {
             no_plugin: true,
             claude_ui: false,
             worktree: None,
+            gates: false,
+            task: None,
             claude_args: vec!["--model".into(), "opus".into()],
         }
     }
