@@ -354,10 +354,11 @@ fn turns_left(n: u32) -> String {
 fn today_extra_lines(app: &App) -> u16 {
     let incident = u16::from(app.last_incident.is_some());
     let escalation = u16::from(app.last_escalation.is_some());
+    let gates = u16::from(app.gates.is_some());
     if incident + escalation == 0 {
-        0
+        gates
     } else {
-        1 + incident + escalation
+        1 + incident + escalation + gates
     }
 }
 
@@ -540,6 +541,9 @@ fn today(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             vec![Span::styled(fmt_usd(t.cost_avoided_usd), theme.bright)],
         ),
     ];
+    if let Some(g) = &app.gates {
+        lines.push(row("gates", vec![Span::styled(g.clone(), theme.bright)]));
+    }
     if app.last_incident.is_some() || app.last_escalation.is_some() {
         lines.push(Line::default());
     }

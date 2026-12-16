@@ -293,3 +293,34 @@ fn ctrl_z_in_the_editor_stops_the_job_and_fg_resumes_it() {
     p.send(b"exit\r");
     p.wait_exit(LIMIT);
 }
+
+/// With the gates on, a plan approved to run on a local route writes its task file where the
+/// gate hooks look for it: the top of the git repo, or the chat's folder outside one.
+#[test]
+#[ignore = "PTY: run by the chat-gates job"]
+fn a_plan_run_on_local_with_gates_writes_the_task_file() {
+    let plan = "# Plan\n\n1. do it\n\nFiles:\n- `src/a.rs`\n\nEstimate: ~40 lines\n";
+    let mut p = Pty::spawn(Opts {
+        scenario: vec![
+            json!({"emit": {"type": "control_request", "request_id": "p1", "request": {
+                "subtype": "can_use_tool", "tool_name": "ExitPlanMode",
+                "input": {"plan": plan}, "tool_use_id": "t1"}}}),
+            json!({"expect": "control_response"}),
+            json!({"expect": "user"}),
+        ],
+        env: vec![
+            ("HARNESS_ROUTES", "claude,local:qwen".to_owned()),
+            ("HARNESS_GATES", "1".to_owned()),
+        ],
+        ..Opts::default()
+    });
+    p.wait(b"local:qwen", LIMIT);
+    p.drain(Duration::from_millis(600));
+    p.send(b"3");
+    let task = p.dir.path().join(".turbid/task.toml");
+    p.until(LIMIT, "the task file", |_, _| task.is_file());
+    let toml = std::fs::read_to_string(&task).unwrap();
+    assert!(toml.contains("src/a.rs") && toml.contains("40"), "{toml}");
+    p.signal("TERM");
+    p.wait_exit(LIMIT);
+}

@@ -60,6 +60,12 @@ What M3 adds:
 - **vLLM, SGLang and LM Studio** backends (kinds `vllm`, `sglang` and `lm-studio`), found by
   `turbid init` on their default ports.
 
+- **Quality gates** (opt-in, `turbid run --gates`): hooks hold Claude Code (or the local model)
+  to a task's files and estimate, refuse edits to existing tests and lint configs, block test
+  skips and suppressions without a reason, run your checks and tests before it may stop, and
+  block only lint findings it added; `turbid gates check` runs the same checks in CI
+  ([docs/gates.md](docs/gates.md)).
+
 The guides are [docs/reliability.md](docs/reliability.md) and [docs/plugins.md](docs/plugins.md).
 
 Status: pre-release, under active development. Nothing is published yet.

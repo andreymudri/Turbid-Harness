@@ -537,3 +537,123 @@ async fn local_tools_against_a_real_ollama() {
     drop(artifacts);
     env.stop_daemon(daemon).await;
 }
+
+/// Runs `turbid hook stop` for `session` in the repo with the gates on; its parsed answer.
+async fn gates_stop(env: &Env, session: &str) -> Value {
+    let mut cmd = env.cmd(&["hook", "stop"]);
+    cmd.env("TURBID_GATES", "1")
+        .env_remove("TURBID_TASK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let input = json!({"session_id": session, "cwd": env.repo(), "hook_event_name": "Stop"});
+    let out = tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    if stdout.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&stdout).unwrap()
+    }
+}
+
+/// The repo as a git repo with one commit, and the programs the gates run on `PATH`.
+fn gates_repo(env: &Env) {
+    for tool in ["git", "sh", "nice", "kill"] {
+        let found = ["/usr/bin", "/bin"]
+            .iter()
+            .map(|d| std::path::Path::new(d).join(tool))
+            .find(|p| p.is_file())
+            .unwrap();
+        std::os::unix::fs::symlink(found, env.bin().join(tool)).unwrap();
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    ] {
+        let ok = Command::new("git")
+            .args(args)
+            .current_dir(env.repo())
+            .env("HOME", env.home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_reviewer_blocks_on_what_it_names_and_passes_on_nothing() {
+    // Starts with "No", and still names a line: a finding.
+    let names = "No caller uses `unused` (src/lib.rs:2): delete it.";
+    let server = answering_ollama(names).await;
+    let env = Env::new(&format!(
+        "{}\n[gates]\nreviewer = \"local\"\n",
+        config(&server.uri(), "m")
+    ));
+    gates_repo(&env);
+    let daemon = env.daemon().await;
+    std::fs::write(
+        env.repo().join("src/lib.rs"),
+        "pub fn configure_widgets() {}\npub fn unused() {}\n",
+    )
+    .unwrap();
+
+    let out = gates_stop(&env, "s1").await;
+    assert_eq!(out["decision"], "block", "{out}");
+    let reason = out["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("local reviewer") && reason.contains(names),
+        "{reason}"
+    );
+    // The model was asked the question about this diff.
+    let requests = server.received_requests().await.unwrap();
+    let asked = requests
+        .iter()
+        .filter(|r| r.url.path() == "/v1/messages")
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .find(|b| b.contains("What can be deleted"))
+        .expect("the reviewer was not asked");
+    assert!(asked.contains("pub fn unused"), "{asked}");
+
+    // An answer that names no line passes.
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_2", "type": "message", "role": "assistant", "model": "m",
+            "content": [{"type": "text", "text": "Nothing here can go without breaking a test."}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        })))
+        .mount(&server)
+        .await;
+    let out = gates_stop(&env, "s2").await;
+    assert_ne!(out["decision"], "block", "{out}");
+
+    env.stop_daemon(daemon).await;
+}

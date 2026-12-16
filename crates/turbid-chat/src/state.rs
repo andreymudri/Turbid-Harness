@@ -470,6 +470,8 @@ pub enum Effect {
     Quit,
     /// Put text on the clipboard.
     Copy(String),
+    /// Write `.turbid/task.toml` (this TOML) for the quality gates.
+    WriteTask(String),
     /// `/diff`: gather the changes against `HEAD` (answered with [`Msg::Diff`]).
     LoadDiff,
     /// `/stats`: gather 14 days of use (answered with [`Msg::Stats`]).
@@ -567,6 +569,8 @@ pub struct ChatState {
     pub local_budget: usize,
     /// The chat backend's configured `context`, in tokens.
     pub local_context: Option<u32>,
+    /// The quality gates are on: a plan approved to run on local writes its task file.
+    pub gates: bool,
     /// The sessions last listed for `/resume`.
     sessions: Vec<SessionInfo>,
     /// Claude's task list: as its last `TodoWrite` left it, or built from `TaskCreate`,
@@ -749,6 +753,7 @@ impl ChatState {
             local_only: false,
             local_budget: crate::local::MAX_DIFF,
             local_context: None,
+            gates: false,
             sessions: Vec::new(),
             todos: Vec::new(),
             task_creates: Vec::new(),
@@ -2456,7 +2461,19 @@ fn panel_key(s: &mut ChatState, k: KeyEvent) {
 /// route in the same session, and queue the message that carries the work on there (the
 /// relaunch cuts whatever Claude was still writing).
 fn plan_on_local(s: &mut ChatState, route: &str, fx: &mut Vec<Effect>) {
+    // With the gates on, the plan's `Files:` and `Estimate:` become the task they hold the
+    // local run to.
+    let plan = s
+        .prompts
+        .front()
+        .and_then(|p| p.ask.input.get("plan"))
+        .and_then(serde_json::Value::as_str)
+        .map(turbid_core::gates::Task::from_markdown)
+        .filter(|t| s.gates && (t.has_scope() || t.estimate_lines.is_some()));
     answer(s, true, fx);
+    if let Some(task) = plan {
+        fx.push(Effect::WriteTask(task.to_toml()));
+    }
     s.status.permission_mode = "acceptEdits".to_owned();
     switch_route(s, route, fx);
     s.transcript.notice(

@@ -160,6 +160,11 @@ pub struct App {
     /// Unix ms of local midnight; traces before it do not count in [`App::totals`].
     pub day_start_ms: i64,
     pub last_incident: Option<IncidentSummary>,
+    /// Today's quality gates, `"<tasks> · <n>% first try"`; `None` when the gates left no
+    /// event today.
+    pub gates: Option<String>,
+    /// The gates' `events.jsonl`, read on each refresh.
+    pub gates_events: Option<std::path::PathBuf>,
     /// Latest scorecard of each target.
     pub scorecards: Vec<Scorecard>,
     /// Index into [`App::probe_targets`] on the Probes screen.
@@ -779,6 +784,7 @@ pub fn incident_kind_label(k: IncidentKind) -> &'static str {
         IncidentKind::UnhandledError => "unhandled_error",
         // A local server cut a prompt to its served context.
         IncidentKind::ContextTruncated => "context_truncated",
+        IncidentKind::GateForcedRelease => "gate_forced_release",
     }
 }
 

@@ -1998,6 +1998,10 @@ fn draw_panel(f: &mut Frame<'_>, s: &ChatState, p: &crate::panels::Panel) {
                 t.heading,
             )));
             lines.push(Line::default());
+            if let Some(g) = &v.gates {
+                lines.push(Line::raw(format!(" {g}")));
+                lines.push(Line::default());
+            }
             for l in crate::markdown::render(&v.note, w.saturating_sub(2).max(10), t, &[], &[]) {
                 lines.push(l.patch_style(dim));
             }

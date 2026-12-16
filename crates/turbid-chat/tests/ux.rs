@@ -1186,6 +1186,7 @@ fn the_diff_and_stats_panels_fill_the_screen() {
             },
         ],
         note: "Claude: this folder only.".into(),
+        gates: Some("Gates: 2 tasks, 50% first try".into()),
         scroll: 0,
     }));
     let screen = text(&draw(&mut s, 120, 20));
@@ -1197,6 +1198,12 @@ fn the_diff_and_stats_panels_fill_the_screen() {
     assert!(screen.contains("12-14") && screen.contains("—"), "{screen}");
     assert!(screen.contains("total"), "{screen}");
     assert!(screen.contains("Claude: this folder only."), "{screen}");
+    assert!(screen.contains("Gates: 2 tasks, 50% first try"), "{screen}");
+    if let Some(Panel::Stats(v)) = &mut s.panel {
+        v.gates = None;
+    }
+    let screen = text(&draw(&mut s, 120, 20));
+    assert!(!screen.contains("Gates:"), "{screen}");
 }
 
 #[test]

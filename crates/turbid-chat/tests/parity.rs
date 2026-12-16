@@ -1007,6 +1007,7 @@ fn diff_and_stats_open_panels_that_esc_closes() {
                 local: None,
             }],
             note: "n".into(),
+            gates: None,
             scroll: 0,
         }),
     );

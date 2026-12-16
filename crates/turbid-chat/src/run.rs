@@ -87,6 +87,8 @@ pub struct ChatOptions {
     pub status_items: Vec<String>,
     /// `[chat.keys]`: keys for chat actions, on top of the defaults.
     pub keys: std::collections::BTreeMap<String, String>,
+    /// The quality gates are on (`turbid run --gates` or `features.quality_gates`).
+    pub gates: bool,
 }
 
 // Signal numbers differ between Linux and the BSDs (macOS): SIGCONT 18/19, SIGTSTP 20/18.
@@ -425,6 +427,20 @@ enum OpenPlan {
     Missing(String),
 }
 
+/// Writes `.turbid/task.toml` at the top of the git repo holding `cwd` (where the gate hooks
+/// look for it), or in `cwd` outside one.
+fn write_task(cwd: &Path, toml: &str) -> std::io::Result<PathBuf> {
+    let root = cwd
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(cwd);
+    let dir = root.join(".turbid");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("task.toml");
+    std::fs::write(&path, toml)?;
+    Ok(path)
+}
+
 /// `https://…` opens in the browser; `path` or `path:line`, relative to the project folder
 /// or absolute (`~/` too), opens in the editor when it is a file.
 fn open_plan(target: &str, cwd: &Path) -> OpenPlan {
@@ -485,7 +501,6 @@ fn claude_config_dir() -> PathBuf {
     crate::sessions::claude_dir(&home, config.as_deref())
 }
 
-/// A notification through the terminal (see [`crate::parity::notification`]).
 /// `/stats`: Claude tokens per day from this folder's sessions, local use per day from the
 /// daemon's traces.
 async fn load_stats(
@@ -499,6 +514,8 @@ async fn load_stats(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let (starts, end) = day_starts(now, offset);
+    // The gate events sit beside the journal, in the data folder.
+    let gates_file = journal.parent().map(|d| d.join("gates/events.jsonl"));
     let s2 = starts.clone();
     let claude =
         tokio::task::spawn_blocking(move || claude_usage(&sessions_dir, &journal, &s2, end))
@@ -531,9 +548,14 @@ async fn load_stats(
         })
         .collect();
     days.reverse();
+    let since = starts.first().map_or(0, |s| u64::try_from(*s).unwrap_or(0));
+    let gates = gates_file
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|text| turbid_core::gates::events::summary(&text, since).line());
     StatsView {
         days,
         note,
+        gates,
         scroll: 0,
     }
 }
@@ -573,6 +595,7 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
+/// A notification through the terminal (see [`crate::parity::notification`]).
 fn notify(text: &str) {
     use std::io::Write;
     let term = std::env::var("TERM").unwrap_or_default();
@@ -806,6 +829,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     state.routes = opts.routes.clone();
     state.local_only = opts.local_only;
     state.local_context = opts.local_context;
+    state.gates = opts.gates;
     state.local_budget = crate::local::budget_chars(opts.local_context);
     // With no local backend the automatic recap could only fail: it stays off.
     state.recap_after_ms = opts
@@ -1107,6 +1131,10 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                             socket: opts.socket.clone(),
                             compact: None,
                             no_color: opts.no_color,
+                            gates_events: opts
+                                .journal
+                                .parent()
+                                .map(|d| d.join("gates/events.jsonl")),
                         };
                         let forward = async {
                             while let Some(Input::Term(e)) = keys.recv().await {
@@ -1229,6 +1257,17 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     }
                     Effect::Notify(text) => notify(&text),
                     Effect::Copy(text) => copy_to_clipboard(&text),
+                    Effect::WriteTask(toml) => {
+                        let m = match write_task(&cwd, &toml) {
+                            Ok(path) => Msg::Info(format!(
+                                "The gates hold this run to the plan's files and estimate ({})",
+                                path.display()
+                            )),
+                            Err(e) => Msg::Notice(format!("could not write the task file: {e}")),
+                        };
+                        effects_after.extend(update(&mut state, m));
+                        dirty = true;
+                    }
                     Effect::AskLocal {
                         purpose,
                         system,
@@ -1510,6 +1549,52 @@ fn small_file(path: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stats_read_the_gate_events_beside_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("gates")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        std::fs::write(
+            dir.path().join("gates/events.jsonl"),
+            format!(
+                "{{\"time_ms\":{now},\"hook\":\"stop\",\"gate\":\"all\",\"result\":\"release\",\"first_try\":true}}\n"
+            ),
+        )
+        .unwrap();
+        let view = load_stats(
+            dir.path().join("no-daemon.sock"),
+            dir.path().join("sessions"),
+            dir.path().join("chat.db"),
+        )
+        .await;
+        let line = view.gates.expect("a gates line");
+        assert!(
+            line.contains("1 task") && line.contains("100% first try"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_task_file_goes_to_the_top_of_the_git_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("crates/x")).unwrap();
+        let path = write_task(&repo.join("crates/x"), "files = [\"a\"]\n").unwrap();
+        assert_eq!(path, repo.join(".turbid/task.toml"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "files = [\"a\"]\n");
+        // Outside a git repo: the chat's own folder.
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(
+            write_task(&plain, "x").unwrap(),
+            plain.join(".turbid/task.toml")
+        );
+    }
 
     #[test]
     fn ctrl_g_keeps_the_input_unless_the_editor_saved_cleanly() {

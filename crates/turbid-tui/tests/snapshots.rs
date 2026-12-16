@@ -1678,3 +1678,15 @@ fn plugins_title_counts_only_what_loads_locally() {
         "{text}"
     );
 }
+
+#[test]
+fn overview_shows_todays_gates() {
+    let mut app = overview_app();
+    let (text, _) = render(&app, 120, 32);
+    assert!(!text.contains("gates"), "{text}");
+    app.gates = Some("3 · 67% first try".into());
+    let (text, _) = render(&app, 120, 32);
+    assert!(text.contains("│ gates         3 · 67% first try"), "{text}");
+    // The Today panel grew by the line: cost avoided is still inside it.
+    assert!(text.contains("│ cost avoided"), "{text}");
+}

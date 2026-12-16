@@ -4,6 +4,7 @@
 mod chat;
 mod commands;
 mod doctor;
+mod gates;
 mod improve;
 mod init;
 mod plugins;
@@ -104,11 +105,40 @@ enum Command {
     Improve(improve::ImproveArgs),
     /// Replay captured Claude requests against a local target and score the agreement
     Shadow(commands::ShadowArgs),
+    /// Answer a Claude Code hook with the quality gates (set up by `turbid run --gates`)
+    Hook {
+        #[command(subcommand)]
+        event: gates::HookEvent,
+    },
+    /// Run the quality gates' Stop checks outside Claude Code
+    Gates {
+        #[command(subcommand)]
+        action: GatesCmd,
+    },
     /// Update an npm install of turbid to the latest version
     Update {
         /// Only report whether a newer version exists
         #[arg(long)]
         check: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GatesCmd {
+    /// Check the working tree's diff like the Stop hook; exit 1 on a block
+    Check {
+        /// The commit or tree to diff against
+        #[arg(long, default_value = "HEAD")]
+        base: String,
+        /// A task file (`.toml`) or plan (`.md`); default `.turbid/task.toml`
+        #[arg(long)]
+        task: Option<PathBuf>,
+    },
+    /// Sum up what the gates did: tasks, first-try passes, diff size, commonest blocks
+    Report {
+        /// How many days back
+        #[arg(long, default_value_t = 14)]
+        days: u32,
     },
 }
 
@@ -200,6 +230,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
                 socket: paths.control_socket(),
                 compact: None,
                 no_color: commands::no_color(),
+                gates_events: Some(paths.data_dir.join("gates/events.jsonl")),
             })
             .await?;
             Ok(ExitCode::SUCCESS)
@@ -243,6 +274,13 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Incidents { action }) => commands::incidents(action).await,
         Some(Command::Improve(args)) => improve::run(args).await,
         Some(Command::Shadow(args)) => commands::shadow(args).await,
+        Some(Command::Hook { event }) => Ok(gates::hook(event)),
+        Some(Command::Gates {
+            action: GatesCmd::Check { base, task },
+        }) => gates::check(&base, task),
+        Some(Command::Gates {
+            action: GatesCmd::Report { days },
+        }) => gates::report(days),
         Some(Command::Update { check }) => update::run(check).await,
         Some(Command::Mcp) => {
             let paths = Paths::resolve()?;
