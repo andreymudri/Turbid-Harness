@@ -76,7 +76,7 @@ só bloqueia quando a contagem dele passa da base.
 3. Os comandos de check e de teste, rodados pelo próprio Turbid. Eles só rodam quando a árvore
    de trabalho mudou desde o último run verde.
 4. Lint, código morto e duplicação nos arquivos tocados, só achados novos.
-5. A revisão de simplificação, uma vez por árvore de trabalho.
+5. A revisão de simplificação, uma vez por tarefa (até um Stop passar).
 
 Todo bloqueio tem o mesmo formato: o que está errado, o que fazer no lugar e onde olhar.
 
@@ -144,7 +144,7 @@ Uma supressão passa quando diz o porquê, e bloqueia quando não diz:
 
 ## A revisão de simplificação
 
-No Stop, uma vez por árvore de trabalho, um revisor recebe o diff e uma pergunta: o que dá para
+No Stop, uma vez por tarefa, um revisor recebe o diff e uma pergunta: o que dá para
 apagar sem quebrar um teste ou um requisito? Escolha quem responde com `gates.reviewer`:
 
 - `auto` (padrão): o modelo local quando há um backend ligado, senão o Claude;
@@ -152,7 +152,8 @@ apagar sem quebrar um teste ou um requisito? Escolha quem responde com `gates.re
 - `claude`: o Stop pede ao Claude Code um subagente de contexto limpo sobre o `git diff`;
 - `off`.
 
-Uma revisão que acha algo bloqueia uma vez com as sugestões. O próximo Stop na mesma árvore passa.
+Uma revisão que acha algo bloqueia uma vez com as sugestões. O próximo Stop passa, mesmo depois
+das edições que a revisão pediu; a revisão volta a rodar depois que um Stop passa.
 
 ## Fora do Claude Code
 

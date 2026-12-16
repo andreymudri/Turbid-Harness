@@ -73,7 +73,7 @@ count is above the baseline.
 3. The check and test commands, run by Turbid itself. They run only when the working tree
    changed since the last green run.
 4. Lint, dead code and duplication on the touched files, new findings only.
-5. The simplification review, once per working tree.
+5. The simplification review, once per task (until a Stop goes through).
 
 Each block reads the same way: what is wrong, what to do instead, and where to look.
 
@@ -140,7 +140,7 @@ A suppression passes when it says why, and blocks when it does not:
 
 ## The simplification review
 
-At Stop, once per working tree, a reviewer gets the diff and one question: what can be deleted
+At Stop, once per task, a reviewer gets the diff and one question: what can be deleted
 without breaking a test or a requirement? Set who answers with `gates.reviewer`:
 
 - `auto` (default): the local model when a backend is enabled, else Claude;
@@ -148,8 +148,8 @@ without breaking a test or a requirement? Set who answers with `gates.reviewer`:
 - `claude`: the Stop asks Claude Code to run a subagent with a clean context on `git diff`;
 - `off`.
 
-A review that finds something blocks once with its suggestions. The next Stop on the same tree
-passes.
+A review that finds something blocks once with its suggestions. The next Stop passes, even after
+the edits the review asked for; the review runs again after a Stop goes through.
 
 ## Outside Claude Code
 

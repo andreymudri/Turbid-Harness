@@ -150,9 +150,38 @@ fn bare_suppression(e: &str, t: &str) -> Option<&'static str> {
     }
 }
 
-/// Every added line's problem, in order.
+/// Every added line's problem, in order. A Rust attribute that opens on one line and closes on
+/// a later one (rustfmt splits long ones) is read as one line, so its `reason` counts.
 pub fn scan_all(lines: &[Added], task: &Task) -> Vec<Message> {
-    lines.iter().filter_map(|l| scan(l, task)).collect()
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = &lines[i];
+        let mut joined = None;
+        if ext(&l.path) == "rs" && RS_SUPPRESS.is_match(&l.text) && !l.text.contains(")]") {
+            let mut text = l.text.clone();
+            let mut j = i + 1;
+            while let Some(next) = lines.get(j).filter(|n| {
+                n.path == l.path && n.line == lines[j - 1].line + 1 && !text.contains(")]")
+            }) {
+                text.push(' ');
+                text.push_str(next.text.trim());
+                j += 1;
+            }
+            joined = Some((Added { text, ..l.clone() }, j));
+        }
+        match joined {
+            Some((whole, next)) => {
+                out.extend(scan(&whole, task));
+                i = next;
+            }
+            None => {
+                out.extend(scan(l, task));
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -200,6 +229,33 @@ mod tests {
         // Words that only look alike.
         assert!(!blocked("src/a.rs", "let only = list.skip(2);"));
         assert!(!blocked("src/a.py", "rows = rows.skip(1)"));
+    }
+
+    #[test]
+    fn a_rust_attribute_split_by_rustfmt_keeps_its_reason() {
+        let lines = |texts: &[&str]| -> Vec<Added> {
+            texts
+                .iter()
+                .zip(2u32..)
+                .map(|(t, line)| Added {
+                    path: "src/lib.rs".into(),
+                    line,
+                    text: (*t).into(),
+                })
+                .collect()
+        };
+        let split = lines(&[
+            "#[allow(",
+            "    clippy::too_many_arguments,",
+            "    reason = \"the builder mirrors the wire format\"",
+            ")]",
+            "fn f() {}",
+        ]);
+        assert!(scan_all(&split, &Task::default()).is_empty());
+        let bare = lines(&["#[allow(", "    clippy::too_many_arguments", ")]"]);
+        let found = scan_all(&bare, &Task::default());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].see.contains("src/lib.rs:2"), "{}", found[0]);
     }
 
     #[test]

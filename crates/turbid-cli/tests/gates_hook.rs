@@ -699,7 +699,7 @@ fn a_held_lock_releases_with_a_warning() {
 }
 
 #[test]
-fn the_reviewer_asks_once_per_tree() {
+fn the_reviewer_asks_once_per_task() {
     let env = Env::new();
     env.script("faketest", "echo ok");
     env.write_user_config("[gates]\nreviewer = \"claude\"\n[gates.python]\ntest = \"faketest\"\n");
@@ -709,8 +709,13 @@ fn the_reviewer_asks_once_per_tree() {
         reason.contains("subagent") && reason.contains("deleted"),
         "{reason}"
     );
+    // Following its advice changes the tree; the review does not ask again for this task.
+    env.file("app/a.py", "def f():\n    return 2\n");
     let out = env.stop("s1");
     assert_ne!(out["decision"], "block", "{out}");
+    // The next task (after a release) is reviewed again.
+    env.file("app/a.py", "def f():\n    return 3\n");
+    blocked(&env.stop("s1"));
     // Local with no daemon to ask: skipped. Off: nothing.
     for mode in ["local", "off"] {
         env.write_user_config(&format!(

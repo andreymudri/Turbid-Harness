@@ -64,7 +64,8 @@ pub(crate) struct SessionState {
     /// The working tree when the session started: the Stop's diff base.
     pub start_tree: Option<String>,
     pub last_green_tree: Option<String>,
-    pub reviewed_tree: Option<String>,
+    /// The current task (until a Stop releases) had its simplification review.
+    pub reviewed: bool,
     /// The tree hash the findings baseline was taken on.
     pub baseline: Option<String>,
     /// A baseline command could not run: findings warn instead of blocking.
@@ -476,6 +477,28 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// Bytes of quoted file names one command may carry: Linux refuses a single argument (the
+/// `sh -c` string) over 128 KiB.
+const ARG_BUDGET: usize = 96 * 1024;
+
+/// `files` cut into runs whose quoted names fit in `budget` bytes, in order.
+fn batches(files: &[String], budget: usize) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut size = 0;
+    for f in files {
+        let len = quote(f).len() + 1;
+        match out.last_mut() {
+            Some(last) if size + len <= budget => last.push(f.clone()),
+            _ => {
+                out.push(vec![f.clone()]);
+                size = 0;
+            }
+        }
+        size += len;
+    }
+    out
+}
+
 /// `cmd` with `{file}` and `{files}` replaced, shell-quoted.
 pub(crate) fn substitute(cmd: &str, file: Option<&str>, files: &[String]) -> String {
     let all: Vec<String> = files.iter().map(|f| quote(f)).collect();
@@ -568,12 +591,25 @@ pub(crate) fn finding_commands(ctx: &Ctx, only: Option<&[String]>) -> (Vec<Strin
             if uses_files && mine.is_empty() {
                 continue;
             }
-            // `{file}` over the whole repo means every file of the language.
-            cmds.push(substitute(&cmd.replace("{file}", "{files}"), None, &mine));
+            // `{file}` over the whole repo means every file of the language, in runs that
+            // fit one command line.
+            let cmd = cmd.replace("{file}", "{files}");
+            if uses_files {
+                for part in batches(&mine, ARG_BUDGET) {
+                    cmds.push(substitute(&cmd, None, &part));
+                }
+            } else {
+                cmds.push(cmd);
+            }
         }
     }
     match lang::duplication(&ctx.cfg.gates, &has) {
-        Some(cmd) if !all_code.is_empty() => cmds.push(substitute(&cmd, None, &all_code)),
+        Some(cmd) if !all_code.is_empty() => {
+            // Clones across two runs go unseen; the baseline and the Stop cut the same way.
+            for part in batches(&all_code, ARG_BUDGET) {
+                cmds.push(substitute(&cmd, None, &part));
+            }
+        }
         Some(_) => {}
         None if ctx.cfg.gates.duplication => skipped.push("jscpd".into()),
         None => {}
@@ -976,10 +1012,10 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::R
 
     if session
         && !touched.is_empty()
-        && ctx.state.reviewed_tree.as_deref() != Some(tree.as_str())
+        && !ctx.state.reviewed
         && let Some(m) = review(ctx, &unified, &mut out.notes)
     {
-        ctx.state.reviewed_tree = Some(tree);
+        ctx.state.reviewed = true;
         out.failed = Some(("reviewer", m));
     }
     Ok(out)
@@ -1260,10 +1296,12 @@ fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
         StopVerdict::Release => {
             let first_try = !ctx.state.ever_blocked;
             ctx.state.ever_blocked = false;
+            ctx.state.reviewed = false;
             event(ctx, "stop", gate, "release", extra(Some(first_try)));
         }
         StopVerdict::ForcedRelease(m) => {
             ctx.state.ever_blocked = false;
+            ctx.state.reviewed = false;
             event(ctx, "stop", gate, "forced_release", extra(Some(false)));
             let recorded = turbid_core::incident::IncidentLog::new(&ctx.paths.incidents_dir())
                 .record(
@@ -1398,4 +1436,25 @@ pub(crate) fn tool_report(cfg: &Config, cwd: &Path) -> Vec<(String, Vec<String>)
             (format!("{l:?}").to_lowercase(), missing)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_lists_are_cut_under_the_argument_limit() {
+        let files: Vec<String> = (0..3000)
+            .map(|i| format!("app/some_package/submodule_directory/module_number_{i}.py"))
+            .collect();
+        let parts = batches(&files, ARG_BUDGET);
+        assert!(parts.len() > 1);
+        assert_eq!(parts.concat(), files, "every file once, in order");
+        for p in &parts {
+            let len: usize = p.iter().map(|f| quote(f).len() + 1).sum();
+            assert!(len <= ARG_BUDGET, "{len}");
+        }
+        assert_eq!(batches(&files[..2], ARG_BUDGET), vec![files[..2].to_vec()]);
+        assert!(batches(&[], ARG_BUDGET).is_empty());
+    }
 }
