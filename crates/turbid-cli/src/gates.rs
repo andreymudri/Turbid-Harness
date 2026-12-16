@@ -1347,3 +1347,40 @@ pub fn check(base: &str, task: Option<PathBuf>) -> anyhow::Result<ExitCode> {
         }
     }
 }
+
+/// `turbid gates report`: what the gates did in the last `days` days.
+pub fn report(days: u32) -> anyhow::Result<ExitCode> {
+    let paths = Paths::resolve()?;
+    let file = gates_dir(&paths).join("events.jsonl");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => bail!("could not read {} ({e})", file.display()),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let since = now.saturating_sub(u64::from(days) * 86_400_000);
+    match gates::events::summary(&text, since).line() {
+        Some(line) => println!("{line} (last {days} days)"),
+        None => println!(
+            "No gate events in the last {days} days; turn the gates on with `turbid run --gates`"
+        ),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// For `turbid doctor`: each detected language and the default gate tools it is missing.
+pub(crate) fn tool_report(cfg: &Config, cwd: &Path) -> Vec<(String, Vec<String>)> {
+    let repo = git(cwd, &["rev-parse", "--show-toplevel"])
+        .map_or_else(|_| cwd.to_path_buf(), |t| PathBuf::from(t.trim()));
+    let has = has_tool(&repo);
+    lang::detect(&repo)
+        .into_iter()
+        .map(|l| {
+            let mut missing = lang::commands(l, &cfg.gates, &repo, &has).skipped;
+            missing.dedup();
+            (format!("{l:?}").to_lowercase(), missing)
+        })
+        .collect()
+}

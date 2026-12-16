@@ -515,6 +515,8 @@ async fn load_stats(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let (starts, end) = day_starts(now, offset);
+    // The gate events sit beside the journal, in the data folder.
+    let gates_file = journal.parent().map(|d| d.join("gates/events.jsonl"));
     let s2 = starts.clone();
     let claude =
         tokio::task::spawn_blocking(move || claude_usage(&sessions_dir, &journal, &s2, end))
@@ -547,9 +549,14 @@ async fn load_stats(
         })
         .collect();
     days.reverse();
+    let since = starts.first().map_or(0, |s| u64::try_from(*s).unwrap_or(0));
+    let gates = gates_file
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|text| turbid_core::gates::events::summary(&text, since).line());
     StatsView {
         days,
         note,
+        gates,
         scroll: 0,
     }
 }
@@ -1124,6 +1131,10 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                             socket: opts.socket.clone(),
                             compact: None,
                             no_color: opts.no_color,
+                            gates_events: opts
+                                .journal
+                                .parent()
+                                .map(|d| d.join("gates/events.jsonl")),
                         };
                         let forward = async {
                             while let Some(Input::Term(e)) = keys.recv().await {

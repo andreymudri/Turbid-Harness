@@ -134,6 +134,12 @@ enum GatesCmd {
         #[arg(long)]
         task: Option<PathBuf>,
     },
+    /// Sum up what the gates did: tasks, first-try passes, diff size, commonest blocks
+    Report {
+        /// How many days back
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -224,6 +230,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
                 socket: paths.control_socket(),
                 compact: None,
                 no_color: commands::no_color(),
+                gates_events: Some(paths.data_dir.join("gates/events.jsonl")),
             })
             .await?;
             Ok(ExitCode::SUCCESS)
@@ -271,6 +278,9 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Gates {
             action: GatesCmd::Check { base, task },
         }) => gates::check(&base, task),
+        Some(Command::Gates {
+            action: GatesCmd::Report { days },
+        }) => gates::report(days),
         Some(Command::Update { check }) => update::run(check).await,
         Some(Command::Mcp) => {
             let paths = Paths::resolve()?;

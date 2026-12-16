@@ -36,6 +36,8 @@ pub struct TuiOptions {
     pub compact: Option<bool>,
     /// Honour `NO_COLOR` (set by the caller from the environment).
     pub no_color: bool,
+    /// The quality gates' events file, for the Overview's gates line.
+    pub gates_events: Option<PathBuf>,
 }
 
 /// Below this size the compact layout is used.
@@ -77,6 +79,7 @@ pub async fn embedded(
 
 async fn new_app(opts: &TuiOptions) -> App {
     let mut app = App::new(opts.no_color);
+    app.gates_events = opts.gates_events.clone();
     app.socket = opts.socket.display().to_string();
     app.utc_offset_s = local_utc_offset().await;
     app.config_present = turbid_core::paths::Paths::resolve()
@@ -261,7 +264,23 @@ async fn connect(socket: &std::path::Path, app: &mut App) -> Option<Connection> 
     }
 }
 
+/// Today's gates line from the events file (none without events today).
+fn load_gates(app: &mut App) {
+    let since = u64::try_from(app.day_start_ms).unwrap_or(0);
+    app.gates = app
+        .gates_events
+        .as_ref()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .map(|text| turbid_core::gates::events::summary(&text, since))
+        .filter(|s| s.events > 0)
+        .map(|s| {
+            let pct = (s.first_try * 100).checked_div(s.tasks).unwrap_or(0);
+            format!("{} · {pct}% first try", s.tasks)
+        });
+}
+
 async fn refresh(conn: &Connection, app: &mut App, with_traces: bool) {
+    load_gates(app);
     match conn.client.status().await {
         Ok(status) => app.set_status(Some(status)),
         Err(e) => {

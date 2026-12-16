@@ -742,3 +742,57 @@ fn gates_check_gives_the_stop_verdict() {
     assert_eq!(env.check(&[]).0, 0);
     assert_eq!(env.check(&["--base", "HEAD~1"]).0, 1);
 }
+
+impl Env {
+    fn turbid(&self, args: &[&str]) -> String {
+        let out = Command::new(BIN)
+            .args(args)
+            .current_dir(self.repo())
+            .env("TURBID_HOME", self.turbid_home())
+            .env("HOME", self.home())
+            .env("XDG_CONFIG_HOME", self.home().join(".config"))
+            .env("PATH", self.bin())
+            .env("NO_COLOR", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("TURBID_GATES")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+#[test]
+fn gates_report_sums_up_the_events() {
+    let env = Env::new();
+    let out = env.turbid(&["gates", "report"]);
+    assert!(out.contains("No gate events"), "{out}");
+    env.fake_tests("");
+    env.tool(
+        "pre-tool",
+        "s1",
+        "Edit",
+        "tests/test_a.py",
+        json!({"new_string": "x"}),
+    );
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.stop("s1");
+    let out = env.turbid(&["gates", "report", "--days", "1"]);
+    assert!(
+        out.contains("Gates: 1 tasks, 100% first try")
+            && out.contains("pre-tool existing_test (1)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn doctor_lists_the_missing_gate_tools() {
+    let env = Env::new();
+    env.write_user_config("quality_gates = true\n");
+    let out = env.turbid(&["doctor"]);
+    assert!(
+        out.contains("gates (python): pyright, pytest, vulture not installed"),
+        "{out}"
+    );
+    env.write_user_config("");
+    assert!(!env.turbid(&["doctor"]).contains("gates ("));
+}

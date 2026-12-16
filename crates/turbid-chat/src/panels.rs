@@ -51,6 +51,9 @@ pub struct StatsView {
     /// Newest first.
     pub days: Vec<DayRow>,
     pub note: String,
+    /// The gates' summary line over the same days ([`turbid_core::gates::events`]), when the
+    /// gates left events.
+    pub gates: Option<String>,
     pub scroll: usize,
 }
 

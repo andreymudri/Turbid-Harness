@@ -2,6 +2,7 @@
 //! launches (docs/gates.md): pure decisions here, process I/O in `turbid-cli`.
 
 pub mod diff;
+pub mod events;
 pub mod lang;
 pub mod paths;
 pub mod patterns;
