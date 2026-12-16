@@ -5,8 +5,10 @@ use base64::Engine as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Images larger than this are refused (the Messages API limit is 5 MB per image).
-pub const MAX_IMAGE: u64 = 5 * 1024 * 1024;
+/// Images larger than this are refused. The limit is on the base64 data: 10 MB on the Claude
+/// API, 5 MB on Amazon Bedrock. A file of this size encodes to at most 5,000,000 bytes, so it
+/// passes on both.
+pub const MAX_IMAGE: u64 = 5_000_000 / 4 * 3;
 
 /// The media type for an image file name, by extension.
 pub fn media_type(path: &Path) -> Option<&'static str> {
@@ -93,7 +95,7 @@ pub fn load(path: &Path) -> Result<serde_json::Value, String> {
     }
     if meta.len() > MAX_IMAGE {
         return Err(format!(
-            "{} bytes; images over 5 MB are not sent",
+            "{} bytes; images over 5 MB once encoded (about 3.75 MB on disk) are not sent",
             meta.len()
         ));
     }
@@ -186,6 +188,20 @@ mod tests {
         );
         let block = load(&p).unwrap();
         assert_eq!(block["source"]["media_type"], "image/png");
+    }
+
+    #[test]
+    fn the_size_cap_keeps_the_base64_data_within_5_mb() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("big.png");
+        let at = usize::try_from(MAX_IMAGE).unwrap();
+        std::fs::write(&p, vec![0u8; at]).unwrap();
+        let block = load(&p).unwrap();
+        let data = block["source"]["data"].as_str().unwrap();
+        assert!(data.len() <= 5_000_000, "{}", data.len());
+        std::fs::write(&p, vec![0u8; at + 1]).unwrap();
+        let e = load(&p).unwrap_err();
+        assert!(e.contains("over 5 MB once encoded"), "{e}");
     }
 
     #[test]

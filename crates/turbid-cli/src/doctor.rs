@@ -286,6 +286,9 @@ async fn check_backends(report: &mut Report, resolved: &Resolved) {
             report.add(Finding::ok(format!("backend {name}: disabled")));
             continue;
         }
+        if let Some(f) = leaves_machine_finding(name, cfg) {
+            report.add(f);
+        }
         // The context fix edits the user file, so it applies only when that file is where
         // `context` comes from (a trusted repo file can set it too).
         let in_user_file =
@@ -300,6 +303,19 @@ async fn check_backends(report: &mut Report, resolved: &Resolved) {
         )
         .await;
     }
+}
+
+/// A warning for a backend whose requests leave this machine.
+fn leaves_machine_finding(name: &str, cfg: &BackendConfig) -> Option<Finding> {
+    let reason = cfg.leaves_machine()?;
+    Some(
+        Finding::warn(format!(
+            "backend {name}: runs on {reason}; what you send it leaves this machine"
+        ))
+        .hint(
+            "local-only content is never sent to it; set trusted_remote = true only for a host you control",
+        ),
+    )
 }
 
 async fn check_backend(
@@ -1445,7 +1461,40 @@ mod tests {
             slots,
             enabled: true,
             api_key_env: None,
+            trusted_remote: false,
         }
+    }
+
+    #[test]
+    fn a_backend_off_the_machine_gets_a_warning() {
+        let local = backend_cfg(
+            BackendKind::Ollama,
+            "http://127.0.0.1:1",
+            "qwen3:8b",
+            8192,
+            1,
+        );
+        assert!(leaves_machine_finding("q", &local).is_none());
+        let cloud = backend_cfg(
+            BackendKind::Ollama,
+            "http://127.0.0.1:1",
+            "gpt-oss:cloud",
+            8192,
+            1,
+        );
+        let f = leaves_machine_finding("c", &cloud).unwrap();
+        assert_eq!(f.mark, Mark::Warn);
+        assert_eq!(
+            f.text,
+            "backend c: runs on an Ollama cloud model; what you send it leaves this machine"
+        );
+        let lan = backend_cfg(BackendKind::Vllm, "http://10.0.0.2:8000", "m", 8192, 1);
+        assert!(
+            leaves_machine_finding("l", &lan)
+                .unwrap()
+                .text
+                .contains("another host")
+        );
     }
 
     /// A `/v1/messages` mock that expects the 1-token probe `n` times.

@@ -426,6 +426,29 @@ async fn a_bang_command_past_its_time_is_stopped_with_its_children() {
     assert_eq!((out.as_str(), code), ("hi\nerr\n", Some(3)));
 }
 
+/// A `!` command with huge output finishes, and only a bounded part of its output is kept.
+#[tokio::test]
+async fn a_bang_command_with_huge_output_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (out, code) = turbid_chat::run::run_shell(
+        "yes | head -c 50000000; yes e | head -c 5000000 >&2",
+        dir.path(),
+        std::time::Duration::from_secs(60),
+    )
+    .await;
+    assert_eq!(code, Some(0), "{}", &out[out.len().saturating_sub(200)..]);
+    assert!(
+        out.len() <= 2 * turbid_chat::parity::SHELL_MAX + 200,
+        "{}",
+        out.len()
+    );
+    assert!(
+        out.contains("output cut at 30 KB"),
+        "{}",
+        &out[out.len() - 200..]
+    );
+}
+
 /// The window reported for a model: matched to the chat's model by name or prefix, kept when a
 /// result reports none, forgotten when the model changes.
 #[test]

@@ -4,6 +4,7 @@
 //! architecture (docs/specs/2026-12-10-turbid-architecture.md). Behaviour lives in the
 //! modules each plan task owns.
 
+pub mod budget;
 pub mod chat_keys;
 pub mod claude_plugins;
 pub mod client;

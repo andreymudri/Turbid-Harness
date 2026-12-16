@@ -30,10 +30,14 @@ check() {
 }
 
 bench() {
-  step "bench: build"
-  "${cargo[@]}" build --locked -j "$jobs" --release -p turbid-cli
+  # Startup is measured on the static musl build, the binary that ships (as in CI).
+  local musl=x86_64-unknown-linux-musl
+  step "bench: build ($musl)"
+  rustup target list --installed | grep -qx "$musl" || rustup target add "$musl"
+  "${cargo[@]}" build --locked -j "$jobs" --release --target "$musl" -p turbid-cli
   step "bench: run"
-  TURBID_BENCH_REQUIRE_CLI=1 "${cargo[@]}" test --locked -j "$jobs" --release \
+  TURBID_BENCH_REQUIRE_CLI=1 TURBID_BENCH_CLI="${CARGO_TARGET_DIR:-target}/$musl/release/turbid" \
+    "${cargo[@]}" test --locked -j "$jobs" --release \
     -p turbid-daemon --test bench -- --ignored --nocapture
 }
 

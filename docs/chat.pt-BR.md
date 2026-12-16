@@ -131,14 +131,15 @@ na fila e sai quando o Claude Code estiver pronto.
 | Ctrl+Z | suspende; `fg` retoma |
 | Ctrl+K / Ctrl+Y | recorta do cursor até o fim da linha / cola o que foi recortado (Ctrl+U e Ctrl+W também recortam) |
 | Ctrl+_ (ou Ctrl+/) | desfaz a última edição do campo |
-| Ctrl+S | guarda o rascunho e limpa o campo; Ctrl+S com o campo vazio traz de volta |
+| Ctrl+S | guarda o rascunho e limpa o campo; Ctrl+S com o campo vazio traz de volta o último (vários rascunhos se empilham) |
 | Ctrl+G | edita o campo no `$VISUAL` ou `$EDITOR` (senão `vi`), rodado pelo `sh` como o git faz; Ctrl+C lá é do editor, Ctrl+Z suspende o editor e o chat juntos |
 | `!comando` | roda o comando na pasta do projeto, sem o terminal (um pedido de senha falha em vez de ler suas teclas); é parado junto com tudo o que iniciou após 120 s; a saída vai junto com a sua próxima mensagem. Enquanto a entrada começa com `!`, a caixa fica roxa e mostra `bash mode`; apague o `!` para sair |
 
 Ctrl+T, Ctrl+R, Ctrl+F, Ctrl+O, Alt+P, Ctrl+S, Ctrl+_, Ctrl+K, Ctrl+Y, Ctrl+G, F2 e Ctrl+V
 podem ir para outras teclas em `[chat.keys]` (veja [configuration.pt-BR.md](configuration.pt-BR.md#chat));
 o `/help` lista as teclas em uso. Enter, Esc, Ctrl+C, Ctrl+D, Ctrl+Z, as setas, as teclas Emacs
-do campo e o painel de permissão ficam como estão.
+do campo e o painel de permissão ficam como estão, assim como Ctrl+M, Ctrl+I, Ctrl+[ e Ctrl+H,
+que o terminal envia como Enter, Tab, Esc e Backspace.
 
 Pedidos de permissão aceitam y (permite), n ou Esc (nega), o número de uma opção listada, ou as
 setas e Enter. Um pedido que acabou de
@@ -156,8 +157,8 @@ ele. O que o Claude ainda estava escrevendo é cortado pela troca.
   para você.
 - **Imagens**: cole o caminho de um arquivo png, jpg, gif ou webp (terminais colam arquivos
   arrastados assim), ou aperte Ctrl+V com uma imagem na área de transferência. Aparece um chip
-  `[image N]` no campo; apague o chip para descartar a imagem. Imagens acima de 5 MB são
-  recusadas.
+  `[image N]` no campo; apague o chip para descartar a imagem. Imagens acima de 5 MB depois
+  de codificadas em base64 (cerca de 3,75 MB em disco) são recusadas.
 
 ## Comandos
 
@@ -174,11 +175,11 @@ environment"), então o Turbid faz esses ele mesmo:
 | `/memory [project\|local\|user]` | abre `./CLAUDE.md`, `./CLAUDE.local.md` ou `~/.claude/CLAUDE.md` no seu editor; o Claude Code lê o arquivo na próxima vez que iniciar (`/clear` ou uma troca de rota) |
 | `/add-dir <caminho>` | reinicia o Claude Code na mesma rota e sessão com `--add-dir <caminho>`; os próximos inícios mantêm a pasta, mas uma pasta adicionada numa rota local nunca vai para o Claude; uma pasta que sumiu é pulada com um aviso |
 | `/rewind` | a lista de rewind, como Esc duas vezes: arquivos de volta para antes de uma mensagem |
-| `/review [ref]` | um modelo local revisa o `git diff HEAD` (ou o diff contra um ref) pelo daemon; os achados aparecem no chat e, com o campo vazio, preenchem o campo com "Fix these review findings: …" para você enviar ou apagar. Diffs acima de 200 KB são cortados. Nada vai para o Claude até você apertar Enter |
+| `/review [ref]` | um modelo local revisa o `git diff HEAD` (ou o diff contra um ref) pelo daemon; os achados aparecem no chat e, com o campo vazio, preenchem o campo com "Fix these review findings: …" para você enviar ou apagar. Um diff maior do que cabe no contexto do modelo local (de `backends.<nome>.context`, senão 200 KB) é cortado e a resposta avisa; arquivos não rastreados também são revisados. Nada vai para o Claude até você apertar Enter |
 | `/recap` | um modelo local resume em uma linha onde a sessão parou. Também aparece sozinho quando você volta ao terminal depois de `chat.recap_after_min` minutos fora (15 por padrão; 0 desliga) |
 | `/btw <pergunta>` | um modelo local responde uma pergunta paralela a partir da conversa recente, numa caixa que o Esc fecha; funciona com o Claude trabalhando, e nada entra na conversa nem vai para o Claude |
 | `/handoff` | um modelo local escreve uma nota de passagem (objetivo, feito, falta, arquivos); uma sessão nova começa na mesma rota com a nota no campo, para enviar ou editar. Nunca leva uma sessão local para o Claude |
-| `/diff` | um painel de tela cheia com os arquivos alterados contra o `HEAD` (`+adicionadas −removidas`) e o diff do arquivo escolhido: ↑↓ arquivo, PgUp/PgDn rola, Esc ou q fecha. Arquivos não rastreados não aparecem |
+| `/diff` | um painel de tela cheia com os arquivos alterados contra o `HEAD` (`+adicionadas −removidas`) e o diff do arquivo escolhido: ↑↓ arquivo, PgUp/PgDn rola, Esc ou q fecha. Arquivos não rastreados (e não ignorados) aparecem como novos |
 | `/stats` | um painel de tela cheia com os últimos 14 dias: tokens lidos e escritos pelo Claude (sessões desta pasta que rodaram só no Claude, dos arquivos do próprio Claude Code) e pedidos, tokens e custo evitado locais (do daemon), com totais |
 | `/fork` | continua a conversa numa sessão nova, na mesma rota (`--fork-session`); a original continua no `/resume` |
 | `/rename <nome>` | dá um nome à sessão; o `/resume` e o `/status` mostram o nome |

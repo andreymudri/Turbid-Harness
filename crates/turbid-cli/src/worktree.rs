@@ -90,7 +90,20 @@ pub fn plan(cwd: &Path, name: &str) -> anyhow::Result<(PathBuf, PathBuf, String)
             cwd.display()
         )
     })?;
-    let top = PathBuf::from(top);
+    // From inside a worktree, the new one still goes under the main checkout, not nested in
+    // the current worktree: the common git dir is the main checkout's `.git`.
+    let common = git(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()
+    .map(PathBuf::from);
+    let top = match common {
+        Some(c) if c.file_name().is_some_and(|n| n == ".git") => c
+            .parent()
+            .map_or_else(|| PathBuf::from(&top), Path::to_path_buf),
+        _ => PathBuf::from(top),
+    };
     Ok((
         top.clone(),
         top.join(DIR).join(name),
@@ -291,6 +304,19 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_worktree_made_from_inside_a_worktree_goes_under_the_main_checkout() {
+        let dir = repo();
+        let first = create(dir.path(), "first").unwrap();
+        let (top, path, _) = plan(&first.path.join("sub"), "second").unwrap();
+        let main = dir.path().canonicalize().unwrap();
+        assert_eq!(top.canonicalize().unwrap(), main);
+        assert_eq!(path, top.join(DIR).join("second"));
+        let second = create(&first.path, "second").unwrap();
+        assert!(second.path.starts_with(&top), "{}", second.path.display());
+        assert!(!first.path.join(DIR).exists());
     }
 
     #[test]

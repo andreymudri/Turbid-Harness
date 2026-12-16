@@ -102,7 +102,7 @@ the bench and `cargo deny`) on your machine at low priority, so a push only goes
 The `deny` job needs `cargo-deny` installed.
 
 Releases: a PR that sets a version without a suffix (`0.2.0`, not `0.2.0-dev`) in `Cargo.toml`
-releases it when it merges. `.github/workflows/release.yml` builds a static linux-x64 binary,
+releases it when it merges and `ci` passes on that commit of main. `.github/workflows/release.yml` builds a static linux-x64 binary,
 publishes `@andreymudri/turbid` to npm through trusted publishing (with provenance, no token),
 then tags `v<version>` and creates the GitHub Release. Before the first release, once:
 

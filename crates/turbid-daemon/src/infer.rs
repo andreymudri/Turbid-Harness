@@ -96,6 +96,37 @@ pub(crate) async fn infer(
             )
         })?
     };
+    // A prompt that cannot fit the backend's context fails up front, instead of being cut
+    // by the server without a word.
+    let configured = backend_cfg.and_then(|b| b.context);
+    let served_on = config.features.served_context;
+    let served = if served_on {
+        shared.served.last_known(&name).0
+    } else {
+        None
+    };
+    let est = crate::proxy::estimate_tokens(&req.body);
+    if let Some(limit) = crate::served_ctx::effective_limit(configured, served)
+        && est > u64::from(limit)
+    {
+        record_trace(
+            shared,
+            &req,
+            client,
+            started,
+            None,
+            Verdict::Failed,
+            Some(format!(
+                "prompt of about {est} tokens over the {limit}-token context"
+            )),
+        );
+        return Err(rpc_error(
+            RpcErrorCode::BadRequest,
+            format!(
+                "the prompt is about {est} tokens, more than the {limit}-token context of {name}; send less"
+            ),
+        ));
+    }
     let key = server_key(shared.injected, &name, backend_cfg);
     let slots = backend_cfg.map_or_else(|| backend.capabilities().slots, |b| b.slots);
 
@@ -137,7 +168,33 @@ pub(crate) async fn infer(
                 Verdict::Ok,
                 None,
             );
-            Ok(InferResponse { body, trace_id: id })
+            let prompt_tokens = usage.0;
+            let truncated = prompt_tokens > 0
+                && crate::served_ctx::truncation_suspected(prompt_tokens, served, est);
+            if truncated {
+                shared.served.invalidate(&name);
+                shared.record_incident_traced(
+                    IncidentKind::ContextTruncated,
+                    &format!("{name} context_truncated"),
+                    &format!(
+                        "local model {name}: a local server cut a prompt to its served context"
+                    ),
+                    || {
+                        Some(json!({
+                            "estimate": est,
+                            "input_tokens": prompt_tokens,
+                            "served": served,
+                            "configured": configured,
+                        }))
+                    },
+                    Some(&id),
+                );
+            }
+            Ok(InferResponse {
+                body,
+                trace_id: id,
+                truncated,
+            })
         }
         Err(err) => {
             let (code, detail) = match &err {

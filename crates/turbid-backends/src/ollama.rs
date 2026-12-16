@@ -82,14 +82,9 @@ fn thinking_off_unless_asked(mut body: Value) -> Value {
     body
 }
 
-/// Whether `model` runs on Ollama's cloud rather than the local runner: its tag is `cloud`
-/// or ends in `-cloud` (`gpt-oss:cloud`, `qwen3-coder:480b-cloud`). Its window is never in
-/// `/api/ps`.
-pub fn is_cloud(model: &str) -> bool {
-    let base = model.rsplit('/').next().unwrap_or(model);
-    base.rsplit_once(':')
-        .is_some_and(|(_, tag)| tag == "cloud" || tag.ends_with("-cloud"))
-}
+/// Whether `model` runs on Ollama's cloud rather than the local runner (its window is never
+/// in `/api/ps`).
+pub use turbid_core::config::is_cloud;
 
 /// `name` with Ollama's implied `:latest` tag added when it has no tag (a `:` after the
 /// last `/`, so a registry port is not mistaken for a tag).

@@ -223,6 +223,26 @@ impl TurbidMcp {
     }
 
     /// `explicit`, else `agents.<key>.backend`, else the first enabled backend.
+    /// Characters of input that fit `backend`'s configured context.
+    fn budget(&self, backend: &str) -> usize {
+        turbid_core::budget::budget_chars(
+            self.resolved
+                .config
+                .backends
+                .get(backend)
+                .and_then(|b| b.context),
+        )
+    }
+
+    /// Where `backend` runs when it is off this machine (see `BackendConfig::leaves_machine`).
+    fn remote_reason(&self, backend: &str) -> Option<&'static str> {
+        self.resolved
+            .config
+            .backends
+            .get(backend)
+            .and_then(|b| b.leaves_machine())
+    }
+
     fn backend_for(&self, key: &str, explicit: Option<&str>) -> anyhow::Result<String> {
         if let Some(b) = explicit {
             return Ok(b.to_owned());
@@ -284,6 +304,9 @@ impl TurbidMcp {
         if text.trim().is_empty() {
             anyhow::bail!("the local model returned no text; retry or do this step yourself");
         }
+        if resp.truncated {
+            return Ok(format!("{text}\n\n{}", turbid_core::budget::TRUNCATED_NOTE));
+        }
         Ok(text)
     }
 
@@ -322,6 +345,8 @@ impl TurbidMcp {
             max_bad_tool_calls: config.escalation.max_bad_tool_calls,
             session: self.session.clone(),
             privacy: self.privacy().cloned(),
+            remote_backend: self.remote_reason(&backend).map(str::to_owned),
+            context: config.backends.get(&backend).and_then(|b| b.context),
         };
         let vault_local_only: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let external: Vec<Arc<dyn ExternalTool>> = match vault {
@@ -330,6 +355,7 @@ impl TurbidMcp {
                 incidents: self.incidents.clone(),
                 privacy: self.privacy().cloned(),
                 local_only: vault_local_only.clone(),
+                remote: self.remote_reason(&backend).map(str::to_owned),
             })],
             None => Vec::new(),
         };
@@ -393,7 +419,9 @@ impl TurbidMcp {
                         true
                     }
                 };
-                if !local || self.resolved.config.privacy.allow_summaries {
+                let allowed = self.resolved.config.privacy.allow_summaries
+                    && self.remote_reason(&backend).is_none();
+                if !local || allowed {
                     kept.push(hit);
                 }
             }
@@ -467,7 +495,10 @@ impl TurbidMcp {
                 private.push(source);
             }
         }
-        let allow = self.resolved.config.privacy.allow_summaries;
+        let backend = self.backend_for("summarize", None)?;
+        // A model off this machine never gets local-only content, summaries allowed or not.
+        let allow =
+            self.resolved.config.privacy.allow_summaries && self.remote_reason(&backend).is_none();
         if !private.is_empty() && !allow {
             return Ok(withheld(&private));
         }
@@ -475,20 +506,25 @@ impl TurbidMcp {
         if let Some(focus) = optional_str(args, "focus") {
             content.push_str(&format!("Focus on: {focus}\n\n"));
         }
+        let budget = self.budget(&backend);
         if let Some(path) = path {
             self.check_file_tools()?;
             let sandbox = turbid_agents::tools::Sandbox::new(&self.root)?
-                .with_privacy(self.privacy().cloned());
-            let input = json!({"path": path});
-            let read = tokio::task::spawn_blocking(move || sandbox.call("read", &input))
+                .with_privacy(self.privacy().cloned())
+                .with_remote_backend(self.remote_reason(&backend));
+            let room = budget
+                .saturating_sub(content.len() + path.len() + 8)
+                .max(1024);
+            let p = path.clone();
+            let read = tokio::task::spawn_blocking(move || sandbox.read_whole(&p, room))
                 .await?
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             content.push_str(&format!("File {path}:\n{read}\n"));
         }
         if let Some(text) = text {
-            content.push_str(&text);
+            let room = budget.saturating_sub(content.len()).max(1024);
+            content.push_str(&turbid_core::budget::head_and_tail(&text, room).0);
         }
-        let backend = self.backend_for("summarize", None)?;
         let summary = self
             .complete(backend, "local_summarize", Some(SUMMARIZE_SYSTEM), content)
             .await?;
@@ -520,7 +556,20 @@ impl TurbidMcp {
         }
         let mut task = String::from("Review the following change.\n");
         if let Some(diff) = diff {
-            task.push_str(&format!("\nDiff:\n```diff\n{diff}\n```\n"));
+            let budget = self.budget(&self.backend_for("review", None)?);
+            if diff.len() > budget {
+                let mut end = budget;
+                while !diff.is_char_boundary(end) {
+                    end -= 1;
+                }
+                task.push_str(&format!(
+                    "\nDiff:\n```diff\n{}\n```\n(The diff was cut at {} KB to fit the local model's context; review what is here.)\n",
+                    &diff[..end],
+                    budget / 1024
+                ));
+            } else {
+                task.push_str(&format!("\nDiff:\n```diff\n{diff}\n```\n"));
+            }
         }
         if !paths.is_empty() {
             task.push_str(&format!(
@@ -885,6 +934,8 @@ struct VaultSearch {
     privacy: Option<Arc<PrivacyGuard>>,
     /// `vault:<note>` for every local-only note among the hits so far.
     local_only: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Where the agent's model runs when it is off this machine: local-only hits are left out.
+    remote: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -908,6 +959,32 @@ impl ExternalTool for VaultSearch {
     async fn call(&self, input: Value) -> anyhow::Result<String> {
         match self.vault.call("vault_search", input.clone()).await {
             Ok(out) => {
+                if let (Some(guard), Some(reason)) = (&self.privacy, &self.remote) {
+                    // The model is off this machine: local-only hits are not sent at all.
+                    let mut kept = Vec::new();
+                    let mut left_out = 0usize;
+                    for hit in parse_hits(&out, u32::MAX) {
+                        match note_privacy(&self.vault, guard, &hit.path).await {
+                            Ok(false) => kept.push(hit),
+                            Ok(true) => left_out += 1,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "could not check a vault hit for local-only content; leaving it out");
+                                left_out += 1;
+                            }
+                        }
+                    }
+                    if left_out == 0 {
+                        return Ok(out);
+                    }
+                    let mut text: String = kept
+                        .iter()
+                        .map(|h| format!("{}:{}: {}\n", h.path, h.line, h.snippet))
+                        .collect();
+                    text.push_str(&format!(
+                        "({left_out} local-only notes left out: the model runs on {reason})"
+                    ));
+                    return Ok(text);
+                }
                 if let Some(guard) = &self.privacy {
                     for hit in parse_hits(&out, u32::MAX) {
                         match note_privacy(&self.vault, guard, &hit.path).await {

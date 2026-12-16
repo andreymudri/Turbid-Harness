@@ -426,8 +426,9 @@ impl Engine {
 
         let (line_tx, lines) = mpsc::channel(1024);
         tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut raw = Vec::new();
+            while let Some(line) = next_line_lossy(&mut reader, &mut raw).await {
                 if line_tx.send(line).await.is_err() {
                     break;
                 }
@@ -437,8 +438,9 @@ impl Engine {
         if let Some(pipe) = stderr_pipe {
             let buf = Arc::clone(&stderr);
             tokio::spawn(async move {
-                let mut reader = BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                let mut reader = BufReader::new(pipe);
+                let mut raw = Vec::new();
+                while let Some(line) = next_line_lossy(&mut reader, &mut raw).await {
                     if let Ok(mut q) = buf.lock() {
                         if q.len() == STDERR_LINES {
                             q.pop_front();
@@ -547,5 +549,54 @@ async fn stop(c: &mut Child) {
         .is_err()
     {
         let _ = c.proc.kill().await;
+    }
+}
+
+/// The next line of `r`, with invalid UTF-8 replaced instead of ending the stream (as
+/// `Lines::next_line` does). `None` only at EOF or on an I/O error.
+pub async fn next_line_lossy(
+    r: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    buf: &mut Vec<u8>,
+) -> Option<String> {
+    buf.clear();
+    match r.read_until(b'\n', buf).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => {
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+            }
+            Some(String::from_utf8_lossy(buf).into_owned())
+        }
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::next_line_lossy;
+
+    #[tokio::test]
+    async fn invalid_utf8_does_not_end_the_stream() {
+        let mut r = tokio::io::BufReader::new(&b"ok\n\xff\xfe bad\r\nafter\nlast"[..]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            next_line_lossy(&mut r, &mut buf).await.as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            next_line_lossy(&mut r, &mut buf).await.as_deref(),
+            Some("\u{fffd}\u{fffd} bad")
+        );
+        assert_eq!(
+            next_line_lossy(&mut r, &mut buf).await.as_deref(),
+            Some("after")
+        );
+        assert_eq!(
+            next_line_lossy(&mut r, &mut buf).await.as_deref(),
+            Some("last")
+        );
+        assert_eq!(next_line_lossy(&mut r, &mut buf).await, None);
     }
 }

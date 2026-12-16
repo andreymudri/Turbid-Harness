@@ -257,17 +257,36 @@ pub fn classify(routes: &[String], custom_endpoint: bool) -> SessionRoute {
 
 /// The user and assistant text of a session, in order, at most `max` items (the latest).
 pub fn history(path: &Path, max: usize) -> Vec<HistoryItem> {
+    history_capped(path, max, MAX_SCAN)
+}
+
+/// [`history`] reading at most the last `max_scan` bytes of the file.
+pub fn history_capped(path: &Path, max: usize, max_scan: u64) -> Vec<HistoryItem> {
+    use std::io::{Seek as _, SeekFrom};
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Vec::new();
     };
-    if !meta.is_file() || meta.len() > MAX_SCAN {
+    if !meta.is_file() {
         return Vec::new();
     }
-    let Ok(f) = std::fs::File::open(path) else {
+    let Ok(mut f) = std::fs::File::open(path) else {
         return Vec::new();
     };
+    // A big session: only its end, where the latest messages are. The first line read there
+    // is most likely cut, so it is skipped.
+    let cut = meta.len() > max_scan;
+    if cut && f.seek(SeekFrom::Start(meta.len() - max_scan)).is_err() {
+        return Vec::new();
+    }
+    let mut lines = BufReader::new(f)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .map(|l| String::from_utf8_lossy(&l).into_owned());
+    if cut {
+        lines.next();
+    }
     let mut out = Vec::new();
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
+    for line in lines {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -303,5 +322,36 @@ pub fn age(modified: SystemTime, now: SystemTime) -> String {
         60..3600 => format!("{}m", s / 60),
         3600..86400 => format!("{}h", s / 3600),
         _ => format!("{}d", s / 86400),
+    }
+}
+
+#[cfg(test)]
+mod capped_history_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_over_the_scan_size_shows_its_latest_messages() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("s.jsonl");
+        let text: String = (0..100)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({"type": "user", "message": {"role": "user",
+                        "content": format!("message {i:03}")}})
+                )
+            })
+            .collect();
+        std::fs::write(&path, &text).unwrap_or_else(|e| panic!("{e}"));
+        let all = history_capped(&path, 1000, u64::MAX);
+        assert_eq!(all.len(), 100);
+        let tail = history_capped(&path, 1000, 1000);
+        assert!(!tail.is_empty() && tail.len() < 100, "{}", tail.len());
+        assert_eq!(tail.last(), Some(&HistoryItem::User("message 099".into())));
+        // The first, partial line is skipped, not misread.
+        assert!(
+            tail.iter()
+                .all(|h| matches!(h, HistoryItem::User(t) if t.starts_with("message ")))
+        );
     }
 }

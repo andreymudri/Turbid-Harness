@@ -787,6 +787,7 @@ mod tests {
                 let resp = InferResponse {
                     body: serde_json::json!({"content": [{"type": "text", "text": "hi"}]}),
                     trace_id: "t-1".into(),
+                    truncated: false,
                 };
                 (vec![ok(req.id, serde_json::to_value(resp).unwrap())], false)
             }),

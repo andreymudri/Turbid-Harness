@@ -102,6 +102,27 @@ fn the_first_at_lists_the_files_once_and_the_menu_completes_a_path() {
 }
 
 #[test]
+fn the_file_list_is_listed_again_after_a_turn() {
+    let mut s = ready();
+    typed(&mut s, "@");
+    update(&mut s, Msg::Files(vec!["a.rs".into()]));
+    update(&mut s, key(KeyCode::Esc));
+    s.input.clear();
+    update(
+        &mut s,
+        line(
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok", "session_id": "s"}),
+        ),
+    );
+    assert!(
+        s.files.is_none(),
+        "files Claude made in the turn show at the next @"
+    );
+    let fx = typed(&mut s, "@");
+    assert!(fx.iter().any(|e| matches!(e, Effect::LoadFiles)), "{fx:?}");
+}
+
+#[test]
 fn esc_closes_the_file_menu_until_the_text_changes() {
     let mut s = ready();
     typed(&mut s, "@");

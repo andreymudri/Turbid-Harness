@@ -450,8 +450,15 @@ fn workspace_dir() -> PathBuf {
         .to_path_buf()
 }
 
-/// The built `turbid` binary of this profile, when it exists.
+/// The built `turbid` binary: `TURBID_BENCH_CLI` when set, relative to the workspace (CI
+/// points it at the static musl build that ships), else the one of this profile, when it
+/// exists.
 fn turbid_binary() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TURBID_BENCH_CLI").filter(|p| !p.is_empty()) {
+        // cargo runs this test from the package folder: a relative path is the workspace's.
+        let bin = workspace_dir().join(PathBuf::from(p));
+        return bin.is_file().then_some(bin);
+    }
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {

@@ -29,6 +29,12 @@ pub struct AgentSpec {
     /// When set (only while `features.privacy_routing` is on), `read` and `grep` results
     /// from `local_only` files record fingerprints in its store (ADR-019).
     pub privacy: Option<std::sync::Arc<PrivacyGuard>>,
+    /// Where the backend runs when it is off this machine (`BackendConfig::leaves_machine`):
+    /// the tools then leave local-only files out.
+    pub remote_backend: Option<String>,
+    /// The backend's context in tokens, when known: older tool results are elided to keep
+    /// each request inside it.
+    pub context: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +97,9 @@ pub async fn run(
     task: &str,
     external: &[std::sync::Arc<dyn ExternalTool>],
 ) -> anyhow::Result<AgentOutcome> {
-    let sandbox = tools::Sandbox::new(&spec.root)?.with_privacy(spec.privacy.clone());
+    let sandbox = tools::Sandbox::new(&spec.root)?
+        .with_privacy(spec.privacy.clone())
+        .with_remote_backend(spec.remote_backend.as_deref());
 
     let mut definitions = Vec::new();
     for name in tools::BUILTIN_TOOLS {
@@ -123,6 +131,8 @@ pub async fn run(
     let mut repaired = 0u32;
     let mut repair_ids = 0u32;
     let mut nudged = false;
+    let mut prompt_cut = false;
+    let overhead = spec.system.len() + Value::Array(definitions.clone()).to_string().len();
 
     loop {
         if steps >= spec.max_steps {
@@ -142,6 +152,7 @@ pub async fn run(
                 )
             });
         }
+        fit_context(&mut messages, overhead, spec.context);
         let mut body = json!({
             "system": spec.system,
             "messages": messages,
@@ -164,6 +175,7 @@ pub async fn run(
             .await?;
         steps += 1;
         trace_ids.push(resp.trace_id);
+        prompt_cut |= resp.truncated;
 
         let content = resp.body["content"].as_array().cloned().unwrap_or_default();
         let text = content
@@ -237,6 +249,14 @@ pub async fn run(
                 }
                 messages.push(json!({"role": "user", "content": NUDGE}));
                 continue;
+            }
+            let mut text = text;
+            if truncated && !text.trim().is_empty() {
+                text.push_str("\n\n[answer cut: the model hit its token limit]");
+            }
+            if prompt_cut {
+                text.push_str("\n\n");
+                text.push_str(turbid_core::budget::TRUNCATED_NOTE);
             }
             return Ok(AgentOutcome {
                 text,
@@ -329,6 +349,60 @@ pub async fn run(
     }
 }
 
+/// Keep a request inside the backend's context: 75% of what the context leaves after the
+/// answer's `MAX_TOKENS`, at about 4 characters a token. The oldest tool results are
+/// elided first; the task (first message) and the latest results are kept, and the latest
+/// are cut to their head and tail only when they alone are too big.
+fn fit_context(messages: &mut [Value], overhead: usize, context: Option<u32>) {
+    let Some(context) = context else { return };
+    let limit = (context.saturating_sub(MAX_TOKENS) as usize) * 4 * 3 / 4;
+    let size = |m: &[Value]| overhead + serde_json::to_string(m).map_or(0, |s| s.len());
+    let last = messages.len().saturating_sub(1);
+    for i in 1..last {
+        if size(messages) <= limit {
+            return;
+        }
+        let Some(blocks) = messages[i]["content"].as_array_mut() else {
+            continue;
+        };
+        for b in blocks.iter_mut().filter(|b| b["type"] == "tool_result") {
+            let n = b["content"].as_str().map_or(0, str::len);
+            if n > 200 {
+                b["content"] = Value::String(format!(
+                    "[elided to fit the context: {n} bytes; call the tool again if you need it]"
+                ));
+            }
+        }
+    }
+    for _ in 0..4 {
+        let total = size(messages);
+        if total <= limit || last == 0 {
+            return;
+        }
+        let excess = total - limit;
+        let Some(blocks) = messages[last]["content"].as_array_mut() else {
+            return;
+        };
+        let Some(b) = blocks
+            .iter_mut()
+            .filter(|b| b["type"] == "tool_result")
+            .max_by_key(|b| b["content"].as_str().map_or(0, str::len))
+        else {
+            return;
+        };
+        let text = b["content"].as_str().unwrap_or_default().to_owned();
+        // JSON escapes make the serialized text longer than the string; cut a margin more.
+        let target = text
+            .len()
+            .saturating_sub(excess + excess / 4 + 256)
+            .max(1024);
+        if target >= text.len() {
+            return;
+        }
+        b["content"] = Value::String(turbid_core::budget::head_and_tail(&text, target).0);
+    }
+}
+
 fn stopped(
     partial: String,
     note: String,
@@ -389,15 +463,21 @@ mod tests {
                 seen.push(req);
                 seen.len()
             };
-            let body = self
+            let mut body = self
                 .replies
                 .lock()
                 .unwrap()
                 .pop_front()
                 .ok_or_else(|| anyhow::anyhow!("script ran out"))?;
+            // `"_truncated": true` in a scripted reply plays the daemon's truncation flag.
+            let truncated = body
+                .as_object_mut()
+                .and_then(|o| o.remove("_truncated"))
+                .is_some_and(|v| v == true);
             Ok(InferResponse {
                 body,
                 trace_id: format!("t{n}"),
+                truncated,
             })
         }
     }
@@ -437,6 +517,8 @@ mod tests {
             max_bad_tool_calls: 2,
             session: Some("s1".into()),
             privacy: None,
+            remote_backend: None,
+            context: None,
         }
     }
 
@@ -469,6 +551,84 @@ mod tests {
         }
         assert!(builtin("write").is_none());
         assert!(builtin("explore").unwrap().0.contains("path:line"));
+    }
+
+    #[tokio::test]
+    async fn old_tool_results_are_elided_to_fit_the_context() {
+        let dir = repo();
+        let big: String = (1..=300)
+            .map(|i| format!("line {i} {}\n", "z".repeat(150)))
+            .collect();
+        std::fs::write(dir.path().join("src/a.txt"), &big).unwrap();
+        std::fs::write(dir.path().join("src/b.txt"), &big).unwrap();
+        let inf = Scripted::new(vec![
+            tool_use("tu_1", "read", json!({"path": "src/a.txt"})),
+            tool_use("tu_2", "read", json!({"path": "src/b.txt"})),
+            text("done"),
+        ]);
+        let mut sp = spec(dir.path());
+        // (16384 - 4096) tokens * 4 chars * 75% = 36,864 characters for the whole request.
+        sp.context = Some(16_384);
+        let out = run(&inf, &sp, "compare a and b", &[]).await.unwrap();
+        assert_eq!(out.text, "done");
+        let reqs = inf.requests();
+        let last = &reqs[2].body;
+        let size = last["messages"].to_string().len()
+            + last["system"].as_str().unwrap().len()
+            + last["tools"].to_string().len();
+        assert!(size <= 36_864, "{size}");
+        let first_result = &last["messages"][2]["content"][0]["content"];
+        assert!(
+            first_result
+                .as_str()
+                .unwrap()
+                .starts_with("[elided to fit the context:"),
+            "{first_result}"
+        );
+        // The latest result is kept.
+        assert!(
+            last_message(&reqs[2])["content"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("line 1 ")
+        );
+        assert_eq!(last["messages"][0]["content"], "compare a and b");
+        // Without a context nothing is elided.
+        let inf = Scripted::new(vec![
+            tool_use("tu_1", "read", json!({"path": "src/a.txt"})),
+            tool_use("tu_2", "read", json!({"path": "src/b.txt"})),
+            text("done"),
+        ]);
+        run(&inf, &spec(dir.path()), "compare", &[]).await.unwrap();
+        assert!(!inf.requests()[2].body.to_string().contains("[elided"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_by_max_tokens_or_a_cut_prompt_says_so() {
+        let dir = repo();
+        let cut = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "the answer starts"}],
+            "stop_reason": "max_tokens"
+        });
+        let inf = Scripted::new(vec![tool_use("tu_1", "list", json!({})), cut]);
+        let out = run(&inf, &spec(dir.path()), "q", &[]).await.unwrap();
+        assert_eq!(out.stopped, StopReason::Done);
+        assert_eq!(
+            out.text,
+            "the answer starts\n\n[answer cut: the model hit its token limit]"
+        );
+
+        let mut flagged = tool_use("tu_1", "list", json!({}));
+        flagged["_truncated"] = json!(true);
+        let inf = Scripted::new(vec![flagged, text("fine")]);
+        let out = run(&inf, &spec(dir.path()), "q", &[]).await.unwrap();
+        assert!(out.text.starts_with("fine"), "{}", out.text);
+        assert!(
+            out.text.ends_with(turbid_core::budget::TRUNCATED_NOTE),
+            "{}",
+            out.text
+        );
     }
 
     #[tokio::test]

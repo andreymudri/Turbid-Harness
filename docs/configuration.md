@@ -109,6 +109,7 @@ No backends by default; `turbid init` writes one for the server it finds.
 | `slots` | `1` | How many requests it runs at once (at least 1) |
 | `enabled` | `true` | Set `false` to keep a backend declared but unused |
 | `api_key_env` | none | `vllm`, `sglang`, `lm-studio`: environment variable whose value is sent as `Authorization: Bearer <key>` (nothing when unset or empty) |
+| `trusted_remote` | `false` | A backend on another host that you control. Local-only content never goes to a backend that leaves this machine: an `anthropic` backend, an Ollama cloud model (`:cloud`, `-cloud`), or a URL that is not `localhost`, a loopback address or `unix:`. Set it to `true` to let local-only content go to such a host anyway; it does not apply to cloud models |
 
 ### `[[routes]]`
 
@@ -323,7 +324,8 @@ stash = "alt+s"
 | `manage` | `f2` | `image` | `ctrl+v` |
 
 An unknown action, a key that does not parse, two actions on one key, or one of the chat's
-fixed keys is an error: Ctrl+C/D/Z/J/A/E/U/W, Alt+B/F/,/./</>, and any key without Ctrl or Alt
+fixed keys is an error: Ctrl+C/D/Z/J/A/E/U/W, Ctrl+M/I/[/H (terminals send them as Enter,
+Tab, Esc and Backspace), Alt+B/F/,/./</>, and any key without Ctrl or Alt
 except F1–F12. `turbid config check` reports these; the chat starts with the defaults and a
 warning.
 

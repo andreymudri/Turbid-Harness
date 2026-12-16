@@ -2,10 +2,11 @@
 //! `/stats` (14 days of Claude and local use). The data is gathered off the UI loop.
 
 use crate::diff::{Change, MAX_READ};
-use crate::sessions::{SessionRoute, list_with_journal};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// An open panel.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,87 +60,257 @@ pub const STATS_DAYS: usize = 14;
 /// The most files `/diff` lists.
 pub const MAX_FILES: usize = 200;
 
-/// The changes of the working tree against `HEAD`, from `git` in `cwd`.
-pub fn load_diff(cwd: &Path) -> Result<Vec<FileDiff>, String> {
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .map_err(|e| format!("Could not run git: {e}"))
+/// How long one `git` call of `/diff` or `/review` may take before it is stopped.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run `cmd` with `stdin` fed to it, killing it at `timeout`, so a hung command (a git
+/// lock, a network filesystem) does not hang the panel or `/review` forever.
+pub fn run_with_timeout(
+    mut cmd: std::process::Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    what: &str,
+) -> Result<Output, String> {
+    use std::io::{Read as _, Write as _};
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not run {what}: {e}"))?;
+    if let (Some(data), Some(mut w)) = (stdin, child.stdin.take()) {
+        let data = data.to_vec();
+        std::thread::spawn(move || {
+            let _ = w.write_all(&data);
+        });
+    }
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
     };
-    let out = git(&["diff", "HEAD", "--numstat", "--no-renames", "-z"])?;
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{what} took longer than {} s and was stopped",
+                    timeout.as_secs_f64()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("Could not run {what}: {e}")),
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
+/// `git args` in `cwd`, stopped at [`GIT_TIMEOUT`].
+pub fn git_run(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args).current_dir(cwd);
+    run_with_timeout(cmd, stdin, GIT_TIMEOUT, &format!("git {}", args.join(" ")))
+}
+
+/// The repository's top folder, or `cwd` when git cannot say.
+pub fn toplevel(cwd: &Path) -> PathBuf {
+    git_run(cwd, &["rev-parse", "--show-toplevel"], None)
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or_else(
+            || cwd.to_path_buf(),
+            |o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim_end()),
+        )
+}
+
+/// Files git does not track and does not ignore, relative to the repo's top folder `top`.
+pub fn untracked(top: &Path) -> Vec<String> {
+    git_run(
+        top,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        None,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The contents at `HEAD` of `paths`, with two `git cat-file` calls whatever their number:
+/// one asks the sizes, one reads only the objects up to [`MAX_READ`]. A path missing at `HEAD`
+/// maps to `Some(empty)`; one too large to read maps to `None`.
+fn head_contents(top: &Path, paths: &[&str]) -> Vec<Option<Vec<u8>>> {
+    let mut result = vec![Some(Vec::new()); paths.len()];
+    // A path with a newline cannot go through the batch protocol; it shows as new.
+    let asked: Vec<usize> = (0..paths.len())
+        .filter(|&i| !paths[i].contains('\n'))
+        .collect();
+    if asked.is_empty() {
+        return result;
+    }
+    let query: String = asked
+        .iter()
+        .map(|&i| format!("HEAD:{}\n", paths[i]))
+        .collect();
+    let Ok(sizes) = git_run(top, &["cat-file", "--batch-check"], Some(query.as_bytes())) else {
+        return result;
+    };
+    let sizes = String::from_utf8_lossy(&sizes.stdout).into_owned();
+    let mut wanted = Vec::new();
+    for (&i, line) in asked.iter().zip(sizes.lines()) {
+        // "<oid> <type> <size>", or "<name> missing".
+        let parts: Vec<&str> = line.split(' ').collect();
+        if let [oid, "blob", size] = parts[..] {
+            match size.parse::<u64>() {
+                Ok(n) if n <= MAX_READ => wanted.push((i, oid.to_owned())),
+                _ => result[i] = None,
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return result;
+    }
+    let query: String = wanted.iter().map(|(_, oid)| format!("{oid}\n")).collect();
+    let Ok(out) = git_run(top, &["cat-file", "--batch"], Some(query.as_bytes())) else {
+        return result;
+    };
+    // Each object: "<oid> <type> <size>\n<content>\n".
+    let bytes = out.stdout;
+    let mut at = 0;
+    for (i, _) in wanted {
+        let Some(nl) = bytes[at..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&bytes[at..at + nl]).into_owned();
+        at += nl + 1;
+        let Some(size) = header
+            .rsplit(' ')
+            .next()
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            break;
+        };
+        if at + size > bytes.len() {
+            break;
+        }
+        result[i] = Some(bytes[at..at + size].to_vec());
+        at += size + 1;
+    }
+    result
+}
+
+/// The changes of the working tree against `HEAD`, from `git` in `cwd`, untracked files
+/// included as new files.
+pub fn load_diff(cwd: &Path) -> Result<Vec<FileDiff>, String> {
+    let out = git_run(
+        cwd,
+        &["diff", "HEAD", "--numstat", "--no-renames", "-z"],
+        None,
+    )?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("git diff HEAD failed: {}", err.trim()));
     }
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     // The paths are the repo root's, whatever folder the chat runs in.
-    let top = git(&["rev-parse", "--show-toplevel"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map_or_else(
-            || cwd.to_path_buf(),
-            |o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim_end()),
-        );
-    let mut files = Vec::new();
+    let top = toplevel(cwd);
     // With -z, each entry is "added\tremoved\tpath\0".
-    for entry in text.split('\0').filter(|e| !e.is_empty()).take(MAX_FILES) {
-        let mut parts = entry.splitn(3, '\t');
-        let (Some(a), Some(r), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        let added = a.parse().unwrap_or(0);
+    let mut entries: Vec<(String, String, String)> = text
+        .split('\0')
+        .filter(|e| !e.is_empty())
+        .filter_map(|entry| {
+            let mut parts = entry.splitn(3, '\t');
+            Some((
+                parts.next()?.to_owned(),
+                parts.next()?.to_owned(),
+                parts.next()?.to_owned(),
+            ))
+        })
+        .take(MAX_FILES)
+        .collect();
+    let tracked = entries.len();
+    let room = MAX_FILES - tracked;
+    for path in untracked(&top).into_iter().take(room) {
+        entries.push((String::new(), "0".to_owned(), path));
+    }
+    let text_paths: Vec<&str> = entries[..tracked]
+        .iter()
+        .filter(|(a, _, _)| a != "-")
+        .map(|(_, _, p)| p.as_str())
+        .collect();
+    let mut olds = head_contents(&top, &text_paths).into_iter();
+
+    let mut files = Vec::new();
+    for (n, (a, r, path)) in entries.into_iter().enumerate() {
+        let is_new = n >= tracked;
         let removed = r.parse().unwrap_or(0);
+        let mut file = FileDiff {
+            path: path.clone(),
+            added: a.parse().unwrap_or(0),
+            removed,
+            change: None,
+            note: None,
+        };
         if a == "-" {
-            files.push(FileDiff {
-                path: path.to_owned(),
-                added,
-                removed,
-                change: None,
-                note: Some("binary".to_owned()),
-            });
+            file.note = Some("binary".to_owned());
+            files.push(file);
             continue;
         }
-        let old = git(&["show", &format!("HEAD:{path}")])
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| o.stdout)
-            .unwrap_or_default();
-        let new = match crate::diff::read_current(&top.join(path).to_string_lossy()) {
+        let old = if is_new {
+            Some(Vec::new())
+        } else {
+            olds.next().unwrap_or(Some(Vec::new()))
+        };
+        let new = match crate::diff::read_current(&top.join(&path).to_string_lossy()) {
             Ok(n) => n.unwrap_or_default(),
             Err(e) => {
-                files.push(FileDiff {
-                    path: path.to_owned(),
-                    added,
-                    removed,
-                    change: None,
-                    note: Some(e),
-                });
+                file.note = Some(e);
+                files.push(file);
                 continue;
             }
         };
-        if old.len() as u64 > MAX_READ {
-            files.push(FileDiff {
-                path: path.to_owned(),
-                added,
-                removed,
-                change: None,
-                note: Some("too large to show".to_owned()),
-            });
+        let Some(old) = old else {
+            file.note = Some("too large to show".to_owned());
+            files.push(file);
             continue;
+        };
+        if is_new {
+            if new.contains('\0') {
+                file.note = Some("binary".to_owned());
+                files.push(file);
+                continue;
+            }
+            file.added = new.lines().count();
         }
-        files.push(FileDiff {
-            path: path.to_owned(),
-            added,
-            removed,
-            change: Some(Change {
-                path: path.to_owned(),
-                hunks: vec![(String::from_utf8_lossy(&old).into_owned(), new)],
-                first_line: Some(1),
-            }),
-            note: None,
+        file.change = Some(Change {
+            path: path.clone(),
+            hunks: vec![(String::from_utf8_lossy(&old).into_owned(), new)],
+            first_line: Some(1),
         });
+        files.push(file);
     }
     if files.is_empty() {
         return Err("No changes against HEAD".to_owned());
@@ -203,45 +374,116 @@ pub fn claude_usage(dir: &Path, journal: &Path, starts: &[i64], end: i64) -> Vec
     };
     let since =
         std::time::UNIX_EPOCH + std::time::Duration::from_millis(u64::try_from(first).unwrap_or(0));
+    let j = turbid_engine::Journal::open(journal).ok();
+    let ran_local = |id: &str| {
+        j.as_ref()
+            .and_then(|j| j.routes_of_session(id).ok())
+            .unwrap_or_default()
+            .iter()
+            .any(|r| r.starts_with("local:"))
+    };
     let mut seen = HashSet::new();
-    for si in list_with_journal(dir, journal) {
-        if si.route != SessionRoute::Claude || si.modified < since {
+    // Every session touched since the first day, however many and however big, with its
+    // subagents' files (`<id>/subagents/*.jsonl`) counted as part of it.
+    for (id, path) in jsonl_files(dir, since) {
+        if ran_local(&id) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&si.path) else {
+        let mut files = vec![path];
+        files.extend(
+            jsonl_files(&dir.join(&id).join("subagents"), since)
+                .into_iter()
+                .map(|(_, p)| p),
+        );
+        let mut rows = Vec::new();
+        let mut custom = false;
+        for f in &files {
+            if !usage_rows(f, first, end, &mut rows) {
+                custom = true;
+                break;
+            }
+        }
+        // Sent through a custom endpoint, maybe a local model: not Claude's use.
+        if custom {
             continue;
-        };
-        for line in text.lines() {
-            if !line.contains("\"usage\"") {
+        }
+        for (msg, ts, read, written) in rows {
+            if !msg.is_empty() && !seen.insert(msg) {
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if v["type"] != "assistant" {
-                continue;
-            }
-            let Some(ts) = v["timestamp"].as_str().and_then(parse_timestamp) else {
-                continue;
-            };
-            if ts < first || ts >= end {
-                continue;
-            }
-            let id = v["message"]["id"].as_str().unwrap_or_default().to_owned();
-            if !id.is_empty() && !seen.insert(id) {
-                continue;
-            }
-            let u = &v["message"]["usage"];
-            let get = |k: &str| u[k].as_u64().unwrap_or(0);
-            let read = get("input_tokens")
-                + get("cache_creation_input_tokens")
-                + get("cache_read_input_tokens");
             let i = starts.partition_point(|s| *s <= ts).saturating_sub(1);
             out[i].0 += read;
-            out[i].1 += get("output_tokens");
+            out[i].1 += written;
         }
     }
     out
+}
+
+/// The regular `*.jsonl` files of `dir` modified since `since`, with their stems.
+fn jsonl_files(dir: &Path, since: std::time::SystemTime) -> Vec<(String, PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .filter(|p| {
+            std::fs::symlink_metadata(p)
+                .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t >= since))
+        })
+        .filter_map(|p| Some((p.file_stem()?.to_string_lossy().into_owned(), p)))
+        .collect()
+}
+
+/// Add the usage of `path`'s assistant messages in `[first, end)` to `rows` as
+/// `(message id, time, tokens read, tokens written)`, reading line by line. False when a line
+/// shows the session went through a custom endpoint.
+fn usage_rows(path: &Path, first: i64, end: i64, rows: &mut Vec<(String, i64, u64, u64)>) -> bool {
+    use std::io::BufRead as _;
+    let Ok(f) = std::fs::File::open(path) else {
+        return true;
+    };
+    let mut r = std::io::BufReader::new(f);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return true,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if line.contains("customEndpoint") {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v["type"] == "api-request-route"
+                && v["provider"] == "customEndpoint"
+            {
+                return false;
+            }
+            continue;
+        }
+        if !line.contains("\"usage\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if v["type"] != "assistant" {
+            continue;
+        }
+        let Some(ts) = v["timestamp"].as_str().and_then(parse_timestamp) else {
+            continue;
+        };
+        if ts < first || ts >= end {
+            continue;
+        }
+        let id = v["message"]["id"].as_str().unwrap_or_default().to_owned();
+        let u = &v["message"]["usage"];
+        let get = |k: &str| u[k].as_u64().unwrap_or(0);
+        let read = get("input_tokens")
+            + get("cache_creation_input_tokens")
+            + get("cache_read_input_tokens");
+        rows.push((id, ts, read, get("output_tokens")));
+    }
 }
 
 /// The start of each of the last [`STATS_DAYS`] local days, oldest first, and the end of today.
@@ -337,6 +579,44 @@ mod tests {
     }
 
     #[test]
+    fn claude_usage_counts_subagents_big_and_many_sessions_but_not_custom_endpoints() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let d = tmp.path();
+        let user =
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": "hi"}});
+        let ts = "2026-12-14T10:00:00Z";
+        session(d, "main", &[user.clone(), reply("m1", ts, 0, 1)]);
+        let sub = d.join("main/subagents");
+        std::fs::create_dir_all(&sub).unwrap_or_else(|e| panic!("{e}"));
+        session(&sub, "agent-1", &[reply("a1", ts, 0, 10)]);
+        // Over the 32 MB `/resume` reads: still counted.
+        let pad = serde_json::json!({"type": "user", "message": {"role": "user",
+            "content": "x".repeat(33 * 1024 * 1024)}});
+        session(d, "big", &[pad, reply("b1", ts, 0, 100)]);
+        // More sessions than `/resume` lists.
+        for i in 0..60 {
+            session(
+                d,
+                &format!("many{i}"),
+                &[reply(&format!("n{i}"), ts, 0, 1000)],
+            );
+        }
+        // Sent through a custom endpoint (maybe a local model): not Claude's.
+        session(
+            d,
+            "proxied",
+            &[
+                reply("p1", ts, 0, 100_000),
+                serde_json::json!({"type": "api-request-route", "provider": "customEndpoint"}),
+            ],
+        );
+        let journal = d.join("journal.db");
+        let d14 = parse_timestamp("2026-12-14T00:00:00Z").unwrap_or_default();
+        let u = claude_usage(d, &journal, &[d14], d14 + 86_400_000);
+        assert_eq!(u, vec![(6300, 1 + 10 + 100 + 60_000)]);
+    }
+
+    #[test]
     fn the_diff_lists_changed_files_against_head() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let d = tmp.path();
@@ -383,5 +663,92 @@ mod tests {
         let files = load_diff(&d.join("sub")).unwrap_or_else(|e| panic!("{e}"));
         let c = files[0].change.as_ref().unwrap_or_else(|| panic!("a diff"));
         assert_eq!(c.hunks[0].1, "one\nTWO\nthree\n");
+    }
+
+    #[test]
+    fn a_command_past_its_time_is_stopped() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let t = std::time::Instant::now();
+        let e = run_with_timeout(cmd, None, std::time::Duration::from_millis(200), "sleep")
+            .unwrap_err();
+        assert!(e.contains("sleep took longer than"), "{e}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        let mut cmd = std::process::Command::new("cat");
+        cmd.arg("-");
+        let o = run_with_timeout(cmd, Some(b"fed"), std::time::Duration::from_secs(5), "cat")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(o.stdout, b"fed");
+    }
+
+    #[test]
+    fn the_diff_shows_untracked_files_many_files_and_skips_huge_old_ones() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let d = tmp.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(d)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        std::fs::write(d.join("big.txt"), "x\n".repeat(1_500_000))
+            .unwrap_or_else(|e| panic!("{e}"));
+        for i in 0..50 {
+            std::fs::write(d.join(format!("f{i:02}.txt")), "a\n").unwrap_or_else(|e| panic!("{e}"));
+        }
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ]);
+        std::fs::write(d.join("big.txt"), "small now\n").unwrap_or_else(|e| panic!("{e}"));
+        for i in 0..50 {
+            std::fs::write(d.join(format!("f{i:02}.txt")), "b\n").unwrap_or_else(|e| panic!("{e}"));
+        }
+        std::fs::write(d.join(".gitignore"), "ignored.txt\n").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(d.join("ignored.txt"), "no\n").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir(d.join("sub")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(d.join("sub/new.txt"), "fresh\nfile\n").unwrap_or_else(|e| panic!("{e}"));
+
+        let files = load_diff(&d.join("sub")).unwrap_or_else(|e| panic!("{e}"));
+        let big = files
+            .iter()
+            .find(|f| f.path == "big.txt")
+            .unwrap_or_else(|| panic!("big"));
+        assert_eq!(big.note.as_deref(), Some("too large to show"));
+        let changed = files
+            .iter()
+            .filter(|f| f.path.starts_with('f') && f.change.is_some())
+            .count();
+        assert_eq!(changed, 50);
+        let f = files
+            .iter()
+            .find(|f| f.path == "f07.txt")
+            .unwrap_or_else(|| panic!("f07"));
+        assert_eq!(
+            f.change.as_ref().map(|c| c.hunks[0].clone()),
+            Some(("a\n".into(), "b\n".into()))
+        );
+        let new = files
+            .iter()
+            .find(|f| f.path == "sub/new.txt")
+            .unwrap_or_else(|| panic!("untracked file missing: {files:?}"));
+        assert_eq!((new.added, new.removed), (2, 0));
+        assert_eq!(
+            new.change.as_ref().map(|c| c.hunks[0].clone()),
+            Some((String::new(), "fresh\nfile\n".into()))
+        );
+        assert!(files.iter().any(|f| f.path == ".gitignore"));
+        assert!(!files.iter().any(|f| f.path == "ignored.txt"));
     }
 }
