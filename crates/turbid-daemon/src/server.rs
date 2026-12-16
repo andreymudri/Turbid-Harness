@@ -365,12 +365,7 @@ async fn handle(shared: Arc<Shared>, stream: UnixStream) {
                 let ordered = starts_ms.len() <= turbid_core::protocol::MAX_DAY_TOTALS
                     && starts_ms.iter().zip(&ends).all(|(a, b)| a < b);
                 if ordered {
-                    let store = lock(&shared.traces);
-                    let days: anyhow::Result<Vec<_>> = starts_ms
-                        .iter()
-                        .zip(&ends)
-                        .map(|(a, b)| store.totals_between(*a, *b))
-                        .collect();
+                    let days = lock(&shared.traces).totals_for(&starts_ms, end_ms);
                     match days {
                         Ok(d) => to_value(id, &d),
                         Err(e) => err(

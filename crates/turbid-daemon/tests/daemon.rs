@@ -216,6 +216,79 @@ async fn start(backends: Vec<FakeBackend>) -> Daemon {
     start_with(backends, None, None).await
 }
 
+/// [`start`] with `extra` appended to the config file.
+async fn start_extra(backends: Vec<FakeBackend>, extra: &str) -> Daemon {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path().to_path_buf());
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::write(paths.user_config(), format!("{}\n{extra}", config(false))).unwrap();
+    let opts = options(home.path(), backends, None, None);
+    let handle = tokio::spawn(run(opts));
+    wait_for_socket(&paths.control_socket()).await;
+    Daemon {
+        home,
+        paths,
+        handle,
+    }
+}
+
+fn named(
+    name: &str,
+    reply: impl Fn() -> Result<Value, BackendError> + Send + Sync + 'static,
+) -> FakeBackend {
+    FakeBackend {
+        name: name.into(),
+        ..fake(reply)
+    }
+}
+
+const TINY: &str = "[backends.tiny]\nkind = \"ollama\"\nurl = \"http://127.0.0.1:9\"\nmodel = \"m\"\ncontext = 100\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn infer_refuses_a_prompt_larger_than_the_backends_context() {
+    let d = start_extra(vec![named("tiny", || Ok(canned()))], TINY).await;
+    let mut c = d.conn().await;
+    c.hello().await;
+    let mut m = infer_method("tiny");
+    m["params"]["body"]["messages"][0]["content"] = json!("word ".repeat(200));
+    let r = c.call(m).await;
+    let msg = r["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(r["error"]["code"], "bad_request", "{r}");
+    assert!(
+        msg.contains("more than the 100-token context of tiny; send less"),
+        "{msg}"
+    );
+    // A prompt that fits goes through, untouched.
+    let r = c.call(infer_method("tiny")).await;
+    assert_eq!(r["result"]["truncated"], false, "{r}");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn infer_flags_an_answer_whose_prompt_was_cut() {
+    // The server reports 10 input tokens for a prompt of about 1,500.
+    let reply = || {
+        let mut v = canned();
+        v["usage"]["input_tokens"] = json!(10);
+        Ok(v)
+    };
+    let d = start(vec![fake(reply)]).await;
+    let mut c = d.conn().await;
+    c.hello().await;
+    let mut m = infer_method("fake");
+    m["params"]["body"]["messages"][0]["content"] = json!("word ".repeat(1200));
+    let r = c.call(m).await;
+    assert_eq!(r["result"]["truncated"], true, "{r}");
+    let r = c
+        .call(json!({"method": "incidents", "params": {"state": "open"}}))
+        .await;
+    assert!(r.to_string().contains("context_truncated"), "{r}");
+    d.stop().await;
+}
+
 struct Conn {
     lines: Lines<BufReader<OwnedReadHalf>>,
     writer: OwnedWriteHalf,

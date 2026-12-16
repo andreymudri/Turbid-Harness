@@ -47,15 +47,21 @@ user and an assistant. Write a handoff note for a fresh session that continues t
 goal, what is done, what is left, and the files involved. Short bullet points, no preamble.";
 
 /// Diffs larger than this are cut.
-pub const MAX_DIFF: usize = 200 * 1024;
+pub const MAX_DIFF: usize = turbid_core::budget::UNKNOWN_CONTEXT_CHARS;
 
 /// How many transcript blocks a recap reads, from the end.
 const RECAP_BLOCKS: usize = 40;
 
-/// The prompt for a review of `diff` (against `base`), cut at [`MAX_DIFF`] bytes.
-pub fn review_prompt(diff: &str, base: &str) -> String {
-    let (diff, cut) = if diff.len() > MAX_DIFF {
-        let mut end = MAX_DIFF;
+/// How many characters of input fit the local model's `context` (tokens); [`MAX_DIFF`] when
+/// it is unknown (see [`turbid_core::budget::budget_chars`]).
+pub fn budget_chars(context: Option<u32>) -> usize {
+    turbid_core::budget::budget_chars(context)
+}
+
+/// The prompt for a review of `diff` (against `base`), cut at `budget` bytes.
+pub fn review_prompt(diff: &str, base: &str, budget: usize) -> String {
+    let (diff, cut) = if diff.len() > budget {
+        let mut end = budget;
         while !diff.is_char_boundary(end) {
             end -= 1;
         }
@@ -66,7 +72,7 @@ pub fn review_prompt(diff: &str, base: &str) -> String {
     let note = if cut {
         format!(
             "\n\n(The diff was cut at {} KB; review what is here.)",
-            MAX_DIFF / 1024
+            budget / 1024
         )
     } else {
         String::new()
@@ -74,36 +80,42 @@ pub fn review_prompt(diff: &str, base: &str) -> String {
     format!("Changes against {base}:\n\n```diff\n{diff}\n```{note}")
 }
 
-/// The prompt for a recap of the latest blocks, or `None` when there is no answer yet.
-/// Thinking is left out; tools appear by name only.
-pub fn recap_prompt(t: &Transcript) -> Option<String> {
+/// The prompt for a recap of the latest blocks within `budget` characters, or `None` when
+/// there is no answer yet. Thinking is left out; tools appear by name only.
+pub fn recap_prompt(t: &Transcript, budget: usize) -> Option<String> {
     let answered = t
         .blocks
         .iter()
         .any(|b| matches!(&b.kind, Kind::Assistant { text, .. } if !text.trim().is_empty()));
-    answered.then(|| context(t))
+    answered.then(|| context(t, budget))
 }
 
-/// The prompt for `/btw`: the latest blocks, then the question.
-pub fn btw_prompt(t: &Transcript, question: &str) -> String {
-    format!("{}Question: {question}", context(t))
+/// The prompt for `/btw`: the latest blocks within `budget`, then the question.
+pub fn btw_prompt(t: &Transcript, question: &str, budget: usize) -> String {
+    format!("{}Question: {question}", context(t, budget))
 }
 
-/// The latest blocks as text: user and assistant messages, tools by name.
-fn context(t: &Transcript) -> String {
+/// The latest blocks as text, at most [`RECAP_BLOCKS`] of them and `budget` characters:
+/// user and assistant messages, tools by name. Older blocks go first.
+fn context(t: &Transcript, budget: usize) -> String {
     let start = t.blocks.len().saturating_sub(RECAP_BLOCKS);
-    let mut out = String::new();
-    for b in &t.blocks[start..] {
-        match &b.kind {
-            Kind::User { text, .. } => out.push_str(&format!("User: {}\n\n", clip(text))),
-            Kind::Assistant { text, .. } => {
-                out.push_str(&format!("Assistant: {}\n\n", clip(text)));
-            }
-            Kind::Tool(tool) => out.push_str(&format!("(tool {})\n", tool.name)),
-            _ => {}
+    let mut parts: Vec<String> = Vec::new();
+    let mut used = 0;
+    for b in t.blocks[start..].iter().rev() {
+        let part = match &b.kind {
+            Kind::User { text, .. } => format!("User: {}\n\n", clip(text)),
+            Kind::Assistant { text, .. } => format!("Assistant: {}\n\n", clip(text)),
+            Kind::Tool(tool) => format!("(tool {})\n", tool.name),
+            _ => continue,
+        };
+        if used + part.len() > budget {
+            break;
         }
+        used += part.len();
+        parts.push(part);
     }
-    out
+    parts.reverse();
+    parts.concat()
 }
 
 /// One message, at most 2000 characters.
@@ -116,16 +128,40 @@ pub fn git_diff(cwd: &Path, base: &str) -> Result<String, String> {
     if base.starts_with('-') {
         return Err(format!("Not a git ref: {base}"));
     }
-    let out = std::process::Command::new("git")
-        .args(["diff", "--no-color", "--no-ext-diff", base, "--"])
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| format!("Could not run git: {e}"))?;
+    use crate::panels::{git_run, toplevel, untracked};
+    let top = toplevel(cwd);
+    let out = git_run(
+        &top,
+        &["diff", "--no-color", "--no-ext-diff", base, "--"],
+        None,
+    )?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("git diff {base} failed: {}", err.trim()));
     }
-    let diff = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut diff = String::from_utf8_lossy(&out.stdout).into_owned();
+    // Untracked files are new files to review; `git diff` leaves them out. Stop adding once
+    // the diff is past what any prompt keeps.
+    for path in untracked(&top) {
+        if diff.len() > MAX_DIFF {
+            break;
+        }
+        let args = [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-index",
+            "--",
+            "/dev/null",
+            &path,
+        ];
+        // With --no-index, exit code 1 means "there are differences".
+        if let Ok(o) = git_run(&top, &args, None)
+            && o.status.code() == Some(1)
+        {
+            diff.push_str(&String::from_utf8_lossy(&o.stdout));
+        }
+    }
     if diff.trim().is_empty() {
         return Err(format!("Nothing to review: no changes against {base}"));
     }
@@ -176,7 +212,18 @@ pub async fn ask(
     if text.trim().is_empty() {
         return Err(format!("local:{backend} returned no text"));
     }
-    Ok(text.trim().to_owned())
+    Ok(with_truncation_note(text.trim(), resp.truncated))
+}
+
+pub use turbid_core::budget::TRUNCATED_NOTE;
+
+/// `text`, with [`TRUNCATED_NOTE`] after it when `truncated`.
+pub fn with_truncation_note(text: &str, truncated: bool) -> String {
+    if truncated {
+        format!("{text}\n\n{TRUNCATED_NOTE}")
+    } else {
+        text.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -214,11 +261,56 @@ mod tests {
     #[test]
     fn a_large_diff_is_cut_on_a_char_boundary() {
         let diff = "é".repeat(MAX_DIFF);
-        let p = review_prompt(&diff, "HEAD");
+        let p = review_prompt(&diff, "HEAD", MAX_DIFF);
         assert!(p.contains("cut at 200 KB"));
         assert!(p.len() < MAX_DIFF + 200);
-        assert!(review_prompt("+x", "main").starts_with("Changes against main"));
-        assert!(!review_prompt("+x", "main").contains("cut at"));
+        assert!(review_prompt("+x", "main", MAX_DIFF).starts_with("Changes against main"));
+        assert!(!review_prompt("+x", "main", MAX_DIFF).contains("cut at"));
+    }
+
+    #[test]
+    fn a_cut_prompt_is_said_after_the_answer() {
+        assert_eq!(with_truncation_note("ok", false), "ok");
+        assert_eq!(
+            with_truncation_note("ok", true),
+            format!("ok\n\n{TRUNCATED_NOTE}")
+        );
+    }
+
+    #[test]
+    fn the_budget_follows_the_local_models_context() {
+        assert_eq!(budget_chars(None), MAX_DIFF);
+        // 8192 tokens: (8192 - 3072) * 4 * 0.9 characters.
+        assert_eq!(budget_chars(Some(8192)), 18_432);
+        // A context smaller than the reserve still leaves something.
+        assert_eq!(budget_chars(Some(2048)), 3_686);
+        let p = review_prompt(&"x".repeat(50_000), "HEAD", budget_chars(Some(8192)));
+        assert!(p.contains("cut at 18 KB"), "{}", &p[p.len() - 80..]);
+        assert!(p.len() < 18_432 + 200);
+    }
+
+    #[test]
+    fn the_session_context_keeps_the_latest_blocks_within_the_budget() {
+        let mut t = Transcript::default();
+        for i in 0..30 {
+            t.push(Kind::User {
+                text: format!("question {i} {}", "q".repeat(900)),
+                images: 0,
+                queued: false,
+                dropped: false,
+            });
+            t.push(Kind::Assistant {
+                text: format!("answer {i} {}", "a".repeat(900)),
+                streaming: false,
+            });
+        }
+        let p = recap_prompt(&t, 10_000).unwrap();
+        assert!(p.len() <= 10_000, "{}", p.len());
+        assert!(p.contains("answer 29"), "the latest stays");
+        assert!(!p.contains("question 20 "), "older ones go first");
+        let p = btw_prompt(&t, "why?", 10_000);
+        assert!(p.ends_with("Question: why?"));
+        assert!(p.len() <= 10_000 + 20);
     }
 
     #[test]
@@ -253,5 +345,13 @@ mod tests {
         git(&["add", "a.txt"]);
         let d = git_diff(tmp.path(), "HEAD").unwrap_or_else(|e| panic!("{e}"));
         assert!(d.contains("a.txt"), "{d}");
+        // Untracked files are reviewed too, as new files; from a subfolder as well.
+        std::fs::create_dir(tmp.path().join("sub")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(tmp.path().join("sub/u.txt"), "untracked line\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let d = git_diff(&tmp.path().join("sub"), "HEAD").unwrap_or_else(|e| panic!("{e}"));
+        assert!(d.contains("a.txt"), "{d}");
+        assert!(d.contains("/sub/u.txt"), "{d}");
+        assert!(d.contains("+untracked line"), "{d}");
     }
 }

@@ -496,6 +496,18 @@ pub(crate) fn decide(
                 t.name
             )));
         }
+        // The user chose this backend for the run, but local-only content still never
+        // leaves the machine.
+        if cfg.features.privacy_routing
+            && input.private
+            && cfg
+                .backends
+                .get(&t.name)
+                .and_then(|b| b.leaves_machine())
+                .is_some()
+        {
+            return Err(RouteError::PrivacyBlocked);
+        }
         if !view.available(t) {
             return Err(RouteError::NoTarget {
                 class: input.class,

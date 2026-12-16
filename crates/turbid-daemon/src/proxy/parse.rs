@@ -73,7 +73,7 @@ pub(super) fn body_text(body: &Value) -> Vec<&str> {
 }
 
 /// `ceil(chars / 4)` over the request text plus the tool schemas.
-pub(super) fn estimate_tokens(body: &Value) -> u64 {
+pub(crate) fn estimate_tokens(body: &Value) -> u64 {
     let mut chars: usize = body_text(body).iter().map(|t| t.chars().count()).sum();
     if let Some(tools) = body.get("tools") {
         chars += tools.to_string().chars().count();

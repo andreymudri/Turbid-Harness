@@ -195,10 +195,21 @@ fn double_esc_rewinds_the_files_to_before_a_message() {
     let fx = update(&mut s, key(KeyCode::Enter));
     assert_eq!(
         fx,
-        vec![Effect::Control(ControlOut::RewindFiles {
+        vec![Effect::Rewind {
             user_message_id: "u0".into()
-        })]
+        }]
     );
+    // Nothing is claimed until Claude Code answers.
+    assert!(!screen(&mut s, 100, 20).contains("Files rewound"));
+    update(&mut s, Msg::Rewound(Err("no checkpoint for u0".into())));
+    let shown = screen(&mut s, 100, 20);
+    assert!(
+        shown.contains("Rewind failed: no checkpoint for u0"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Files rewound"), "{shown}");
+    update(&mut s, Msg::Rewound(Ok(())));
+    assert!(screen(&mut s, 100, 20).contains("Files rewound to before that message"));
 }
 
 #[test]

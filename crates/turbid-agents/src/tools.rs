@@ -257,6 +257,8 @@ pub struct Sandbox {
     local_only_read: Arc<Mutex<BTreeSet<String>>>,
     /// Lines (1-based, by root-relative path) that `read` or `grep` returned (shared by clones).
     shown: Arc<Mutex<BTreeMap<String, BTreeSet<usize>>>>,
+    /// Where the model runs when it is not on this machine: local-only files are not read.
+    remote: Option<String>,
 }
 
 impl Sandbox {
@@ -273,6 +275,7 @@ impl Sandbox {
             privacy: None,
             local_only_read: Arc::default(),
             shown: Arc::default(),
+            remote: None,
         })
     }
 
@@ -282,8 +285,24 @@ impl Sandbox {
         self
     }
 
+    /// The model these tools feed runs off this machine (`reason`, such as "an Ollama cloud
+    /// model"): `read` and `grep` leave local-only files out. `None`: on this machine.
+    pub fn with_remote_backend(mut self, reason: Option<&str>) -> Self {
+        self.remote = reason.map(str::to_owned);
+        self
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Where the model runs, when `rel` is local-only and the model is off this machine.
+    fn kept_local(&self, rel: &Path) -> Option<&str> {
+        let reason = self.remote.as_deref()?;
+        self.privacy
+            .as_ref()
+            .is_some_and(|g| g.is_local_only(rel))
+            .then_some(reason)
     }
 
     /// Record `text` of `rel` with the guard, if any. A failure is a tool error: content the
@@ -429,6 +448,48 @@ impl Sandbox {
             })
     }
 
+    /// The whole text of `path` for a one-shot summary: the file when it fits `max_bytes`,
+    /// else its first third and last two thirds of `max_bytes` with the bytes between left
+    /// out (and said so). Same root, privacy and regular-file rules as `read`, any size.
+    pub fn read_whole(&self, path: &str, max_bytes: usize) -> Result<String, ToolError> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let (abs, rel) = self.resolve(path)?;
+        if let Some(reason) = self.kept_local(&rel) {
+            return err(format!(
+                "{path} is local-only and the model runs on {reason}; it is not read"
+            ));
+        }
+        let fail = |e: std::io::Error| ToolError(format!("cannot read {path}: {e}"));
+        let meta = std::fs::metadata(&abs).map_err(fail)?;
+        if !meta.is_file() {
+            return err(format!("{path} is not a regular file"));
+        }
+        let len = meta.len();
+        let max = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        let mut f = std::fs::File::open(&abs).map_err(fail)?;
+        let mut bytes = Vec::new();
+        if len <= max {
+            (&mut f).take(max).read_to_end(&mut bytes).map_err(fail)?;
+        } else {
+            let head = max / 3;
+            let tail = max - head;
+            (&mut f).take(head).read_to_end(&mut bytes).map_err(fail)?;
+            bytes.extend_from_slice(
+                format!("\n[… {} bytes omitted …]\n", len - head - tail).as_bytes(),
+            );
+            f.seek(SeekFrom::Start(len - tail)).map_err(fail)?;
+            f.take(tail).read_to_end(&mut bytes).map_err(fail)?;
+        }
+        if is_binary(&bytes) {
+            return err(format!(
+                "{path} is a binary file and cannot be read as text"
+            ));
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        self.record(&rel, &text)?;
+        Ok(text)
+    }
+
     fn read(&self, input: &serde_json::Map<String, Value>) -> Result<String, ToolError> {
         let path = str_arg(input, "path", true)?.unwrap_or_default();
         let offset = usize_arg(input, "offset")?.unwrap_or(1).max(1);
@@ -439,6 +500,11 @@ impl Sandbox {
         if abs.is_dir() {
             return err(format!(
                 "{path} is a directory; use list to see its entries"
+            ));
+        }
+        if let Some(reason) = self.kept_local(&rel) {
+            return err(format!(
+                "{path} is local-only and the model runs on {reason}; it is not read"
             ));
         }
         let (bytes, cut) =
@@ -509,8 +575,13 @@ impl Sandbox {
         let mut out = String::new();
         let mut printed = 0;
         let mut truncated = false;
+        let mut left_out = 0usize;
         for (abs, rel) in self.walk(&start) {
             if filter.as_ref().is_some_and(|m| !m.is_match(&rel)) {
+                continue;
+            }
+            if self.kept_local(&rel).is_some() {
+                left_out += 1;
                 continue;
             }
             // Larger files are skipped (the walk skips them too, except a file given as the
@@ -574,6 +645,14 @@ impl Sandbox {
             if truncated {
                 break;
             }
+        }
+        if left_out > 0
+            && let Some(reason) = self.remote.as_deref()
+        {
+            let files = if left_out == 1 { "file" } else { "files" };
+            out.push_str(&format!(
+                "({left_out} local-only {files} left out: the model runs on {reason})\n"
+            ));
         }
         if out.is_empty() {
             return Ok(format!("no matches for {pattern:?}"));
@@ -1369,6 +1448,73 @@ mod tests {
             .unwrap()
             .with_privacy(Some(guard.clone()));
         (d, data, sb, guard)
+    }
+
+    #[test]
+    fn read_whole_returns_the_whole_file_or_its_head_and_tail() {
+        let (d, _) = repo();
+        let log: String = (1..=2000).map(|i| format!("line {i}\n")).collect();
+        fs::write(d.path().join("big.log"), &log).unwrap();
+        let sb = Sandbox::new(d.path()).unwrap();
+        let all = sb.read_whole("big.log", 1 << 20).unwrap();
+        assert_eq!(all, log);
+        let cut = sb.read_whole("big.log", 3000).unwrap();
+        assert!(cut.starts_with("line 1\n"), "{cut}");
+        assert!(cut.ends_with("line 2000\n"), "{cut}");
+        assert!(cut.contains("bytes omitted"), "{cut}");
+        assert!(cut.len() < 3100, "{}", cut.len());
+        assert!(sb.read_whole("src", 100).is_err());
+        assert!(sb.read_whole("../etc/passwd", 100).is_err());
+    }
+
+    #[test]
+    fn read_whole_keeps_local_only_files_from_a_model_off_the_machine() {
+        let (_d, _data, sb, guard) = guarded();
+        let off = sb
+            .clone()
+            .with_remote_backend(Some("a backend on another host"));
+        assert!(off.read_whole("secrets/db.md", 1 << 20).is_err());
+        assert_eq!(guard.store().contains(SECRET).unwrap(), None);
+        // On the machine it is read and its fingerprints recorded.
+        assert!(
+            sb.read_whole("secrets/db.md", 1 << 20)
+                .unwrap()
+                .contains("Thursday")
+        );
+        assert_eq!(
+            guard.store().contains(SECRET).unwrap().as_deref(),
+            Some("secrets/db.md")
+        );
+    }
+
+    #[test]
+    fn a_model_off_the_machine_never_gets_local_only_files() {
+        let (_d, _data, sb, guard) = guarded();
+        let sb = sb.with_remote_backend(Some("an Ollama cloud model"));
+        let e = sb
+            .call("read", &json!({"path": "secrets/db.md"}))
+            .unwrap_err();
+        assert!(
+            e.0.contains("secrets/db.md is local-only and the model runs on an Ollama cloud model"),
+            "{}",
+            e.0
+        );
+        let out = sb.call("grep", &json!({"pattern": "signing"})).unwrap();
+        assert!(!out.contains("hardware module"), "{out}");
+        assert!(
+            out.contains("1 local-only file left out: the model runs on an Ollama cloud model"),
+            "{out}"
+        );
+        assert_eq!(guard.store().contains(SECRET).unwrap(), None);
+        // Other files still work.
+        assert!(
+            sb.call("read", &json!({"path": "notes.md"}))
+                .unwrap()
+                .contains("Public notes")
+        );
+        // On the machine: read as before.
+        let sb = sb.with_remote_backend(None);
+        assert!(sb.call("read", &json!({"path": "secrets/db.md"})).is_ok());
     }
 
     #[test]

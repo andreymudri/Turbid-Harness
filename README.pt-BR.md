@@ -109,7 +109,7 @@ saia verde: `scripts/ci-local.sh check` roda um job só, e o `CI_LOCAL_JOBS` def
 (padrão 4). O job `deny` precisa do `cargo-deny` instalado.
 
 Releases: um PR que põe no `Cargo.toml` uma versão sem sufixo (`0.2.0`, não `0.2.0-dev`) lança
-essa versão quando entra na main. O `.github/workflows/release.yml` compila um binário estático
+essa versão quando entra na main e o `ci` passa nesse commit. O `.github/workflows/release.yml` compila um binário estático
 linux-x64, publica o `@andreymudri/turbid` no npm por trusted publishing (com proveniência, sem
 token), e depois cria a tag `v<versão>` e o GitHub Release. Antes do primeiro release, uma vez só:
 

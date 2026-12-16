@@ -154,7 +154,8 @@ Claude Code em modo headless; teclas, comandos, troca de rota e metas medidas es
 Nos dois casos ele:
 
 1. conecta ao daemon do turbid, ou sobe um em segundo plano (o log dele vai para
-   `~/.local/share/turbid/daemon.log`);
+   `~/.local/share/turbid/daemon.log`; passando de 10 MB, ele vira `daemon.log.1` quando o
+   daemon sobe);
 2. gera uma config MCP que registra o `turbid mcp` e um arquivo de settings que define a status
    line do turbid;
 3. grava o plugin do turbid para o Claude Code (os slash commands `/turbid:*`, veja

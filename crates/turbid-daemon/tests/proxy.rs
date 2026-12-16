@@ -2027,6 +2027,49 @@ async fn a_local_only_run_never_reaches_anthropic_whatever_pins_and_rules_say() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_only_run_on_a_cloud_model_keeps_local_only_content_here() {
+    let ollama = ollama_mock().await;
+    local_streams(&ollama, "cloud answer").await;
+    let anthropic = anthropic_mock().await;
+    let mut setup = Setup::new(&ollama.uri(), &anthropic.uri());
+    setup.features = "privacy_routing = true".into();
+    setup.extra = format!(
+        "[backends.cloudy]\nkind = \"ollama\"\nurl = \"{}\"\nmodel = \"gpt-oss:cloud\"\n\n",
+        ollama.uri()
+    );
+    let p = start(&setup, |paths| {
+        FingerprintStore::open(&paths.data_dir.join("fingerprints.db"))
+            .unwrap()
+            .record("secrets/plan.md", SECRET)
+            .unwrap();
+    })
+    .await;
+    let run = p.register(json!({"local_only": "local:cloudy"})).await;
+    // The user chose this backend: ordinary requests go there.
+    let (status, body) = p
+        .ask_as(
+            &run,
+            "main",
+            &request_body("claude-sonnet-4-5", "hello", true),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    // Local-only content does not leave the machine, even in a local-only run.
+    let (status, body) = p
+        .ask_as(
+            &run,
+            "main",
+            &request_body("claude-sonnet-4-5", &format!("look: {SECRET}"), true),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("local-only content"), "{body}");
+    assert_eq!(messages_received(&ollama).await.len(), 1);
+    assert_eq!(anything_received(&anthropic).await, 0);
+    p.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn count_tokens_for_a_pin_that_cannot_route_stays_local() {
     let ollama = ollama_mock().await;
     let anthropic = anthropic_mock().await;

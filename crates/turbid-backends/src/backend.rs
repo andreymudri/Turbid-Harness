@@ -706,6 +706,7 @@ mod tests {
             slots: 2,
             enabled: true,
             api_key_env: None,
+            trusted_remote: false,
         }
     }
 

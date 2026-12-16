@@ -61,6 +61,7 @@ mod assemble;
 mod claude;
 mod local;
 mod parse;
+pub(crate) use parse::estimate_tokens;
 mod trace;
 mod usage;
 

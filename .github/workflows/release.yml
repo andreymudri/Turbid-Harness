@@ -4,10 +4,14 @@ name: release
 # identity, publish through npm trusted publishing (OIDC, provenance), and only then tag and
 # create the GitHub Release, so a tag never names code npm does not serve. Every step checks
 # whether it already happened, so "Re-run failed jobs" finishes a stopped release.
+# It runs after ci passed on a push to main (workflow_run), so a red main never publishes,
+# and releases exactly the commit ci checked (head_sha), not whatever main is by then.
 permissions:
   contents: read
 on:
-  push:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 concurrency:
@@ -17,10 +21,20 @@ env:
   CARGO_TERM_COLOR: always
   PACKAGE: "@andreymudri/turbid"
   TARGET: x86_64-unknown-linux-musl
+  # The commit ci checked; for a dispatch, the commit dispatched.
+  SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 jobs:
   plan:
-    # Only main releases: a dispatch from another branch would publish unmerged code.
-    if: github.ref == 'refs/heads/main'
+    # Only main releases: a dispatch from another branch would publish unmerged code, and a
+    # ci run counts only when it passed on a push to this repository's main (a pull request
+    # from a fork's own "main" branch is not one).
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -35,7 +49,7 @@ jobs:
           git init -q --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          git -c http.extraheader="$auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git -c http.extraheader="$auth" fetch -q --depth=1 origin "$SHA"
           git checkout -q FETCH_HEAD
       - id: plan
         env:
@@ -80,10 +94,10 @@ jobs:
           git init -q --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          git -c http.extraheader="$auth" fetch -q --depth=1 origin "${{ github.sha }}"
+          git -c http.extraheader="$auth" fetch -q --depth=1 origin "$SHA"
           git checkout -q FETCH_HEAD
       - run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.97"
           targets: x86_64-unknown-linux-musl
@@ -94,7 +108,7 @@ jobs:
           file "$bin"
           file "$bin" | grep -Eq 'static(ally|-pie) linked'
           test "$("$bin" --version)" = "turbid $VERSION"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: Pack
@@ -104,7 +118,7 @@ jobs:
           tar -C "target/$TARGET/release" -czf "dist/turbid-$VERSION-linux-x64.tar.gz" turbid
           (cd dist && sha256sum "turbid-$VERSION-linux-x64.tar.gz" > "turbid-$VERSION-linux-x64.tar.gz.sha256")
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release
           path: dist/
@@ -120,12 +134,12 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
       - run: npm install -g npm@^11.5.1
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release
           path: dist
@@ -155,7 +169,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release
           path: dist
@@ -166,6 +180,6 @@ jobs:
             gh release upload "v$VERSION" "${assets[@]}" --repo "$REPO" --clobber
           else
             gh release create "v$VERSION" "${assets[@]}" --repo "$REPO" \
-              --target "$GITHUB_SHA" --title "v$VERSION" \
+              --target "$SHA" --title "v$VERSION" \
               --notes "Install or update: \`npm i -g $PACKAGE@$VERSION\` (Linux x64), or \`turbid update\`."
           fi

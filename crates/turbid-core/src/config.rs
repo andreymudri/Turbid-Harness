@@ -537,6 +537,61 @@ pub struct BackendConfig {
     /// the other kinds; `anthropic` reads `proxy.api_key_env`.
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// A backend on another host that you control: local-only content may go to it. Without
+    /// it, a backend whose URL is not on this machine never gets local-only content.
+    #[serde(default)]
+    pub trusted_remote: bool,
+}
+
+impl BackendConfig {
+    /// Why requests to this backend leave the machine, or `None` when they stay on it: an
+    /// `anthropic` upstream, an Ollama cloud model, or a URL on another host (unless
+    /// `trusted_remote`). Local-only content never goes to a backend that leaves.
+    pub fn leaves_machine(&self) -> Option<&'static str> {
+        if self.kind == BackendKind::Anthropic {
+            return Some("an Anthropic upstream");
+        }
+        if self.kind == BackendKind::Ollama && self.model.as_deref().is_some_and(is_cloud) {
+            return Some("an Ollama cloud model");
+        }
+        if !self.trusted_remote && !url_is_loopback(&self.url) {
+            return Some("a backend on another host");
+        }
+        None
+    }
+}
+
+/// Whether `model` runs on Ollama's cloud rather than the local runner: its tag is `cloud`
+/// or ends in `-cloud` (`gpt-oss:cloud`, `qwen3-coder:480b-cloud`).
+pub fn is_cloud(model: &str) -> bool {
+    let base = model.rsplit('/').next().unwrap_or(model);
+    base.rsplit_once(':')
+        .is_some_and(|(_, tag)| tag == "cloud" || tag.ends_with("-cloud"))
+}
+
+/// Whether a backend URL names this machine: `localhost`, a loopback address, or a `unix:`
+/// socket.
+fn url_is_loopback(url: &str) -> bool {
+    if url.starts_with("unix:") {
+        return true;
+    }
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn one() -> u32 {
@@ -999,11 +1054,16 @@ pub fn check(config: &Config) -> Vec<String> {
         }
     }
     for (name, agent) in &config.agents {
-        if !config.backends.contains_key(&agent.backend) {
-            problems.push(format!(
+        match config.backends.get(&agent.backend) {
+            None => problems.push(format!(
                 "agents.{name}.backend: unknown backend \"{}\"",
                 agent.backend
-            ));
+            )),
+            Some(b) if !b.enabled => problems.push(format!(
+                "agents.{name}.backend: backend \"{}\" is disabled",
+                agent.backend
+            )),
+            Some(_) => {}
         }
         if !(1..=64).contains(&agent.max_steps) {
             problems.push(format!(
@@ -1258,6 +1318,74 @@ mod one_or_many {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn backend(kind: BackendKind, url: &str, model: Option<&str>) -> BackendConfig {
+        BackendConfig {
+            kind,
+            url: url.to_owned(),
+            model: model.map(str::to_owned),
+            context: None,
+            slots: 1,
+            enabled: true,
+            api_key_env: None,
+            trusted_remote: false,
+        }
+    }
+
+    #[test]
+    fn a_loopback_backend_stays_on_the_machine() {
+        for url in [
+            "http://127.0.0.1:11434",
+            "http://localhost:8080/v1",
+            "http://[::1]:1",
+            "https://127.0.0.2",
+            "unix:/run/llama.sock",
+        ] {
+            assert_eq!(
+                backend(BackendKind::Ollama, url, Some("qwen3:8b")).leaves_machine(),
+                None,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn cloud_and_remote_backends_leave_the_machine() {
+        let cloud = backend(
+            BackendKind::Ollama,
+            "http://127.0.0.1:11434",
+            Some("gpt-oss:cloud"),
+        );
+        assert_eq!(cloud.leaves_machine(), Some("an Ollama cloud model"));
+        let cloud2 = backend(
+            BackendKind::Ollama,
+            "http://127.0.0.1:11434",
+            Some("qwen3-coder:480b-cloud"),
+        );
+        assert!(cloud2.leaves_machine().is_some());
+        let anthropic = backend(BackendKind::Anthropic, "http://127.0.0.1:9", None);
+        assert_eq!(anthropic.leaves_machine(), Some("an Anthropic upstream"));
+        let mut lan = backend(BackendKind::Ollama, "http://192.168.0.5:11434", Some("q"));
+        assert_eq!(lan.leaves_machine(), Some("a backend on another host"));
+        lan.trusted_remote = true;
+        assert_eq!(lan.leaves_machine(), None);
+        let host = backend(BackendKind::Vllm, "https://gpu.example.com/v1", Some("q"));
+        assert!(host.leaves_machine().is_some());
+        // A cloud model is never made local by trusted_remote.
+        let mut cloud3 = cloud;
+        cloud3.trusted_remote = true;
+        assert!(cloud3.leaves_machine().is_some());
+    }
+
+    #[test]
+    fn trusted_remote_parses_and_defaults_to_false() {
+        let c: Config = toml::from_str(
+            "[backends.a]\nkind = \"ollama\"\nurl = \"http://10.0.0.2:11434\"\ntrusted_remote = true\n[backends.b]\nkind = \"ollama\"\nurl = \"http://127.0.0.1:1\"\n",
+        )
+        .unwrap();
+        assert!(c.backends["a"].trusted_remote);
+        assert!(!c.backends["b"].trusted_remote);
+    }
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -1948,6 +2076,16 @@ allow_summaries = true
     fn check_accepts_a_valid_config() {
         assert_eq!(check(&valid()), Vec::<String>::new());
         assert_eq!(check(&Config::default()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn check_reports_an_agent_on_a_disabled_backend() {
+        let mut c = valid();
+        let backend = c.agents["explore"].backend.clone();
+        c.backends.get_mut(&backend).unwrap().enabled = false;
+        let problems = check(&c);
+        let want = format!("agents.explore.backend: backend \"{backend}\" is disabled");
+        assert!(problems.contains(&want), "{problems:#?}");
     }
 
     #[test]

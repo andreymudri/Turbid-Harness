@@ -278,6 +278,10 @@ pub struct InferResponse {
     /// Anthropic Messages API response body.
     pub body: Value,
     pub trace_id: String,
+    /// The backend likely cut the prompt to the context it serves: the answer may miss part
+    /// of what was sent.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
