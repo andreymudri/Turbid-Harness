@@ -779,6 +779,7 @@ pub fn incident_kind_label(k: IncidentKind) -> &'static str {
         IncidentKind::UnhandledError => "unhandled_error",
         // A local server cut a prompt to its served context.
         IncidentKind::ContextTruncated => "context_truncated",
+        IncidentKind::GateForcedRelease => "gate_forced_release",
     }
 }
 
