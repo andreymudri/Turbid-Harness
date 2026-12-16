@@ -63,6 +63,12 @@ O que o M3 traz:
 - Backends **vLLM, SGLang e LM Studio** (tipos `vllm`, `sglang` e `lm-studio`), encontrados pelo
   `turbid init` nas portas padrão.
 
+- **Gates de qualidade** (opcionais, `turbid run --gates`): hooks prendem o Claude Code (ou o
+  modelo local) aos arquivos e à estimativa da tarefa, recusam edições em testes existentes e
+  configs de lint, bloqueiam testes pulados e supressões sem motivo, rodam seus checks e testes
+  antes de deixar a sessão parar e só bloqueiam achados de lint que ela acrescentou; o
+  `turbid gates check` roda os mesmos checks na CI ([docs/gates.pt-BR.md](docs/gates.pt-BR.md)).
+
 Os guias são [docs/reliability.pt-BR.md](docs/reliability.pt-BR.md) e
 [docs/plugins.pt-BR.md](docs/plugins.pt-BR.md).
 
