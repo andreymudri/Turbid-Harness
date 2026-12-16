@@ -11,6 +11,7 @@ pub mod client;
 pub mod command_risk;
 pub mod config;
 pub mod fsutil;
+pub mod gates;
 pub mod guard;
 pub mod incident;
 pub mod otlp;
