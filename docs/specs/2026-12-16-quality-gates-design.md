@@ -75,9 +75,12 @@ Success means, in a repo with gates on:
   - `turbid doctor` lists, per detected language, which gate tools are installed.
 - `turbid-chat`: injects the same hooks into the Claude Code it launches, and writes the task file
   when a plan with `Files:` / `Estimate:` is approved to run on local.
-- `turbid-daemon`: one new trace event kind, `gate`, and the `gate_forced_release` incident. The
-  local reviewer goes through the existing `infer`.
-- The daemon never runs gate commands: when it is down, gates still decide; only the trace is lost.
+- `turbid-core::incident`: a new `GateForcedRelease` kind, written by the hook straight to the
+  incident folder (`IncidentLog` already locks across processes).
+- Gate events go to `<data_dir>/gates/events.jsonl`, appended by the hook under a lock; `/stats`,
+  the dashboard, `turbid gates report` and the eval read that file.
+- The daemon does not change, and never runs gate commands. The local reviewer goes through the
+  existing `infer`; with the daemon down the reviewer is skipped and every other gate still decides.
 
 ## Formats
 
@@ -222,8 +225,8 @@ Before finishing
 
 ## Observability
 
-- A `gate` trace event per decision: session, hook, gate, result, diff lines, first-try flag,
-  skipped tools; no prompt or code text. Lost without error when the daemon is down.
+- A `gate` event per decision in `<data_dir>/gates/events.jsonl`: time, session, repo, hook,
+  gate, result, diff lines, first-try flag, skipped tools; no prompt or code text.
 - A `gate_forced_release` incident with the last reason, in `turbid incidents`.
 - `/stats` and the dashboard show first-try pass rate, mean diff lines per task and the commonest
   block reasons.
