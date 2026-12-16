@@ -36,6 +36,11 @@ O token do proxy da execução fica preso ao backend local. Para toda requisiç�
 - o `count_tokens` é estimado ou perguntado ao backend local, nunca à Anthropic;
 - se o backend estiver fora, a requisição falha com erro (status 529). Ela não vai para o Claude;
 - se o backend não existir, a requisição falha com status 400.
+- se o backend sai desta máquina (um backend `anthropic`, um modelo de nuvem do Ollama como
+  `gpt-oss:cloud` ou uma URL em outro host sem `trusted_remote`), o `turbid run` avisa ao
+  começar, e uma requisição com conteúdo local-only (`privacy.local_only`) falha em vez de ir
+  para lá. Conteúdo local-only também nunca vai para esse backend pelo roteamento, pelas
+  ferramentas MCP nem pelos agentes locais.
 
 A amarração sobrevive à queda do daemon para o `turbid run` que o iniciou: ele reinicia o daemon
 e registra o token de novo. Qualquer outra execução, e qualquer daemon que você mesmo reinicia

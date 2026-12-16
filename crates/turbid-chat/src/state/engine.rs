@@ -409,6 +409,8 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
         }
         Inbound::Result(r) => {
             s.busy = false;
+            // The turn may have made or removed files: the next `@` lists them again.
+            s.files = None;
             s.running_tools.clear();
             s.status.activity = None;
             let out = r.usage.as_ref().map_or(0, |u| u.output_tokens);

@@ -797,6 +797,27 @@ const WARM_TIMEOUT: Duration = Duration::from_secs(120);
 /// serves, never a `num_ctx` of Turbid's), so the run starts with a known limit. The second
 /// value is the line to print when the server serves less than configured, more than
 /// configured (the config caps it), or nothing Turbid could read.
+/// What a local-only run on `t` says when it starts, with a warning when its backend leaves
+/// this machine.
+fn local_run_notes(config: &turbid_core::config::Config, t: &Target) -> Vec<String> {
+    let backend = config.backends.get(&t.name);
+    let model = backend
+        .and_then(|b| b.model.clone())
+        .unwrap_or_else(|| "its default model".to_owned());
+    match backend.and_then(|b| b.leaves_machine()) {
+        None => vec![format!(
+            "turbid: local-only run: every request goes to {t} ({model}); nothing is sent to Anthropic"
+        )],
+        Some(reason) => vec![
+            format!("turbid: local-only run: every request goes to {t} ({model})"),
+            format!(
+                "turbid: {} runs on {reason}; what you send leaves this machine (local-only content is refused)",
+                t.name
+            ),
+        ],
+    }
+}
+
 async fn local_context(
     name: &str,
     cfg: &turbid_core::config::BackendConfig,
@@ -1135,14 +1156,7 @@ pub async fn prepare(
         });
     }
     if let Some(t) = &local {
-        let model = config
-            .backends
-            .get(&t.name)
-            .and_then(|b| b.model.clone())
-            .unwrap_or_else(|| "its default model".to_owned());
-        notes.push(format!(
-            "turbid: local-only run: every request goes to {t} ({model}); nothing is sent to Anthropic"
-        ));
+        notes.extend(local_run_notes(config, t));
     }
     launch.write_files(&paths.runtime_dir)?;
     if let Some(dir) = &plugin {
@@ -1438,8 +1452,20 @@ fn daemon_log(paths: &Paths) -> PathBuf {
     paths.data_dir.join("daemon.log")
 }
 
+/// `daemon.log` is rotated past this size, so a daemon that logs a lot does not fill the disk.
+const DAEMON_LOG_MAX: u64 = 10 * 1024 * 1024;
+
+/// Move `path` to `<path>.1` (replacing an older one) when it is over `max` bytes.
+fn rotate_log(path: &Path, max: u64) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > max) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        let _ = std::fs::rename(path, PathBuf::from(old));
+    }
+}
+
 /// Starts `<exe> daemon` detached: own process group, no stdin/stdout, stderr appended to
-/// `<data_dir>/daemon.log`.
+/// `<data_dir>/daemon.log` (rotated to `daemon.log.1` past 10 MB).
 fn spawn_daemon(
     paths: &Paths,
     exe: &Path,
@@ -1448,6 +1474,7 @@ fn spawn_daemon(
 ) -> anyhow::Result<tokio::process::Child> {
     fsutil::create_private_dir(&paths.data_dir)?;
     let log_path = daemon_log(paths);
+    rotate_log(&log_path, DAEMON_LOG_MAX);
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1562,6 +1589,25 @@ async fn reopen_proxy(socket: &Path, token: &str, repo_dir: &Path, local_only: O
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_big_daemon_log_is_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("daemon.log");
+        rotate_log(&log, 10);
+        assert!(!log.exists(), "nothing to rotate");
+        std::fs::write(&log, "small").unwrap();
+        rotate_log(&log, 10);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "small");
+        std::fs::write(dir.path().join("daemon.log.1"), "oldest").unwrap();
+        std::fs::write(&log, "more than ten bytes").unwrap();
+        rotate_log(&log, 10);
+        assert!(!log.exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("daemon.log.1")).unwrap(),
+            "more than ten bytes"
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -1779,6 +1825,7 @@ mod tests {
             slots: 1,
             enabled: true,
             api_key_env: None,
+            trusted_remote: false,
         }
     }
 
@@ -1797,6 +1844,29 @@ mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    #[test]
+    fn a_local_run_on_a_backend_off_the_machine_says_so() {
+        let mut c = turbid_core::config::Config::default();
+        c.backends
+            .insert("q".into(), local_cfg("http://127.0.0.1:11434", None));
+        let t: Target = "local:q".parse().unwrap();
+        let notes = local_run_notes(&c, &t);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].ends_with("nothing is sent to Anthropic"),
+            "{notes:?}"
+        );
+        if let Some(b) = c.backends.get_mut("q") {
+            b.model = Some("gpt-oss:cloud".into());
+        }
+        let notes = local_run_notes(&c, &t);
+        assert_eq!(
+            notes[1],
+            "turbid: q runs on an Ollama cloud model; what you send leaves this machine (local-only content is refused)"
+        );
+        assert!(!notes[0].contains("nothing is sent"), "{notes:?}");
     }
 
     #[tokio::test]
@@ -2085,6 +2155,7 @@ mod chat_launch_tests {
                             slots: 1,
                             enabled: true,
                             api_key_env: None,
+                            trusted_remote: false,
                         },
                     );
                 }),
@@ -2122,6 +2193,7 @@ mod chat_launch_tests {
                     slots: 1,
                     enabled: true,
                     api_key_env: None,
+                    trusted_remote: false,
                 },
             );
         });
@@ -2159,6 +2231,7 @@ mod chat_launch_tests {
                     slots: 1,
                     enabled: true,
                     api_key_env: None,
+                    trusted_remote: false,
                 },
             );
         });
@@ -2203,6 +2276,7 @@ mod chat_launch_tests {
                     slots: 1,
                     enabled: true,
                     api_key_env: None,
+                    trusted_remote: false,
                 },
             );
         });

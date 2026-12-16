@@ -1326,7 +1326,150 @@ fn rate_invocation(
         "setpriv" | "taskset" | "chrt" | "nsenter" | "firejail" | "bwrap" | "fakeroot"
         | "prlimit" => rate_wrapped(inv.args, ctx, depth),
         "source" | "." => downloaded(inv, cmd, prior),
-        _ => Assessment::safe(),
+        n => rate_infra(n, inv.args).unwrap_or_else(Assessment::safe),
+    }
+}
+
+/// Container, cluster, cloud, service and database tools: what removes or stops things that
+/// live outside the workspace.
+fn rate_infra(name: &str, args: &[Word]) -> Option<Assessment> {
+    let words: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
+    let ops: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|t| !t.starts_with('-'))
+        .collect();
+    let has = |f: &str| words.contains(&f);
+    // The first word that is one of `verbs`, skipping options and their values.
+    let verb = |verbs: &[&str]| ops.iter().position(|o| verbs.contains(o));
+    let after = |i: usize| ops.get(i + 1).copied().unwrap_or("");
+    let d = |why: &'static str| Some(Assessment::new(Destructive, why));
+    let c = |why: &'static str| Some(Assessment::new(Caution, why));
+    match name {
+        "docker" | "podman" => {
+            let i = verb(&[
+                "rm",
+                "rmi",
+                "system",
+                "volume",
+                "container",
+                "image",
+                "network",
+                "compose",
+                "run",
+                "stop",
+                "kill",
+            ])?;
+            match (ops[i], after(i)) {
+                ("rm" | "rmi", _) | ("container" | "image", "rm") => {
+                    d("removes containers or images")
+                }
+                ("system" | "container" | "image" | "volume" | "network", "prune") => {
+                    d("prunes containers, images, volumes or networks")
+                }
+                ("volume" | "network", "rm") => d("removes volumes or networks"),
+                ("compose", _) if ops[i + 1..].contains(&"down") => {
+                    if has("-v") || has("--volumes") {
+                        d("removes compose services and their volumes")
+                    } else {
+                        c("stops compose services")
+                    }
+                }
+                ("run" | "stop" | "kill", _) | ("container", "run" | "stop" | "kill") => {
+                    c("runs or stops containers")
+                }
+                _ => None,
+            }
+        }
+        "kubectl" | "oc" => {
+            let i = verb(&[
+                "delete", "apply", "replace", "patch", "scale", "drain", "rollout", "cordon",
+            ])?;
+            match (ops[i], after(i)) {
+                ("delete", _) => d("deletes cluster resources"),
+                ("rollout", "restart" | "undo") | ("apply" | "replace" | "patch", _) => {
+                    c("changes cluster resources")
+                }
+                ("scale" | "drain" | "cordon", _) => c("changes cluster resources"),
+                _ => None,
+            }
+        }
+        "helm" => match ops.first().copied()? {
+            "uninstall" | "delete" => d("uninstalls a Helm release"),
+            "install" | "upgrade" | "rollback" => c("changes a Helm release"),
+            _ => None,
+        },
+        "terraform" | "tofu" => match (ops.first().copied()?, ops.get(1).copied()) {
+            ("destroy", _) => d("destroys infrastructure"),
+            ("apply", _) if has("-destroy") || has("--destroy") => d("destroys infrastructure"),
+            ("apply" | "import", _) | ("state", Some("rm" | "mv")) => {
+                c("changes infrastructure or its state")
+            }
+            _ => None,
+        },
+        "gh" => {
+            let delete_method = words.iter().enumerate().any(|(k, t)| {
+                let next = words.get(k + 1).copied().unwrap_or("");
+                matches!(*t, "-X" | "--method") && next.eq_ignore_ascii_case("DELETE")
+                    || ["-X", "--method="].iter().any(|p| {
+                        t.strip_prefix(p)
+                            .is_some_and(|m| m.eq_ignore_ascii_case("DELETE"))
+                    })
+            });
+            match (ops.first().copied()?, ops.get(1).copied().unwrap_or("")) {
+                ("repo" | "release", "delete") => d("deletes a GitHub repository or release"),
+                ("api", _) if delete_method => d("sends a DELETE to the GitHub API"),
+                ("pr", "merge") | ("release", "create") | ("repo", "edit") => {
+                    c("changes a GitHub repository")
+                }
+                _ => None,
+            }
+        }
+        "aws" => {
+            let s3 = ops.iter().position(|o| *o == "s3");
+            if s3.is_some_and(|i| matches!(after(i), "rm" | "rb"))
+                || ops
+                    .iter()
+                    .any(|o| o.starts_with("delete-") || o.starts_with("terminate-"))
+            {
+                d("deletes cloud resources")
+            } else {
+                None
+            }
+        }
+        "gcloud" if ops.contains(&"delete") => d("deletes cloud resources"),
+        "systemctl" => {
+            let i = verb(&[
+                "poweroff", "reboot", "halt", "stop", "disable", "mask", "kill", "restart",
+            ])?;
+            match ops[i] {
+                "poweroff" | "reboot" | "halt" => d("powers off or reboots the machine"),
+                _ => c("stops or changes a service"),
+            }
+        }
+        "reboot" | "poweroff" | "halt" => d("powers off or reboots the machine"),
+        "shutdown" if !has("-c") => d("powers off or reboots the machine"),
+        "psql" | "mysql" | "mariadb" | "sqlite3" | "mongosh" | "mongo" | "redis-cli" => {
+            let drops = words.iter().any(|t| {
+                let t = t.to_ascii_lowercase();
+                [
+                    "drop ",
+                    "truncate ",
+                    "delete from",
+                    "flushall",
+                    "flushdb",
+                    "dropdatabase",
+                ]
+                .iter()
+                .any(|p| t.contains(p))
+            });
+            if drops {
+                d("drops or deletes database data")
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -2558,6 +2701,89 @@ mod tests {
 
     fn level(cmd: &str) -> RiskLevel {
         assess(cmd, Some(Path::new(WS))).level
+    }
+
+    #[test]
+    fn infrastructure_clis_are_rated() {
+        use RiskLevel::*;
+        let table: &[(&str, RiskLevel)] = &[
+            ("docker rm -f web", Destructive),
+            ("docker rmi app:old", Destructive),
+            ("docker system prune -af", Destructive),
+            ("podman volume rm data", Destructive),
+            ("docker volume prune", Destructive),
+            ("docker container prune -f", Destructive),
+            ("docker image prune -a", Destructive),
+            ("docker network rm backend", Destructive),
+            ("docker compose -f dev.yml down -v", Destructive),
+            ("docker run --rm -it alpine sh", Caution),
+            ("docker stop web", Caution),
+            ("podman kill web", Caution),
+            ("docker compose down", Caution),
+            ("docker ps -a", Safe),
+            ("docker image ls", Safe),
+            ("docker compose up -d", Safe),
+            ("docker logs web", Safe),
+            ("kubectl -n prod delete pod web-1", Destructive),
+            ("kubectl apply -f deploy.yaml", Caution),
+            ("kubectl scale deploy web --replicas=0", Caution),
+            ("kubectl drain node-1", Caution),
+            ("kubectl rollout restart deploy/web", Caution),
+            ("kubectl get pods -A", Safe),
+            ("kubectl rollout status deploy/web", Safe),
+            ("helm uninstall web", Destructive),
+            ("helm upgrade web ./chart", Caution),
+            ("helm list", Safe),
+            ("terraform destroy", Destructive),
+            ("tofu apply -destroy", Destructive),
+            ("terraform apply -auto-approve", Caution),
+            ("terraform state rm aws_instance.x", Caution),
+            ("terraform import aws_instance.x i-1", Caution),
+            ("terraform plan", Safe),
+            ("terraform state list", Safe),
+            ("gh repo delete me/x --yes", Destructive),
+            ("gh release delete v1", Destructive),
+            ("gh api -X DELETE repos/me/x", Destructive),
+            (
+                "gh api --method=DELETE repos/me/x/git/refs/heads/y",
+                Destructive,
+            ),
+            ("gh pr merge 12 --squash", Caution),
+            ("gh release create v2", Caution),
+            ("gh repo edit --visibility public", Caution),
+            ("gh pr view 12", Safe),
+            ("gh api repos/me/x", Safe),
+            ("aws s3 rm s3://b/k --recursive", Destructive),
+            ("aws s3 rb s3://b", Destructive),
+            (
+                "aws --profile prod ec2 terminate-instances --instance-ids i-1",
+                Destructive,
+            ),
+            ("aws dynamodb delete-table --table-name t", Destructive),
+            ("aws s3 ls", Safe),
+            ("aws ec2 describe-instances", Safe),
+            ("gcloud compute instances delete vm-1", Destructive),
+            ("gcloud compute instances list", Safe),
+            ("systemctl reboot", Destructive),
+            ("systemctl poweroff", Destructive),
+            ("reboot", Destructive),
+            ("shutdown -h now", Destructive),
+            ("poweroff", Destructive),
+            ("systemctl stop nginx", Caution),
+            ("systemctl --user restart turbid", Caution),
+            ("systemctl mask sshd", Caution),
+            ("systemctl status nginx", Safe),
+            ("psql -c 'DROP TABLE users'", Destructive),
+            ("mysql -e \"truncate table logs\"", Destructive),
+            ("sqlite3 app.db 'DELETE FROM users'", Destructive),
+            ("redis-cli FLUSHALL", Destructive),
+            ("mongosh --eval 'db.dropDatabase()'", Destructive),
+            ("psql -c 'select 1'", Safe),
+            ("redis-cli get key", Safe),
+        ];
+        for (cmd, want) in table {
+            assert_eq!(level(cmd), *want, "{cmd}");
+        }
     }
 
     #[test]

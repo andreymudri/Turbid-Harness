@@ -474,9 +474,9 @@ async fn draft(plan: &Plan, style: &Style) -> anyhow::Result<Option<String>> {
         })?;
     let mut pr = None;
     if let Some(stdout) = child.stdout.take() {
-        use tokio::io::AsyncBufReadExt as _;
-        let mut lines = tokio::io::BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = tokio::io::BufReader::new(stdout);
+        let mut raw = Vec::new();
+        while let Some(line) = turbid_engine::driver::next_line_lossy(&mut reader, &mut raw).await {
             println!("{line}");
             if let Some(url) = pr_url(&line) {
                 pr = Some(url);

@@ -28,8 +28,9 @@ pub const ACTIONS: &[(&str, &str, &str)] = &[
 
 /// Ctrl and Alt keys the chat keeps for itself.
 const FIXED: &[&str] = &[
-    "ctrl+c", "ctrl+d", "ctrl+z", "ctrl+j", "ctrl+a", "ctrl+e", "ctrl+u", "ctrl+w", "alt+b",
-    "alt+f", "alt+,", "alt+.", "alt+<", "alt+>",
+    // Ctrl+M, Ctrl+I, Ctrl+[ and Ctrl+H arrive as Enter, Tab, Esc and Backspace.
+    "ctrl+m", "ctrl+i", "ctrl+[", "ctrl+h", "ctrl+c", "ctrl+d", "ctrl+z", "ctrl+j", "ctrl+a",
+    "ctrl+e", "ctrl+u", "ctrl+w", "alt+b", "alt+f", "alt+,", "alt+.", "alt+<", "alt+>",
 ];
 
 /// A key that is not a character.
@@ -256,6 +257,10 @@ mod tests {
             "ctrl+c",
             "ctrl+d",
             "ctrl+j",
+            "ctrl+m",
+            "ctrl+i",
+            "ctrl+[",
+            "ctrl+h",
             "alt+b",
             "x",
             "tab",

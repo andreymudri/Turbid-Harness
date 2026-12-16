@@ -14,7 +14,8 @@
 //! 5. `mode = "prefer-local"`: local targets move first (rule `prefer-local`);
 //! 6. unavailable targets are dropped, and, with `probes.required`, local targets without a
 //!    passing probe for the class (a pinned target is not held to its probes);
-//! 7. `features.privacy_routing` and a body carrying local-only content: Claude targets are
+//! 7. `features.privacy_routing` and a body carrying local-only content: Claude targets, and
+//!    local targets whose backend leaves the machine ([`crate::config::BackendConfig::leaves_machine`]), are
 //!    dropped (rule `privacy`); nothing left is [`RouteError::PrivacyBlocked`];
 //! 8. nothing left is [`RouteError::NoTarget`].
 
@@ -257,11 +258,17 @@ pub fn decide(
     if cfg.features.privacy_routing && input.private {
         let before = candidates.len();
         candidates.retain(|t| {
-            let keep = t.kind == TargetKind::Local;
-            if !keep {
+            if t.kind != TargetKind::Local {
                 skipped.push(format!("{t} skipped: the request holds local-only content"));
+                return false;
             }
-            keep
+            if let Some(reason) = cfg.backends.get(&t.name).and_then(|b| b.leaves_machine()) {
+                skipped.push(format!(
+                    "{t} skipped: it runs on {reason}; local-only content stays on this machine"
+                ));
+                return false;
+            }
+            true
         });
         if candidates.is_empty() {
             return Err(RouteError::PrivacyBlocked);
@@ -643,6 +650,52 @@ mod tests {
         // Toggle off: privacy is not enforced.
         let d = decide(&cfg(), &input_private(RequestClass::Main), &view).unwrap();
         assert_eq!(d.target, t("claude:opus"));
+    }
+
+    #[test]
+    fn private_requests_never_go_to_a_backend_that_leaves_the_machine() {
+        use crate::config::{BackendConfig, BackendKind};
+        let backend = |url: &str, model: &str| BackendConfig {
+            kind: BackendKind::Ollama,
+            url: url.to_owned(),
+            model: Some(model.to_owned()),
+            context: None,
+            slots: 1,
+            enabled: true,
+            api_key_env: None,
+            trusted_remote: false,
+        };
+        let mut c = cfg();
+        c.features.privacy_routing = true;
+        c.routes[0].to = vec![t("local:cloudy"), t("local:qwen8b"), t("claude:haiku")];
+        c.backends.insert(
+            "cloudy".into(),
+            backend("http://127.0.0.1:11434", "gpt-oss:cloud"),
+        );
+        c.backends.insert(
+            "qwen8b".into(),
+            backend("http://127.0.0.1:11434", "qwen3:8b"),
+        );
+        let view = View::default()
+            .passing("local:cloudy", RequestClass::Auxiliary)
+            .passing("local:qwen8b", RequestClass::Auxiliary);
+        let d = decide(&c, &input_private(RequestClass::Auxiliary), &view).unwrap();
+        assert_eq!(d.target, t("local:qwen8b"));
+        assert!(d.reason.contains(
+            "local:cloudy skipped: it runs on an Ollama cloud model; local-only content stays on this machine"
+        ));
+
+        // Only a backend on another host: blocked.
+        c.backends.insert(
+            "qwen8b".into(),
+            backend("http://10.0.0.2:11434", "qwen3:8b"),
+        );
+        let err = decide(&c, &input_private(RequestClass::Auxiliary), &view).unwrap_err();
+        assert_eq!(err, RouteError::PrivacyBlocked);
+
+        // Not private: the cloud model is fine.
+        let d = decide(&c, &input(RequestClass::Auxiliary), &view).unwrap();
+        assert_eq!(d.target, t("local:cloudy"));
     }
 
     fn input_private(class: RequestClass) -> RouteInput<'static> {

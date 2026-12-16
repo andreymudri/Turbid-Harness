@@ -78,6 +78,9 @@ pub struct ChatOptions {
     pub socket: PathBuf,
     /// The local backend that answers `/review` and `/recap`.
     pub local_backend: Option<String>,
+    /// That backend's configured context (tokens), which sizes what `/review`, `/recap`,
+    /// `/btw` and `/handoff` send; `None`: unknown.
+    pub local_context: Option<u32>,
     /// Away from the terminal this long, a local model sums up the session; `None`: off.
     pub recap_after: Option<Duration>,
     /// `[chat] status_items`: which status bar items show, in order.
@@ -351,18 +354,25 @@ pub async fn run_shell(cmd: &str, dir: &Path, limit: Duration) -> (String, Optio
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = match c.spawn() {
+    let mut child = match c.spawn() {
         Ok(c) => c,
         Err(e) => return (format!("could not run: {e}"), Some(127)),
     };
     // Leader of its session or group: the group id is its pid.
     let pid = child.id();
-    match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(o)) => {
-            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&o.stderr));
-            (text, o.status.code())
-        }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let done = async move {
+        let (out, err, status) =
+            tokio::join!(read_capped(stdout), read_capped(stderr), child.wait());
+        status.map(|st| {
+            let mut text = out;
+            text.push_str(&err);
+            (text, st.code())
+        })
+    };
+    match tokio::time::timeout(limit, done).await {
+        Ok(Ok(o)) => o,
         Ok(Err(e)) => (format!("could not run: {e}"), Some(127)),
         Err(_) => {
             if let Some(pid) = pid {
@@ -373,6 +383,32 @@ pub async fn run_shell(cmd: &str, dir: &Path, limit: Duration) -> (String, Optio
             (format!("stopped after {} s", limit.as_secs()), Some(124))
         }
     }
+}
+
+/// Read a pipe to its end, keeping its first [`crate::parity::SHELL_MAX`] bytes and draining
+/// the rest, so a command with huge output is neither blocked nor kept whole in memory.
+async fn read_capped(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
+    use tokio::io::AsyncReadExt as _;
+    let Some(mut pipe) = pipe else {
+        return String::new();
+    };
+    let max = crate::parity::SHELL_MAX;
+    let mut kept = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut cut = false;
+    while let Ok(n) = pipe.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        let room = max.saturating_sub(kept.len());
+        kept.extend_from_slice(&chunk[..n.min(room)]);
+        cut |= n > room;
+    }
+    let mut text = String::from_utf8_lossy(&kept).into_owned();
+    if cut {
+        text.push_str(&format!("\n… output cut at {} KB", max / 1000));
+    }
+    text
 }
 
 fn home() -> Option<PathBuf> {
@@ -545,10 +581,49 @@ fn notify(text: &str) {
     let _ = out.flush();
 }
 
+/// Where the draft goes: `$XDG_RUNTIME_DIR` (private to the user) when it names a folder,
+/// else the temporary folder.
+fn input_dir(xdg_runtime: Option<std::ffi::OsString>) -> PathBuf {
+    xdg_runtime
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// What Ctrl+G does with the outcome of writing the draft, running the editor and reading
+/// the draft back: the input changes only when all three went well.
+fn edited_input(
+    write: std::io::Result<()>,
+    editor: Result<bool, String>,
+    read: std::io::Result<String>,
+) -> Msg {
+    if let Err(e) = write {
+        return Msg::Notice(format!(
+            "Ctrl+G: could not write the draft ({e}); the input is unchanged"
+        ));
+    }
+    match editor {
+        Err(e) => return Msg::Notice(format!("Ctrl+G: {e}")),
+        Ok(false) => {
+            return Msg::Notice(
+                "Ctrl+G: the editor exited with an error; the input is unchanged".to_owned(),
+            );
+        }
+        Ok(true) => {}
+    }
+    match read {
+        Ok(t) => Msg::Edited(t.trim_end_matches('\n').to_owned()),
+        Err(e) => Msg::Notice(format!(
+            "Ctrl+G: could not read the draft back ({e}); the input is unchanged"
+        )),
+    }
+}
+
 /// A new private file for the input being edited (0600, created only if absent).
 fn input_file() -> std::io::Result<(PathBuf, std::fs::File)> {
     use std::os::unix::fs::OpenOptionsExt;
-    let dir = std::env::temp_dir();
+    let dir = input_dir(std::env::var_os("XDG_RUNTIME_DIR"));
     for _ in 0..8 {
         let p = dir.join(format!("turbid-input-{}.md", uuid::Uuid::new_v4()));
         match std::fs::OpenOptions::new()
@@ -689,6 +764,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut state = ChatState::new(ChatTheme::pick(opts.no_color), "…");
     state.routes = opts.routes.clone();
     state.local_only = opts.local_only;
+    state.local_budget = crate::local::budget_chars(opts.local_context);
     // With no local backend the automatic recap could only fail: it stays off.
     state.recap_after_ms = opts
         .recap_after
@@ -887,6 +963,21 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                             drop(e.handle.request(c));
                         }
                     }
+                    Effect::Rewind { user_message_id } => {
+                        if let Some(e) = &engine {
+                            let rx = e.handle.request(ControlOut::RewindFiles { user_message_id });
+                            let tx = aux_tx.clone();
+                            tokio::spawn(async move {
+                                let r = rx.await.unwrap_or_else(|_| Err("no answer".to_owned()));
+                                let _ = tx.send(Msg::Rewound(r.map(|_| ())));
+                            });
+                        } else {
+                            effects_after.extend(update(
+                                &mut state,
+                                Msg::Rewound(Err("Claude Code is not running".to_owned())),
+                            ));
+                        }
+                    }
                     Effect::AskContextUsage(epoch) => {
                         if let Some(e) = &engine {
                             // `full` counts like `/context` does; `summary` only estimates, and its
@@ -1012,17 +1103,18 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                             Err(e) => Msg::Notice(format!("Ctrl+G: {e}")),
                             Ok((path, mut f)) => {
                                 use std::io::Write;
-                                let _ = f.write_all(text.as_bytes());
+                                let written = f.write_all(text.as_bytes()).and_then(|()| f.flush());
                                 drop(f);
-                                let r =
-                                    hand_terminal(&reader_pause, &mut job, &editor_argv(), &path).await;
-                                let edited = std::fs::read_to_string(&path);
+                                let m = if written.is_err() {
+                                    // The editor is not opened on a half-written draft.
+                                    edited_input(written, Ok(false), Ok(String::new()))
+                                } else {
+                                    let r = hand_terminal(&reader_pause, &mut job, &editor_argv(), &path)
+                                        .await;
+                                    edited_input(written, r, std::fs::read_to_string(&path))
+                                };
                                 let _ = std::fs::remove_file(&path);
-                                match (r, edited) {
-                                    (Err(e), _) => Msg::Notice(format!("Ctrl+G: {e}")),
-                                    (Ok(_), Ok(t)) => Msg::Edited(t.trim_end_matches('\n').to_owned()),
-                                    (Ok(_), Err(e)) => Msg::Notice(format!("Ctrl+G: {e}")),
-                                }
+                                m
                             }
                         };
                         effects_after.extend(update(&mut state, m));
@@ -1131,6 +1223,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                         let tx = aux_tx.clone();
                         let socket = opts.socket.clone();
                         let backend = opts.local_backend.clone();
+                        let budget = state.local_budget;
                         let dir = cwd.clone();
                         tokio::spawn(async move {
                             let purpose = crate::local::Purpose::Review;
@@ -1148,7 +1241,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                                         backend,
                                         purpose,
                                         crate::local::REVIEW_SYSTEM,
-                                        crate::local::review_prompt(&diff, &base),
+                                        crate::local::review_prompt(&diff, &base, budget),
                                         Some(dir),
                                     )
                                     .await
@@ -1364,6 +1457,51 @@ fn small_file(path: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_g_keeps_the_input_unless_the_editor_saved_cleanly() {
+        let err = || std::io::Error::other("disk full");
+        let notice = |m: Msg| match m {
+            Msg::Notice(n) => n,
+            other => panic!("{other:?}"),
+        };
+        let n = notice(edited_input(Err(err()), Ok(true), Ok("x".into())));
+        assert_eq!(
+            n,
+            "Ctrl+G: could not write the draft (disk full); the input is unchanged"
+        );
+        let n = notice(edited_input(Ok(()), Ok(false), Ok("x".into())));
+        assert_eq!(
+            n,
+            "Ctrl+G: the editor exited with an error; the input is unchanged"
+        );
+        let n = notice(edited_input(Ok(()), Err("no vi".into()), Ok("x".into())));
+        assert_eq!(n, "Ctrl+G: no vi");
+        let n = notice(edited_input(Ok(()), Ok(true), Err(err())));
+        assert_eq!(
+            n,
+            "Ctrl+G: could not read the draft back (disk full); the input is unchanged"
+        );
+        assert!(matches!(
+            edited_input(Ok(()), Ok(true), Ok("new text\n\n".into())),
+            Msg::Edited(t) if t == "new text"
+        ));
+    }
+
+    #[test]
+    fn the_draft_goes_in_the_runtime_dir_when_there_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            input_dir(Some(dir.path().as_os_str().to_owned())),
+            dir.path()
+        );
+        assert_eq!(input_dir(None), std::env::temp_dir());
+        assert_eq!(input_dir(Some("".into())), std::env::temp_dir());
+        assert_eq!(
+            input_dir(Some(dir.path().join("missing").into_os_string())),
+            std::env::temp_dir()
+        );
+    }
 
     #[test]
     fn a_path_with_line_and_column_opens_at_the_line() {

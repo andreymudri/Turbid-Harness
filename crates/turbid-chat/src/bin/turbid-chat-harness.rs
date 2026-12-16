@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         sessions_dir: PathBuf::new(),
         socket: dir.join("no-daemon.sock"),
         local_backend: None,
+        local_context: None,
         recap_after: None,
         status_items: turbid_core::chat_keys::STATUS_ITEMS
             .iter()

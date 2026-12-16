@@ -69,6 +69,7 @@ impl Inference for Fake {
         Ok(InferResponse {
             body,
             trace_id: format!("t{n}"),
+            truncated: false,
         })
     }
 }
@@ -103,6 +104,7 @@ fn resolved(privacy_routing: bool, allow_summaries: bool) -> Resolved {
             slots: 1,
             enabled: true,
             api_key_env: None,
+            trusted_remote: false,
         },
     );
     r.config.features.privacy_routing = privacy_routing;
@@ -562,4 +564,98 @@ async fn local_ask_is_grounded_on_local_only_notes_with_allow_summaries() {
             .to_string()
             .contains("private/plan.md")
     );
+}
+
+/// `resolved`, with the backend running on Ollama's cloud.
+fn resolved_cloud(allow_summaries: bool) -> Resolved {
+    let mut r = resolved(true, allow_summaries);
+    if let Some(b) = r.config.backends.get_mut("qwen") {
+        b.model = Some("gpt-oss:cloud".into());
+    }
+    r
+}
+
+#[tokio::test]
+async fn an_agent_on_a_cloud_model_never_reads_local_only_files() {
+    let f = fixture();
+    let fake = Fake::new(vec![
+        tool_use("tu_1", "read", json!({"path": "secrets/db.md"})),
+        text("could not read it"),
+    ]);
+    let client = connect(server(&f, fake.clone(), resolved_cloud(true))).await;
+    let r = call(
+        &client,
+        "local_explore",
+        json!({"question": "db password?"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(false), "{}", result_text(&r));
+    let sent: String = fake.requests().iter().map(|q| q.body.to_string()).collect();
+    assert!(!sent.contains("Thursday"), "{sent}");
+    assert!(
+        sent.contains("local-only and the model runs on an Ollama cloud model"),
+        "{sent}"
+    );
+}
+
+#[tokio::test]
+async fn an_agents_vault_search_on_a_cloud_model_leaves_local_only_notes_out() {
+    let f = fixture();
+    let fake = Fake::new(vec![
+        tool_use(
+            "tu_1",
+            "vault_search",
+            json!({"query": "warehouse platform team"}),
+        ),
+        text("nothing to report"),
+    ]);
+    let client = connect(server(&f, fake.clone(), resolved_cloud(false))).await;
+    let r = call(
+        &client,
+        "local_explore",
+        json!({"question": "warehouse plan?"}),
+    )
+    .await;
+    let out = result_text(&r);
+    assert!(out.starts_with("nothing to report"), "{out}");
+    let reqs = fake.requests();
+    let result =
+        reqs[1].body["messages"].as_array().unwrap().last().unwrap()["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    assert!(!result.contains("private/plan.md"), "{result}");
+    assert!(!result.contains("four million"), "{result}");
+    assert!(result.contains("public.md"), "{result}");
+    assert!(
+        result.contains("local-only notes left out: the model runs on an Ollama cloud model"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn summaries_of_local_only_files_never_go_to_a_cloud_model() {
+    let f = fixture();
+    let fake = Fake::new(vec![]);
+    // Even with allow_summaries on: the file itself would leave the machine.
+    let client = connect(server(&f, fake.clone(), resolved_cloud(true))).await;
+    let r = call(&client, "local_summarize", json!({"path": "secrets/db.md"})).await;
+    assert_withheld(&result_text(&r), "secrets/db.md");
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn local_ask_on_a_cloud_model_is_never_grounded_on_local_only_notes() {
+    let f = fixture();
+    let fake = Fake::new(vec![text("no idea")]);
+    let client = connect(server(&f, fake.clone(), resolved_cloud(true))).await;
+    let r = call(
+        &client,
+        "local_ask",
+        json!({"prompt": "what is the warehouse acquisition plan?"}),
+    )
+    .await;
+    assert_eq!(result_text(&r), "no idea");
+    let sent = fake.requests()[0].body.to_string();
+    assert!(!sent.contains("private/plan.md"), "{sent}");
 }

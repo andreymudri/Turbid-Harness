@@ -19,7 +19,8 @@ pub struct Input {
     /// What Ctrl+K, Ctrl+U and Ctrl+W cut, for Ctrl+Y.
     kill: String,
     /// A draft set aside with Ctrl+S.
-    stashed: Option<String>,
+    /// Drafts set aside with Ctrl+S, the latest last.
+    stashed: Vec<String>,
 }
 
 /// How many edits Ctrl+_ can undo.
@@ -87,18 +88,18 @@ impl Input {
             return false;
         }
         self.save(false);
-        self.stashed = Some(std::mem::take(&mut self.text));
+        self.stashed.push(std::mem::take(&mut self.text));
         self.cursor = 0;
         true
     }
 
-    /// Ctrl+S on an empty input: bring the stashed draft back. False when there is none, or
-    /// when something is typed (it would be lost).
+    /// Ctrl+S on an empty input: bring the latest stashed draft back. False when there is
+    /// none, or when something is typed (it would be lost).
     pub fn unstash(&mut self) -> bool {
         if !self.text.is_empty() {
             return false;
         }
-        match self.stashed.take() {
+        match self.stashed.pop() {
             Some(d) => {
                 self.set(&d);
                 true
@@ -452,6 +453,20 @@ mod tests {
         // Nothing to stash.
         i.clear();
         assert!(!i.stash());
+    }
+
+    #[test]
+    fn stashes_stack_and_come_back_newest_first() {
+        let mut i = Input::default();
+        i.insert("first draft");
+        assert!(i.stash());
+        i.insert("second draft");
+        assert!(i.stash());
+        assert!(i.unstash());
+        assert_eq!(i.take(), "second draft");
+        assert!(i.unstash());
+        assert_eq!(i.take(), "first draft");
+        assert!(!i.unstash());
     }
 
     #[test]

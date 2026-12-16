@@ -48,15 +48,21 @@ impl Inference for Fake {
             seen.push(req);
             seen.len()
         };
-        let body = self
+        let mut body = self
             .replies
             .lock()
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Err(anyhow::anyhow!("script ran out")))?;
+        // `"_truncated": true` in a scripted reply plays the daemon's truncation flag.
+        let truncated = body
+            .as_object_mut()
+            .and_then(|o| o.remove("_truncated"))
+            .is_some_and(|v| v == true);
         Ok(InferResponse {
             body,
             trace_id: format!("t{n}"),
+            truncated,
         })
     }
 }
@@ -86,6 +92,7 @@ fn backend() -> BackendConfig {
         slots: 1,
         enabled: true,
         api_key_env: None,
+        trusted_remote: false,
     }
 }
 
@@ -517,6 +524,96 @@ async fn local_summarize_reads_paths_through_the_sandbox() {
     let r = call(&client, "local_summarize", json!({})).await;
     assert_eq!(r.is_error, Some(true));
     assert_eq!(fake.requests().len(), 1);
+}
+
+fn resolved_with_context(context: u32) -> Resolved {
+    let mut r = resolved();
+    if let Some(b) = r.config.backends.get_mut("qwen") {
+        b.context = Some(context);
+    }
+    r
+}
+
+#[tokio::test]
+async fn local_summarize_reads_the_whole_file_not_its_first_page() {
+    let root = repo();
+    let log: String = (1..=2000).map(|i| format!("line {i}\n")).collect();
+    fs::write(root.path().join("app.log"), &log).unwrap();
+    let fake = Fake::new(vec![text("ok"), text("ok")]);
+    let server = TurbidMcp::new(
+        fake.clone(),
+        resolved(),
+        None,
+        root.path().to_path_buf(),
+        None,
+    );
+    let client = connect(server).await;
+    call(&client, "local_summarize", json!({"path": "app.log"})).await;
+    let content = user_content(&fake.requests()[0]);
+    assert!(content.contains("line 2000"), "the end of the log is read");
+    assert!(
+        !content.contains("truncated: showed lines"),
+        "no paging note"
+    );
+
+    // A small context: the head and the tail, with the middle left out and said so.
+    let fake = Fake::new(vec![text("ok")]);
+    let server = TurbidMcp::new(
+        fake.clone(),
+        resolved_with_context(4096),
+        None,
+        root.path().to_path_buf(),
+        None,
+    );
+    let client = connect(server).await;
+    call(&client, "local_summarize", json!({"path": "app.log"})).await;
+    let content = user_content(&fake.requests()[0]);
+    assert!(content.contains("line 1\n"), "{content}");
+    assert!(content.contains("line 2000"), "{content}");
+    assert!(content.contains("bytes omitted"), "{content}");
+    assert!(content.len() < 3686 + 200, "{}", content.len());
+}
+
+#[tokio::test]
+async fn local_summarize_text_and_local_review_diffs_fit_the_context() {
+    let root = repo();
+    let fake = Fake::new(vec![text("ok"), text("no findings")]);
+    let server = TurbidMcp::new(
+        fake.clone(),
+        resolved_with_context(4096),
+        None,
+        root.path().to_path_buf(),
+        None,
+    );
+    let client = connect(server).await;
+    let big = format!("BEGIN {} END", "x".repeat(20_000));
+    call(&client, "local_summarize", json!({"text": big})).await;
+    let content = user_content(&fake.requests()[0]);
+    assert!(
+        content.contains("BEGIN") && content.contains("END"),
+        "{content}"
+    );
+    assert!(content.len() < 3686 + 200, "{}", content.len());
+
+    let diff = format!("+{}\n", "y".repeat(20_000));
+    call(&client, "local_review", json!({"diff": diff})).await;
+    let content = user_content(&fake.requests()[1]);
+    assert!(content.len() < 3686 + 400, "{}", content.len());
+    assert!(content.contains("The diff was cut"), "{content}");
+}
+
+#[tokio::test]
+async fn an_answer_to_a_cut_prompt_says_so() {
+    let root = repo();
+    let mut reply = text("short summary").unwrap();
+    reply["_truncated"] = json!(true);
+    let fake = Fake::new(vec![Ok(reply)]);
+    let server = TurbidMcp::new(fake, resolved(), None, root.path().to_path_buf(), None);
+    let client = connect(server).await;
+    let r = call(&client, "local_summarize", json!({"text": "hello"})).await;
+    let out = result_text(&r);
+    assert!(out.starts_with("short summary"), "{out}");
+    assert!(out.contains("may have cut this prompt"), "{out}");
 }
 
 #[tokio::test]

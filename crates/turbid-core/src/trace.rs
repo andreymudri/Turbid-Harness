@@ -183,6 +183,54 @@ impl TraceStore {
         )?;
         Ok(t)
     }
+    /// [`Self::totals_between`] for each interval `starts[i]..starts[i + 1]` (the last ends
+    /// at `end`), in one query. `starts` must be increasing.
+    pub fn totals_for(&self, starts: &[i64], end: i64) -> anyhow::Result<Vec<Totals>> {
+        let mut out = vec![Totals::default(); starts.len()];
+        let Some(&first) = starts.first() else {
+            return Ok(out);
+        };
+        // The interval index: the number of later starts at or before ts_ms.
+        let mut bucket = String::from("0");
+        for k in 1..starts.len() {
+            bucket.push_str(&format!(" + (ts_ms >= ?{})", k + 2));
+        }
+        let sql = format!(
+            "SELECT
+                {bucket} AS b,
+                COUNT(*),
+                COALESCE(SUM(target LIKE 'local:%'), 0),
+                COALESCE(SUM(CASE WHEN target LIKE 'local:%' THEN tokens_in + tokens_out ELSE 0 END), 0),
+                COALESCE(SUM(cost_avoided_usd), 0.0),
+                COALESCE(SUM(verdict = 'escalated'), 0),
+                COALESCE(SUM(verdict = 'repaired'), 0)
+             FROM traces WHERE ts_ms >= ?1 AND ts_ms < ?2 GROUP BY b"
+        );
+        let mut params = vec![first, end];
+        params.extend_from_slice(&starts[1..]);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                Totals {
+                    requests: r.get::<_, i64>(1)? as u64,
+                    local_requests: r.get::<_, i64>(2)? as u64,
+                    local_tokens: r.get::<_, i64>(3)? as u64,
+                    cost_avoided_usd: r.get(4)?,
+                    escalations: r.get::<_, i64>(5)? as u64,
+                    repaired: r.get::<_, i64>(6)? as u64,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (b, t) = row?;
+            if let Some(slot) = usize::try_from(b).ok().and_then(|b| out.get_mut(b)) {
+                *slot = t;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn by_id(&self, id: &str) -> anyhow::Result<Option<TraceRecord>> {
         Ok(self
             .conn
@@ -555,5 +603,31 @@ mod tests {
         assert_eq!(store.totals_between(100, 200).unwrap().requests, 2);
         assert_eq!(store.totals_between(200, 300).unwrap().requests, 2);
         assert_eq!(store.totals_between(300, 400).unwrap(), Totals::default());
+    }
+
+    #[test]
+    fn totals_for_matches_one_query_per_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TraceStore::open(&dir.path().join("t.db")).unwrap();
+        for (id, ts, target, v) in [
+            ("a", 50, "local:x", Verdict::Ok),
+            ("b", 100, "local:x", Verdict::Repaired),
+            ("c", 199, "claude:opus", Verdict::Escalated),
+            ("d", 200, "local:x", Verdict::Ok),
+            ("e", 399, "local:x", Verdict::Ok),
+            ("f", 400, "local:x", Verdict::Ok),
+        ] {
+            store.insert(&rec(id, ts, target, v)).unwrap();
+        }
+        let starts = [100, 200, 300];
+        let got = store.totals_for(&starts, 400).unwrap();
+        let want: Vec<Totals> = [(100, 200), (200, 300), (300, 400)]
+            .iter()
+            .map(|(a, b)| store.totals_between(*a, *b).unwrap())
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(got[0].requests, 2);
+        assert_eq!(got[2].requests, 1);
+        assert!(store.totals_for(&[], 400).unwrap().is_empty());
     }
 }

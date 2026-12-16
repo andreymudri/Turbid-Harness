@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use turbid_chat::state::{ChatState, Effect, Msg, maybe_local, update};
 use turbid_chat::{RelaunchRequest, RouteChoice};
 use turbid_engine::EngineEvent;
-use turbid_engine::protocol::{ControlOut, Inbound};
+use turbid_engine::protocol::Inbound;
 use turbid_tui::theme::ChatTheme;
 
 #[derive(Debug, Clone)]
@@ -262,7 +262,7 @@ impl World {
                         ));
                     }
                 }
-                Effect::Control(ControlOut::RewindFiles { user_message_id }) => {
+                Effect::Rewind { user_message_id } => {
                     if let Some(t) = self.target()
                         && self.children[t].claude()
                         && self.local_uuids.contains(&user_message_id)

@@ -159,6 +159,10 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
     };
     let socket = ctx.paths.control_socket();
     let local_backend = chat_backend(&ctx.resolved.config);
+    let local_context = local_backend
+        .as_ref()
+        .and_then(|b| ctx.resolved.config.backends.get(b))
+        .and_then(|b| b.context);
     let recap_after = match ctx.resolved.config.chat.recap_after_min {
         0 => None,
         m => Some(std::time::Duration::from_secs(u64::from(m) * 60)),
@@ -189,6 +193,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         sessions_dir,
         socket,
         local_backend,
+        local_context,
         recap_after,
         status_items,
         keys,

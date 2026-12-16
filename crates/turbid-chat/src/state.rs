@@ -423,6 +423,8 @@ pub enum Msg {
     },
     /// The input as the editor left it (Ctrl+G).
     Edited(String),
+    /// Claude Code's answer to a `/rewind` (Double Esc) of the files.
+    Rewound(Result<(), String>),
     /// A `!` command finished.
     ShellDone {
         epoch: u64,
@@ -456,6 +458,10 @@ pub enum Effect {
     Control(ControlOut),
     /// Ask Claude Code what fills the context (answered with [`Msg::ContextUsage`]).
     AskContextUsage(u64),
+    /// Rewind the files to before a user message; answered with [`Msg::Rewound`].
+    Rewind {
+        user_message_id: String,
+    },
     /// Open a file in the editor (`path` or `path:line`) or a URL in the browser.
     Open(String),
     Quit,
@@ -553,6 +559,9 @@ pub struct ChatState {
     pub routes: Vec<String>,
     /// A `turbid run --local` run: Claude is never offered.
     pub local_only: bool,
+    /// Characters of session or diff the local model's context takes
+    /// ([`crate::local::budget_chars`]).
+    pub local_budget: usize,
     /// The sessions last listed for `/resume`.
     sessions: Vec<SessionInfo>,
     /// Claude's task list: as its last `TodoWrite` left it, or built from `TaskCreate`,
@@ -733,6 +742,7 @@ impl ChatState {
             menu_dismissed: false,
             routes: vec!["claude".to_owned()],
             local_only: false,
+            local_budget: crate::local::MAX_DIFF,
             sessions: Vec::new(),
             todos: Vec::new(),
             task_creates: Vec::new(),
@@ -1124,6 +1134,15 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         Msg::Notice(t) => s.transcript.notice(t, Level::Warn),
         Msg::Info(t) => s.transcript.notice(t, Level::Info),
         Msg::Edited(text) => s.input.set(&text),
+        // Only the files go back: Claude Code still has the conversation after that message,
+        // so the transcript stays as it is.
+        Msg::Rewound(Ok(())) => s.transcript.notice(
+            "Files rewound to before that message. Claude still remembers what came after it; /clear for a fresh start.",
+            Level::Info,
+        ),
+        Msg::Rewound(Err(e)) => s
+            .transcript
+            .notice(format!("Rewind failed: {e}"), Level::Error),
         Msg::ShellDone {
             epoch,
             cmd,
@@ -1751,11 +1770,11 @@ fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
                 fx.push(Effect::AskLocal {
                     purpose: crate::local::Purpose::Btw,
                     system: crate::local::BTW_SYSTEM.to_owned(),
-                    prompt: crate::local::btw_prompt(&s.transcript, q),
+                    prompt: crate::local::btw_prompt(&s.transcript, q, s.local_budget),
                 });
             }
         }
-        "handoff" => match crate::local::recap_prompt(&s.transcript) {
+        "handoff" => match crate::local::recap_prompt(&s.transcript, s.local_budget) {
             Some(prompt) => {
                 s.handoff_from = Some((s.target_route().to_owned(), s.status.session.clone()));
                 s.transcript
@@ -1778,7 +1797,7 @@ fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
 
 /// `/recap`, or coming back after a while away: a local model sums up the session.
 fn recap(s: &mut ChatState, asked: bool, fx: &mut Vec<Effect>) {
-    match crate::local::recap_prompt(&s.transcript) {
+    match crate::local::recap_prompt(&s.transcript, s.local_budget) {
         Some(prompt) => fx.push(Effect::AskLocal {
             purpose: crate::local::Purpose::Recap,
             system: crate::local::RECAP_SYSTEM.to_owned(),
@@ -2289,16 +2308,11 @@ fn open_rewind(s: &mut ChatState) {
 }
 
 /// Rewind the files to before an earlier user message and drop the turns after it.
-fn rewind(s: &mut ChatState, uuid: &str, fx: &mut Vec<Effect>) {
-    fx.push(Effect::Control(ControlOut::RewindFiles {
+/// The notice comes with Claude Code's answer ([`Msg::Rewound`]), not before it.
+fn rewind(_s: &mut ChatState, uuid: &str, fx: &mut Vec<Effect>) {
+    fx.push(Effect::Rewind {
         user_message_id: uuid.to_owned(),
-    }));
-    // Only the files go back: Claude Code still has the conversation after that message, so
-    // the transcript stays as it is.
-    s.transcript.notice(
-        "Files rewound to before that message. Claude still remembers what came after it; /clear for a fresh start.",
-        Level::Info,
-    );
+    });
 }
 
 fn interrupt(s: &mut ChatState, fx: &mut Vec<Effect>) {

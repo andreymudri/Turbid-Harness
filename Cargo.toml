@@ -69,3 +69,7 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "warn"
+
+[profile.release]
+# The shipped binary carries no symbols: about a quarter smaller.
+strip = true

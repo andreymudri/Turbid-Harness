@@ -129,13 +129,14 @@ goes out when Claude Code is ready.
 | Ctrl+G | edit the input in `$VISUAL` or `$EDITOR` (else `vi`), run through `sh` like git does; Ctrl+C there is the editor's, Ctrl+Z stops the editor and the chat together |
 | Ctrl+K / Ctrl+Y | cut from the cursor to the end of the line / paste what was cut (Ctrl+U and Ctrl+W cut too) |
 | Ctrl+_ (or Ctrl+/) | undo the last edit of the input |
-| Ctrl+S | set the draft aside and clear the input; Ctrl+S on an empty input brings it back |
+| Ctrl+S | set the draft aside and clear the input; Ctrl+S on an empty input brings back the latest (several drafts stack) |
 | `!command` | run it in the project folder, without the terminal (a password prompt fails instead of reading your keys); stopped with everything it started after 120 s; its output goes with your next message. While the input starts with `!`, the box turns purple and reads `bash mode`; delete the `!` to leave it |
 
 Ctrl+T, Ctrl+R, Ctrl+F, Ctrl+O, Alt+P, Ctrl+S, Ctrl+_, Ctrl+K, Ctrl+Y, Ctrl+G, F2 and Ctrl+V
 can be moved to other keys in `[chat.keys]` (see [configuration.md](configuration.md#chat));
 `/help` lists the keys in use. Enter, Esc, Ctrl+C, Ctrl+D, Ctrl+Z, the arrows, the input's
-Emacs keys and the permission panel stay as they are.
+Emacs keys and the permission panel stay as they are, and so do Ctrl+M, Ctrl+I, Ctrl+[ and
+Ctrl+H, which terminals send as Enter, Tab, Esc and Backspace.
 
 Permission prompts take y (allow), n or Esc (deny), the number of a listed choice, or the
 arrows and Enter. A prompt that just
@@ -151,7 +152,7 @@ it. Whatever Claude was still writing is cut by the switch.
 - **`@path`**: Claude Code reads the file itself. Paths with spaces are quoted for you.
 - **Images**: paste the path of a png, jpg, gif or webp file (terminals paste dropped files this
   way), or press Ctrl+V with an image on the clipboard. An `[image N]` chip appears in the
-  input; delete the chip to drop the image. Images over 5 MB are refused.
+  input; delete the chip to drop the image. Images over 5 MB once base64-encoded (about 3.75 MB on disk) are refused.
 
 ## Commands
 
@@ -168,11 +169,11 @@ environment"), so Turbid does them itself:
 | `/memory [project\|local\|user]` | opens `./CLAUDE.md`, `./CLAUDE.local.md` or `~/.claude/CLAUDE.md` in your editor; Claude Code reads it at its next start (`/clear` or a route switch) |
 | `/add-dir <path>` | restarts Claude Code on the same route and session with `--add-dir <path>`; later launches keep it, except that a folder added on a local route is never passed to Claude; a folder that is gone is skipped with a note |
 | `/rewind` | the rewind list, as Esc twice: files back to before an earlier message |
-| `/review [ref]` | a local model reviews `git diff HEAD` (or the diff against a ref) through the daemon; the findings appear in the chat and, when the input is empty, fill it as "Fix these review findings: …" to send or clear. Diffs over 200 KB are cut. Nothing goes to Claude until you press Enter |
+| `/review [ref]` | a local model reviews `git diff HEAD` (or the diff against a ref) through the daemon; the findings appear in the chat and, when the input is empty, fill it as "Fix these review findings: …" to send or clear. A diff larger than the local model's context takes (from `backends.<name>.context`, else 200 KB) is cut and the answer says so; untracked files are reviewed too. Nothing goes to Claude until you press Enter |
 | `/recap` | a local model sums up where the session stopped, in one line. It also comes by itself when you come back to the terminal after `chat.recap_after_min` minutes away (15 by default; 0 turns it off) |
 | `/btw <question>` | a local model answers a side question from the recent conversation, in a box Esc closes; it works while Claude is working, and nothing goes into the conversation or to Claude |
 | `/handoff` | a local model writes a handoff note (goal, done, left, files); a fresh session starts on the same route with the note in the input, to send or edit. It never moves a local session to Claude |
-| `/diff` | a full-screen panel of the files changed against `HEAD` (`+added −removed`) and the selected file's diff: ↑↓ file, PgUp/PgDn scroll, Esc or q close. Untracked files are not listed |
+| `/diff` | a full-screen panel of the files changed against `HEAD` (`+added −removed`) and the selected file's diff: ↑↓ file, PgUp/PgDn scroll, Esc or q close. Untracked files (not ignored) are listed as new files |
 | `/stats` | a full-screen panel of the last 14 days: Claude tokens read and written (this folder's sessions that ran only on Claude, from Claude Code's own files) and local requests, tokens and cost avoided (from the daemon), with totals |
 | `/fork` | continues the conversation in a new session on the same route (`--fork-session`); the original stays in `/resume` |
 | `/rename <name>` | names the session; `/resume` and `/status` show the name |

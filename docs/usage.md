@@ -150,7 +150,8 @@ Claude Code headless; the keys, commands, route switching and measured targets a
 way it:
 
 1. connects to the turbid daemon, or starts one in the background (its log goes to
-   `~/.local/share/turbid/daemon.log`);
+   `~/.local/share/turbid/daemon.log`; past 10 MB it moves to `daemon.log.1` when the daemon
+   starts);
 2. writes an MCP config that registers `turbid mcp` and a settings file that sets turbid's
    status line;
 3. writes turbid's Claude Code plugin (the `/turbid:*` slash commands, see
