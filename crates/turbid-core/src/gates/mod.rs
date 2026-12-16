@@ -2,8 +2,11 @@
 //! launches (docs/gates.md): pure decisions here, process I/O in `turbid-cli`.
 
 pub mod diff;
+pub mod lang;
 pub mod paths;
 pub mod patterns;
+pub mod ratchet;
+pub mod stop;
 pub mod task;
 
 pub use task::Task;
