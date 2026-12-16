@@ -1,7 +1,9 @@
 //! The quality gates `turbid hook` applies to the Claude Code that `turbid run --gates`
 //! launches (docs/gates.md): pure decisions here, process I/O in `turbid-cli`.
 
+pub mod diff;
 pub mod paths;
+pub mod patterns;
 pub mod task;
 
 pub use task::Task;
@@ -71,6 +73,34 @@ pub fn pre_write(task: &Task, rel: &str, exists: bool, edit_text: &str) -> Decis
             format!("{rel} sets the rules the gates check (lint, format, types or CI)"),
             "fix the code to meet the rules; if a rule itself is wrong, stop and report it",
             "the task's `allow_config_edits`, or name the file in its `files`",
+        ));
+    }
+    Decision::Allow
+}
+
+/// Whether the whole diff fits the task: every touched path in scope, and at most
+/// `factor × estimate_lines` lines changed.
+pub fn budget(task: &Task, changed: u32, factor: f64, touched: &[String]) -> Decision {
+    if task.has_scope()
+        && let Some(out) = touched.iter().find(|p| !task.in_scope(p))
+    {
+        return Decision::Deny(Message::new(
+            format!("the diff changes {out}, outside the task's scope"),
+            "undo that change, and mention in your answer what you would change there and why",
+            "the task's `files` (.turbid/task.toml, or the plan's Files: list)",
+        ));
+    }
+    if let Some(estimate) = task.estimate_lines
+        && f64::from(changed) > factor * f64::from(estimate)
+    {
+        return Decision::Deny(Message::new(
+            format!(
+                "the diff changes {changed} lines, more than {factor} × the task's estimate of \
+                 {estimate}"
+            ),
+            "delete what the task and its tests do not need, and keep the change smaller; if \
+             the estimate was wrong, say so in your answer",
+            "the task's `estimate_lines`, and `git diff --stat`",
         ));
     }
     Decision::Allow
@@ -178,6 +208,35 @@ mod tests {
         };
         assert_eq!(
             pre_write(&tests_ok, "tests/x.rs", true, ""),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn the_budget_counts_lines_and_scope() {
+        let t = Task {
+            files: vec!["src/**".into()],
+            estimate_lines: Some(100),
+            ..Task::default()
+        };
+        let touched = vec!["src/a.rs".to_owned()];
+        assert_eq!(budget(&t, 200, 2.0, &touched), Decision::Allow);
+        let m = denied(budget(&t, 201, 2.0, &touched));
+        assert!(m.what.contains("201") && m.what.contains("100"), "{m}");
+        assert!(
+            m.instead.contains("delete") || m.instead.contains("smaller"),
+            "{m}"
+        );
+        let m = denied(budget(
+            &t,
+            10,
+            2.0,
+            &["src/a.rs".into(), "docs/x.md".into()],
+        ));
+        assert!(m.what.contains("docs/x.md"), "{m}");
+        // No estimate and no scope: nothing to measure against.
+        assert_eq!(
+            budget(&Task::default(), 10_000, 2.0, &["x".into()]),
             Decision::Allow
         );
     }
