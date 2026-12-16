@@ -110,11 +110,29 @@ enum Command {
         #[command(subcommand)]
         event: gates::HookEvent,
     },
+    /// Run the quality gates' Stop checks outside Claude Code
+    Gates {
+        #[command(subcommand)]
+        action: GatesCmd,
+    },
     /// Update an npm install of turbid to the latest version
     Update {
         /// Only report whether a newer version exists
         #[arg(long)]
         check: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GatesCmd {
+    /// Check the working tree's diff like the Stop hook; exit 1 on a block
+    Check {
+        /// The commit or tree to diff against
+        #[arg(long, default_value = "HEAD")]
+        base: String,
+        /// A task file (`.toml`) or plan (`.md`); default `.turbid/task.toml`
+        #[arg(long)]
+        task: Option<PathBuf>,
     },
 }
 
@@ -250,6 +268,9 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Improve(args)) => improve::run(args).await,
         Some(Command::Shadow(args)) => commands::shadow(args).await,
         Some(Command::Hook { event }) => Ok(gates::hook(event)),
+        Some(Command::Gates {
+            action: GatesCmd::Check { base, task },
+        }) => gates::check(&base, task),
         Some(Command::Update { check }) => update::run(check).await,
         Some(Command::Mcp) => {
             let paths = Paths::resolve()?;

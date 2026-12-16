@@ -89,7 +89,7 @@ fn answer(event: HookEvent, input: &str) -> anyhow::Result<Option<Value>> {
     let out = match event {
         HookEvent::PreTool => pre_tool(&mut ctx, &input)?,
         HookEvent::PostTool => post_tool(&mut ctx, &input)?,
-        HookEvent::Stop => None,
+        HookEvent::Stop => stop(&mut ctx)?,
     };
     save_state(&ctx)?;
     Ok(out)
@@ -533,8 +533,8 @@ pub(crate) fn repo_files(ctx: &Ctx) -> Vec<String> {
 }
 
 /// The finding commands of the baseline and the Stop: each language's lint and dead code over
-/// its files, and duplication over all of them.
-pub(crate) fn finding_commands(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
+/// its files (only those in `only` when given), and duplication over all code files.
+pub(crate) fn finding_commands(ctx: &Ctx, only: Option<&[String]>) -> (Vec<String>, Vec<String>) {
     let files = repo_files(ctx);
     let has = has_tool(&ctx.repo);
     let mut cmds = Vec::new();
@@ -549,6 +549,10 @@ pub(crate) fn finding_commands(ctx: &Ctx) -> (Vec<String>, Vec<String>) {
             .cloned()
             .collect();
         all_code.extend(mine.iter().cloned());
+        let mine: Vec<String> = match only {
+            Some(only) => mine.into_iter().filter(|f| only.contains(f)).collect(),
+            None => mine,
+        };
         for cmd in [c.cmds.lint, c.cmds.dead_code].into_iter().flatten() {
             let uses_files = cmd.contains("{file}") || cmd.contains("{files}");
             if uses_files && mine.is_empty() {
@@ -572,8 +576,9 @@ pub(crate) fn findings(
     ctx: &Ctx,
     cmds: &[String],
     timeout: Duration,
-) -> anyhow::Result<Vec<Finding>> {
+) -> anyhow::Result<(Vec<Finding>, Vec<String>)> {
     let mut all = Vec::new();
+    let mut lines = Vec::new();
     for cmd in cmds {
         let ran = run_cmd(&ctx.repo, cmd, timeout)?;
         if ran.code.is_none() {
@@ -586,8 +591,9 @@ pub(crate) fn findings(
             ctx,
             ratchet::parse(&ratchet::tool_of(cmd), &ran.output),
         ));
+        lines.extend(ran.output.lines().map(str::to_string));
     }
-    Ok(all)
+    Ok((all, lines))
 }
 
 /// A command cut to one readable line for messages.
@@ -636,10 +642,10 @@ fn take_baseline(ctx: &mut Ctx, notes: &mut Vec<String>) {
     if file.is_file() {
         return;
     }
-    let (cmds, _) = finding_commands(ctx);
+    let (cmds, _) = finding_commands(ctx, None);
     let timeout = Duration::from_secs(ctx.cfg.gates.stop_timeout_s);
     match findings(ctx, &cmds, timeout) {
-        Ok(found) => {
+        Ok((found, _)) => {
             let written = serde_json::to_vec(&ratchet::counts(&found))
                 .map_err(anyhow::Error::from)
                 .and_then(|b| write_atomic(&file, &b));
@@ -821,4 +827,523 @@ fn lint_file(
     }
     let lines: Vec<String> = ran.output.lines().map(str::to_string).collect();
     Ok(Some(findings_message(&new, &lines)))
+}
+
+// ---- Stop and `turbid gates check` ----
+
+/// How the Stop checks ended: the first failing gate, or none.
+pub(crate) struct Outcome {
+    pub failed: Option<(&'static str, Message)>,
+    pub notes: Vec<String>,
+    pub diff_lines: u32,
+    pub skipped: Vec<String>,
+}
+
+/// The tree the diff is taken against: `rev` as a tree, the empty tree for a repo with no
+/// commits yet.
+fn base_tree(ctx: &Ctx, rev: &str) -> anyhow::Result<String> {
+    if let Ok(t) = git(
+        &ctx.repo,
+        &["rev-parse", "--verify", "-q", &format!("{rev}^{{tree}}")],
+    ) {
+        return Ok(t.trim().to_string());
+    }
+    if rev != "HEAD" {
+        bail!("{rev} is not a commit or tree in this repo");
+    }
+    Ok(git(&ctx.repo, &["hash-object", "-t", "tree", "/dev/null"])?
+        .trim()
+        .to_string())
+}
+
+/// Whether a path belongs to Turbid itself (the task file), not to the change.
+fn own_file(path: &str) -> bool {
+    path.starts_with(".turbid/")
+}
+
+/// Every missing default tool of the detected languages, and jscpd.
+fn all_skipped(ctx: &Ctx) -> Vec<String> {
+    let has = has_tool(&ctx.repo);
+    let mut skipped: Vec<String> = lang::detect(&ctx.repo)
+        .into_iter()
+        .flat_map(|l| lang::commands(l, &ctx.cfg.gates, &ctx.repo, &has).skipped)
+        .collect();
+    if ctx.cfg.gates.duplication && lang::duplication(&ctx.cfg.gates, &has).is_none() {
+        skipped.push("jscpd".into());
+    }
+    skipped
+}
+
+/// The Stop's checks in order, stopping at the first failure: forbidden patterns, the budget,
+/// check and tests (in a session, only when the tree changed since the last green run), new
+/// findings in touched files, then (in a session) the reviewer once per tree.
+pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::Result<Outcome> {
+    let tree = tree_hash(ctx)?;
+    let mut out = Outcome {
+        failed: None,
+        notes: Vec::new(),
+        diff_lines: 0,
+        skipped: all_skipped(ctx),
+    };
+    let numstat: String = git(
+        &ctx.repo,
+        &["diff", "--no-renames", "--numstat", base, &tree],
+    )?
+    .lines()
+    .filter(|l| !l.splitn(3, '\t').nth(2).is_some_and(own_file))
+    .map(|l| format!("{l}\n"))
+    .collect();
+    let unified = git(
+        &ctx.repo,
+        &[
+            "diff",
+            "--no-renames",
+            "--no-color",
+            "--no-ext-diff",
+            "-U0",
+            base,
+            &tree,
+        ],
+    )?;
+    let added: Vec<_> = gates::diff::added_lines(&unified)
+        .into_iter()
+        .filter(|a| !own_file(&a.path))
+        .collect();
+    let touched = gates::diff::touched_paths(&numstat);
+    out.diff_lines = gates::diff::changed_lines(&numstat);
+
+    let found = gates::patterns::scan_all(&added, &ctx.task);
+    if let Some(first) = found.first() {
+        let mut m = first.clone();
+        if found.len() > 1 {
+            m.what = format!("{} (and {} more like it)", m.what, found.len() - 1);
+        }
+        out.failed = Some(("patterns", m));
+        return Ok(out);
+    }
+    if let Decision::Deny(m) = gates::budget(
+        &ctx.task,
+        out.diff_lines,
+        ctx.cfg.gates.budget_factor,
+        &touched,
+    ) {
+        out.failed = Some(("budget", m));
+        return Ok(out);
+    }
+
+    let timeout = Duration::from_secs(ctx.cfg.gates.stop_timeout_s);
+    let code: Vec<String> = touched
+        .iter()
+        .filter(|p| lang::for_path(p).is_some())
+        .cloned()
+        .collect();
+    let run_suite = !session || ctx.state.last_green_tree.as_deref() != Some(tree.as_str());
+    if run_suite || !code.is_empty() {
+        let Some(_lock) = lock(ctx, timeout) else {
+            out.notes.push(format!(
+                "turbid gates: another gates run in this repo held its lock for {} s, so this \
+                 Stop was not checked",
+                timeout.as_secs()
+            ));
+            return Ok(out);
+        };
+        if run_suite {
+            if let Some(m) = suite(ctx, &touched, timeout, &mut out.notes)? {
+                out.failed = Some(("check", m));
+                return Ok(out);
+            }
+            if session {
+                ctx.state.last_green_tree = Some(tree.clone());
+            }
+        }
+        if !code.is_empty()
+            && let Some(m) = new_touched_findings(ctx, &code, base, session, &mut out.notes)?
+        {
+            out.failed = Some(("findings", m));
+            return Ok(out);
+        }
+    }
+
+    if session
+        && !touched.is_empty()
+        && ctx.state.reviewed_tree.as_deref() != Some(tree.as_str())
+        && let Some(m) = review(ctx, &unified, &mut out.notes)
+    {
+        ctx.state.reviewed_tree = Some(tree);
+        out.failed = Some(("reviewer", m));
+    }
+    Ok(out)
+}
+
+/// Each detected language's check and test commands; the first failure.
+fn suite(
+    ctx: &Ctx,
+    touched: &[String],
+    timeout: Duration,
+    notes: &mut Vec<String>,
+) -> anyhow::Result<Option<Message>> {
+    let has = has_tool(&ctx.repo);
+    for l in lang::detect(&ctx.repo) {
+        let c = lang::commands(l, &ctx.cfg.gates, &ctx.repo, &has);
+        let mine: Vec<String> = touched
+            .iter()
+            .filter(|f| lang::for_path(f) == Some(l))
+            .cloned()
+            .collect();
+        for cmd in [c.cmds.check, c.cmds.test].into_iter().flatten() {
+            let cmd = substitute(&cmd, None, &mine);
+            let ran = run_cmd(&ctx.repo, &cmd, timeout)?;
+            match ran.code {
+                None => {
+                    return Ok(Some(Message::new(
+                        format!("`{}` took longer than {} s", short(&cmd), timeout.as_secs()),
+                        "make it finish in time (a hung test?), or raise gates.stop_timeout_s",
+                        ran.tail(40),
+                    )));
+                }
+                Some(_) if ran.missing() => {
+                    notes.push(format!("turbid gates: `{}` could not run", short(&cmd)));
+                }
+                Some(0) => {}
+                Some(_) => {
+                    return Ok(Some(Message::new(
+                        format!("`{}` failed", short(&cmd)),
+                        "fix the code until it passes; never skip or weaken a test to get there",
+                        ran.tail(40),
+                    )));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Lint, dead code and duplication on the touched code files, compared with the baseline: the
+/// session's, or (outside a session) a cached one of the base tree.
+fn new_touched_findings(
+    ctx: &Ctx,
+    code: &[String],
+    base: &str,
+    session: bool,
+    notes: &mut Vec<String>,
+) -> anyhow::Result<Option<Message>> {
+    let counts = if session {
+        baseline(ctx)
+    } else {
+        std::fs::read_to_string(baseline_file(ctx, base))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+    };
+    let Some(counts) = counts else {
+        notes.push(
+            "turbid gates: no findings baseline for this diff, so lint, dead code and \
+             duplication were not compared"
+                .into(),
+        );
+        return Ok(None);
+    };
+    let (cmds, _) = finding_commands(ctx, Some(code));
+    let timeout = Duration::from_secs(ctx.cfg.gates.stop_timeout_s);
+    let (found, lines) = match findings(ctx, &cmds, timeout) {
+        Ok(f) => f,
+        Err(e) => {
+            notes.push(format!("turbid gates: findings not checked ({e:#})"));
+            return Ok(None);
+        }
+    };
+    let mine: Vec<Finding> = found
+        .into_iter()
+        .filter(|f| code.contains(&f.file))
+        .collect();
+    let new = ratchet::new_findings(&counts, &mine);
+    Ok((!new.is_empty()).then(|| findings_message(&new, &lines)))
+}
+
+/// The repo's Stop lock, removed when dropped.
+struct Lock(Option<PathBuf>);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Takes `<data_dir>/gates/<repo>.lock`, waiting up to `wait`; a lock older than twice that
+/// plus a minute is stale. A lock that cannot be made at all does not stop the checks.
+fn lock(ctx: &Ctx, wait: Duration) -> Option<Lock> {
+    let dir = gates_dir(&ctx.paths);
+    let path = dir.join(format!(
+        "{}.lock",
+        gates::repo_key(&ctx.repo.display().to_string())
+    ));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Some(Lock(None));
+    }
+    let stale = wait * 2 + Duration::from_secs(60);
+    let deadline = Instant::now() + wait;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                return Some(Lock(Some(path)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let age = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok());
+                if age.is_some_and(|a| a > stale) {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+            }
+            Err(_) => return Some(Lock(None)),
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+const REVIEW_QUESTION: &str = "What can be deleted from this diff without breaking a test or a \
+                               requirement? List each with file:line, or say nothing.";
+
+/// The simplification review, once per tree: the local model's suggestions, or a request for a
+/// clean-context Claude subagent. `None` passes.
+fn review(ctx: &Ctx, diff: &str, notes: &mut Vec<String>) -> Option<Message> {
+    use turbid_core::config::ReviewerMode;
+    let local = match ctx.cfg.gates.reviewer {
+        ReviewerMode::Off => return None,
+        ReviewerMode::Local => true,
+        ReviewerMode::Claude => false,
+        ReviewerMode::Auto => crate::chat::chat_backend(&ctx.cfg).is_some(),
+    };
+    if !local {
+        return Some(Message::new(
+            "this diff has not had its simplification review",
+            format!(
+                "start a subagent with a clean context (the Agent tool), give it `git diff` and \
+                 exactly this question: \"{REVIEW_QUESTION}\" Delete what it finds that is \
+                 right, then finish"
+            ),
+            "gates.reviewer in the config",
+        ));
+    }
+    match local_review(ctx, diff) {
+        Ok(Some(text)) => Some(Message::new(
+            "the local reviewer found what this diff could delete",
+            "delete what it is right about and finish; where it is wrong, say why in your answer",
+            text,
+        )),
+        Ok(None) => None,
+        Err(e) => {
+            notes.push(format!("turbid gates: review skipped ({e:#})"));
+            None
+        }
+    }
+}
+
+/// Asks the local backend through the daemon; `Ok(None)` when it finds nothing to delete.
+fn local_review(ctx: &Ctx, diff: &str) -> anyhow::Result<Option<String>> {
+    use turbid_core::client::ControlClient;
+    use turbid_core::protocol::{InferRequest, Inference as _};
+    use turbid_core::types::{Priority, RequestClass};
+    let backend = crate::chat::chat_backend(&ctx.cfg).context("no local backend is enabled")?;
+    let socket = ctx.paths.control_socket();
+    if !socket.exists() {
+        bail!("the daemon is not running");
+    }
+    let repo = ctx.repo.display().to_string();
+    let timeout = Duration::from_secs(ctx.cfg.gates.stop_timeout_s);
+    let session = ctx.session.clone();
+    let diff = diff.to_string();
+    let ask = async move {
+        let client = ControlClient::connect(socket, "turbid-gates").await?;
+        let limit = client.context_limit(&backend, Some(repo.clone())).await;
+        let budget = turbid_core::budget::budget_chars(limit).saturating_sub(REVIEW_QUESTION.len());
+        let cut: String = diff.chars().take(budget).collect();
+        let resp = client
+            .infer(InferRequest {
+                backend,
+                priority: Priority::Interactive,
+                class: RequestClass::Mcp,
+                session: Some(session),
+                origin: Some("gates_reviewer".into()),
+                repo_dir: Some(repo),
+                body: json!({
+                    "messages": [{"role": "user", "content": format!("{REVIEW_QUESTION}\n\n```diff\n{cut}\n```")}],
+                    "max_tokens": 2048,
+                }),
+            })
+            .await?;
+        let text: String = resp.body["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|b| b["type"] == "text")
+                    .filter_map(|b| b["text"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        anyhow::Ok(text)
+    };
+    let text = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current()
+            .block_on(async { tokio::time::timeout(timeout, ask).await })
+    })
+    .map_err(|_| anyhow::anyhow!("the local model took longer than {} s", timeout.as_secs()))??;
+    let t = text.trim();
+    let lower = t.to_lowercase();
+    let nothing = t.is_empty()
+        || ["nothing", "none", "no ", "n/a"]
+            .iter()
+            .any(|p| lower.starts_with(p));
+    Ok((!nothing).then(|| t.to_string()))
+}
+
+/// The session's diff base: the tree before its first edit, else `HEAD`.
+fn session_base(ctx: &Ctx) -> anyhow::Result<String> {
+    match ctx.state.baseline.as_deref() {
+        Some(t) if !t.is_empty() => Ok(t.to_string()),
+        _ => base_tree(ctx, "HEAD"),
+    }
+}
+
+fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
+    use turbid_core::gates::stop::{StopStep, StopVerdict, decide};
+    if !ctx.git {
+        return Ok(None);
+    }
+    let base = session_base(ctx)?;
+    let outcome = stop_checks(ctx, &base, true)?;
+    let mut notes = outcome.notes;
+    notes.extend(skipped_note(ctx, outcome.skipped.clone()));
+    let gate = outcome.failed.as_ref().map_or("all", |(g, _)| *g);
+    let step = match outcome.failed.clone() {
+        Some((_, m)) => StopStep::Failed(m),
+        None => StopStep::AllGreen,
+    };
+    let blocks_before = ctx.state.blocks;
+    let verdict = decide(&mut ctx.state.blocks, step, ctx.cfg.gates.max_blocks);
+    let extra = |first_try: Option<bool>| json!({"diff_lines": outcome.diff_lines, "first_try": first_try, "skipped": outcome.skipped});
+    let mut answer = serde_json::Map::new();
+    match verdict {
+        StopVerdict::Block(m) => {
+            ctx.state.ever_blocked = true;
+            event(ctx, "stop", gate, "block", extra(None));
+            answer.insert("decision".into(), json!("block"));
+            answer.insert("reason".into(), json!(m.to_string()));
+        }
+        StopVerdict::Release => {
+            let first_try = !ctx.state.ever_blocked;
+            ctx.state.ever_blocked = false;
+            event(ctx, "stop", gate, "release", extra(Some(first_try)));
+        }
+        StopVerdict::ForcedRelease(m) => {
+            ctx.state.ever_blocked = false;
+            event(ctx, "stop", gate, "forced_release", extra(Some(false)));
+            let recorded = turbid_core::incident::IncidentLog::new(&ctx.paths.incidents_dir())
+                .record(
+                    turbid_core::incident::IncidentKind::GateForcedRelease,
+                    &format!(
+                        "gate_forced_release:{}:{gate}",
+                        gates::repo_key(&ctx.repo.display().to_string())
+                    ),
+                    &format!(
+                        "gates released a Stop after {} blocks: {}",
+                        blocks_before + 1,
+                        m.what
+                    ),
+                    turbid_core::incident::Versions {
+                        turbid: env!("CARGO_PKG_VERSION").into(),
+                        claude_code: None,
+                        backend: None,
+                    },
+                    None,
+                );
+            let incident = match recorded {
+                Ok(_) => "recorded as an incident; see `turbid incidents`".to_string(),
+                Err(e) => format!("the incident could not be recorded: {e:#}"),
+            };
+            notes.insert(
+                0,
+                format!(
+                    "turbid gates: released after {} blocks in a row ({incident}). The last \
+                     reason:\n{m}",
+                    blocks_before + 1
+                ),
+            );
+        }
+    }
+    if !notes.is_empty() {
+        answer.insert("systemMessage".into(), json!(notes.join("\n\n")));
+    }
+    Ok((!answer.is_empty()).then_some(Value::Object(answer)))
+}
+
+/// `turbid gates check`: the Stop's checks on the working tree against `base`, with no session
+/// (no reviewer, no block counting). Exit 1 on a block.
+pub fn check(base: &str, task: Option<PathBuf>) -> anyhow::Result<ExitCode> {
+    let paths = Paths::resolve()?;
+    let cwd = crate::commands::cwd()?;
+    let cfg = crate::commands::load_config(&paths, &cwd)?.config;
+    let top = git(&cwd, &["rev-parse", "--show-toplevel"])
+        .context("`turbid gates check` runs inside a git repo")?;
+    let repo = PathBuf::from(top.trim());
+    let task = match task {
+        Some(f) => {
+            let text = std::fs::read_to_string(&f)
+                .with_context(|| format!("could not read {}", f.display()))?;
+            if f.extension().is_some_and(|e| e == "md") {
+                Task::from_markdown(&text)
+            } else {
+                Task::parse_toml(&text).map_err(|e| anyhow::anyhow!("{}: {e}", f.display()))?
+            }
+        }
+        None => load_task(&repo)?,
+    };
+    let mut ctx = Ctx {
+        paths,
+        cfg,
+        repo,
+        git: true,
+        session: "check".into(),
+        task,
+        state: SessionState::default(),
+    };
+    let base = base_tree(&ctx, base)?;
+    let outcome = stop_checks(&mut ctx, &base, false)?;
+    for n in &outcome.notes {
+        eprintln!("{n}");
+    }
+    let mut skipped = outcome.skipped.clone();
+    skipped.sort();
+    skipped.dedup();
+    if !skipped.is_empty() {
+        eprintln!(
+            "turbid gates: not installed, so skipped: {}",
+            skipped.join(", ")
+        );
+    }
+    match outcome.failed {
+        Some((_, m)) => {
+            println!("{m}");
+            Ok(ExitCode::from(1))
+        }
+        None => {
+            println!(
+                "gates: all checks pass ({} lines changed)",
+                outcome.diff_lines
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
