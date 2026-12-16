@@ -30,6 +30,7 @@ unicase.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 insta.workspace = true
 proptest.workspace = true
 portable-pty.workspace = true

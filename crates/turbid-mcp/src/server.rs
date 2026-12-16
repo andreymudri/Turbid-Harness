@@ -96,6 +96,11 @@ impl Inference for RepoScoped {
         }
         self.inner.infer(req).await
     }
+
+    async fn context_limit(&self, backend: &str, repo_dir: Option<String>) -> Option<u32> {
+        let repo_dir = repo_dir.or_else(|| Some(self.repo_dir.clone()));
+        self.inner.context_limit(backend, repo_dir).await
+    }
 }
 
 impl TurbidMcp {
@@ -222,16 +227,24 @@ impl TurbidMcp {
         tools
     }
 
-    /// `explicit`, else `agents.<key>.backend`, else the first enabled backend.
-    /// Characters of input that fit `backend`'s configured context.
-    fn budget(&self, backend: &str) -> usize {
-        turbid_core::budget::budget_chars(
-            self.resolved
-                .config
-                .backends
-                .get(backend)
-                .and_then(|b| b.context),
-        )
+    /// `backend`'s prompt limit in tokens: the one the daemon enforces (its configured
+    /// `context` and the context its server serves), else the configured `context`.
+    async fn context_limit(&self, backend: &str) -> Option<u32> {
+        let configured = self
+            .resolved
+            .config
+            .backends
+            .get(backend)
+            .and_then(|b| b.context);
+        match self.inference.context_limit(backend, None).await {
+            Some(live) => Some(configured.map_or(live, |c| c.min(live))),
+            None => configured,
+        }
+    }
+
+    /// Characters of input that fit `backend`'s prompt limit.
+    async fn budget(&self, backend: &str) -> usize {
+        turbid_core::budget::budget_chars(self.context_limit(backend).await)
     }
 
     /// Where `backend` runs when it is off this machine (see `BackendConfig::leaves_machine`).
@@ -243,6 +256,7 @@ impl TurbidMcp {
             .and_then(|b| b.leaves_machine())
     }
 
+    /// `explicit`, else `agents.<key>.backend`, else the first enabled backend.
     fn backend_for(&self, key: &str, explicit: Option<&str>) -> anyhow::Result<String> {
         if let Some(b) = explicit {
             return Ok(b.to_owned());
@@ -346,7 +360,7 @@ impl TurbidMcp {
             session: self.session.clone(),
             privacy: self.privacy().cloned(),
             remote_backend: self.remote_reason(&backend).map(str::to_owned),
-            context: config.backends.get(&backend).and_then(|b| b.context),
+            context: self.context_limit(&backend).await,
         };
         let vault_local_only: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let external: Vec<Arc<dyn ExternalTool>> = match vault {
@@ -506,7 +520,7 @@ impl TurbidMcp {
         if let Some(focus) = optional_str(args, "focus") {
             content.push_str(&format!("Focus on: {focus}\n\n"));
         }
-        let budget = self.budget(&backend);
+        let budget = self.budget(&backend).await;
         if let Some(path) = path {
             self.check_file_tools()?;
             let sandbox = turbid_agents::tools::Sandbox::new(&self.root)?
@@ -556,7 +570,7 @@ impl TurbidMcp {
         }
         let mut task = String::from("Review the following change.\n");
         if let Some(diff) = diff {
-            let budget = self.budget(&self.backend_for("review", None)?);
+            let budget = self.budget(&self.backend_for("review", None)?).await;
             if diff.len() > budget {
                 let mut end = budget;
                 while !diff.is_char_boundary(end) {

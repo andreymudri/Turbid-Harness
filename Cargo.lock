@@ -3690,7 +3690,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "turbid-agents"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3707,7 +3707,7 @@ dependencies = [
 
 [[package]]
 name = "turbid-backends"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3725,9 +3725,10 @@ dependencies = [
 
 [[package]]
 name = "turbid-chat"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "crossterm",
  "futures",
@@ -3754,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "turbid-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3783,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "turbid-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3807,7 +3808,7 @@ dependencies = [
 
 [[package]]
 name = "turbid-daemon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3832,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "turbid-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "proptest",
@@ -3848,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "turbid-mcp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3867,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "turbid-tui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "crossterm",

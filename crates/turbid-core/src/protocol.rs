@@ -34,6 +34,14 @@ pub enum Method {
     Status,
     /// -> [`InferResponse`]
     Infer(InferRequest),
+    /// -> `Option<u32>`: the prompt limit `infer` enforces for `backend`, in tokens (the
+    /// smaller of its configured `context` and the context its server serves), so a caller
+    /// can size its prompt to it; `None` when neither is known or the backend is unknown.
+    ContextLimit {
+        backend: String,
+        #[serde(default)]
+        repo_dir: Option<String>,
+    },
     /// -> `Vec<TraceRecord>`, newest first
     RecentTraces { limit: u32 },
     /// -> `Vec<crate::trace::Totals>`, one per interval: from each start to the next, the last
@@ -380,6 +388,12 @@ pub struct IncidentSummary {
 #[async_trait::async_trait]
 pub trait Inference: Send + Sync {
     async fn infer(&self, req: InferRequest) -> anyhow::Result<InferResponse>;
+
+    /// The prompt limit `infer` enforces for `backend`, in tokens (see
+    /// [`Method::ContextLimit`]); `None` when unknown.
+    async fn context_limit(&self, _backend: &str, _repo_dir: Option<String>) -> Option<u32> {
+        None
+    }
 }
 
 #[cfg(test)]

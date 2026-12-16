@@ -126,6 +126,24 @@ impl ServedContext {
         self.set(backend, served);
         served
     }
+
+    /// The served context for a caller sizing a prompt ahead of time: a fresh known value
+    /// as is, else a read of the server that is kept only when it answers. A miss (the model
+    /// not loaded yet) falls back to the last known value and is not cached, so it does not
+    /// stop the proxy's next [`refresh`](Self::refresh) from learning the window.
+    pub async fn peek(&self, backend: &str, b: &dyn Backend) -> Option<u32> {
+        let (known, stale) = self.last_known(backend);
+        if known.is_some() && !stale {
+            return known;
+        }
+        match tokio::time::timeout(REFRESH_TIMEOUT, b.served_context()).await {
+            Ok(Ok(Some(served))) => {
+                self.set(backend, Some(served));
+                Some(served)
+            }
+            _ => known,
+        }
+    }
 }
 
 /// `min(configured, served)`, either side optional.

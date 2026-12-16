@@ -620,6 +620,47 @@ fn edited_input(
     }
 }
 
+/// Ctrl+G's round on the draft at `path`: write `text` through `f`, run the editor (`open`)
+/// only when that worked (never on a half-written draft), then read the draft back.
+async fn edit_draft<F>(
+    text: &str,
+    path: &Path,
+    mut f: impl std::io::Write,
+    open: impl FnOnce() -> F,
+) -> Msg
+where
+    F: std::future::Future<Output = Result<bool, String>>,
+{
+    let written = f.write_all(text.as_bytes()).and_then(|()| f.flush());
+    drop(f);
+    if written.is_err() {
+        return edited_input(written, Ok(false), Ok(String::new()));
+    }
+    let r = open().await;
+    edited_input(written, r, std::fs::read_to_string(path))
+}
+
+/// The daemon's prompt limit for `backend` with `repo`'s config; `None` when the daemon is
+/// not reachable or does not know.
+async fn local_limit(socket: PathBuf, backend: &str, repo: &Path) -> Option<u32> {
+    use turbid_core::protocol::Inference as _;
+    let c = turbid_core::client::ControlClient::connect(socket, "turbid-chat")
+        .await
+        .ok()?;
+    c.context_limit(backend, Some(repo.display().to_string()))
+        .await
+}
+
+/// The answer to a rewind request as the message the state takes; a dropped request (the
+/// engine went away) is "no answer".
+fn rewound<T, E>(answer: Result<Result<T, String>, E>) -> Msg {
+    Msg::Rewound(
+        answer
+            .unwrap_or_else(|_| Err("no answer".to_owned()))
+            .map(|_| ()),
+    )
+}
+
 /// A new private file for the input being edited (0600, created only if absent).
 fn input_file() -> std::io::Result<(PathBuf, std::fs::File)> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -764,6 +805,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut state = ChatState::new(ChatTheme::pick(opts.no_color), "…");
     state.routes = opts.routes.clone();
     state.local_only = opts.local_only;
+    state.local_context = opts.local_context;
     state.local_budget = crate::local::budget_chars(opts.local_context);
     // With no local backend the automatic recap could only fail: it stays off.
     state.recap_after_ms = opts
@@ -835,10 +877,17 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     );
     // Answers to effects done off the loop (session list, history).
     let (aux_tx, mut aux_rx) = mpsc::unbounded_channel::<Msg>();
-
     let reader_pause = ReaderPause::new();
     let mut keys = spawn_reader(reader_pause.clone());
     let cwd = std::env::current_dir().unwrap_or_default();
+    // The daemon knows the context the local server really serves, which a config often
+    // leaves out: ask it off the loop and size local prompts to it.
+    if let Some(backend) = opts.local_backend.clone() {
+        let (socket, tx, repo) = (opts.socket.clone(), aux_tx.clone(), cwd.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(Msg::LocalLimit(local_limit(socket, &backend, &repo).await));
+        });
+    }
     let mut engine: Option<Engine> = None;
     let mut guards: Vec<Box<dyn Guard>> = Vec::new();
     let mut term_sig = signal(SignalKind::terminate())?;
@@ -968,8 +1017,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                             let rx = e.handle.request(ControlOut::RewindFiles { user_message_id });
                             let tx = aux_tx.clone();
                             tokio::spawn(async move {
-                                let r = rx.await.unwrap_or_else(|_| Err("no answer".to_owned()));
-                                let _ = tx.send(Msg::Rewound(r.map(|_| ())));
+                                let _ = tx.send(rewound(rx.await));
                             });
                         } else {
                             effects_after.extend(update(
@@ -1101,18 +1149,12 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     Effect::EditInput(text) => {
                         let m = match input_file() {
                             Err(e) => Msg::Notice(format!("Ctrl+G: {e}")),
-                            Ok((path, mut f)) => {
-                                use std::io::Write;
-                                let written = f.write_all(text.as_bytes()).and_then(|()| f.flush());
-                                drop(f);
-                                let m = if written.is_err() {
-                                    // The editor is not opened on a half-written draft.
-                                    edited_input(written, Ok(false), Ok(String::new()))
-                                } else {
-                                    let r = hand_terminal(&reader_pause, &mut job, &editor_argv(), &path)
-                                        .await;
-                                    edited_input(written, r, std::fs::read_to_string(&path))
-                                };
+                            Ok((path, f)) => {
+                                let argv = editor_argv();
+                                let m = edit_draft(&text, &path, f, || {
+                                    hand_terminal(&reader_pause, &mut job, &argv, &path)
+                                })
+                                .await;
                                 let _ = std::fs::remove_file(&path);
                                 m
                             }
@@ -1197,10 +1239,21 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                         let backend = opts.local_backend.clone();
                         let repo = Some(cwd.clone());
                         tokio::spawn(async move {
-                            let result =
-                                crate::local::ask(socket, backend, purpose, &system, prompt, repo)
-                                    .await;
+                            let result = crate::local::ask(
+                                socket.clone(),
+                                backend.clone(),
+                                purpose,
+                                &system,
+                                prompt,
+                                repo.clone(),
+                            )
+                            .await;
                             let _ = tx.send(Msg::LocalAnswer { purpose, result });
+                            // The model is loaded now: its served window may be known where
+                            // it was not at start-up.
+                            if let (Some(b), Some(dir)) = (backend, repo) {
+                                let _ = tx.send(Msg::LocalLimit(local_limit(socket, &b, &dir).await));
+                            }
                         });
                     }
                     Effect::LoadDiff => {
@@ -1486,6 +1539,52 @@ mod tests {
             edited_input(Ok(()), Ok(true), Ok("new text\n\n".into())),
             Msg::Edited(t) if t == "new text"
         ));
+    }
+
+    /// The editor never opens on a draft that failed to write; on a good write it opens
+    /// once and what it saved becomes the input.
+    #[tokio::test]
+    async fn ctrl_g_opens_the_editor_only_on_a_written_draft() {
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft");
+        let opened = std::cell::Cell::new(0);
+        let m = edit_draft("hi", &path, Full, || async {
+            opened.set(opened.get() + 1);
+            Ok(true)
+        })
+        .await;
+        assert_eq!(opened.get(), 0, "the editor opened on a failed write");
+        assert!(matches!(m, Msg::Notice(n) if n.contains("could not write the draft")));
+
+        let f = std::fs::File::create(&path).unwrap();
+        let m = edit_draft("hi", &path, f, || async {
+            opened.set(opened.get() + 1);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "hi");
+            std::fs::write(&path, "edited\n").unwrap();
+            Ok(true)
+        })
+        .await;
+        assert_eq!(opened.get(), 1);
+        assert!(matches!(m, Msg::Edited(t) if t == "edited"));
+    }
+
+    #[test]
+    fn a_rewind_answer_becomes_rewound_and_a_dropped_one_no_answer() {
+        let ok: Result<Result<serde_json::Value, String>, ()> = Ok(Ok(serde_json::json!({})));
+        assert!(matches!(rewound(ok), Msg::Rewound(Ok(()))));
+        let refused: Result<Result<(), String>, ()> = Ok(Err("no checkpoint".to_owned()));
+        assert!(matches!(rewound(refused), Msg::Rewound(Err(e)) if e == "no checkpoint"));
+        let dropped: Result<Result<(), String>, ()> = Err(());
+        assert!(matches!(rewound(dropped), Msg::Rewound(Err(e)) if e == "no answer"));
     }
 
     #[test]

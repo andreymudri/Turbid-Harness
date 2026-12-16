@@ -17,6 +17,7 @@
 //! - `{"stream_text": {"text": "...", "chunk": 8, "per_s": 5000}}` streams text deltas.
 //! - `{"sleep_ms": n}`, `{"die": code}`, `{"die_once": {"code": n, "key": "k"}}`,
 //!   `{"garbage": "text"}`, `{"repeat": n, "steps": [...]}`.
+//! - `{"bad_utf8": "stdout"}` (or `"stderr"`) writes the line `\xff not utf8` there.
 //! - `{"echo_last": true}` replays the last user message received (an `expect` without echo
 //!   followed later by this one lets a test kill the process in between).
 //!
@@ -165,6 +166,17 @@ impl Player {
             let mut lock = self.out.lock();
             let _ = writeln!(lock, "{text}");
             let _ = lock.flush();
+        } else if let Some(to) = step.get("bad_utf8").and_then(Value::as_str) {
+            let line = b"\xff not utf8\n";
+            if to == "stderr" {
+                let mut err = std::io::stderr().lock();
+                let _ = err.write_all(line);
+                let _ = err.flush();
+            } else {
+                let mut lock = self.out.lock();
+                let _ = lock.write_all(line);
+                let _ = lock.flush();
+            }
         } else if let Some(n) = step.get("repeat").and_then(Value::as_u64) {
             let inner: Vec<Value> = step
                 .get("steps")

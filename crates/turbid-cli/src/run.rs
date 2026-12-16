@@ -1610,6 +1610,28 @@ mod tests {
 
     use super::*;
 
+    /// Starting the daemon rotates a log that grew past the limit before appending to it.
+    #[tokio::test]
+    async fn spawning_the_daemon_rotates_an_oversized_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path().to_path_buf());
+        fsutil::create_private_dir(&paths.data_dir).unwrap();
+        let log = daemon_log(&paths);
+        std::fs::File::create(&log)
+            .and_then(|f| f.set_len(DAEMON_LOG_MAX + 1))
+            .unwrap();
+        // `true daemon` exits at once: only the log handling matters here.
+        let mut child = spawn_daemon(&paths, Path::new("true"), dir.path(), false).unwrap();
+        child.wait().await.unwrap();
+        let mut old = log.as_os_str().to_owned();
+        old.push(".1");
+        assert_eq!(
+            std::fs::metadata(PathBuf::from(old)).unwrap().len(),
+            DAEMON_LOG_MAX + 1
+        );
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+    }
+
     #[test]
     fn quoting() {
         assert_eq!(shell_quote("--resume"), "--resume");

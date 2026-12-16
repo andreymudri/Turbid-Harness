@@ -94,7 +94,7 @@ Toda capacidade é um toggle (ADR-015). Uma feature desligada não custa nada em
 | `socket_activation` | `true` | Permite ativação do daemon por socket do systemd |
 | `self_update` | `"notify"` | Reservado: aceito, mas ainda sem efeito; atualize com `turbid update` |
 | `otel` | `false` | Exportação OpenTelemetry (M3) |
-| `served_context` | `true` | Descobre o contexto que o servidor local serve de verdade, limita o tamanho do prompt a ele e sinaliza respostas que parecem truncadas |
+| `served_context` | `true` | Descobre o contexto que o servidor local serve de verdade, limita o tamanho do prompt a ele (as ferramentas locais e o chat dimensionam os prompts por ele também) e sinaliza respostas que parecem truncadas |
 | `command_risk` | `true` | Classifica toda chamada de `Bash` de um modelo local pelo estrago que ela pode fazer e age conforme `command_risk.action` |
 | `schema_dialects` | `true` | Reescreve os schemas das ferramentas com as palavras-chave de JSON Schema que cada tipo de backend local aceita, e aprende as que um backend rejeita |
 | `prefix_monitor` | `true` | Estima quanto de cada prompt local o cache de prefixo do servidor consegue reaproveitar e diz a causa quando não consegue |

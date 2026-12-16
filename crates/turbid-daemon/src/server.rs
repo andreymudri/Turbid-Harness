@@ -38,6 +38,8 @@ const KNOWN_METHODS: &[&str] = &[
     "scorecards",
     "proposals",
     "decide_proposal",
+    "context_limit",
+    "day_totals",
     "tune",
     "incidents",
     "set_incident_state",
@@ -330,6 +332,10 @@ async fn handle(shared: Arc<Shared>, stream: UnixStream) {
                 "the first request must be hello; send hello and retry",
             ),
             Method::Status => to_value(id, &shared.status()),
+            Method::ContextLimit { backend, repo_dir } => to_value(
+                id,
+                &crate::infer::context_limit(&shared, &backend, repo_dir.as_deref()).await,
+            ),
             Method::Infer(req) => {
                 let guard = InflightGuard::new(&shared);
                 let name = client.as_deref().unwrap_or("unknown");

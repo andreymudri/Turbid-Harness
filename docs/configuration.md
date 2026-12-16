@@ -89,7 +89,7 @@ Every capability is a toggle (ADR-015). A feature that is off costs nothing at r
 | `socket_activation` | `true` | Allow systemd socket activation of the daemon |
 | `self_update` | `"notify"` | Reserved: accepted but has no effect yet; update with `turbid update` |
 | `otel` | `false` | OpenTelemetry export (M3) |
-| `served_context` | `true` | Learn the context a local server really serves, cap the prompt limit to it, and flag answers that look truncated |
+| `served_context` | `true` | Learn the context a local server really serves, cap the prompt limit to it (local tools and the chat size their prompts to it too), and flag answers that look truncated |
 | `command_risk` | `true` | Rate every `Bash` tool call from a local model by what it could destroy, and act on `command_risk.action` |
 | `schema_dialects` | `true` | Rewrite tool schemas to the JSON Schema keywords each local backend kind accepts, and learn the ones a backend rejects |
 | `prefix_monitor` | `true` | Estimate how much of each local prompt the server's prefix cache could reuse, and name the cause of a miss |
