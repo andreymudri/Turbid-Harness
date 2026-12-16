@@ -48,6 +48,8 @@ arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nes
 - `otel`
 - `self_repair`
 - `claude_plugins`
+- os comandos em `gates.rust`, `gates.ts`, `gates.python` e `gates.go`, e
+  `gates.duplication_command`
 
 Enquanto não for confiado, um arquivo de repositório também não consegue afrouxar ajustes de
 segurança abaixo do que a sua configuração de usuário e os ajustes ao vivo definem: ele não
@@ -98,6 +100,7 @@ Toda capacidade é um toggle (ADR-015). Uma feature desligada não custa nada em
 | `command_risk` | `true` | Classifica toda chamada de `Bash` de um modelo local pelo estrago que ela pode fazer e age conforme `command_risk.action` |
 | `schema_dialects` | `true` | Reescreve os schemas das ferramentas com as palavras-chave de JSON Schema que cada tipo de backend local aceita, e aprende as que um backend rejeita |
 | `prefix_monitor` | `true` | Estima quanto de cada prompt local o cache de prefixo do servidor consegue reaproveitar e diz a causa quando não consegue |
+| `quality_gates` | `false` | Dá a todo `turbid run` os hooks dos gates de qualidade e as regras de código ([gates.pt-BR.md](gates.pt-BR.md)); `turbid run --gates` faz isso num run |
 
 As quatro últimas estão descritas em [reliability.pt-BR.md](reliability.pt-BR.md#contexto-servido-e-truncamento).
 
@@ -264,6 +267,22 @@ Exportação OpenTelemetry, usada quando `features.otel` está ligado (M3, ADR-0
 | `endpoint` | `"http://127.0.0.1:4318/v1/traces"` | Endpoint de traces OTLP/HTTP, `http://` ou `https://` |
 | `headers_env` | nenhum | Nome de uma variável de ambiente com cabeçalhos extras no formato `chave=valor,chave2=valor2` |
 | `service_name` | `"turbid"` | O atributo de recurso `service.name` |
+
+### `[gates]`
+
+Os gates de qualidade, usados quando `features.quality_gates` está ligado ou com
+`turbid run --gates`. Veja [gates.pt-BR.md](gates.pt-BR.md).
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `max_blocks` | `3` | Bloqueios seguidos no Stop depois dos quais ele passa com um incidente `gate_forced_release` |
+| `budget_factor` | `2.0` | Um diff acima de tantas vezes o `estimate_lines` da tarefa bloqueia o Stop |
+| `stop_timeout_s` | `600` | Quanto tempo os passos de check, teste e revisão do Stop podem rodar somados (a base de achados também) |
+| `post_timeout_s` | `30` | Quanto tempo o formatador e o linter depois de uma escrita podem rodar, cada um; acima disso só avisam |
+| `reviewer` | `"auto"` | Quem responde a revisão de simplificação: `auto`, `local`, `claude` ou `off` |
+| `duplication` | `true` | Procura código duplicado no Stop |
+| `duplication_command` | nenhum | Um comando de duplicação (`{files}`) no lugar do jscpd pelo `npx`; precisa de `turbid trust` num arquivo de repo |
+| `rust`, `ts`, `python`, `go` | detectado | Tabelas de comandos `fmt`, `lint`, `check`, `test` e `dead_code` (`{file}`, `{files}`), cada um substituindo o padrão detectado; precisam de `turbid trust` num arquivo de repo |
 
 ### `[self_repair]`
 
@@ -456,6 +475,8 @@ route = ["~/.config/turbid/plugins/office-hours"]
 | `turbid config check` | Carrega todas as camadas e mostra cada problema; sai com 1 quando há algum |
 | `turbid config explain` | Mostra o valor efetivo de cada chave e a camada de onde ele veio |
 | `turbid config schema` | Imprime o JSON Schema, para autocompletar no editor (por exemplo com o taplo) |
+| `turbid gates check [--base <ref>] [--task <arquivo>]` | Roda os checks do Stop dos gates de qualidade na árvore de trabalho; sai com 1 num bloqueio |
+| `turbid gates report [--days N]` | Resume o que os gates de qualidade fizeram |
 
 Para ter autocompletar no `.turbid.toml`, salve o schema e aponte o taplo para ele:
 

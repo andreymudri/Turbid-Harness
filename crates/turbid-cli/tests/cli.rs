@@ -2918,3 +2918,119 @@ async fn update_stops_an_idle_daemon_after_installing() {
     .0;
     assert!(status.success());
 }
+
+// ---- quality gates ----
+
+/// The `--settings` file a dry run prints.
+fn dry_run_settings(out: &str) -> Value {
+    let argv = out
+        .lines()
+        .find(|l| l.contains(" --settings "))
+        .unwrap_or_else(|| panic!("{out}"));
+    let words: Vec<&str> = argv.split(' ').collect();
+    let at = words.iter().position(|w| *w == "--settings").unwrap();
+    let marker = format!("{}:\n", words[at + 1]);
+    let start = out.find(&marker).unwrap() + marker.len();
+    let rest = &out[start..];
+    let end = rest.find("\n\n").unwrap_or(rest.len());
+    serde_json::from_str(&rest[..end]).unwrap_or_else(|e| panic!("{e}: {rest}"))
+}
+
+#[test]
+fn run_gates_adds_hooks_env_and_coding_rules() {
+    let env = Env::new();
+    env.write_user_config(
+        "[features]\nvault = false\ngpu_scheduler = false\n[gates]\nstop_timeout_s = 100\n",
+    );
+    env.script("claude", "exit 0");
+    std::fs::write(env.work().join("plan.md"), "Files:\n- `src/a.rs`\n").unwrap();
+    // The project's own hooks: Claude Code adds `--settings` hooks to them (checked against
+    // Claude Code 2.1.346 by hand), so the run must leave them in place.
+    let project = env.work().join(".claude/settings.json");
+    std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+    let theirs = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"make lint"}]}]}}"#;
+    std::fs::write(&project, theirs).unwrap();
+    let out = env
+        .run(&[
+            "run",
+            "--gates",
+            "--task",
+            "plan.md",
+            "--dry-run",
+            "--",
+            "-p",
+            "hi",
+        ])
+        .ok();
+    let settings = dry_run_settings(&out);
+    let hooks = &settings["hooks"];
+    for (event, arg) in [("PreToolUse", "pre-tool"), ("PostToolUse", "post-tool")] {
+        let entry = &hooks[event][0];
+        assert_eq!(
+            entry["matcher"], "Edit|Write|MultiEdit|NotebookEdit",
+            "{settings}"
+        );
+        let h = &entry["hooks"][0];
+        assert_eq!(h["type"], "command");
+        assert!(
+            h["command"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!(" hook {arg}")),
+            "{settings}"
+        );
+    }
+    assert!(
+        hooks["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook session-start"),
+        "{settings}"
+    );
+    let stop = &hooks["Stop"][0]["hooks"][0];
+    assert!(stop["command"].as_str().unwrap().ends_with(" hook stop"));
+    assert_eq!(stop["timeout"], 160, "{settings}");
+    assert_eq!(settings["env"]["TURBID_GATES"], "1", "{settings}");
+    assert_eq!(std::fs::read_to_string(&project).unwrap(), theirs);
+    assert!(settings.get("disableAllHooks").is_none(), "{settings}");
+    let task = env.work().join("plan.md");
+    assert_eq!(
+        settings["env"]["TURBID_TASK"],
+        std::fs::canonicalize(task).unwrap().display().to_string(),
+        "{settings}"
+    );
+    assert!(out.contains("<coding_rules>"), "{out}");
+    // One system prompt addition: the delegation skill, then the rules.
+    assert_eq!(out.matches("--append-system-prompt").count(), 1, "{out}");
+    assert!(
+        out.find("Delegating to local models").unwrap() < out.find("<coding_rules>").unwrap(),
+        "{out}"
+    );
+
+    // Off: none of it.
+    let out = env.run(&["run", "--dry-run", "--", "-p", "hi"]).ok();
+    let settings = dry_run_settings(&out);
+    assert!(settings.get("hooks").is_none(), "{settings}");
+    assert!(
+        !out.contains("<coding_rules>") && !out.contains("TURBID_GATES"),
+        "{out}"
+    );
+
+    // The feature turns them on too, also in a local-only run.
+    env.write_user_config(&local_config(false, "http://127.0.0.1:9").replacen(
+        "[features]\n",
+        "[features]\nquality_gates = true\n",
+        1,
+    ));
+    let out = env
+        .cmd(&["run", "--local", "--dry-run"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap();
+    let out = Out(out).ok();
+    assert!(dry_run_settings(&out)["hooks"]["Stop"].is_array(), "{out}");
+    assert!(
+        out.contains("--append-system-prompt") && out.contains("<coding_rules>"),
+        "{out}"
+    );
+}

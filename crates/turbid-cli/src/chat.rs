@@ -175,6 +175,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
     };
     let status_items = ctx.resolved.config.chat.status_items.clone();
     let keys = ctx.resolved.config.chat.keys.clone();
+    let gates = args.gates || ctx.resolved.config.features.quality_gates;
     let shared = Arc::new((ctx, args));
     let launcher: Launcher = Arc::new(move |req: RelaunchRequest| {
         let shared = Arc::clone(&shared);
@@ -203,6 +204,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         recap_after,
         status_items,
         keys,
+        gates,
     })
     .await?;
     Ok(ExitCode::SUCCESS)

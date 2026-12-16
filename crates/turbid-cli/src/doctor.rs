@@ -159,6 +159,7 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
         check_self_repair(&mut report, &resolved.config);
         check_otel(&mut report, &resolved.config).await;
         check_plugins(&mut report, &resolved.config);
+        check_gates(&mut report, &resolved.config, &cwd);
         if let Some(home) = turbid_core::claude_plugins::claude_home() {
             let inv = turbid_core::claude_plugins::discover(&home, &cwd);
             check_claude_plugins(&mut report, &resolved.config, &inv);
@@ -855,6 +856,30 @@ async fn check_vault(report: &mut Report, config: &Config) {
 
 /// `self_repair.repo`, when set, must be a git checkout of Turbid-Harness for
 /// `turbid improve`.
+/// With `features.quality_gates`, the gate tools each detected language has or lacks.
+fn check_gates(report: &mut Report, config: &Config, cwd: &Path) {
+    if !config.features.quality_gates {
+        return;
+    }
+    for (lang, missing) in crate::gates::tool_report(config, cwd) {
+        if missing.is_empty() {
+            report.add(Finding::ok(format!(
+                "gates ({lang}): every default tool is installed"
+            )));
+        } else {
+            report.add(
+                Finding::warn(format!(
+                    "gates ({lang}): {} not installed, so those checks are skipped",
+                    missing.join(", ")
+                ))
+                .hint(format!(
+                    "install them, or set their commands under [gates.{lang}]"
+                )),
+            );
+        }
+    }
+}
+
 fn check_self_repair(report: &mut Report, config: &Config) {
     let Some(repo) = &config.self_repair.repo else {
         return;

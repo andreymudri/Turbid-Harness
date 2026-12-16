@@ -45,6 +45,8 @@ until you run `turbid trust` in that repo (ADR-017):
 - `otel`
 - `self_repair`
 - `claude_plugins`
+- the commands under `gates.rust`, `gates.ts`, `gates.python` and `gates.go`, and
+  `gates.duplication_command`
 
 Until it is trusted, a repo file also cannot relax safety settings below what your user config
 and live settings give: it cannot turn `features.command_risk` off, lower `command_risk.action`
@@ -93,6 +95,7 @@ Every capability is a toggle (ADR-015). A feature that is off costs nothing at r
 | `command_risk` | `true` | Rate every `Bash` tool call from a local model by what it could destroy, and act on `command_risk.action` |
 | `schema_dialects` | `true` | Rewrite tool schemas to the JSON Schema keywords each local backend kind accepts, and learn the ones a backend rejects |
 | `prefix_monitor` | `true` | Estimate how much of each local prompt the server's prefix cache could reuse, and name the cause of a miss |
+| `quality_gates` | `false` | Give every `turbid run` the quality-gate hooks and coding rules ([gates.md](gates.md)); `turbid run --gates` does it for one run |
 
 The last four are described in [reliability.md](reliability.md#served-context-and-truncation).
 
@@ -256,6 +259,22 @@ OpenTelemetry export, used when `features.otel` is on (M3, ADR-023).
 | `endpoint` | `"http://127.0.0.1:4318/v1/traces"` | OTLP/HTTP traces endpoint, `http://` or `https://` |
 | `headers_env` | none | Name of an environment variable holding extra request headers as `key=value,key2=value2` |
 | `service_name` | `"turbid"` | The `service.name` resource attribute |
+
+### `[gates]`
+
+The quality gates, used when `features.quality_gates` is on or with `turbid run --gates`. See
+[gates.md](gates.md).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_blocks` | `3` | Consecutive Stop blocks after which the Stop goes through with a `gate_forced_release` incident |
+| `budget_factor` | `2.0` | A diff over this many times the task's `estimate_lines` blocks the Stop |
+| `stop_timeout_s` | `600` | How long the Stop's check, test and review steps may run together (the findings baseline too) |
+| `post_timeout_s` | `30` | How long the formatter and the linter after a write may each run; over it they only warn |
+| `reviewer` | `"auto"` | Who answers the simplification review: `auto`, `local`, `claude` or `off` |
+| `duplication` | `true` | Look for duplicated code at Stop |
+| `duplication_command` | none | A duplication command (`{files}`) instead of jscpd through `npx`; needs `turbid trust` in a repo file |
+| `rust`, `ts`, `python`, `go` | detected | Tables of `fmt`, `lint`, `check`, `test` and `dead_code` commands (`{file}`, `{files}`), each replacing the detected default; need `turbid trust` in a repo file |
 
 ### `[self_repair]`
 
@@ -448,6 +467,8 @@ route = ["~/.config/turbid/plugins/office-hours"]
 | `turbid config check` | Loads every layer and prints each problem; exits 1 when there is one |
 | `turbid config explain` | Prints the effective value of each key and the layer it came from |
 | `turbid config schema` | Prints the JSON Schema, for editor completion (for example with taplo) |
+| `turbid gates check [--base <ref>] [--task <file>]` | Runs the quality gates' Stop checks on the working tree; exits 1 on a block |
+| `turbid gates report [--days N]` | Sums up what the quality gates did |
 
 To get completion in `.turbid.toml`, save the schema and point taplo at it:
 

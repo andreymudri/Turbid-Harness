@@ -330,3 +330,41 @@ fn a_plan_can_be_approved_to_run_on_a_local_model() {
         }]
     ));
 }
+
+#[test]
+fn a_plan_run_on_local_with_gates_writes_its_task() {
+    let ask = |s: &mut ChatState, plan: &str| {
+        update(
+            s,
+            line(
+                json!({"type": "control_request", "request_id": "p1", "request": {"subtype": "can_use_tool", "tool_name": "ExitPlanMode", "input": {"plan": plan}, "tool_use_id": "t1"}}),
+            ),
+        );
+        let t = s.now_ms + PROMPT_ARM_MS;
+        update(s, Msg::Tick(t));
+        update(s, key(KeyCode::Char('3')))
+    };
+    let plan =
+        "# Plan\n\n1. do it\n\nFiles:\n- `src/a.rs`\n- `tests/a.rs`\n\nEstimate: ~40 lines\n";
+    let setup = |gates: bool| {
+        let mut s = ready();
+        s.routes = vec!["claude".into(), "local:qwen".into()];
+        s.status.permission_mode = "plan".into();
+        s.gates = gates;
+        s
+    };
+    let task = |fx: &[Effect]| {
+        fx.iter().find_map(|e| match e {
+            Effect::WriteTask(t) => Some(t.clone()),
+            _ => None,
+        })
+    };
+    let fx = ask(&mut setup(true), plan);
+    let toml = task(&fx).expect("a task file");
+    let parsed = turbid_core::gates::Task::parse_toml(&toml).unwrap();
+    assert_eq!(parsed.files, vec!["src/a.rs", "tests/a.rs"], "{toml}");
+    assert_eq!(parsed.estimate_lines, Some(40), "{toml}");
+    // Gates off, or a plan with no Files: or Estimate:, writes nothing.
+    assert_eq!(task(&ask(&mut setup(false), plan)), None);
+    assert_eq!(task(&ask(&mut setup(true), "# Plan\n\n1. do it")), None);
+}

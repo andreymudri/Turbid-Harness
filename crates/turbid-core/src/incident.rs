@@ -38,6 +38,8 @@ pub enum IncidentKind {
     UnhandledError,
     /// A local server cut a prompt to its served context (numbers only, never text).
     ContextTruncated,
+    /// A session stopped past the quality gates' block limit (the last reason, no code).
+    GateForcedRelease,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
