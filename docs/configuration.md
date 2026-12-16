@@ -269,8 +269,8 @@ The quality gates, used when `features.quality_gates` is on or with `turbid run 
 | --- | --- | --- |
 | `max_blocks` | `3` | Consecutive Stop blocks after which the Stop goes through with a `gate_forced_release` incident |
 | `budget_factor` | `2.0` | A diff over this many times the task's `estimate_lines` blocks the Stop |
-| `stop_timeout_s` | `600` | How long the Stop's check and test commands, and the findings baseline, may run |
-| `post_timeout_s` | `30` | How long the formatter and linter after a write may run; over it they only warn |
+| `stop_timeout_s` | `600` | How long the Stop's check, test and review steps may run together (the findings baseline too) |
+| `post_timeout_s` | `30` | How long the formatter and the linter after a write may each run; over it they only warn |
 | `reviewer` | `"auto"` | Who answers the simplification review: `auto`, `local`, `claude` or `off` |
 | `duplication` | `true` | Look for duplicated code at Stop |
 | `duplication_command` | none | A duplication command (`{files}`) instead of jscpd through `npx`; needs `turbid trust` in a repo file |

@@ -277,8 +277,8 @@ Os gates de qualidade, usados quando `features.quality_gates` está ligado ou co
 | --- | --- | --- |
 | `max_blocks` | `3` | Bloqueios seguidos no Stop depois dos quais ele passa com um incidente `gate_forced_release` |
 | `budget_factor` | `2.0` | Um diff acima de tantas vezes o `estimate_lines` da tarefa bloqueia o Stop |
-| `stop_timeout_s` | `600` | Quanto tempo os comandos de check e teste do Stop, e a base de achados, podem rodar |
-| `post_timeout_s` | `30` | Quanto tempo o formatador e o linter depois de uma escrita podem rodar; acima disso só avisam |
+| `stop_timeout_s` | `600` | Quanto tempo os passos de check, teste e revisão do Stop podem rodar somados (a base de achados também) |
+| `post_timeout_s` | `30` | Quanto tempo o formatador e o linter depois de uma escrita podem rodar, cada um; acima disso só avisam |
 | `reviewer` | `"auto"` | Quem responde a revisão de simplificação: `auto`, `local`, `claude` ou `off` |
 | `duplication` | `true` | Procura código duplicado no Stop |
 | `duplication_command` | nenhum | Um comando de duplicação (`{files}`) no lugar do jscpd pelo `npx`; precisa de `turbid trust` num arquivo de repo |

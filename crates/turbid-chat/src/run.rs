@@ -427,8 +427,6 @@ enum OpenPlan {
     Missing(String),
 }
 
-/// `https://…` opens in the browser; `path` or `path:line`, relative to the project folder
-/// or absolute (`~/` too), opens in the editor when it is a file.
 /// Writes `.turbid/task.toml` at the top of the git repo holding `cwd` (where the gate hooks
 /// look for it), or in `cwd` outside one.
 fn write_task(cwd: &Path, toml: &str) -> std::io::Result<PathBuf> {
@@ -443,6 +441,8 @@ fn write_task(cwd: &Path, toml: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// `https://…` opens in the browser; `path` or `path:line`, relative to the project folder
+/// or absolute (`~/` too), opens in the editor when it is a file.
 fn open_plan(target: &str, cwd: &Path) -> OpenPlan {
     if target.starts_with("https://") || target.starts_with("http://") {
         return OpenPlan::Url(target.to_owned());
@@ -501,7 +501,6 @@ fn claude_config_dir() -> PathBuf {
     crate::sessions::claude_dir(&home, config.as_deref())
 }
 
-/// A notification through the terminal (see [`crate::parity::notification`]).
 /// `/stats`: Claude tokens per day from this folder's sessions, local use per day from the
 /// daemon's traces.
 async fn load_stats(
@@ -596,6 +595,7 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
+/// A notification through the terminal (see [`crate::parity::notification`]).
 fn notify(text: &str) {
     use std::io::Write;
     let term = std::env::var("TERM").unwrap_or_default();
@@ -1549,6 +1549,52 @@ fn small_file(path: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stats_read_the_gate_events_beside_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("gates")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        std::fs::write(
+            dir.path().join("gates/events.jsonl"),
+            format!(
+                "{{\"time_ms\":{now},\"hook\":\"stop\",\"gate\":\"all\",\"result\":\"release\",\"first_try\":true}}\n"
+            ),
+        )
+        .unwrap();
+        let view = load_stats(
+            dir.path().join("no-daemon.sock"),
+            dir.path().join("sessions"),
+            dir.path().join("chat.db"),
+        )
+        .await;
+        let line = view.gates.expect("a gates line");
+        assert!(
+            line.contains("1 task") && line.contains("100% first try"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_task_file_goes_to_the_top_of_the_git_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("crates/x")).unwrap();
+        let path = write_task(&repo.join("crates/x"), "files = [\"a\"]\n").unwrap();
+        assert_eq!(path, repo.join(".turbid/task.toml"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "files = [\"a\"]\n");
+        // Outside a git repo: the chat's own folder.
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(
+            write_task(&plain, "x").unwrap(),
+            plain.join(".turbid/task.toml")
+        );
+    }
 
     #[test]
     fn ctrl_g_keeps_the_input_unless_the_editor_saved_cleanly() {

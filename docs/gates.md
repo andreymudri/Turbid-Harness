@@ -50,7 +50,12 @@ In the chat, when you approve a plan with "run it on local", a plan that ends wi
 - the file sets the rules the gates check: `clippy.toml`, the `[lints]` of `Cargo.toml`,
   `rustfmt.toml`, eslint, biome, prettier, ruff, mypy, pyright and golangci configs,
   `tsconfig*.json`, `.github/workflows/**` and `.turbid.toml`. A task may allow one by naming it
-  exactly in `files`, or all of them with `allow_config_edits`.
+  exactly in `files`, or all of them with `allow_config_edits`. In `Cargo.toml` and
+  `pyproject.toml` only the lint tables count: the hook works out the file after the edit and
+  compares those tables, so a dependency bump passes and an edit inside `[lints]` is refused
+  even when its new text does not name the table.
+
+Paths are judged after `.` and `..` are worked out, so `src/../Cargo.toml` is `Cargo.toml`.
 
 A Write that creates a file also gets one or two of its neighbors (same folder, same suffix) as
 context, so the new file follows their style. The session's first write takes the findings
@@ -70,8 +75,9 @@ count is above the baseline.
    - loosened checks: `|| true` and `continue-on-error: true` in CI files, and `--exit-zero`.
 2. The budget: a changed file outside the task's scope, or a diff over
    `gates.budget_factor × estimate_lines`.
-3. The check and test commands, run by Turbid itself. They run only when the working tree
-   changed since the last green run.
+3. The check and test commands, run by Turbid itself. They run only when the session changed
+   something and the working tree changed since the last green run, so a turn that only answers
+   a question does not run them.
 4. Lint, dead code and duplication on the touched files, new findings only.
 5. The simplification review, once per task (until a Stop goes through).
 
@@ -148,6 +154,9 @@ without breaking a test or a requirement? Set who answers with `gates.reviewer`:
 - `claude`: the Stop asks Claude Code to run a subagent with a clean context on `git diff`;
 - `off`.
 
+A local review counts as a finding only when it names a `file:line`; an answer that names none
+passes, whatever its words.
+
 A review that finds something blocks once with its suggestions. The next Stop passes, even after
 the edits the review asked for; the review runs again after a Stop goes through.
 
@@ -180,8 +189,8 @@ result, diff size, skipped tools; no prompt or code).
 | `features.quality_gates` | `false` | Turn the gates on for every `turbid run` |
 | `gates.max_blocks` | `3` | Consecutive Stop blocks after which the Stop goes through with an incident |
 | `gates.budget_factor` | `2.0` | A diff over this many times `estimate_lines` blocks |
-| `gates.stop_timeout_s` | `600` | How long the Stop's checks, tests and the baseline may run |
-| `gates.post_timeout_s` | `30` | How long the formatter and linter after a write may run; over it they only warn |
+| `gates.stop_timeout_s` | `600` | How long the Stop's checks, tests and review may run together (the baseline too); the hook's own timeout is this plus 60 s |
+| `gates.post_timeout_s` | `30` | How long the formatter and the linter after a write may each run; over it they only warn |
 | `gates.reviewer` | `"auto"` | `auto`, `local`, `claude` or `off` |
 | `gates.duplication` | `true` | Look for duplicated code at Stop |
 | `gates.duplication_command` | none | Your own duplication command (`{files}`) instead of jscpd |

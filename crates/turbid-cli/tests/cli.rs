@@ -2944,6 +2944,12 @@ fn run_gates_adds_hooks_env_and_coding_rules() {
     );
     env.script("claude", "exit 0");
     std::fs::write(env.work().join("plan.md"), "Files:\n- `src/a.rs`\n").unwrap();
+    // The project's own hooks: Claude Code adds `--settings` hooks to them (checked against
+    // Claude Code 2.1.346 by hand), so the run must leave them in place.
+    let project = env.work().join(".claude/settings.json");
+    std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+    let theirs = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"make lint"}]}]}}"#;
+    std::fs::write(&project, theirs).unwrap();
     let out = env
         .run(&[
             "run",
@@ -2985,6 +2991,8 @@ fn run_gates_adds_hooks_env_and_coding_rules() {
     assert!(stop["command"].as_str().unwrap().ends_with(" hook stop"));
     assert_eq!(stop["timeout"], 160, "{settings}");
     assert_eq!(settings["env"]["TURBID_GATES"], "1", "{settings}");
+    assert_eq!(std::fs::read_to_string(&project).unwrap(), theirs);
+    assert!(settings.get("disableAllHooks").is_none(), "{settings}");
     let task = env.work().join("plan.md");
     assert_eq!(
         settings["env"]["TURBID_TASK"],

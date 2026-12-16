@@ -84,6 +84,19 @@ pub(crate) struct Ctx {
     pub session: String,
     pub task: Task,
     pub state: SessionState,
+    /// When this hook's time is up: its commands share it, so the hook ends before Claude Code
+    /// kills it (and leaves its lock and its commands behind). `None` outside a hook.
+    pub until: Option<Instant>,
+}
+
+impl Ctx {
+    /// `timeout`, cut to what is left of the hook's time.
+    pub fn left(&self, timeout: Duration) -> Duration {
+        match self.until {
+            Some(u) => timeout.min(u.saturating_duration_since(Instant::now())),
+            None => timeout,
+        }
+    }
 }
 
 fn answer(event: HookEvent, input: &str) -> anyhow::Result<Option<Value>> {
@@ -91,6 +104,14 @@ fn answer(event: HookEvent, input: &str) -> anyhow::Result<Option<Value>> {
     let Some(mut ctx) = context(&input)? else {
         return Ok(None);
     };
+    // The share of the hook's timeout (set in `run.rs`) its commands may use.
+    let g = &ctx.cfg.gates;
+    let budget = match event {
+        HookEvent::PostTool => Some(2 * g.post_timeout_s),
+        HookEvent::PreTool | HookEvent::Stop => Some(g.stop_timeout_s),
+        HookEvent::SessionStart => None,
+    };
+    ctx.until = budget.map(|s| Instant::now() + Duration::from_secs(s));
     let out = match event {
         HookEvent::PreTool => pre_tool(&mut ctx, &input)?,
         HookEvent::PostTool => post_tool(&mut ctx, &input)?,
@@ -137,6 +158,7 @@ fn context(input: &HookInput) -> anyhow::Result<Option<Ctx>> {
         session,
         task,
         state,
+        until: None,
     }))
 }
 
@@ -249,7 +271,7 @@ fn target(input: &HookInput) -> Option<PathBuf> {
     Some(PathBuf::from(p))
 }
 
-/// What the write puts in the file (tells a `[lints]` change from a dependency bump).
+/// What the write puts in the file.
 fn edit_text(input: &HookInput) -> String {
     let t = &input.tool_input;
     let mut parts: Vec<&str> = ["content", "new_string", "new_source"]
@@ -266,13 +288,90 @@ fn edit_text(input: &HookInput) -> String {
     parts.join("\n")
 }
 
+/// What an edit changes in the rules: for a file whose rules sit in tables beside other
+/// settings (`Cargo.toml`, `pyproject.toml`), its rule tables before and after the edit, or
+/// nothing when the edit leaves them alone; for any other file, what the edit writes.
+fn rule_text(input: &HookInput, rel: &str, abs: &Path) -> String {
+    let text = edit_text(input);
+    if !gates::paths::has_rule_tables(rel) {
+        return text;
+    }
+    let before = match std::fs::read_to_string(abs) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return text,
+    };
+    let Some(after) = applied(input, &before) else {
+        return text;
+    };
+    let (b, a) = (
+        gates::paths::rule_tables(&before),
+        gates::paths::rule_tables(&after),
+    );
+    if a == b {
+        String::new()
+    } else {
+        format!("{b}{a}")
+    }
+}
+
+/// The file after the write, or `None` when that cannot be worked out (an `old_string` that is
+/// not there: Claude Code refuses that edit anyway).
+fn applied(input: &HookInput, before: &str) -> Option<String> {
+    let t = &input.tool_input;
+    match input.tool_name.as_str() {
+        "Write" => t.get("content")?.as_str().map(str::to_string),
+        "Edit" => replaced(before, t),
+        "MultiEdit" => t
+            .get("edits")?
+            .as_array()?
+            .iter()
+            .try_fold(before.to_string(), |text, e| replaced(&text, e)),
+        _ => None,
+    }
+}
+
+/// `text` with one `old_string` → `new_string` edit made, as the Edit tool makes it.
+fn replaced(text: &str, edit: &Value) -> Option<String> {
+    let old = edit.get("old_string")?.as_str()?;
+    let new = edit.get("new_string")?.as_str()?;
+    if old.is_empty() || !text.contains(old) {
+        return None;
+    }
+    let all = edit
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(if all {
+        text.replace(old, new)
+    } else {
+        text.replacen(old, new, 1)
+    })
+}
+
+/// `p` with `.` and `..` worked out on the text alone, so `src/../Cargo.toml` is `Cargo.toml`.
+fn normalize(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// `path` relative to the repo, or `None` outside it (symlinks in either path resolved).
 fn relative(repo: &Path, path: &Path) -> Option<String> {
-    let abs = if path.is_absolute() {
+    let abs = normalize(&if path.is_absolute() {
         path.to_path_buf()
     } else {
         repo.join(path)
-    };
+    });
     let rel = match abs.strip_prefix(repo) {
         Ok(r) => r.to_path_buf(),
         Err(_) => {
@@ -301,7 +400,9 @@ fn pre_tool(ctx: &mut Ctx, input: &HookInput) -> anyhow::Result<Option<Value>> {
     };
     let abs = ctx.repo.join(&rel);
     let exists = abs.exists();
-    if let Decision::Deny(m) = gates::pre_write(&ctx.task, &rel, exists, &edit_text(input)) {
+    if let Decision::Deny(m) =
+        gates::pre_write(&ctx.task, &rel, exists, &rule_text(input, &rel, &abs))
+    {
         event(ctx, "pre-tool", gate_of(&m), "deny", json!({}));
         return Ok(Some(json!({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -422,7 +523,11 @@ pub(crate) fn run_cmd(repo: &Path, cmd: &str, timeout: Duration) -> anyhow::Resu
         .process_group(0)
         .spawn()
         .with_context(|| format!("could not run `{cmd}`"))?;
-    let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
+    // Each reader sends its text; a background process the command left holding the pipes
+    // keeps a reader open, so the readers get a grace period, then the group is killed.
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, String)>();
+    let drain = |at: usize, r: Option<Box<dyn std::io::Read + Send>>| {
+        let tx = tx.clone();
         std::thread::spawn(move || {
             let mut kept = Vec::new();
             if let Some(mut r) = r {
@@ -437,38 +542,62 @@ pub(crate) fn run_cmd(repo: &Path, cmd: &str, timeout: Duration) -> anyhow::Resu
                     }
                 }
             }
-            String::from_utf8_lossy(&kept).into_owned()
-        })
+            let _ = tx.send((at, String::from_utf8_lossy(&kept).into_owned()));
+        });
     };
-    let out = drain(
+    drain(
+        0,
         child
             .stdout
             .take()
             .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
     );
-    let err = drain(
+    drain(
+        1,
         child
             .stderr
             .take()
             .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
     );
+    drop(tx);
+    let group = child.id();
+    let kill_group = || {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{group}")])
+            .stderr(Stdio::null())
+            .status();
+    };
     let deadline = Instant::now() + timeout;
     let code = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status.code().unwrap_or(-1));
         }
         if Instant::now() >= deadline {
-            let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{}", child.id())])
-                .status();
+            kill_group();
             let _ = child.kill();
             let _ = child.wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let mut output = out.join().unwrap_or_default();
-    output.push_str(&err.join().unwrap_or_default());
+    let mut parts = [String::new(), String::new()];
+    let (mut got, mut group_killed) = (0, false);
+    while got < 2 {
+        let grace = Duration::from_secs(if group_killed { 1 } else { 2 });
+        match rx.recv_timeout(grace) {
+            Ok((at, text)) => {
+                parts[at] = text;
+                got += 1;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !group_killed => {
+                kill_group();
+                group_killed = true;
+            }
+            Err(_) => break,
+        }
+    }
+    let [mut output, err] = parts;
+    output.push_str(&err);
     Ok(Ran { code, output })
 }
 
@@ -522,7 +651,11 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
 
 fn git_with_index(dir: &Path, args: &[&str], index: Option<&Path>) -> anyhow::Result<String> {
     let mut c = Command::new("git");
-    c.args(args).current_dir(dir).stdin(Stdio::null());
+    // Paths come back as they are, not quoted and octal-escaped when not ASCII.
+    c.args(["-c", "core.quotePath=false"])
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null());
     if let Some(i) = index {
         c.env("GIT_INDEX_FILE", i);
     }
@@ -626,7 +759,7 @@ pub(crate) fn findings(
     let mut all = Vec::new();
     let mut lines = Vec::new();
     for cmd in cmds {
-        let ran = run_cmd(&ctx.repo, cmd, timeout)?;
+        let ran = run_cmd(&ctx.repo, cmd, ctx.left(timeout))?;
         if ran.code.is_none() {
             bail!("`{}` took longer than {} s", short(cmd), timeout.as_secs());
         }
@@ -795,7 +928,7 @@ fn post_tool(ctx: &mut Ctx, input: &HookInput) -> anyhow::Result<Option<Value>> 
     let mut block = None;
     if let Some(fmt) = &cmds.cmds.fmt {
         let cmd = substitute(fmt, Some(&rel), &[]);
-        let ran = run_cmd(&ctx.repo, &cmd, timeout)?;
+        let ran = run_cmd(&ctx.repo, &cmd, ctx.left(timeout))?;
         match ran.code {
             None => notes.push(format!(
                 "turbid gates: `{}` took longer than {} s; not checked",
@@ -844,7 +977,7 @@ fn lint_file(
     notes: &mut Vec<String>,
 ) -> anyhow::Result<Option<Message>> {
     let cmd = substitute(lint, Some(rel), &[rel.to_string()]);
-    let ran = run_cmd(&ctx.repo, &cmd, timeout)?;
+    let ran = run_cmd(&ctx.repo, &cmd, ctx.left(timeout))?;
     if ran.code.is_none() {
         notes.push(format!(
             "turbid gates: `{}` took longer than {} s; not checked",
@@ -921,8 +1054,9 @@ fn all_skipped(ctx: &Ctx) -> Vec<String> {
 }
 
 /// The Stop's checks in order, stopping at the first failure: forbidden patterns, the budget,
-/// check and tests (in a session, only when the tree changed since the last green run), new
-/// findings in touched files, then (in a session) the reviewer once per tree.
+/// check and tests (in a session, only when it changed something and the tree changed since
+/// the last green run), new findings in touched files, then (in a session) the reviewer once
+/// per task.
 pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::Result<Outcome> {
     let tree = tree_hash(ctx)?;
     let mut out = Outcome {
@@ -983,9 +1117,11 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::R
         .filter(|p| lang::for_path(p).is_some())
         .cloned()
         .collect();
-    let run_suite = !session || ctx.state.last_green_tree.as_deref() != Some(tree.as_str());
+    // A session that changed nothing (a question answered) is not held to the suite.
+    let run_suite = !session
+        || (!touched.is_empty() && ctx.state.last_green_tree.as_deref() != Some(tree.as_str()));
     if run_suite || !code.is_empty() {
-        let Some(_lock) = lock(ctx, timeout) else {
+        let Some(_lock) = lock(ctx, ctx.left(timeout)) else {
             out.notes.push(format!(
                 "turbid gates: another gates run in this repo held its lock for {} s, so this \
                  Stop was not checked",
@@ -1038,7 +1174,7 @@ fn suite(
             .collect();
         for cmd in [c.cmds.check, c.cmds.test].into_iter().flatten() {
             let cmd = substitute(&cmd, None, &mine);
-            let ran = run_cmd(&ctx.repo, &cmd, timeout)?;
+            let ran = run_cmd(&ctx.repo, &cmd, ctx.left(timeout))?;
             match ran.code {
                 None => {
                     return Ok(Some(Message::new(
@@ -1116,8 +1252,9 @@ impl Drop for Lock {
     }
 }
 
-/// Takes `<data_dir>/gates/<repo>.lock`, waiting up to `wait`; a lock older than twice that
-/// plus a minute is stale. A lock that cannot be made at all does not stop the checks.
+/// Takes `<data_dir>/gates/<repo>.lock`, waiting up to `wait`. A lock is stale when the process
+/// it names is gone (a hook Claude Code killed), or when it is older than the Stop's whole time
+/// plus two minutes. A lock that cannot be made at all does not stop the checks.
 fn lock(ctx: &Ctx, wait: Duration) -> Option<Lock> {
     let dir = gates_dir(&ctx.paths);
     let path = dir.join(format!(
@@ -1127,7 +1264,7 @@ fn lock(ctx: &Ctx, wait: Duration) -> Option<Lock> {
     if std::fs::create_dir_all(&dir).is_err() {
         return Some(Lock(None));
     }
-    let stale = wait * 2 + Duration::from_secs(60);
+    let stale = Duration::from_secs(ctx.cfg.gates.stop_timeout_s + 120);
     let deadline = Instant::now() + wait;
     loop {
         match std::fs::OpenOptions::new()
@@ -1144,7 +1281,13 @@ fn lock(ctx: &Ctx, wait: Duration) -> Option<Lock> {
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.elapsed().ok());
-                if age.is_some_and(|a| a > stale) {
+                // Only where /proc tells (Linux); elsewhere the age alone decides.
+                let holder_gone = Path::new("/proc/self").exists()
+                    && std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|t| t.trim().parse::<u32>().ok())
+                        .is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists());
+                if holder_gone || age.is_some_and(|a| a > stale) {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
@@ -1196,7 +1339,7 @@ fn review(ctx: &Ctx, diff: &str, notes: &mut Vec<String>) -> Option<Message> {
     }
 }
 
-/// Asks the local backend through the daemon; `Ok(None)` when it finds nothing to delete.
+/// Asks the local backend through the daemon; `Ok(None)` when it names nothing to delete.
 fn local_review(ctx: &Ctx, diff: &str) -> anyhow::Result<Option<String>> {
     use turbid_core::client::ControlClient;
     use turbid_core::protocol::{InferRequest, Inference as _};
@@ -1207,7 +1350,7 @@ fn local_review(ctx: &Ctx, diff: &str) -> anyhow::Result<Option<String>> {
         bail!("the daemon is not running");
     }
     let repo = ctx.repo.display().to_string();
-    let timeout = Duration::from_secs(ctx.cfg.gates.stop_timeout_s);
+    let timeout = ctx.left(Duration::from_secs(ctx.cfg.gates.stop_timeout_s));
     let session = ctx.session.clone();
     let diff = diff.to_string();
     let ask = async move {
@@ -1246,13 +1389,23 @@ fn local_review(ctx: &Ctx, diff: &str) -> anyhow::Result<Option<String>> {
             .block_on(async { tokio::time::timeout(timeout, ask).await })
     })
     .map_err(|_| anyhow::anyhow!("the local model took longer than {} s", timeout.as_secs()))??;
+    Ok(review_finding(&text))
+}
+
+/// The review's answer when it names at least one `file:line` (what the question asks for);
+/// `None` for "nothing", in whatever words.
+fn review_finding(text: &str) -> Option<String> {
+    let names_a_line = text
+        .split(|c: char| c.is_whitespace() || "()[]`'\",".contains(c))
+        .any(|token| {
+            token.match_indices(':').any(|(at, _)| {
+                let file = &token[..at];
+                file.chars().any(|c| c.is_ascii_alphabetic())
+                    && token[at + 1..].starts_with(|c: char| c.is_ascii_digit())
+            })
+        });
     let t = text.trim();
-    let lower = t.to_lowercase();
-    let nothing = t.is_empty()
-        || ["nothing", "none", "no ", "n/a"]
-            .iter()
-            .any(|p| lower.starts_with(p));
-    Ok((!nothing).then(|| t.to_string()))
+    names_a_line.then(|| t.to_string())
 }
 
 /// The session's diff base: the tree when it started, else the tree before its first edit,
@@ -1371,6 +1524,7 @@ pub fn check(base: &str, task: Option<PathBuf>) -> anyhow::Result<ExitCode> {
         session: "check".into(),
         task,
         state: SessionState::default(),
+        until: None,
     };
     let base = base_tree(&ctx, base)?;
     let outcome = stop_checks(&mut ctx, &base, false)?;
@@ -1456,5 +1610,46 @@ mod tests {
         }
         assert_eq!(batches(&files[..2], ARG_BUDGET), vec![files[..2].to_vec()]);
         assert!(batches(&[], ARG_BUDGET).is_empty());
+    }
+
+    #[test]
+    fn a_background_process_holding_the_pipes_does_not_hang_a_command() {
+        let started = Instant::now();
+        let ran = run_cmd(
+            Path::new("."),
+            "sleep 30 & echo hi",
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!(ran.code, Some(0));
+        assert!(ran.output.contains("hi"), "{}", ran.output);
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_review_counts_only_when_it_names_a_line() {
+        for t in [
+            "",
+            "Nothing.",
+            "None",
+            "No deletions.",
+            "n/a",
+            "Nothing can be deleted without breaking a test or a requirement.",
+            "Version 2.0: no changes needed.",
+        ] {
+            assert_eq!(review_finding(t), None, "{t}");
+        }
+        for t in [
+            "No-op wrapper at src/a.rs:12 can go",
+            "Delete `g` (app/a.py:6), it is unused.",
+            "1. crates/x/src/lib.rs:40-52: a dead branch",
+            "Makefile:3 repeats the target above",
+        ] {
+            assert_eq!(review_finding(t).as_deref(), Some(t), "{t}");
+        }
     }
 }

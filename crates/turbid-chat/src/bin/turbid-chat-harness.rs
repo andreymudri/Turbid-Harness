@@ -8,6 +8,8 @@
 //! - `HARNESS_PREP_MS`: how long preparing the route takes (default 0).
 //! - `HARNESS_PANIC_MS`: panic on another thread this long after start, then exit 101, to test
 //!   that the panic hook gives the terminal back.
+//! - `HARNESS_ROUTES`: the routes offered, comma-separated (default `claude`).
+//! - `HARNESS_GATES`: `1` turns the quality gates on.
 
 use futures::future::BoxFuture;
 use std::path::PathBuf;
@@ -78,7 +80,10 @@ async fn main() -> anyhow::Result<()> {
             add_dirs: Vec::new(),
             fork: false,
         },
-        routes: vec!["claude".into()],
+        routes: var("HARNESS_ROUTES").map_or_else(
+            || vec!["claude".into()],
+            |r| r.split(',').map(str::to_owned).collect(),
+        ),
         local_only: false,
         sessions_dir: PathBuf::new(),
         socket: dir.join("no-daemon.sock"),
@@ -90,7 +95,7 @@ async fn main() -> anyhow::Result<()> {
             .map(|s| (*s).to_owned())
             .collect(),
         keys: std::collections::BTreeMap::new(),
-        gates: false,
+        gates: var("HARNESS_GATES").as_deref() == Some("1"),
     };
     if let Some(after) = ms("HARNESS_PANIC_MS") {
         // A panic on another thread while the chat holds the terminal: only the panic hook can

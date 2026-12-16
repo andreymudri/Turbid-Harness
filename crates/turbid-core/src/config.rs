@@ -86,9 +86,10 @@ pub struct GatesConfig {
     pub max_blocks: u32,
     /// A diff over this many times the task's `estimate_lines` blocks the Stop.
     pub budget_factor: f64,
-    /// How long the Stop's check and test commands may run, in seconds.
+    /// How long the Stop's check, test and review steps may run together, in seconds (the
+    /// findings baseline before the first write too).
     pub stop_timeout_s: u64,
-    /// How long the format and lint commands after a write may run, in seconds.
+    /// How long the format and the lint command after a write may each run, in seconds.
     pub post_timeout_s: u64,
     /// Who answers the simplification review at Stop.
     pub reviewer: ReviewerMode,

@@ -52,7 +52,13 @@ No chat, quando você aprova um plano com "run it on local", um plano que termin
 - o arquivo define as regras que os gates conferem: `clippy.toml`, o `[lints]` do `Cargo.toml`,
   `rustfmt.toml`, configs de eslint, biome, prettier, ruff, mypy, pyright e golangci,
   `tsconfig*.json`, `.github/workflows/**` e `.turbid.toml`. Uma tarefa libera um deles
-  nomeando-o exatamente em `files`, ou todos com `allow_config_edits`.
+  nomeando-o exatamente em `files`, ou todos com `allow_config_edits`. No `Cargo.toml` e no
+  `pyproject.toml` só contam as tabelas de lint: o hook monta o arquivo depois da edição e
+  compara essas tabelas, então subir uma dependência passa, e uma edição dentro de `[lints]` é
+  recusada mesmo quando o texto novo não cita a tabela.
+
+Os caminhos são julgados depois de resolver `.` e `..`, então `src/../Cargo.toml` é o
+`Cargo.toml`.
 
 Um Write que cria um arquivo também recebe um ou dois vizinhos (mesma pasta, mesmo sufixo) como
 contexto, para o arquivo novo seguir o estilo deles. A primeira escrita da sessão tira a base de
@@ -73,8 +79,9 @@ só bloqueia quando a contagem dele passa da base.
      `--exit-zero`.
 2. O orçamento: um arquivo mudado fora do escopo da tarefa, ou um diff acima de
    `gates.budget_factor × estimate_lines`.
-3. Os comandos de check e de teste, rodados pelo próprio Turbid. Eles só rodam quando a árvore
-   de trabalho mudou desde o último run verde.
+3. Os comandos de check e de teste, rodados pelo próprio Turbid. Eles só rodam quando a sessão
+   mudou algo e a árvore de trabalho mudou desde o último run verde, então um turno que só
+   responde uma pergunta não roda os testes.
 4. Lint, código morto e duplicação nos arquivos tocados, só achados novos.
 5. A revisão de simplificação, uma vez por tarefa (até um Stop passar).
 
@@ -152,6 +159,9 @@ apagar sem quebrar um teste ou um requisito? Escolha quem responde com `gates.re
 - `claude`: o Stop pede ao Claude Code um subagente de contexto limpo sobre o `git diff`;
 - `off`.
 
+Uma revisão local só conta como achado quando cita um `arquivo:linha`; uma resposta que não
+cita nenhum passa, sejam quais forem as palavras.
+
 Uma revisão que acha algo bloqueia uma vez com as sugestões. O próximo Stop passa, mesmo depois
 das edições que a revisão pediu; a revisão volta a rodar depois que um Stop passa.
 
@@ -184,8 +194,8 @@ resultado, tamanho do diff, ferramentas puladas; nada de prompt ou código).
 | `features.quality_gates` | `false` | Liga os gates em todo `turbid run` |
 | `gates.max_blocks` | `3` | Bloqueios seguidos no Stop depois dos quais ele passa com um incidente |
 | `gates.budget_factor` | `2.0` | Um diff acima de tantas vezes o `estimate_lines` bloqueia |
-| `gates.stop_timeout_s` | `600` | Quanto tempo os checks e testes do Stop e a base podem rodar |
-| `gates.post_timeout_s` | `30` | Quanto tempo o formatador e o linter depois de uma escrita podem rodar; acima disso só avisam |
+| `gates.stop_timeout_s` | `600` | Quanto tempo os checks, testes e a revisão do Stop podem rodar somados (a base também); o timeout do próprio hook é esse mais 60 s |
+| `gates.post_timeout_s` | `30` | Quanto tempo o formatador e o linter depois de uma escrita podem rodar, cada um; acima disso só avisam |
 | `gates.reviewer` | `"auto"` | `auto`, `local`, `claude` ou `off` |
 | `gates.duplication` | `true` | Procura código duplicado no Stop |
 | `gates.duplication_command` | nenhum | Seu próprio comando de duplicação (`{files}`) no lugar do jscpd |

@@ -721,6 +721,34 @@ mod tests {
     }
 
     #[test]
+    fn todays_gates_come_from_the_events_file() {
+        let dir = std::env::temp_dir().join(format!("turbid-tui-gates-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("events.jsonl");
+        std::fs::write(
+            &file,
+            "{\"time_ms\":5,\"hook\":\"stop\",\"gate\":\"all\",\"result\":\"release\",\"first_try\":true}\n\
+             {\"time_ms\":20,\"hook\":\"stop\",\"gate\":\"all\",\"result\":\"release\",\"first_try\":true}\n\
+             {\"time_ms\":30,\"hook\":\"stop\",\"gate\":\"all\",\"result\":\"release\",\"first_try\":false}\n",
+        )
+        .unwrap();
+        let mut app = App::new(true);
+        app.day_start_ms = 10;
+        app.gates_events = Some(file);
+        load_gates(&mut app);
+        // The release before the day started does not count.
+        assert_eq!(app.gates.as_deref(), Some("2 · 50% first try"));
+        // No events today, or no file: no line.
+        app.day_start_ms = 100;
+        load_gates(&mut app);
+        assert_eq!(app.gates, None);
+        app.gates_events = Some(dir.join("missing.jsonl"));
+        load_gates(&mut app);
+        assert_eq!(app.gates, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn day_start_is_local_midnight() {
         // 2026-12-10 20:40:00 UTC.
         let now = 1_796_935_200_000;

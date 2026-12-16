@@ -45,6 +45,44 @@ pub fn is_rule_config(rel: &str, edit_text: &str) -> bool {
     }
 }
 
+/// Whether a file's rules live in tables beside other settings, so an edit counts as a rule
+/// change only when it changes those tables (see [`rule_tables`]).
+pub fn has_rule_tables(rel: &str) -> bool {
+    matches!(
+        rel.rsplit('/').next(),
+        Some("Cargo.toml" | "pyproject.toml")
+    )
+}
+
+/// The lint tables of a `Cargo.toml` or `pyproject.toml` (`[lints*]`, `[*.lints*]` and a
+/// `lints` key; `[tool.ruff*]`, `[tool.mypy*]`, `[tool.pyright*]`), header and body lines,
+/// blank lines dropped. Two versions of a file with the same rule tables set the same rules.
+pub fn rule_tables(text: &str) -> String {
+    let is_rule_header = |h: &str| {
+        let h = h.trim_matches(|c| c == '[' || c == ']' || c == ' ');
+        h == "lints"
+            || h.starts_with("lints.")
+            || h.contains(".lints")
+            || ["tool.ruff", "tool.mypy", "tool.pyright"]
+                .iter()
+                .any(|t| h == *t || h.starts_with(&format!("{t}.")))
+    };
+    let mut inside = false;
+    let mut out = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            inside = is_rule_header(t);
+        }
+        if t.is_empty() || !(inside || t.starts_with("lints")) {
+            continue;
+        }
+        out.push_str(t);
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +151,27 @@ mod tests {
         assert!(!is_rule_config("pyproject.toml", "version = \"2\""));
         assert!(!is_rule_config("src/config.rs", "lints"));
         assert!(!is_rule_config(".github/CODEOWNERS", "x"));
+    }
+
+    #[test]
+    fn rule_tables_hold_only_the_rules() {
+        let cargo = "[package]\nname = \"x\"\nlints.workspace = true\n\n[lints.clippy]\n\
+                     unwrap_used = \"deny\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n\n\
+                     [dependencies]\nserde = \"1\"\n";
+        assert_eq!(
+            rule_tables(cargo),
+            "lints.workspace = true\n[lints.clippy]\nunwrap_used = \"deny\"\n\
+             [workspace.lints.rust]\nunsafe_code = \"forbid\"\n"
+        );
+        let bumped = cargo.replace("serde = \"1\"", "serde = \"2\"");
+        assert_eq!(rule_tables(cargo), rule_tables(&bumped));
+        let py = "[project]\nname = \"x\"\n[tool.ruff.lint]\nignore = [\n  \"E501\",\n]\n\
+                  [[tool.mypy.overrides]]\nmodule = \"a\"\n[tool.pytest.ini_options]\nx = 1\n";
+        assert_eq!(
+            rule_tables(py),
+            "[tool.ruff.lint]\nignore = [\n\"E501\",\n]\n[[tool.mypy.overrides]]\nmodule = \"a\"\n"
+        );
+        assert!(has_rule_tables("crates/x/Cargo.toml") && has_rule_tables("pyproject.toml"));
+        assert!(!has_rule_tables("clippy.toml"));
     }
 }

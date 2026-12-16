@@ -826,3 +826,118 @@ fn files_there_before_the_session_are_not_its_changes() {
     let out = env.stop("s1");
     assert_ne!(out["decision"], "block", "{out}");
 }
+
+#[test]
+fn a_lints_edit_is_judged_by_where_it_lands() {
+    let env = Env::new();
+    env.file(
+        "Cargo.toml",
+        "[package]\nname = \"x\"\n\n[lints.clippy]\nunwrap_used = \"deny\"\n\n[dependencies]\nserde = \"1\"\n",
+    );
+    let edit = |old: &str, new: &str| {
+        env.tool(
+            "pre-tool",
+            "s1",
+            "Edit",
+            "Cargo.toml",
+            json!({"old_string": old, "new_string": new}),
+        )
+    };
+    // The new text has no `lints` header, but it lands in the lint table.
+    let out = edit("unwrap_used = \"deny\"", "unwrap_used = \"allow\"");
+    assert_eq!(decision(&out), Some("deny"), "{out}");
+    let out = edit("serde = \"1\"", "serde = \"2\"");
+    assert_ne!(decision(&out), Some("deny"), "{out}");
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "MultiEdit",
+        "Cargo.toml",
+        json!({"edits": [
+            {"old_string": "serde = \"1\"", "new_string": "serde = \"2\""},
+            {"old_string": "\"deny\"", "new_string": "\"warn\""},
+        ]}),
+    );
+    assert_eq!(decision(&out), Some("deny"), "{out}");
+    // A whole-file write that drops the lint table.
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "Write",
+        "Cargo.toml",
+        json!({"content": "[package]\nname = \"x\"\n\n[dependencies]\nserde = \"1\"\n"}),
+    );
+    assert_eq!(decision(&out), Some("deny"), "{out}");
+}
+
+#[test]
+fn dot_dot_in_a_path_does_not_escape_the_scope() {
+    let env = Env::new();
+    env.file(".turbid/task.toml", "files = [\"app/**\"]\n");
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "Edit",
+        "app/../pyproject.toml",
+        json!({"old_string": "x", "new_string": "y"}),
+    );
+    assert_eq!(decision(&out), Some("deny"), "{out}");
+}
+
+#[test]
+fn a_non_ascii_file_name_is_in_scope() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.file(".turbid/task.toml", "files = [\"app/**\"]\n");
+    env.file("app/ação.py", "def g():\n    return 1\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+}
+
+#[test]
+fn a_stop_with_no_changes_runs_no_tests() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.flag("test_fail");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    assert_eq!(env.test_runs(), 0);
+}
+
+#[test]
+fn a_lock_left_by_a_dead_hook_is_taken() {
+    let env = Env::new();
+    env.fake_tests("stop_timeout_s = 1");
+    let repo = std::fs::canonicalize(env.repo()).unwrap();
+    let key = turbid_core::gates::repo_key(&repo.display().to_string());
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    std::fs::create_dir_all(env.data().join("gates")).unwrap();
+    std::fs::write(
+        env.data().join(format!("gates/{key}.lock")),
+        gone.id().to_string(),
+    )
+    .unwrap();
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.flag("test_fail");
+    blocked(&env.stop("s1"));
+    assert_eq!(env.test_runs(), 1);
+}
+
+#[test]
+fn the_stop_keeps_to_one_overall_deadline() {
+    let env = Env::new();
+    env.write_user_config(
+        "[gates]\nreviewer = \"off\"\nstop_timeout_s = 2\n\
+         [gates.python]\ncheck = \"sleep 1.5\"\ntest = \"sleep 1.5\"\n",
+    );
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    let started = std::time::Instant::now();
+    let reason = blocked(&env.stop("s1")).to_string();
+    assert!(reason.contains("took longer"), "{reason}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(2800),
+        "{:?}",
+        started.elapsed()
+    );
+}
