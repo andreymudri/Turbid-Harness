@@ -48,7 +48,8 @@ arquivo de repositório, elas são ignoradas até você rodar `turbid trust` nes
 - `otel`
 - `self_repair`
 - `claude_plugins`
-- os comandos em `gates.rust`, `gates.ts`, `gates.python` e `gates.go`
+- os comandos em `gates.rust`, `gates.ts`, `gates.python` e `gates.go`, e
+  `gates.duplication_command`
 
 Enquanto não for confiado, um arquivo de repositório também não consegue afrouxar ajustes de
 segurança abaixo do que a sua configuração de usuário e os ajustes ao vivo definem: ele não
@@ -280,7 +281,7 @@ Os gates de qualidade, usados quando `features.quality_gates` está ligado ou co
 | `post_timeout_s` | `30` | Quanto tempo o formatador e o linter depois de uma escrita podem rodar; acima disso só avisam |
 | `reviewer` | `"auto"` | Quem responde a revisão de simplificação: `auto`, `local`, `claude` ou `off` |
 | `duplication` | `true` | Procura código duplicado no Stop |
-| `duplication_command` | nenhum | Um comando de duplicação (`{files}`) no lugar do jscpd pelo `npx` |
+| `duplication_command` | nenhum | Um comando de duplicação (`{files}`) no lugar do jscpd pelo `npx`; precisa de `turbid trust` num arquivo de repo |
 | `rust`, `ts`, `python`, `go` | detectado | Tabelas de comandos `fmt`, `lint`, `check`, `test` e `dead_code` (`{file}`, `{files}`), cada um substituindo o padrão detectado; precisam de `turbid trust` num arquivo de repo |
 
 ### `[self_repair]`

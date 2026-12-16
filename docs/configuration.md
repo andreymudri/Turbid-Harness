@@ -45,7 +45,8 @@ until you run `turbid trust` in that repo (ADR-017):
 - `otel`
 - `self_repair`
 - `claude_plugins`
-- the commands under `gates.rust`, `gates.ts`, `gates.python` and `gates.go`
+- the commands under `gates.rust`, `gates.ts`, `gates.python` and `gates.go`, and
+  `gates.duplication_command`
 
 Until it is trusted, a repo file also cannot relax safety settings below what your user config
 and live settings give: it cannot turn `features.command_risk` off, lower `command_risk.action`
@@ -272,7 +273,7 @@ The quality gates, used when `features.quality_gates` is on or with `turbid run 
 | `post_timeout_s` | `30` | How long the formatter and linter after a write may run; over it they only warn |
 | `reviewer` | `"auto"` | Who answers the simplification review: `auto`, `local`, `claude` or `off` |
 | `duplication` | `true` | Look for duplicated code at Stop |
-| `duplication_command` | none | A duplication command (`{files}`) instead of jscpd through `npx` |
+| `duplication_command` | none | A duplication command (`{files}`) instead of jscpd through `npx`; needs `turbid trust` in a repo file |
 | `rust`, `ts`, `python`, `go` | detected | Tables of `fmt`, `lint`, `check`, `test` and `dead_code` commands (`{file}`, `{files}`), each replacing the detected default; need `turbid trust` in a repo file |
 
 ### `[self_repair]`

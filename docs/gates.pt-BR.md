@@ -117,8 +117,8 @@ lint = "uv run ruff check --output-format concise {file}"
 test = "uv run pytest -q"
 ```
 
-No `.turbid.toml` de um repo, os comandos `[gates.<linguagem>]` só rodam depois do
-`turbid trust`, como as outras chaves que rodam código.
+No `.turbid.toml` de um repo, os comandos `[gates.<linguagem>]` e o `gates.duplication_command`
+só rodam depois do `turbid trust`, como as outras chaves que rodam código.
 
 ## A catraca
 
