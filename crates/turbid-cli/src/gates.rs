@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 use turbid_core::config::Config;
+use turbid_core::gates::failures;
 use turbid_core::gates::lang;
 use turbid_core::gates::ratchet::{self, Finding};
 use turbid_core::gates::{self, Decision, Message, Task};
@@ -72,6 +73,8 @@ pub(crate) struct SessionState {
     pub baseline_failed: bool,
     /// Tools already reported missing.
     pub skipped_warned: Vec<String>,
+    /// Suite commands already noted as failing before the session.
+    pub old_noted: Vec<String>,
 }
 
 /// Everything one hook call works with.
@@ -681,6 +684,14 @@ pub(crate) fn tree_hash(ctx: &Ctx) -> anyhow::Result<String> {
     let tmp = dir.join(format!("index-{}", std::process::id()));
     if index.is_file() {
         std::fs::copy(&index, &tmp)?;
+        // git trusts an entry whose size and mtime match the file unless the entry is as new as
+        // the index file itself ("racily clean"). A copy with a fresh mtime hides that, so a
+        // same-size edit in the same timestamp tick as the index write would be missed.
+        let mtime = std::fs::metadata(&index)?.modified()?;
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)?
+            .set_modified(mtime)?;
     }
     let hash = git_with_index(&ctx.repo, &["add", "-A"], Some(&tmp))
         .and_then(|_| git_with_index(&ctx.repo, &["write-tree"], Some(&tmp)));
@@ -817,12 +828,18 @@ fn take_baseline(ctx: &mut Ctx, notes: &mut Vec<String>) {
         }
     };
     ctx.state.baseline = Some(tree.clone());
-    let file = baseline_file(ctx, &tree);
-    if file.is_file() {
-        return;
-    }
-    let (cmds, _) = finding_commands(ctx, None);
     let timeout = Duration::from_secs(ctx.cfg.gates.stop_timeout_s);
+    if !baseline_file(ctx, &tree).is_file() {
+        findings_baseline(ctx, &tree, timeout, notes);
+    }
+    if !suite_file(ctx, &tree).is_file() {
+        take_suite_baseline(ctx, &tree, timeout, notes);
+    }
+}
+
+fn findings_baseline(ctx: &mut Ctx, tree: &str, timeout: Duration, notes: &mut Vec<String>) {
+    let file = baseline_file(ctx, tree);
+    let (cmds, _) = finding_commands(ctx, None);
     match findings(ctx, &cmds, timeout) {
         Ok((found, _)) => {
             let written = serde_json::to_vec(&ratchet::counts(&found))
@@ -839,6 +856,72 @@ fn take_baseline(ctx: &mut Ctx, notes: &mut Vec<String>) {
             ));
         }
     }
+}
+
+fn suite_file(ctx: &Ctx, tree: &str) -> PathBuf {
+    baseline_file(ctx, tree).with_extension("suite.json")
+}
+
+/// Each detected language's check then test command, before `{file}`/`{files}` substitution:
+/// the suite's commands, and the keys of its baseline.
+fn suite_templates(ctx: &Ctx) -> Vec<(lang::Lang, String)> {
+    let has = has_tool(&ctx.repo);
+    lang::detect(&ctx.repo)
+        .into_iter()
+        .flat_map(|l| {
+            let c = lang::commands(l, &ctx.cfg.gates, &ctx.repo, &has);
+            [c.cmds.check, c.cmds.test]
+                .into_iter()
+                .flatten()
+                .map(move |cmd| (l, cmd))
+        })
+        .collect()
+}
+
+/// Runs the suite on the untouched tree and records each command's exit code and failure lines.
+/// A command that takes too long or cannot run gets no entry, so its failures block as before.
+fn take_suite_baseline(ctx: &Ctx, tree: &str, timeout: Duration, notes: &mut Vec<String>) {
+    let mut out: BTreeMap<String, failures::Baseline> = BTreeMap::new();
+    for (_, template) in suite_templates(ctx) {
+        let cmd = substitute(&template, None, &[]);
+        let ran = match run_cmd(&ctx.repo, &cmd, ctx.left(timeout)) {
+            Ok(r) => r,
+            Err(e) => {
+                notes.push(format!(
+                    "turbid gates: `{}` not run for the baseline ({e:#})",
+                    short(&cmd)
+                ));
+                continue;
+            }
+        };
+        let Some(code) = ran.code else { continue };
+        if ran.missing() {
+            continue;
+        }
+        out.insert(
+            template,
+            failures::Baseline {
+                code,
+                lines: failures::lines(&ran.output),
+            },
+        );
+    }
+    let written = serde_json::to_vec(&out)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| write_atomic(&suite_file(ctx, tree), &b));
+    if let Err(e) = written {
+        notes.push(format!(
+            "turbid gates: could not save the suite baseline ({e:#})"
+        ));
+    }
+}
+
+/// The suite baseline of `tree`; empty when there is none.
+fn suite_baseline(ctx: &Ctx, tree: &str) -> BTreeMap<String, failures::Baseline> {
+    std::fs::read_to_string(suite_file(ctx, tree))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
 }
 
 /// The session's baseline counts, or `None` when there is none to compare with.
@@ -1016,6 +1099,8 @@ pub(crate) struct Outcome {
     pub notes: Vec<String>,
     pub diff_lines: u32,
     pub skipped: Vec<String>,
+    /// Failure lines the suite printed that were there before the session.
+    pub old_failures: u32,
 }
 
 /// The tree the diff is taken against: `rev` as a tree, the empty tree for a repo with no
@@ -1064,6 +1149,7 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::R
         notes: Vec::new(),
         diff_lines: 0,
         skipped: all_skipped(ctx),
+        old_failures: 0,
     };
     let numstat: String = git(
         &ctx.repo,
@@ -1130,11 +1216,25 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::R
             return Ok(out);
         };
         if run_suite {
-            if let Some(m) = suite(ctx, &touched, timeout, &mut out.notes)? {
+            let baseline_tree = if session {
+                ctx.state.baseline.clone().filter(|t| !t.is_empty())
+            } else {
+                Some(base.to_string())
+            };
+            let run = suite(
+                ctx,
+                &touched,
+                baseline_tree.as_deref(),
+                timeout,
+                &mut out.notes,
+            )?;
+            out.old_failures = run.old;
+            if let Some(m) = run.failed {
                 out.failed = Some(("check", m));
                 return Ok(out);
             }
-            if session {
+            // A suite that passed only on old failures is not green: the next Stop runs it again.
+            if session && run.old == 0 {
                 ctx.state.last_green_tree = Some(tree.clone());
             }
         }
@@ -1157,47 +1257,87 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::R
     Ok(out)
 }
 
-/// Each detected language's check and test commands; the first failure.
+/// What the suite did at a Stop.
+struct SuiteRun {
+    failed: Option<Message>,
+    /// Failure lines that were already there on the baseline tree.
+    old: u32,
+}
+
+/// Each detected language's check and test commands; the first failure that is new against
+/// the suite baseline of `baseline_tree`. A command failing only with old lines does not block.
 fn suite(
-    ctx: &Ctx,
+    ctx: &mut Ctx,
     touched: &[String],
+    baseline_tree: Option<&str>,
     timeout: Duration,
     notes: &mut Vec<String>,
-) -> anyhow::Result<Option<Message>> {
-    let has = has_tool(&ctx.repo);
-    for l in lang::detect(&ctx.repo) {
-        let c = lang::commands(l, &ctx.cfg.gates, &ctx.repo, &has);
+) -> anyhow::Result<SuiteRun> {
+    let baseline = baseline_tree
+        .map(|t| suite_baseline(ctx, t))
+        .unwrap_or_default();
+    let mut run = SuiteRun {
+        failed: None,
+        old: 0,
+    };
+    for (l, template) in suite_templates(ctx) {
         let mine: Vec<String> = touched
             .iter()
             .filter(|f| lang::for_path(f) == Some(l))
             .cloned()
             .collect();
-        for cmd in [c.cmds.check, c.cmds.test].into_iter().flatten() {
-            let cmd = substitute(&cmd, None, &mine);
-            let ran = run_cmd(&ctx.repo, &cmd, ctx.left(timeout))?;
-            match ran.code {
-                None => {
-                    return Ok(Some(Message::new(
-                        format!("`{}` took longer than {} s", short(&cmd), timeout.as_secs()),
-                        "make it finish in time (a hung test?), or raise gates.stop_timeout_s",
-                        ran.tail(40),
-                    )));
+        let cmd = substitute(&template, None, &mine);
+        let ran = run_cmd(&ctx.repo, &cmd, ctx.left(timeout))?;
+        match ran.code {
+            None => {
+                run.failed = Some(Message::new(
+                    format!("`{}` took longer than {} s", short(&cmd), timeout.as_secs()),
+                    "make it finish in time (a hung test?), or raise gates.stop_timeout_s",
+                    ran.tail(40),
+                ));
+                return Ok(run);
+            }
+            Some(_) if ran.missing() => {
+                notes.push(format!("turbid gates: `{}` could not run", short(&cmd)));
+            }
+            Some(0) => {}
+            Some(_) => {
+                let now = failures::lines(&ran.output);
+                let entry = baseline.get(&template);
+                if let Some(b) = entry
+                    && failures::is_old(b, &now)
+                {
+                    run.old += u32::try_from(now.len()).unwrap_or(u32::MAX);
+                    if !ctx.state.old_noted.contains(&template) {
+                        notes.push(format!(
+                            "turbid gates: `{}` was already failing before this session ({} \
+                             failure lines); only new failures block",
+                            short(&cmd),
+                            now.len()
+                        ));
+                        ctx.state.old_noted.push(template);
+                    }
+                    continue;
                 }
-                Some(_) if ran.missing() => {
-                    notes.push(format!("turbid gates: `{}` could not run", short(&cmd)));
-                }
-                Some(0) => {}
-                Some(_) => {
-                    return Ok(Some(Message::new(
-                        format!("`{}` failed", short(&cmd)),
-                        "fix the code until it passes; never skip or weaken a test to get there",
-                        ran.tail(40),
-                    )));
-                }
+                let new = match entry {
+                    Some(b) => failures::new_lines(&b.lines, &now),
+                    None => now,
+                };
+                let see = if new.is_empty() {
+                    ran.tail(40)
+                } else {
+                    format!("{}\n\n{}", new.join("\n"), ran.tail(40))
+                };
+                run.failed = Some(Message::new(
+                    format!("`{}` failed", short(&cmd)),
+                    "fix the code until it passes; never skip or weaken a test to get there",
+                    see,
+                ));
+                return Ok(run);
             }
         }
     }
-    Ok(None)
+    Ok(run)
 }
 
 /// Lint, dead code and duplication on the touched code files, compared with the baseline: the
@@ -1437,7 +1577,7 @@ fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
     };
     let blocks_before = ctx.state.blocks;
     let verdict = decide(&mut ctx.state.blocks, step, ctx.cfg.gates.max_blocks);
-    let extra = |first_try: Option<bool>| json!({"diff_lines": outcome.diff_lines, "first_try": first_try, "skipped": outcome.skipped});
+    let extra = |first_try: Option<bool>| json!({"diff_lines": outcome.diff_lines, "first_try": first_try, "skipped": outcome.skipped, "old_failures": outcome.old_failures});
     let mut answer = serde_json::Map::new();
     match verdict {
         StopVerdict::Block(m) => {

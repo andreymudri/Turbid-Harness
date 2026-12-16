@@ -3,6 +3,7 @@
 
 pub mod diff;
 pub mod events;
+pub mod failures;
 pub mod lang;
 pub mod paths;
 pub mod patterns;
