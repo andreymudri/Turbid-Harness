@@ -44,6 +44,11 @@ impl std::fmt::Display for Message {
     }
 }
 
+/// A short stable name for a repo path, for the files the gates keep per repo.
+pub fn repo_key(repo: &str) -> String {
+    crate::trust::sha256_hex(repo.as_bytes())[..16].to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow,

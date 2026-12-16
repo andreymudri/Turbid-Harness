@@ -4,6 +4,7 @@
 mod chat;
 mod commands;
 mod doctor;
+mod gates;
 mod improve;
 mod init;
 mod plugins;
@@ -104,6 +105,11 @@ enum Command {
     Improve(improve::ImproveArgs),
     /// Replay captured Claude requests against a local target and score the agreement
     Shadow(commands::ShadowArgs),
+    /// Answer a Claude Code hook with the quality gates (set up by `turbid run --gates`)
+    Hook {
+        #[command(subcommand)]
+        event: gates::HookEvent,
+    },
     /// Update an npm install of turbid to the latest version
     Update {
         /// Only report whether a newer version exists
@@ -243,6 +249,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Incidents { action }) => commands::incidents(action).await,
         Some(Command::Improve(args)) => improve::run(args).await,
         Some(Command::Shadow(args)) => commands::shadow(args).await,
+        Some(Command::Hook { event }) => Ok(gates::hook(event)),
         Some(Command::Update { check }) => update::run(check).await,
         Some(Command::Mcp) => {
             let paths = Paths::resolve()?;

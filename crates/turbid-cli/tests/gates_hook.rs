@@ -1,0 +1,443 @@
+//! `turbid hook` against temporary git repos: Claude Code-shaped stdin, the answers checked
+//! field by field, fake tools as `sh` scripts on a `PATH` the test controls.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use serde_json::{Value, json};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_turbid");
+
+struct Env {
+    dir: tempfile::TempDir,
+    gates: bool,
+}
+
+impl Env {
+    /// A Python repo with one commit (`app/a.py`, `tests/test_a.py`), a fake `ruff` whose lint
+    /// output is `lint.txt`, and the gates on through `TURBID_GATES=1`.
+    fn new() -> Self {
+        let env = Self {
+            dir: tempfile::tempdir().unwrap(),
+            gates: true,
+        };
+        for d in [env.home(), env.repo(), env.bin(), env.turbid_home()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for tool in ["git", "sh", "nice", "kill", "sleep", "cat"] {
+            let found = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("{tool} not found"));
+            std::os::unix::fs::symlink(found, env.bin().join(tool)).unwrap();
+        }
+        env.write_user_config("");
+        env.file("pyproject.toml", "[project]\nname = \"x\"\n");
+        env.file("app/a.py", "import os\n\ndef f():\n    return 1\n");
+        env.file("tests/test_a.py", "def test_f():\n    assert True\n");
+        env.file("clippy.toml", "");
+        env.git(&["init", "-q"]);
+        env.git(&["add", "-A"]);
+        env.git(&["commit", "-qm", "init"]);
+        let d = env.dir.path().display();
+        env.script(
+            "ruff",
+            &format!(
+                "case \"$1\" in\n\
+                 format) if [ -f {d}/fmt_fail ]; then echo 'error: Failed to parse app/a.py:1:5' >&2; exit 2; fi; exit 0;;\n\
+                 check) if [ -f {d}/lint_sleep ]; then sleep 3; fi; cat {d}/lint.txt; [ -s {d}/lint.txt ] && exit 1; exit 0;;\n\
+                 esac"
+            ),
+        );
+        env.lint("");
+        env
+    }
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+    fn repo(&self) -> PathBuf {
+        self.dir.path().join("repo")
+    }
+    fn bin(&self) -> PathBuf {
+        self.dir.path().join("bin")
+    }
+    fn turbid_home(&self) -> PathBuf {
+        self.dir.path().join("t")
+    }
+    fn data(&self) -> PathBuf {
+        self.turbid_home().join("data")
+    }
+    fn write_user_config(&self, extra: &str) {
+        let p = self.turbid_home().join("config/config.toml");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            p,
+            format!("[features]\nvault = false\ngpu_scheduler = false\n{extra}"),
+        )
+        .unwrap();
+    }
+    fn file(&self, rel: &str, body: &str) {
+        let p = self.repo().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+    fn lint(&self, out: &str) {
+        std::fs::write(self.dir.path().join("lint.txt"), out).unwrap();
+    }
+    fn flag(&self, name: &str) {
+        std::fs::write(self.dir.path().join(name), "").unwrap();
+    }
+    fn script(&self, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let p = self.bin().join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fn git(&self, args: &[&str]) {
+        let ok = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(self.repo())
+            .env("HOME", self.home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// Runs `turbid hook <event>` with `input` on stdin; the parsed stdout (`Null` when empty).
+    fn hook(&self, event: &str, input: Value) -> Value {
+        let mut c = Command::new(BIN);
+        c.args(["hook", event])
+            .current_dir(self.repo())
+            .env("TURBID_HOME", self.turbid_home())
+            .env("HOME", self.home())
+            .env("PATH", self.bin())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("TURBID_TASK")
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if self.gates {
+            c.env("TURBID_GATES", "1");
+        } else {
+            c.env_remove("TURBID_GATES");
+        }
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        if stdout.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"))
+        }
+    }
+
+    fn tool(&self, event: &str, session: &str, tool: &str, rel: &str, extra: Value) -> Value {
+        let mut tool_input = json!({"file_path": self.repo().join(rel)});
+        if let (Some(t), Some(e)) = (tool_input.as_object_mut(), extra.as_object()) {
+            t.extend(e.clone());
+        }
+        let name = if event == "pre-tool" {
+            "PreToolUse"
+        } else {
+            "PostToolUse"
+        };
+        self.hook(
+            event,
+            json!({
+                "session_id": session,
+                "transcript_path": "/dev/null",
+                "cwd": self.repo(),
+                "hook_event_name": name,
+                "tool_name": tool,
+                "tool_input": tool_input,
+                "tool_response": {"success": true},
+            }),
+        )
+    }
+
+    fn events(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.data().join("gates/events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+fn decision(out: &Value) -> Option<&str> {
+    out.pointer("/hookSpecificOutput/permissionDecision")
+        .and_then(Value::as_str)
+}
+
+fn context(out: &Value) -> String {
+    out.pointer("/hookSpecificOutput/additionalContext")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+#[test]
+fn pre_tool_denies_out_of_scope_existing_tests_and_rule_configs() {
+    let env = Env::new();
+    // No task: existing tests and rule configs are guarded, new tests are fine.
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "Edit",
+        "tests/test_a.py",
+        json!({"new_string": "x"}),
+    );
+    assert_eq!(decision(&out), Some("deny"), "{out}");
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "Write",
+        "tests/test_b.py",
+        json!({"content": "x"}),
+    );
+    assert_ne!(decision(&out), Some("deny"), "{out}");
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "Edit",
+        "clippy.toml",
+        json!({"new_string": "x"}),
+    );
+    assert_eq!(decision(&out), Some("deny"), "{out}");
+    // A task scoping docs/** refuses app/.
+    env.file(".turbid/task.toml", "files = [\"docs/**\"]\n");
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "Write",
+        "app/x.py",
+        json!({"content": "x"}),
+    );
+    assert_eq!(decision(&out), Some("deny"), "{out}");
+    let reason = out
+        .pointer("/hookSpecificOutput/permissionDecisionReason")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(
+        reason.contains("gate:") && reason.contains("task"),
+        "{reason}"
+    );
+    // Every decision is one event line.
+    let events = env.events();
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert!(events.iter().all(|e| e["hook"] == "pre-tool"));
+    assert_eq!(events[0]["result"], "deny");
+    assert_eq!(events[1]["result"], "allow");
+}
+
+#[test]
+fn a_new_file_gets_its_neighbors_as_context() {
+    let env = Env::new();
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "Write",
+        "app/new.py",
+        json!({"content": "x"}),
+    );
+    assert_ne!(decision(&out), Some("deny"), "{out}");
+    let ctx = context(&out);
+    assert!(
+        ctx.contains("app/a.py") && ctx.contains("def f():"),
+        "{ctx}"
+    );
+    // Editing an existing file gets none.
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    assert!(!context(&out).contains("def f():"), "{out}");
+}
+
+#[test]
+fn gates_off_answers_nothing() {
+    let mut env = Env::new();
+    env.gates = false;
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "Edit",
+        "tests/test_a.py",
+        json!({"new_string": "x"}),
+    );
+    assert_eq!(out, Value::Null);
+    assert!(env.events().is_empty());
+    // The feature in the user config turns them on.
+    env.write_user_config("quality_gates = true\n");
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "Edit",
+        "tests/test_a.py",
+        json!({"new_string": "x"}),
+    );
+    assert_eq!(decision(&out), Some("deny"), "{out}");
+}
+
+#[test]
+fn the_first_edit_takes_the_baseline_and_post_tool_blocks_only_new_findings() {
+    let env = Env::new();
+    env.lint("app/a.py:1:8: F401 [*] `os` imported but unused\n");
+    env.tool(
+        "pre-tool",
+        "s1",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    let baselines: Vec<PathBuf> = std::fs::read_dir(env.data().join("gates/baselines"))
+        .unwrap()
+        .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+        .map(|f| f.unwrap().path())
+        .collect();
+    assert_eq!(baselines.len(), 1, "{baselines:?}");
+    let base: Value =
+        serde_json::from_str(&std::fs::read_to_string(&baselines[0]).unwrap()).unwrap();
+    assert_eq!(base["ruff\tF401\tapp/a.py"], 1, "{base}");
+
+    // The edit adds one finding; the old one does not block.
+    env.lint(
+        "app/a.py:1:8: F401 [*] `os` imported but unused\n\
+         app/a.py:3:1: E711 Comparison to `None` should be `cond is None`\n",
+    );
+    let out = env.tool(
+        "post-tool",
+        "s1",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    assert_eq!(out["decision"], "block", "{out}");
+    let reason = out["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("E711") && !reason.contains("F401"),
+        "{reason}"
+    );
+    // Back to the baseline's count: nothing blocks.
+    env.lint("app/a.py:1:8: F401 [*] `os` imported but unused\n");
+    let out = env.tool(
+        "post-tool",
+        "s1",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    assert_ne!(out["decision"], "block", "{out}");
+    let posts: Vec<Value> = env
+        .events()
+        .into_iter()
+        .filter(|e| e["hook"] == "post-tool")
+        .collect();
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert_eq!(posts[0]["result"], "block");
+}
+
+#[test]
+fn a_failing_format_blocks_with_its_output() {
+    let env = Env::new();
+    env.tool(
+        "pre-tool",
+        "s1",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    env.flag("fmt_fail");
+    let out = env.tool(
+        "post-tool",
+        "s1",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    assert_eq!(out["decision"], "block", "{out}");
+    assert!(
+        out["reason"].as_str().unwrap().contains("Failed to parse"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_slow_lint_only_warns() {
+    let env = Env::new();
+    env.write_user_config("[gates]\npost_timeout_s = 1\n");
+    env.tool(
+        "pre-tool",
+        "s1",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    env.flag("lint_sleep");
+    env.lint("app/a.py:3:1: E711 new\n");
+    let out = env.tool(
+        "post-tool",
+        "s1",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(context(&out).contains("longer than"), "{out}");
+}
+
+#[test]
+fn a_missing_tool_is_named_once_per_session() {
+    let env = Env::new();
+    std::fs::remove_file(env.bin().join("ruff")).unwrap();
+    let out = env.tool(
+        "post-tool",
+        "s1",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(context(&out).contains("ruff"), "{out}");
+    let out = env.tool(
+        "post-tool",
+        "s1",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    assert!(!context(&out).contains("ruff"), "{out}");
+    // A new session hears it again.
+    let out = env.tool(
+        "post-tool",
+        "s2",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    assert!(context(&out).contains("ruff"), "{out}");
+}
