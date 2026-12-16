@@ -1497,6 +1497,46 @@ mod tests {
         );
     }
 
+    /// Only an enabled backend is warned about for leaving the machine: a disabled one is
+    /// sent nothing.
+    #[tokio::test]
+    async fn only_enabled_backends_are_warned_about_leaving_the_machine() {
+        let cloud = |enabled: bool| BackendConfig {
+            enabled,
+            ..backend_cfg(
+                BackendKind::Ollama,
+                "http://127.0.0.1:1",
+                "gpt-oss:cloud",
+                8192,
+                1,
+            )
+        };
+        let mut config = turbid_core::config::Config::default();
+        config.backends.insert("off".into(), cloud(false));
+        config.backends.insert("on".into(), cloud(true));
+        let resolved = Resolved {
+            config,
+            provenance: Default::default(),
+            repo_file: None,
+            untrusted_ignored: Vec::new(),
+            privacy_routing_any: false,
+        };
+        let mut r = report();
+        check_backends(&mut r, &resolved).await;
+        let texts: Vec<&str> = r.findings.iter().map(|f| f.text.as_str()).collect();
+        assert!(texts.contains(&"backend off: disabled"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.starts_with("backend off: runs on")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(
+                &"backend on: runs on an Ollama cloud model; what you send it leaves this machine"
+            ),
+            "{texts:?}"
+        );
+    }
+
     /// A `/v1/messages` mock that expects the 1-token probe `n` times.
     async fn probe_mock(server: &MockServer, n: u64) {
         Mock::given(method("POST"))

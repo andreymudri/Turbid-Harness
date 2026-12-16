@@ -330,6 +330,24 @@ pub fn pr_url(line: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Each line of `stdout` through `echo` (bytes that are not UTF-8 shown lossily, never
+/// ending the read), and the last pull request URL among them.
+async fn echo_finding_pr(
+    stdout: impl tokio::io::AsyncRead + Unpin,
+    mut echo: impl FnMut(&str),
+) -> Option<String> {
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut raw = Vec::new();
+    let mut pr = None;
+    while let Some(line) = turbid_engine::driver::next_line_lossy(&mut reader, &mut raw).await {
+        echo(&line);
+        if let Some(url) = pr_url(&line) {
+            pr = Some(url);
+        }
+    }
+    pr
+}
+
 pub async fn run(args: ImproveArgs) -> anyhow::Result<ExitCode> {
     let style = Style::detect();
     let paths = Paths::resolve()?;
@@ -472,17 +490,10 @@ async fn draft(plan: &Plan, style: &Style) -> anyhow::Result<Option<String>> {
                 "could not start {program}; check self_repair.claude and that claude is installed"
             )
         })?;
-    let mut pr = None;
-    if let Some(stdout) = child.stdout.take() {
-        let mut reader = tokio::io::BufReader::new(stdout);
-        let mut raw = Vec::new();
-        while let Some(line) = turbid_engine::driver::next_line_lossy(&mut reader, &mut raw).await {
-            println!("{line}");
-            if let Some(url) = pr_url(&line) {
-                pr = Some(url);
-            }
-        }
-    }
+    let pr = match child.stdout.take() {
+        Some(stdout) => echo_finding_pr(stdout, |line| println!("{line}")).await,
+        None => None,
+    };
     let status = child
         .wait()
         .await
@@ -650,6 +661,16 @@ mod tests {
         std::os::unix::fs::symlink(elsewhere.path(), data.path().join("improve")).unwrap();
         let err = private_parent(data.path()).unwrap_err().to_string();
         assert!(err.contains("not a directory"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_hide_the_pr_after_it() {
+        let out: &[u8] = b"working\n\xff\xfe binary noise\nopened https://github.com/o/r/pull/7\n";
+        let mut seen = Vec::new();
+        let pr = echo_finding_pr(out, |l| seen.push(l.to_owned())).await;
+        assert_eq!(pr.as_deref(), Some("https://github.com/o/r/pull/7"));
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert!(seen[1].ends_with("binary noise"));
     }
 
     #[test]

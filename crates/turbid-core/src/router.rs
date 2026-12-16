@@ -698,6 +698,44 @@ mod tests {
         assert_eq!(d.target, t("local:cloudy"));
     }
 
+    #[test]
+    fn private_requests_skip_anthropic_locals_and_keep_trusted_remote_hosts() {
+        use crate::config::{BackendConfig, BackendKind};
+        let backend = |kind: BackendKind, url: &str, trusted_remote: bool| BackendConfig {
+            kind,
+            url: url.to_owned(),
+            model: Some("m".to_owned()),
+            context: None,
+            slots: 1,
+            enabled: true,
+            api_key_env: None,
+            trusted_remote,
+        };
+        let mut c = cfg();
+        c.features.privacy_routing = true;
+        c.routes[0].to = vec![t("local:upstream"), t("local:lan"), t("claude:haiku")];
+        // Even on a loopback address, an Anthropic-kind backend is Anthropic's servers.
+        c.backends.insert(
+            "upstream".into(),
+            backend(BackendKind::Anthropic, "http://127.0.0.1:8080", false),
+        );
+        c.backends.insert(
+            "lan".into(),
+            backend(BackendKind::Ollama, "http://10.0.0.2:11434", true),
+        );
+        let view = View::default()
+            .passing("local:upstream", RequestClass::Auxiliary)
+            .passing("local:lan", RequestClass::Auxiliary);
+        let d = decide(&c, &input_private(RequestClass::Auxiliary), &view).unwrap();
+        assert_eq!(d.target, t("local:lan"), "{}", d.reason);
+        assert!(
+            d.reason
+                .contains("local:upstream skipped: it runs on an Anthropic upstream"),
+            "{}",
+            d.reason
+        );
+    }
+
     fn input_private(class: RequestClass) -> RouteInput<'static> {
         let mut i = input(class);
         i.private = true;

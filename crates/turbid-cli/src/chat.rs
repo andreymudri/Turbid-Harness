@@ -70,6 +70,16 @@ pub fn chat_backend(config: &turbid_core::config::Config) -> Option<String> {
         })
 }
 
+/// The chat's local backend ([`chat_backend`]) and its configured `context`.
+pub fn chat_local(config: &turbid_core::config::Config) -> (Option<String>, Option<u32>) {
+    let backend = chat_backend(config);
+    let context = backend
+        .as_ref()
+        .and_then(|b| config.backends.get(b))
+        .and_then(|b| b.context);
+    (backend, context)
+}
+
 /// `NO_COLOR` set to anything but the empty string turns colour off (no-color.org).
 pub fn no_color(var: Option<std::ffi::OsString>) -> bool {
     var.is_some_and(|v| !v.is_empty())
@@ -158,11 +168,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         ),
     };
     let socket = ctx.paths.control_socket();
-    let local_backend = chat_backend(&ctx.resolved.config);
-    let local_context = local_backend
-        .as_ref()
-        .and_then(|b| ctx.resolved.config.backends.get(b))
-        .and_then(|b| b.context);
+    let (local_backend, local_context) = chat_local(&ctx.resolved.config);
     let recap_after = match ctx.resolved.config.chat.recap_after_min {
         0 => None,
         m => Some(std::time::Duration::from_secs(u64::from(m) * 60)),
@@ -204,7 +210,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
 
 #[cfg(test)]
 mod chat_backend_tests {
-    use super::chat_backend;
+    use super::{chat_backend, chat_local};
     use turbid_core::config::Config;
 
     #[test]
@@ -224,6 +230,37 @@ mod chat_backend_tests {
         assert_eq!(chat_backend(&c).as_deref(), Some("c-on"));
         c.backends.clear();
         assert_eq!(chat_backend(&c), None);
+    }
+
+    /// The chat sizes local prompts by the `context` of the backend it picked, not another's.
+    #[test]
+    fn the_local_context_is_the_chat_backends() {
+        let c: Config = toml::from_str(
+            r#"
+            [backends.big]
+            kind = "ollama"
+            url = "http://localhost:1"
+            context = 65536
+            [backends.small]
+            kind = "ollama"
+            url = "http://localhost:2"
+            context = 4096
+            [agents.review]
+            backend = "small"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(chat_local(&c), (Some("small".to_owned()), Some(4096)));
+        let c: Config = toml::from_str(
+            r#"
+            [backends.plain]
+            kind = "ollama"
+            url = "http://localhost:1"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(chat_local(&c), (Some("plain".to_owned()), None));
+        assert_eq!(chat_local(&Config::default()), (None, None));
     }
 }
 

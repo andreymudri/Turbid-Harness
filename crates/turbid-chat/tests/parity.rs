@@ -767,6 +767,49 @@ fn recap_sums_up_the_session_on_the_local_model() {
     );
 }
 
+/// The daemon's prompt limit (the served window) shrinks the budget of `/btw` and
+/// `/recap`; a configured `context` that is smaller still wins.
+#[test]
+fn the_local_budget_follows_the_daemons_limit() {
+    let mut s = on("claude");
+    for i in 0..40 {
+        enter(&mut s, &format!("question {i} {}", "q".repeat(400)));
+        answer(
+            &mut s,
+            &format!("m{i}"),
+            &format!("answer {i} {}", "a".repeat(400)),
+        );
+    }
+    let prompt = |fx: Vec<Effect>| match fx.as_slice() {
+        [Effect::AskLocal { prompt, .. }] => prompt.clone(),
+        other => panic!("one AskLocal, got {other:?}"),
+    };
+    let budget = turbid_chat::local::budget_chars(Some(4096));
+    let unbounded = prompt(enter(&mut s, "/recap"));
+    assert!(unbounded.len() > budget + 1000, "{}", unbounded.len());
+
+    update(&mut s, Msg::LocalLimit(Some(4096)));
+    assert_eq!(s.local_budget, budget);
+    let recap = prompt(enter(&mut s, "/recap"));
+    assert!(recap.len() < budget + 1000, "{}", recap.len());
+    assert!(recap.contains("answer 39"), "the latest turns are kept");
+    let btw = prompt(enter(&mut s, "/btw what changed?"));
+    assert!(btw.len() < budget + 1000, "{}", btw.len());
+
+    // A configured context smaller than the daemon's limit stays the bound.
+    s.local_context = Some(2048);
+    update(&mut s, Msg::LocalLimit(Some(4096)));
+    assert_eq!(s.local_budget, turbid_chat::local::budget_chars(Some(2048)));
+    // A configured context larger than what the server serves: the served limit wins.
+    s.local_context = Some(65536);
+    update(&mut s, Msg::LocalLimit(Some(4096)));
+    assert_eq!(s.local_budget, turbid_chat::local::budget_chars(Some(4096)));
+    s.local_context = Some(2048);
+    // No answer from the daemon: the configured context, as before.
+    update(&mut s, Msg::LocalLimit(None));
+    assert_eq!(s.local_budget, turbid_chat::local::budget_chars(Some(2048)));
+}
+
 #[test]
 fn coming_back_after_a_long_time_away_brings_a_recap_once() {
     let mut s = on("claude");

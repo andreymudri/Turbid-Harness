@@ -416,6 +416,17 @@ impl Inference for ControlClient {
     async fn infer(&self, req: InferRequest) -> anyhow::Result<InferResponse> {
         self.call_long(Method::Infer(req)).await
     }
+
+    async fn context_limit(&self, backend: &str, repo_dir: Option<String>) -> Option<u32> {
+        // An older daemon does not know the method: no limit, as before.
+        self.call(Method::ContextLimit {
+            backend: backend.to_owned(),
+            repo_dir,
+        })
+        .await
+        .ok()
+        .flatten()
+    }
 }
 
 /// The daemon answered a request with an [`crate::protocol::RpcError`]. It is the root cause

@@ -5,7 +5,7 @@ use crate::transcript::{Kind, Transcript};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use turbid_core::client::ControlClient;
-use turbid_core::protocol::{InferRequest, Inference as _};
+use turbid_core::protocol::{InferRequest, Inference};
 use turbid_core::types::{Priority, RequestClass};
 
 /// What a local answer is for.
@@ -182,9 +182,22 @@ pub async fn ask(
     let client = ControlClient::connect(socket, "turbid-chat")
         .await
         .map_err(|e| format!("The Turbid daemon is not reachable: {e:#}"))?;
+    ask_on(&client, &backend, purpose, system, prompt, repo_dir).await
+}
+
+/// [`ask`] through `client`: the answer's text, with [`TRUNCATED_NOTE`] after it when the
+/// daemon says the prompt was cut.
+async fn ask_on(
+    client: &impl Inference,
+    backend: &str,
+    purpose: Purpose,
+    system: &str,
+    prompt: String,
+    repo_dir: Option<PathBuf>,
+) -> Result<String, String> {
     let resp = client
         .infer(InferRequest {
-            backend: backend.clone(),
+            backend: backend.to_owned(),
             priority: Priority::Interactive,
             class: RequestClass::Auxiliary,
             session: None,
@@ -268,6 +281,41 @@ mod tests {
         assert!(!review_prompt("+x", "main", MAX_DIFF).contains("cut at"));
     }
 
+    use turbid_core::protocol::InferResponse;
+
+    /// A daemon that answers `text`, flagged `truncated`.
+    struct Answers(&'static str, bool);
+
+    #[async_trait::async_trait]
+    impl Inference for Answers {
+        async fn infer(&self, _: InferRequest) -> anyhow::Result<InferResponse> {
+            Ok(InferResponse {
+                body: json!({"content": [{"type": "text", "text": self.0}]}),
+                trace_id: "t".into(),
+                truncated: self.1,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_cut_prompt_says_so() {
+        let ask = |d: Answers| async move {
+            ask_on(&d, "qwen", Purpose::Recap, RECAP_SYSTEM, "x".into(), None).await
+        };
+        assert_eq!(
+            ask(Answers(" the recap \n", true)).await,
+            Ok(format!("the recap\n\n{TRUNCATED_NOTE}"))
+        );
+        assert_eq!(
+            ask(Answers("the recap", false)).await,
+            Ok("the recap".into())
+        );
+        assert_eq!(
+            ask(Answers("  ", true)).await,
+            Err("local:qwen returned no text".into())
+        );
+    }
+
     #[test]
     fn a_cut_prompt_is_said_after_the_answer() {
         assert_eq!(with_truncation_note("ok", false), "ok");
@@ -328,17 +376,23 @@ mod tests {
         if !git(&["init", "-q"]) {
             return;
         }
-        git(&[
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "x",
-        ]);
+        // Signing off: the user's git config must not decide whether the test runs.
+        assert!(
+            git(&[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ]),
+            "the test commit failed"
+        );
         let e = git_diff(tmp.path(), "HEAD").unwrap_err();
         assert!(e.contains("Nothing to review"), "{e}");
         std::fs::write(tmp.path().join("a.txt"), "x").unwrap_or_else(|e| panic!("{e}"));

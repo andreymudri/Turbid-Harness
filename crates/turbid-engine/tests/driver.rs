@@ -126,6 +126,40 @@ fn result_line() -> Value {
     json!({"emit": {"type": "result", "subtype": "success", "session_id": "$SESSION", "usage": {"input_tokens": 1, "output_tokens": 1}}})
 }
 
+/// A line that is not UTF-8 ends neither stream: stdout goes on to the next line, and
+/// stderr keeps its tail for the crash banner.
+#[tokio::test]
+async fn invalid_utf8_from_the_child_ends_neither_stream() {
+    let fake = Fake::new(&[
+        json!({"bad_utf8": "stderr"}),
+        json!({"bad_utf8": "stdout"}),
+        result_line(),
+        json!({"sleep_ms": 100}),
+        json!({"die": 3}),
+    ]);
+    let (h, mut rx) = fake.start("chat-u");
+    let garbage = until(&mut rx, |e| match e {
+        EngineEvent::Garbage(g) => Some(g.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(garbage, "\u{fffd} not utf8");
+    until(&mut rx, |e| match e {
+        EngineEvent::Line(l) => matches!(l.as_ref(), Inbound::Result(_)).then_some(()),
+        _ => None,
+    })
+    .await;
+    let tail = until(&mut rx, |e| match e {
+        EngineEvent::Restarting { stderr_tail, .. } | EngineEvent::Dead { stderr_tail } => {
+            Some(stderr_tail.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(tail.contains("\u{fffd} not utf8"), "{tail:?}");
+    h.shutdown();
+}
+
 #[tokio::test]
 async fn starts_headless_initializes_and_streams_a_turn() {
     let fake = Fake::new(&[
