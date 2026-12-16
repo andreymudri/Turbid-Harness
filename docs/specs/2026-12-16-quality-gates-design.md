@@ -264,6 +264,10 @@ Before finishing
 
 ## Spec B, recorded here for the plan's order
 
+Superseded by `2026-12-16-gates-eval-design.md`: the harness-eval repo was lost, so the eval is
+rebuilt in `~/Projects/harness-eval`, and the larger coder model is Qwen3-Coder-30B-A3B. Kept below
+as recorded.
+
 The eval lives in `~/Work/projetos/harness-eval` with FeatureBench tasks (20–30, F2P tests as
 acceptance). Arms: qwen3-8b-abliterated Q4_K_M, a larger coder model, and Opus 5.5, each without and
 with gates. A 3-task pilot over all arms measures cost per task; the full run goes ahead if its
