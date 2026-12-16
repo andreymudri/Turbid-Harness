@@ -19,6 +19,8 @@ use turbid_core::paths::Paths;
 
 #[derive(Debug, Clone, Copy, clap::Subcommand)]
 pub enum HookEvent {
+    /// When a session starts: remember the tree, so files already there are not its changes
+    SessionStart,
     /// Before Edit, Write, MultiEdit and NotebookEdit: scope, tests, rule configs
     PreTool,
     /// After a write: format and lint the file, blocking only new findings
@@ -59,6 +61,8 @@ pub(crate) struct SessionState {
     pub blocks: u32,
     /// Whether any Stop of this session blocked (a task that never did passed first try).
     pub ever_blocked: bool,
+    /// The working tree when the session started: the Stop's diff base.
+    pub start_tree: Option<String>,
     pub last_green_tree: Option<String>,
     pub reviewed_tree: Option<String>,
     /// The tree hash the findings baseline was taken on.
@@ -90,6 +94,12 @@ fn answer(event: HookEvent, input: &str) -> anyhow::Result<Option<Value>> {
         HookEvent::PreTool => pre_tool(&mut ctx, &input)?,
         HookEvent::PostTool => post_tool(&mut ctx, &input)?,
         HookEvent::Stop => stop(&mut ctx)?,
+        HookEvent::SessionStart => {
+            if ctx.git && ctx.state.start_tree.is_none() {
+                ctx.state.start_tree = Some(tree_hash(&ctx)?);
+            }
+            None
+        }
     };
     save_state(&ctx)?;
     Ok(out)
@@ -1209,11 +1219,16 @@ fn local_review(ctx: &Ctx, diff: &str) -> anyhow::Result<Option<String>> {
     Ok((!nothing).then(|| t.to_string()))
 }
 
-/// The session's diff base: the tree before its first edit, else `HEAD`.
+/// The session's diff base: the tree when it started, else the tree before its first edit,
+/// else `HEAD` (which counts files untracked before the session as its changes).
 fn session_base(ctx: &Ctx) -> anyhow::Result<String> {
-    match ctx.state.baseline.as_deref() {
-        Some(t) if !t.is_empty() => Ok(t.to_string()),
-        _ => base_tree(ctx, "HEAD"),
+    let recorded = [&ctx.state.start_tree, &ctx.state.baseline]
+        .into_iter()
+        .flatten()
+        .find(|t| !t.is_empty());
+    match recorded {
+        Some(t) => Ok(t.clone()),
+        None => base_tree(ctx, "HEAD"),
     }
 }
 

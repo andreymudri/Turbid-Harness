@@ -581,6 +581,7 @@ impl Launch {
             obj.insert(
                 "hooks".to_owned(),
                 json!({
+                    "SessionStart": [{"hooks": [hook("session-start", 120)]}],
                     // The first edit of a session takes the findings baseline.
                     "PreToolUse": [{"matcher": matcher, "hooks": [hook("pre-tool", long)]}],
                     "PostToolUse": [{"matcher": matcher, "hooks": [hook("post-tool", 2 * gates.post_timeout_s + 30)]}],

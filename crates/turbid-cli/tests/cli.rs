@@ -2974,6 +2974,13 @@ fn run_gates_adds_hooks_env_and_coding_rules() {
             "{settings}"
         );
     }
+    assert!(
+        hooks["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook session-start"),
+        "{settings}"
+    );
     let stop = &hooks["Stop"][0]["hooks"][0];
     assert!(stop["command"].as_str().unwrap().ends_with(" hook stop"));
     assert_eq!(stop["timeout"], 160, "{settings}");

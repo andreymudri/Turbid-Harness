@@ -796,3 +796,28 @@ fn doctor_lists_the_missing_gate_tools() {
     env.write_user_config("");
     assert!(!env.turbid(&["doctor"]).contains("gates ("));
 }
+
+#[test]
+fn files_there_before_the_session_are_not_its_changes() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.file("notes/old.md", "untracked before the session\n");
+    env.file(".turbid/task.toml", "files = [\"docs/**\"]\n");
+    let start = env.hook(
+        "session-start",
+        json!({"session_id": "s1", "cwd": env.repo(), "hook_event_name": "SessionStart", "source": "startup"}),
+    );
+    assert_eq!(start, Value::Null);
+    // The first edit is denied, so no baseline is taken: the Stop still diffs against the
+    // session's start.
+    let out = env.tool(
+        "pre-tool",
+        "s1",
+        "Write",
+        "app/x.py",
+        json!({"content": "x"}),
+    );
+    assert_eq!(decision(&out), Some("deny"), "{out}");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+}
