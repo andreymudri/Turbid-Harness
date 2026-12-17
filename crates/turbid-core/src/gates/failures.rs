@@ -28,10 +28,12 @@ impl Baseline {
     }
 }
 
-static PYTEST_SUMMARY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^=+ (.*\bin [\d.]+s.*?) =+$").expect("a valid pattern"));
-static RAN_TESTS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b\d+ (passed|failed)\b").expect("a valid pattern"));
+fn re(pattern: &str) -> Regex {
+    Regex::new(pattern).unwrap_or_else(|e| panic!("bad pattern {pattern}: {e}"))
+}
+
+static PYTEST_SUMMARY: LazyLock<Regex> = LazyLock::new(|| re(r"^=+ (.*\bin [\d.]+s.*?) =+$"));
+static RAN_TESTS: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d+ (passed|failed)\b"));
 
 /// Whether a pytest run stopped at collection: it was interrupted by collection errors, or its
 /// summary counts errors and no test that passed or failed.
