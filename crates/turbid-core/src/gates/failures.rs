@@ -32,7 +32,10 @@ fn re(pattern: &str) -> Regex {
     Regex::new(pattern).unwrap_or_else(|e| panic!("bad pattern {pattern}: {e}"))
 }
 
-static PYTEST_SUMMARY: LazyLock<Regex> = LazyLock::new(|| re(r"^=+ (.*\bin [\d.]+s.*?) =+$"));
+/// pytest's summary line, with or without the `=` rule (`-q` prints it bare): counts, then
+/// the time.
+static PYTEST_SUMMARY: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^=*\s*(\d+ [a-z]+(?:, \d+ [a-z]+)* in [\d.]+s\b.*?)\s*=*$"));
 static RAN_TESTS: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d+ (passed|failed)\b"));
 
 /// Whether a pytest run stopped at collection: it was interrupted by collection errors, or its
@@ -76,7 +79,7 @@ pub fn lines(output: &str) -> Vec<String> {
                     }
                     // A pytest failure is its test id: a test that failed before and fails
                     // with another message is still an old failure.
-                    _ if is_pytest => normalize(l.split(" - ").next().unwrap_or(l)),
+                    _ if is_pytest => normalize(pytest_id(l)),
                     _ => normalize(l),
                 }
             })
@@ -91,7 +94,8 @@ pub fn lines(output: &str) -> Vec<String> {
         .collect()
 }
 
-/// `text` without ANSI escape sequences: CSI (`ESC [ … final byte`) and two-byte escapes.
+/// `text` without ANSI escape sequences: CSI (`ESC [ … final byte`) and the other escapes
+/// (`ESC`, intermediate bytes, final byte).
 pub fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -108,10 +112,31 @@ pub fn strip_ansi(text: &str) -> String {
                 }
             }
         } else {
+            // A two-byte escape, after any intermediate bytes (`ESC ( B` selects a charset).
+            while chars
+                .peek()
+                .is_some_and(|d| ('\u{20}'..='\u{2f}').contains(d))
+            {
+                chars.next();
+            }
             chars.next();
         }
     }
     out
+}
+
+/// A pytest line up to the end of its test id: the first ` - ` after the parameters, since a
+/// parameter id (`test_p[a - b]`) may itself contain ` - `.
+fn pytest_id(l: &str) -> &str {
+    let dash = l.find(" - ").unwrap_or(l.len());
+    let from = match l[..dash].find('[') {
+        Some(open) => l[open..].find(']').map_or(dash, |close| open + close),
+        None => dash,
+    };
+    match l[from..].find(" - ") {
+        Some(at) => &l[..from + at],
+        None => l,
+    }
 }
 
 fn pytest(l: &str) -> bool {
@@ -288,6 +313,38 @@ mod tests {
             split_new(&ran, &v(&["FAILED b/t.py::test_x"])).0,
             v(&["FAILED b/t.py::test_x"])
         );
+    }
+
+    #[test]
+    fn a_bare_quiet_summary_that_stopped_at_collection() {
+        // `pytest -q` prints its summary without the `=` rule.
+        assert!(stopped_before_tests("3 skipped, 147 errors in 17.88s\n"));
+        assert!(stopped_before_tests(
+            "\u{1b}[31m3 skipped, 25 warnings, \u{1b}[1m147 errors\u{1b}[0m in 17.88s\u{1b}[0m\n"
+        ));
+        assert!(!stopped_before_tests("1 failed, 2 errors in 1.0s\n"));
+        assert!(!stopped_before_tests("12 passed in 0.40s\n"));
+        // A log line that only mentions errors is not a summary.
+        assert!(!stopped_before_tests(
+            "retrying after 2 errors in 3.0s of backoff\n"
+        ));
+    }
+
+    #[test]
+    fn a_parametrized_id_with_a_dash_keeps_its_whole_id() {
+        let a = "FAILED t.py::test_p[a - b] - assert 1\n";
+        let b = "FAILED t.py::test_p[a - c] - assert 1\n";
+        assert_eq!(lines(a), v(&["FAILED t.py::test_p[a - b]"]));
+        assert_ne!(lines(a), lines(b));
+        assert_eq!(
+            lines("FAILED t.py::test_q - x [1] - y\n"),
+            v(&["FAILED t.py::test_q"])
+        );
+    }
+
+    #[test]
+    fn a_charset_escape_leaves_nothing_behind() {
+        assert_eq!(strip_ansi("a\u{1b}(Bb\u{1b}=c"), "abc");
     }
 
     #[test]
