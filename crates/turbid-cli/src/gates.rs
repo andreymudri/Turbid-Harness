@@ -512,7 +512,10 @@ impl Ran {
     }
 }
 
-const OUTPUT_CAP: usize = 64 * 1024;
+/// What a command's stdout or stderr keeps (its tail). Findings and failure lines are parsed
+/// from the whole output: a lint run over a large repo prints megabytes, and a 64 KiB cap lost
+/// the baseline's findings for most files, so old findings looked new at the Stop.
+const OUTPUT_CAP: usize = 32 * 1024 * 1024;
 
 /// Runs `cmd` with `sh -c` in `repo`, under `nice -n 19`, killing its process group after
 /// `timeout`; stdout then stderr, the last 64 KB of each.

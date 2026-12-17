@@ -1208,3 +1208,23 @@ fn failed_tests_that_could_not_run_before_the_session_do_not_block() {
     let reason = blocked(&env.stop("s1")).to_string();
     assert!(reason.contains("test_c.py"), "{reason}");
 }
+
+#[test]
+fn a_large_lint_output_keeps_every_baseline_finding() {
+    let env = Env::new();
+    env.write_user_config("[gates]\nreviewer = \"off\"\n");
+    // A repo-wide lint run longer than 64 KiB, with app/a.py's finding first.
+    let mut out = String::from("app/a.py:1:8: F401 [*] `os` imported but unused\n");
+    for i in 0..4000 {
+        out.push_str(&format!(
+            "lib/m{i}.py:1:1: E501 Line too long (120 > 88) in a file far away from here\n"
+        ));
+    }
+    env.lint(&out);
+    env.bash("s1", "ls");
+    // The Stop lints only the touched file, which still has its one old finding.
+    env.lint("app/a.py:1:8: F401 [*] `os` imported but unused\n");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+}
