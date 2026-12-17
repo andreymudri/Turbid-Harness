@@ -280,6 +280,23 @@ mod tests {
     }
 
     #[test]
+    fn python_dead_code_is_vulture_at_80_unless_configured() {
+        let r = repo(&[("pyproject.toml", "")]);
+        let c = commands(Lang::Python, &GatesConfig::default(), r.path(), &all);
+        assert_eq!(
+            c.cmds.dead_code.as_deref(),
+            Some("vulture --min-confidence 80 {files}")
+        );
+        let mut cfg = GatesConfig::default();
+        cfg.python.dead_code = Some("vulture --min-confidence 60 src".into());
+        let c = commands(Lang::Python, &cfg, r.path(), &all);
+        assert_eq!(
+            c.cmds.dead_code.as_deref(),
+            Some("vulture --min-confidence 60 src")
+        );
+    }
+
+    #[test]
     fn ts_prefers_biome_and_tests_only_with_a_script() {
         let r = repo(&[
             ("package.json", r#"{"scripts":{"test":"vitest"}}"#),

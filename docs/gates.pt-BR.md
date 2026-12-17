@@ -155,12 +155,14 @@ erro antigo que uma edição deslocou continua antigo. No Stop, um comando que f
 que já tinha passa, com uma nota dizendo isso uma vez por sessão. Uma linha que não estava lá
 bloqueia, e o bloqueio lista as linhas novas primeiro. Um comando sem base (a rodada passou de
 `gates.stop_timeout_s`, ou não conseguiu começar) bloqueia em qualquer falha, como antes; a
-próxima sessão na mesma árvore roda o comando de novo para a base.
+próxima sessão na mesma árvore roda o comando de novo para a base. Quando várias primeiras
+chamadas chegam juntas (o Claude Code roda em paralelo as chamadas de Bash só de leitura de um
+turno), uma tira a base e as outras esperam por ela.
 
 Quando o pytest parou na coleta na árvore intocada (erros de coleta, e nenhum teste passou ou
 falhou), a base não tem como dizer quais testes falhavam antes. Um teste que falha no Stop então
-não bloqueia: o Stop o cita numa nota, para o modelo conferir. Um erro de coleta novo continua
-bloqueando.
+não bloqueia: todo Stop que o vê o cita numa nota, para o modelo conferir. Um erro de coleta novo
+continua bloqueando.
 
 ## Supressões
 
