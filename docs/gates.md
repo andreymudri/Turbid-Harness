@@ -133,6 +133,9 @@ Lint, dead-code and duplication findings are counted per tool, rule and file. Th
 taken on the working tree before the session's first edit or Bash call, and cached per tree, so a new session
 on the same tree reuses it. A finding blocks only when its count rises above the baseline, so
 a repo with old warnings can use the gates without fixing them first. Counts may only go down.
+Dead-code tools judge the whole program (a name is unused only if no file uses it), so they run
+over all the repo's files of the language at the Stop too, as for the baseline; only the touched
+files' findings count.
 
 If a baseline command cannot run (a missing program, or longer than `gates.stop_timeout_s`),
 findings only warn for that session.

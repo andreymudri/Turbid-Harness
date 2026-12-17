@@ -138,6 +138,9 @@ tirada na árvore de trabalho antes da primeira edição ou chamada de Bash da s
 uma sessão nova na mesma árvore a reaproveita. Um achado só bloqueia quando a contagem dele passa
 da base, então um repo com avisos antigos usa os gates sem corrigi-los antes. As contagens só
 podem cair.
+As ferramentas de código morto julgam o programa inteiro (um nome só fica sem uso se nenhum
+arquivo o usa), então no Stop elas também rodam sobre todos os arquivos da linguagem no repo, como
+na base; só contam os achados dos arquivos tocados.
 
 Se um comando da base não consegue rodar (programa faltando, ou mais demorado que
 `gates.stop_timeout_s`), os achados só avisam naquela sessão.
