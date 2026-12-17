@@ -122,7 +122,14 @@ fn one_line(tool: &str, line: &str) -> Option<(String, String)> {
         "eslint" => ESLINT_RULE.captures(rest)?[1].to_string(),
         "golangci-lint" => TRAILING_PAREN.captures(rest)?[1].to_string(),
         "mypy" => TRAILING_BRACKET.captures(rest)?[1].to_string(),
-        "vulture" => VULTURE.captures(rest)?[1].to_string(),
+        "vulture" => {
+            // At 100% confidence an "unused variable" is a function parameter: part of the
+            // signature (an interface method's arguments), not dead code.
+            if rest.contains("unused variable") && rest.contains("(100% confidence)") {
+                return None;
+            }
+            VULTURE.captures(rest)?[1].to_string()
+        }
         "vet" => "vet".to_string(),
         _ => "lint".to_string(),
     };
@@ -402,6 +409,16 @@ error: could not compile `fx` (lib) due to 2 previous errors
             rules("generic", "./x/a.c:3:1: something wrong\nnoise\n"),
             pairs(&[("lint", "x/a.c")])
         );
+    }
+
+    #[test]
+    fn vulture_skips_unused_parameters() {
+        let out = "m/store.py:53: unused variable 'store_uri' (100% confidence)\n\
+                   m/store.py:9: unused import 'os' (90% confidence)\n\
+                   m/span.py:49: unused variable 'LLM' (60% confidence)\n\
+                   m/span.py:80: unreachable code after 'return' (100% confidence)\n";
+        let rules: Vec<String> = parse("vulture", out).into_iter().map(|f| f.rule).collect();
+        assert_eq!(rules, ["unused import", "unused variable", "unreachable code"]);
     }
 
     #[test]

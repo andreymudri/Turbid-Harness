@@ -114,6 +114,10 @@ Rust, TypeScript, Python e Go são detectados por `Cargo.toml`, `package.json`,
 
 A duplicação usa o jscpd pelo `npx` quando os dois estão instalados.
 
+O vulture roda com 80% de confiança: imports sem uso e código inalcançável contam, e nomes sem uso
+(muitas vezes API pública) não. Um parâmetro de função sem uso, que o vulture relata como variável
+sem uso a 100%, também não conta: ele faz parte da assinatura.
+
 Um padrão cuja ferramenta falta é pulado, e a sessão fica sabendo uma vez. O `turbid doctor`
 lista as ferramentas que faltam em cada linguagem detectada. Defina seus próprios comandos por
 linguagem, com `{file}` para o arquivo recém-escrito e `{files}` para os arquivos tocados:
@@ -142,12 +146,18 @@ Os comandos de checagem e de teste também têm base. Antes da primeira edição
 eles rodam na árvore intocada e as linhas de falha ficam registradas: as linhas `FAILED` e `ERROR`
 do pytest, `arquivo:linha: error` do mypy e do pyright, testes e erros do cargo (com o arquivo
 para onde o erro aponta) e, fora isso, qualquer linha com `error`, `FAIL` ou `panicked`. Códigos
-de cor são removidos antes. Números de linha, durações e endereços são ignorados, então um
+de cor são removidos antes. Uma falha do pytest é o id do teste: um teste que já falhava e passa a
+falhar com outra mensagem continua antigo. Números de linha, durações e endereços são ignorados, então um
 erro antigo que uma edição deslocou continua antigo. No Stop, um comando que falha só com linhas
 que já tinha passa, com uma nota dizendo isso uma vez por sessão. Uma linha que não estava lá
 bloqueia, e o bloqueio lista as linhas novas primeiro. Um comando sem base (a rodada passou de
 `gates.stop_timeout_s`, ou não conseguiu começar) bloqueia em qualquer falha, como antes; a
 próxima sessão na mesma árvore roda o comando de novo para a base.
+
+Quando o pytest parou na coleta na árvore intocada (erros de coleta, e nenhum teste passou ou
+falhou), a base não tem como dizer quais testes falhavam antes. Um teste que falha no Stop então
+não bloqueia: o Stop o cita numa nota, para o modelo conferir. Um erro de coleta novo continua
+bloqueando.
 
 ## Supressões
 

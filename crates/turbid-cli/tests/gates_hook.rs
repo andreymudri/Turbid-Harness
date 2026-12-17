@@ -1180,3 +1180,31 @@ fn a_same_size_edit_in_the_index_timestamp_changes_the_tree() {
     blocked(&env.stop("s1"));
     assert_eq!(env.test_runs(), 1, "the edit was missed");
 }
+
+#[test]
+fn failed_tests_that_could_not_run_before_the_session_do_not_block() {
+    let env = Env::new();
+    env.fake_tests("");
+    // Before the session pytest stops at collection: no test runs.
+    env.test_out(
+        "ERROR tests/test_a.py - TypeError: x\n\
+         !!! Interrupted: 1 error during collection !!!\n\
+         ==== 1 error in 0.50s ====\n",
+    );
+    env.bash("s1", "ls");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    // The change fixes collection; a test that could not run before now fails.
+    env.test_out(
+        "FAILED tests/test_b.py::test_leap - IERSStaleWarning\n\
+         ==== 1 failed, 99 passed in 3.00s ====\n",
+    );
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(message(&out).contains("stopped at collection"), "{out}");
+    assert!(message(&out).contains("test_b.py::test_leap"), "{out}");
+    // A new collection error still blocks.
+    env.file("app/a.py", "import os\n\ndef f():\n    return 3\n");
+    env.test_out("ERROR tests/test_c.py - ImportError: y\n==== 1 error in 0.50s ====\n");
+    let reason = blocked(&env.stop("s1")).to_string();
+    assert!(reason.contains("test_c.py"), "{reason}");
+}

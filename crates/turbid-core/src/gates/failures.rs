@@ -1,14 +1,51 @@
 //! The failure lines of a check or test command's output, normalized so that a failure that was
 //! there before a session is recognized after the session's edits move it.
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 /// What one suite command did on the untouched tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Baseline {
     pub code: i32,
     pub lines: Vec<String>,
+    /// The run stopped before any test ran (pytest's collection errors): which tests failed
+    /// before the session is unknown.
+    #[serde(default)]
+    pub unran: bool,
+}
+
+impl Baseline {
+    /// The baseline of a run with exit `code` and `output`.
+    pub fn of(code: i32, output: &str) -> Self {
+        Self {
+            code,
+            lines: lines(output),
+            unran: stopped_before_tests(output),
+        }
+    }
+}
+
+static PYTEST_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^=+ (.*\bin [\d.]+s.*?) =+$").expect("a valid pattern")
+});
+static RAN_TESTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b\d+ (passed|failed)\b").expect("a valid pattern"));
+
+/// Whether a pytest run stopped at collection: it was interrupted by collection errors, or its
+/// summary counts errors and no test that passed or failed.
+pub fn stopped_before_tests(output: &str) -> bool {
+    let clean = strip_ansi(output);
+    if clean.contains("during collection") && clean.contains("Interrupted:") {
+        return true;
+    }
+    clean.lines().rev().map(str::trim).any(|l| {
+        PYTEST_SUMMARY
+            .captures(l)
+            .is_some_and(|c| c[1].contains("error") && !RAN_TESTS.is_match(&c[1]))
+    })
 }
 
 /// The normalized failure lines of `output`: the first tool pattern that matches anything
@@ -23,7 +60,7 @@ pub fn lines(output: &str) -> Vec<String> {
         .collect();
     let tools: [fn(&str) -> bool; 3] = [pytest, typecheck, cargo];
     for (k, matches) in tools.into_iter().enumerate() {
-        let is_cargo = k == 2;
+        let (is_pytest, is_cargo) = (k == 0, k == 2);
         let found: Vec<String> = all
             .iter()
             .enumerate()
@@ -36,6 +73,9 @@ pub fn lines(output: &str) -> Vec<String> {
                     Some(at) if is_cargo && l.starts_with("error") => {
                         normalize(&format!("{l} {at}"))
                     }
+                    // A pytest failure is its test id: a test that failed before and fails
+                    // with another message is still an old failure.
+                    _ if is_pytest => normalize(l.split(" - ").next().unwrap_or(l)),
                     _ => normalize(l),
                 }
             })
@@ -152,8 +192,21 @@ pub fn new_lines(baseline: &[String], now: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The lines of `now` that `base` does not cover, split into those that block and those that
+/// cannot be judged: when the baseline run stopped before any test ran, a failed test at the
+/// Stop may simply not have run before, so it is unknown rather than new. Errors (pytest's
+/// `ERROR` lines, collection errors among them) still block.
+pub fn split_new(base: &Baseline, now: &[String]) -> (Vec<String>, Vec<String>) {
+    let new = new_lines(&base.lines, now);
+    if !base.unran {
+        return (new, Vec::new());
+    }
+    new.into_iter().partition(|l| !l.starts_with("FAILED "))
+}
+
 /// Whether a failing run with failure lines `now` only repeats what `base` already failed
-/// with. A failure with no recognizable lines is old only if the baseline had none either.
+/// with (or adds only failures that cannot be judged, see `split_new`). A failure with no
+/// recognizable lines is old only if the baseline had none either.
 pub fn is_old(base: &Baseline, now: &[String]) -> bool {
     if base.code == 0 {
         return false;
@@ -161,7 +214,7 @@ pub fn is_old(base: &Baseline, now: &[String]) -> bool {
     if now.is_empty() {
         return base.lines.is_empty();
     }
-    new_lines(&base.lines, now).is_empty()
+    split_new(base, now).0.is_empty()
 }
 
 #[cfg(test)]
@@ -179,11 +232,57 @@ mod tests {
                    3 failed, 2 passed in 0.52s\n";
         assert_eq!(
             lines(out),
-            v(&[
-                "FAILED tests/t.py::test_a - assert # == #",
-                "ERROR tests/u.py"
-            ])
+            v(&["FAILED tests/t.py::test_a", "ERROR tests/u.py"])
         );
+    }
+
+    #[test]
+    fn a_pytest_failure_is_its_test_id() {
+        let before = "FAILED tests/t.py::test_a[x-1] - AttributeError: 'None...\n";
+        let after = "FAILED tests/t.py::test_a[x-1] - AttributeError: 'Type...\n";
+        assert_eq!(lines(before), lines(after));
+        assert_eq!(lines(before), v(&["FAILED tests/t.py::test_a[x-1]"]));
+        assert_ne!(lines(before), lines("FAILED tests/t.py::test_b - X\n"));
+    }
+
+    #[test]
+    fn a_run_that_stopped_at_collection() {
+        let aborted = "ERROR a/t.py - TypeError: x\n!!! Interrupted: 4 errors during collection !!!\n\
+                       ===== 62 skipped, 4 errors in 5.12s =====\n";
+        assert!(stopped_before_tests(aborted));
+        let only_errors = "\u{1b}[31m==== 3 skipped, 25 warnings, \u{1b}[1m147 errors\u{1b}[0m in 17.88s ====\u{1b}[0m\n";
+        assert!(stopped_before_tests(only_errors));
+        assert!(!stopped_before_tests("==== 390 failed, 1918 passed in 132.25s ====\n"));
+        assert!(!stopped_before_tests("==== 1 failed, 2 errors in 1.0s ====\n"));
+        assert!(!stopped_before_tests("error: something\n"));
+    }
+
+    #[test]
+    fn failed_tests_after_an_unran_baseline_are_unknown_not_new() {
+        let base = Baseline::of(
+            2,
+            "ERROR a/t.py - TypeError: x\n===== 62 skipped, 1 error in 5.12s =====\n",
+        );
+        assert!(base.unran);
+        let now = v(&["ERROR a/t.py", "FAILED b/t.py::test_x"]);
+        let (block, unknown) = split_new(&base, &now);
+        assert!(block.is_empty(), "{block:?}");
+        assert_eq!(unknown, v(&["FAILED b/t.py::test_x"]));
+        assert!(is_old(&base, &now));
+        // A new collection error still blocks.
+        let now = v(&["ERROR a/t.py", "ERROR c/t.py"]);
+        assert_eq!(split_new(&base, &now).0, v(&["ERROR c/t.py"]));
+        assert!(!is_old(&base, &now));
+        // After a baseline whose tests ran, a new failed test blocks.
+        let ran = Baseline::of(1, "FAILED a/t.py::test_a - x\n==== 1 failed, 3 passed in 1s ====\n");
+        assert!(!ran.unran);
+        assert_eq!(split_new(&ran, &v(&["FAILED b/t.py::test_x"])).0, v(&["FAILED b/t.py::test_x"]));
+    }
+
+    #[test]
+    fn a_0_4_1_baseline_reads_as_ran() {
+        let b: Baseline = serde_json::from_str(r#"{"code":1,"lines":["x"]}"#).unwrap();
+        assert!(!b.unran);
     }
 
     #[test]
@@ -278,13 +377,15 @@ mod tests {
         let base = Baseline {
             code: 1,
             lines: v(&["a"]),
+            unran: false,
         };
         assert!(is_old(&base, &v(&["a"])));
         assert!(!is_old(&base, &v(&["a", "b"])));
         assert!(!is_old(
             &Baseline {
                 code: 0,
-                lines: vec![]
+                lines: vec![],
+                unran: false
             },
             &v(&["a"])
         ));
@@ -292,7 +393,8 @@ mod tests {
         assert!(is_old(
             &Baseline {
                 code: 2,
-                lines: vec![]
+                lines: vec![],
+                unran: false
             },
             &[]
         ));

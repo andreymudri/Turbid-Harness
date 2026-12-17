@@ -942,13 +942,8 @@ fn take_suite_baseline(
             out.incomplete.push(template);
             continue;
         };
-        out.commands.insert(
-            template,
-            failures::Baseline {
-                code,
-                lines: failures::lines(&ran.output),
-            },
-        );
+        out.commands
+            .insert(template, failures::Baseline::of(code, &ran.output));
     }
     let written = serde_json::to_vec(&out)
         .map_err(anyhow::Error::from)
@@ -1361,12 +1356,23 @@ fn suite(
                             short(&cmd),
                             now.len()
                         ));
+                        let unknown = failures::split_new(b, &now).1;
+                        if !unknown.is_empty() {
+                            notes.push(format!(
+                                "turbid gates: before this session `{}` stopped at collection, \
+                                 so these {} failing tests could not run then and do not block; \
+                                 check whether your change caused them:\n{}",
+                                short(&cmd),
+                                unknown.len(),
+                                unknown.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
+                            ));
+                        }
                         ctx.state.old_noted.push(template);
                     }
                     continue;
                 }
                 let new = match entry {
-                    Some(b) => failures::new_lines(&b.lines, &now),
+                    Some(b) => failures::split_new(b, &now).0,
                     None => now,
                 };
                 let see = if new.is_empty() {
