@@ -115,6 +115,7 @@ fn answer(event: HookEvent, input: &str) -> anyhow::Result<Option<Value>> {
         HookEvent::SessionStart => None,
     };
     ctx.until = budget.map(|s| Instant::now() + Duration::from_secs(s));
+    let loaded = serde_json::to_vec(&ctx.state)?;
     let out = match event {
         HookEvent::PreTool => pre_tool(&mut ctx, &input)?,
         HookEvent::PostTool => post_tool(&mut ctx, &input)?,
@@ -126,7 +127,11 @@ fn answer(event: HookEvent, input: &str) -> anyhow::Result<Option<Value>> {
             None
         }
     };
-    save_state(&ctx)?;
+    // A hook that changed nothing does not write: a parallel hook (a Stop counting its blocks)
+    // may have saved since this one loaded the state.
+    if serde_json::to_vec(&ctx.state)? != loaded {
+        save_state(&ctx)?;
+    }
     Ok(out)
 }
 
@@ -846,6 +851,9 @@ fn take_baseline(ctx: &mut Ctx, notes: &mut Vec<String>) {
     };
     ctx.state.baseline = Some(tree.clone());
     let timeout = Duration::from_secs(ctx.cfg.gates.stop_timeout_s);
+    // Claude Code runs a turn's read-only Bash calls in parallel, and each first call gets here:
+    // one runs the suite while the others wait, then find its files.
+    let _lock = lock(ctx, ctx.left(timeout));
     if !baseline_file(ctx, &tree).is_file() {
         findings_baseline(ctx, &tree, timeout, notes);
     }
@@ -1357,31 +1365,32 @@ fn suite(
                 if let Some(b) = entry
                     && failures::is_old(b, &now)
                 {
-                    run.old += u32::try_from(now.len()).unwrap_or(u32::MAX);
-                    if !ctx.state.old_noted.contains(&template) {
+                    let unknown = failures::split_new(b, &now).1;
+                    let old = now.len() - unknown.len();
+                    run.old += u32::try_from(old).unwrap_or(u32::MAX);
+                    if old > 0 && !ctx.state.old_noted.contains(&template) {
                         notes.push(format!(
-                            "turbid gates: `{}` was already failing before this session ({} \
+                            "turbid gates: `{}` was already failing before this session ({old} \
                              failure lines); only new failures block",
                             short(&cmd),
-                            now.len()
                         ));
-                        let unknown = failures::split_new(b, &now).1;
-                        if !unknown.is_empty() {
-                            notes.push(format!(
-                                "turbid gates: before this session `{}` stopped at collection, \
-                                 so these {} failing tests could not run then and do not block; \
-                                 check whether your change caused them:\n{}",
-                                short(&cmd),
-                                unknown.len(),
-                                unknown
-                                    .iter()
-                                    .take(20)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            ));
-                        }
                         ctx.state.old_noted.push(template);
+                    }
+                    // Repeated at every Stop: these may be the session's own failures.
+                    if !unknown.is_empty() {
+                        notes.push(format!(
+                            "turbid gates: before this session `{}` stopped at collection, so \
+                             these {} failing tests could not run then and do not block; check \
+                             whether your change caused them:\n{}",
+                            short(&cmd),
+                            unknown.len(),
+                            unknown
+                                .iter()
+                                .take(20)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        ));
                     }
                     continue;
                 }
