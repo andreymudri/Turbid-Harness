@@ -2966,8 +2966,16 @@ fn run_gates_adds_hooks_env_and_coding_rules() {
     let hooks = &settings["hooks"];
     for (event, arg, matcher) in [
         // Bash can edit too: its first call takes the baselines.
-        ("PreToolUse", "pre-tool", "Edit|Write|MultiEdit|NotebookEdit|Bash"),
-        ("PostToolUse", "post-tool", "Edit|Write|MultiEdit|NotebookEdit"),
+        (
+            "PreToolUse",
+            "pre-tool",
+            "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        ),
+        (
+            "PostToolUse",
+            "post-tool",
+            "Edit|Write|MultiEdit|NotebookEdit",
+        ),
     ] {
         let entry = &hooks[event][0];
         assert_eq!(entry["matcher"], matcher, "{settings}");

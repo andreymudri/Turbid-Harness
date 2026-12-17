@@ -969,7 +969,9 @@ fn read_suite(ctx: &Ctx, tree: &str) -> Option<SuiteBaseline> {
 
 /// The suite baseline of `tree`; empty when there is none.
 fn suite_baseline(ctx: &Ctx, tree: &str) -> BTreeMap<String, failures::Baseline> {
-    read_suite(ctx, tree).map(|s| s.commands).unwrap_or_default()
+    read_suite(ctx, tree)
+        .map(|s| s.commands)
+        .unwrap_or_default()
 }
 
 /// The session's baseline counts, or `None` when there is none to compare with.
@@ -1371,7 +1373,12 @@ fn suite(
                                  check whether your change caused them:\n{}",
                                 short(&cmd),
                                 unknown.len(),
-                                unknown.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
+                                unknown
+                                    .iter()
+                                    .take(20)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
                             ));
                         }
                         ctx.state.old_noted.push(template);

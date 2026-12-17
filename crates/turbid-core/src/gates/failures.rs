@@ -28,9 +28,8 @@ impl Baseline {
     }
 }
 
-static PYTEST_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^=+ (.*\bin [\d.]+s.*?) =+$").expect("a valid pattern")
-});
+static PYTEST_SUMMARY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^=+ (.*\bin [\d.]+s.*?) =+$").expect("a valid pattern"));
 static RAN_TESTS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b\d+ (passed|failed)\b").expect("a valid pattern"));
 
@@ -252,8 +251,12 @@ mod tests {
         assert!(stopped_before_tests(aborted));
         let only_errors = "\u{1b}[31m==== 3 skipped, 25 warnings, \u{1b}[1m147 errors\u{1b}[0m in 17.88s ====\u{1b}[0m\n";
         assert!(stopped_before_tests(only_errors));
-        assert!(!stopped_before_tests("==== 390 failed, 1918 passed in 132.25s ====\n"));
-        assert!(!stopped_before_tests("==== 1 failed, 2 errors in 1.0s ====\n"));
+        assert!(!stopped_before_tests(
+            "==== 390 failed, 1918 passed in 132.25s ====\n"
+        ));
+        assert!(!stopped_before_tests(
+            "==== 1 failed, 2 errors in 1.0s ====\n"
+        ));
         assert!(!stopped_before_tests("error: something\n"));
     }
 
@@ -274,9 +277,15 @@ mod tests {
         assert_eq!(split_new(&base, &now).0, v(&["ERROR c/t.py"]));
         assert!(!is_old(&base, &now));
         // After a baseline whose tests ran, a new failed test blocks.
-        let ran = Baseline::of(1, "FAILED a/t.py::test_a - x\n==== 1 failed, 3 passed in 1s ====\n");
+        let ran = Baseline::of(
+            1,
+            "FAILED a/t.py::test_a - x\n==== 1 failed, 3 passed in 1s ====\n",
+        );
         assert!(!ran.unran);
-        assert_eq!(split_new(&ran, &v(&["FAILED b/t.py::test_x"])).0, v(&["FAILED b/t.py::test_x"]));
+        assert_eq!(
+            split_new(&ran, &v(&["FAILED b/t.py::test_x"])).0,
+            v(&["FAILED b/t.py::test_x"])
+        );
     }
 
     #[test]
@@ -330,7 +339,10 @@ mod tests {
             lines(&at("src/a.rs")),
             v(&["error[E0425]: cannot find value `x` in this scope --> src/a.rs:#:#"])
         );
-        assert_eq!(lines(&at("src/a.rs")), lines(&at("src/a.rs").replace(":4:5", ":9:1")));
+        assert_eq!(
+            lines(&at("src/a.rs")),
+            lines(&at("src/a.rs").replace(":4:5", ":9:1"))
+        );
         assert_ne!(lines(&at("src/a.rs")), lines(&at("src/b.rs")));
     }
 

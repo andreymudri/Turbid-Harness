@@ -418,7 +418,10 @@ error: could not compile `fx` (lib) due to 2 previous errors
                    m/span.py:49: unused variable 'LLM' (60% confidence)\n\
                    m/span.py:80: unreachable code after 'return' (100% confidence)\n";
         let rules: Vec<String> = parse("vulture", out).into_iter().map(|f| f.rule).collect();
-        assert_eq!(rules, ["unused import", "unused variable", "unreachable code"]);
+        assert_eq!(
+            rules,
+            ["unused import", "unused variable", "unreachable code"]
+        );
     }
 
     #[test]
