@@ -1228,3 +1228,23 @@ fn a_large_lint_output_keeps_every_baseline_finding() {
     let out = env.stop("s1");
     assert_ne!(out["decision"], "block", "{out}");
 }
+
+#[test]
+fn dead_code_at_the_stop_sees_the_same_files_as_the_baseline() {
+    let env = Env::new();
+    env.write_user_config("[gates]\nreviewer = \"off\"\n");
+    env.file("app/b.py", "from app.a import f\n\nf()\n");
+    env.git(&["add", "-A"]);
+    env.git(&["commit", "-qm", "b"]);
+    // A whole-program checker: `f` in app/a.py is unused unless app/b.py is analysed too.
+    env.script(
+        "vulture",
+        "case \" $* \" in *app/b.py*) exit 0;; esac\n\
+         echo \"app/a.py:3: unused function 'f' (60% confidence)\"; exit 3",
+    );
+    env.bash("s1", "ls");
+    // Only app/a.py changes; the Stop must still give vulture app/b.py.
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+}

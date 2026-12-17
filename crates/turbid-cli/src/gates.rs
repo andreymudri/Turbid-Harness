@@ -738,20 +738,24 @@ pub(crate) fn finding_commands(ctx: &Ctx, only: Option<&[String]>) -> (Vec<Strin
             .cloned()
             .collect();
         all_code.extend(mine.iter().cloned());
-        let mine: Vec<String> = match only {
-            Some(only) => mine.into_iter().filter(|f| only.contains(f)).collect(),
-            None => mine,
+        let touched: Vec<String> = match only {
+            Some(only) => mine.iter().filter(|f| only.contains(f)).cloned().collect(),
+            None => mine.clone(),
         };
-        for cmd in [c.cmds.lint, c.cmds.dead_code].into_iter().flatten() {
+        let lint = c.cmds.lint.map(|cmd| (cmd, &touched));
+        // Dead code is whole-program: whether a name is used depends on the other files, so it
+        // runs over the same files as the baseline (the Stop keeps the touched files' findings).
+        let dead = c.cmds.dead_code.map(|cmd| (cmd, &mine));
+        for (cmd, files) in [lint, dead].into_iter().flatten() {
             let uses_files = cmd.contains("{file}") || cmd.contains("{files}");
-            if uses_files && mine.is_empty() {
+            if uses_files && touched.is_empty() {
                 continue;
             }
             // `{file}` over the whole repo means every file of the language, in runs that
             // fit one command line.
             let cmd = cmd.replace("{file}", "{files}");
             if uses_files {
-                for part in batches(&mine, ARG_BUDGET) {
+                for part in batches(files, ARG_BUDGET) {
                     cmds.push(substitute(&cmd, None, &part));
                 }
             } else {
