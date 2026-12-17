@@ -318,6 +318,8 @@ fn the_first_edit_takes_the_baseline_and_post_tool_blocks_only_new_findings() {
         .unwrap()
         .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
         .map(|f| f.unwrap().path())
+        // The suite's baseline is the sibling `<tree>.suite.json`.
+        .filter(|p| !p.to_string_lossy().ends_with(".suite.json"))
         .collect();
     assert_eq!(baselines.len(), 1, "{baselines:?}");
     let base: Value =
@@ -476,13 +478,15 @@ impl Env {
             String::from_utf8(out.stdout).unwrap(),
         )
     }
-    /// A fake test command counting its runs in `test_runs`, failing while `test_fail` exists.
+    /// A fake test command counting its runs in `test_runs`: while `test_out` exists it prints
+    /// it and fails, else it fails while `test_fail` exists.
     fn fake_tests(&self, extra: &str) {
         let d = self.dir.path().display();
         self.script(
             "faketest",
             &format!(
                 "echo run >> {d}/test_runs\n\
+                 if [ -f {d}/test_out ]; then cat {d}/test_out; exit 1; fi\n\
                  if [ -f {d}/test_fail ]; then echo 'FAILED tests/test_a.py::test_f'; exit 1; fi\n\
                  echo '1 passed'"
             ),
@@ -496,6 +500,9 @@ impl Env {
             .unwrap_or_default()
             .lines()
             .count()
+    }
+    fn test_out(&self, out: &str) {
+        std::fs::write(self.dir.path().join("test_out"), out).unwrap();
     }
     fn unflag(&self, name: &str) {
         std::fs::remove_file(self.dir.path().join(name)).unwrap();
@@ -620,10 +627,11 @@ fn stop_runs_the_tests_once_per_tree() {
     env.unflag("test_fail");
     let out = env.stop("s1");
     assert_ne!(out["decision"], "block", "{out}");
-    assert_eq!(env.test_runs(), 2);
+    // One run is the baseline before the first edit.
+    assert_eq!(env.test_runs(), 3);
     let out = env.stop("s1");
     assert_ne!(out["decision"], "block", "{out}");
-    assert_eq!(env.test_runs(), 2, "the same tree ran the tests again");
+    assert_eq!(env.test_runs(), 3, "the same tree ran the tests again");
 }
 
 #[test]
@@ -940,4 +948,88 @@ fn the_stop_keeps_to_one_overall_deadline() {
         "{:?}",
         started.elapsed()
     );
+}
+
+// ---- The suite's baseline ----
+
+impl Env {
+    /// The first edit of session `s1` (takes the baselines), then a change to `app/a.py`.
+    fn edit_a(&self, body: &str) {
+        self.tool(
+            "pre-tool",
+            "s1",
+            "Edit",
+            "app/a.py",
+            json!({"new_string": "x"}),
+        );
+        self.file("app/a.py", body);
+    }
+    fn stop_events(&self) -> Vec<Value> {
+        self.events()
+            .into_iter()
+            .filter(|e| e["hook"] == "stop")
+            .collect()
+    }
+}
+
+#[test]
+fn a_suite_red_before_the_session_passes_with_a_note() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.test_out("FAILED tests/test_a.py::test_old - assert 1\n");
+    env.edit_a("import os\n\ndef f():\n    return 2\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(
+        message(&out).contains("already failing before this session"),
+        "{out}"
+    );
+    let stops = env.stop_events();
+    assert_eq!(stops[0]["result"], "release", "{stops:?}");
+    assert_eq!(stops[0]["old_failures"], 1, "{stops:?}");
+    // Another change in the same session: the suite runs again, the note is not repeated.
+    env.file("app/a.py", "import os\n\ndef f():\n    return 3\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(
+        !message(&out).contains("already failing before this session"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_new_failure_blocks_and_is_listed_first() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.test_out("FAILED tests/test_a.py::test_old - assert 1\n");
+    env.edit_a("import os\n\ndef f():\n    return 2\n");
+    env.test_out(
+        "FAILED tests/test_a.py::test_old - assert 1\nFAILED tests/test_a.py::test_new - assert 2\n",
+    );
+    let reason = blocked(&env.stop("s1")).to_string();
+    let new = reason.find("test_new").expect(&reason);
+    let old = reason.find("test_old").expect(&reason);
+    assert!(new < old, "{reason}");
+}
+
+#[test]
+fn an_old_error_that_moved_does_not_block() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.test_out("app/a.py:4: error: Name x\n");
+    env.edit_a("\n\n\n\n\n\n\n\n\n\nimport os\n\ndef f():\n    return 2\n");
+    env.test_out("app/a.py:14: error: Name x\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+}
+
+#[test]
+fn no_suite_baseline_blocks_as_before() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.test_out("FAILED tests/test_a.py::test_old - assert 1\n");
+    // No Edit went through the hook (the session changed files through Bash): no baseline.
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    let reason = blocked(&env.stop("s1")).to_string();
+    assert!(reason.contains("test_old"), "{reason}");
 }

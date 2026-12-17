@@ -138,6 +138,15 @@ podem cair.
 Se um comando da base não consegue rodar (programa faltando, ou mais demorado que
 `gates.stop_timeout_s`), os achados só avisam naquela sessão.
 
+Os comandos de checagem e de teste também têm base. Antes da primeira edição, eles rodam na
+árvore intocada e as linhas de falha ficam registradas: as linhas `FAILED` e `ERROR` do pytest,
+`arquivo:linha: error` do mypy e do pyright, testes e erros do cargo e, fora isso, qualquer linha
+com `error`, `FAIL` ou `panicked`. Números de linha, durações e endereços são ignorados, então um
+erro antigo que uma edição deslocou continua antigo. No Stop, um comando que falha só com linhas
+que já tinha passa, com uma nota dizendo isso uma vez por sessão. Uma linha que não estava lá
+bloqueia, e o bloqueio lista as linhas novas primeiro. Sem base (a rodada passou de
+`gates.stop_timeout_s`, ou a sessão só mudou arquivos pelo Bash), uma falha bloqueia como antes.
+
 ## Supressões
 
 Uma supressão passa quando diz o porquê, e bloqueia quando não diz:
@@ -181,7 +190,8 @@ existe uma base em cache da árvore base, por exemplo de uma sessão que começo
 ## O que os gates fizeram
 
 Toda decisão é uma linha em `<data_dir>/gates/events.jsonl` (hora, sessão, repo, hook, gate,
-resultado, tamanho do diff, ferramentas puladas; nada de prompt ou código).
+resultado, tamanho do diff, ferramentas puladas e `old_failures`: linhas de falha que a suíte
+imprimiu e que já estavam lá antes da sessão; nada de prompt ou código).
 
 - `turbid gates report [--days N]` resume: tarefas terminadas, a parte que passou de primeira, o
   tamanho médio do diff, liberações forçadas e os bloqueios mais comuns.

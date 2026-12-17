@@ -133,6 +133,16 @@ a repo with old warnings can use the gates without fixing them first. Counts may
 If a baseline command cannot run (a missing program, or longer than `gates.stop_timeout_s`),
 findings only warn for that session.
 
+The check and test commands have a baseline too. Before the first edit they run on the
+untouched tree, and their failure lines are recorded: pytest's `FAILED` and `ERROR` lines,
+`file:line: error` from mypy and pyright, cargo's failed tests and errors, and otherwise any line
+with `error`, `FAIL` or `panicked`. Line numbers, durations and addresses are ignored, so an old
+error that an edit moved is still old. At the Stop, a command that fails only with lines it
+already had passes, with a note saying so once per session. A line that was not there blocks,
+and the block lists the new lines first. With no baseline (the run took longer than
+`gates.stop_timeout_s`, or the session changed files only through Bash), a failure blocks as
+before.
+
 ## Suppressions
 
 A suppression passes when it says why, and blocks when it does not:
@@ -176,7 +186,8 @@ baseline of the base tree exists, for example from a session that started on it.
 ## What the gates did
 
 Every decision is one line in `<data_dir>/gates/events.jsonl` (time, session, repo, hook, gate,
-result, diff size, skipped tools; no prompt or code).
+result, diff size, skipped tools, and `old_failures`: failure lines the suite printed that were
+there before the session; no prompt or code).
 
 - `turbid gates report [--days N]` sums it up: finished tasks, the share that passed on the first
   try, the mean diff size, forced releases and the commonest blocks.
