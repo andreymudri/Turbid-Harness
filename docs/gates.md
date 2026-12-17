@@ -105,10 +105,14 @@ Rust, TypeScript, Python and Go are detected from `Cargo.toml`, `package.json`,
 | --- | --- | --- | --- | --- | --- |
 | Rust | `rustfmt --edition <the crate's>` | `cargo clippy --all-targets -- -W clippy::cognitive_complexity` | `cargo check --all-targets` | `cargo test` | in the lint |
 | TS | `biome format`, else `prettier` | `biome lint`, else `eslint` | `tsc --noEmit` | `npm test` when `package.json` has a test script | `knip` |
-| Python | `ruff format` | `ruff check --select E,F,C901` | `pyright`, else `mypy` | `pytest` | `vulture` |
+| Python | `ruff format` | `ruff check --select E,F,C901` | `pyright`, else `mypy` | `pytest` | `vulture --min-confidence 80` |
 | Go | `gofmt -w` | `golangci-lint run` (unused, gocognit), else `go vet` | `go build ./...` | `go test ./...` | in the lint |
 
 Duplication uses jscpd through `npx` when both are installed.
+
+vulture runs at 80% confidence: unused imports and unreachable code count, while unused names
+(often public API) do not. An unused function parameter, which vulture reports as an unused
+variable at 100%, does not count either: it is part of a signature.
 
 A default whose tool is missing is skipped, and the session is told once. `turbid doctor` lists
 the missing tools of each detected language. Set your own commands per language, with `{file}`
@@ -126,22 +130,32 @@ only after `turbid trust`, like other keys that run code.
 ## The ratchet
 
 Lint, dead-code and duplication findings are counted per tool, rule and file. The baseline is
-taken on the working tree before the session's first edit, and cached per tree, so a new session
+taken on the working tree before the session's first edit or Bash call, and cached per tree, so a new session
 on the same tree reuses it. A finding blocks only when its count rises above the baseline, so
 a repo with old warnings can use the gates without fixing them first. Counts may only go down.
+Dead-code tools judge the whole program (a name is unused only if no file uses it), so they run
+over all the repo's files of the language at the Stop too, as for the baseline; only the touched
+files' findings count.
 
 If a baseline command cannot run (a missing program, or longer than `gates.stop_timeout_s`),
 findings only warn for that session.
 
-The check and test commands have a baseline too. Before the first edit they run on the
-untouched tree, and their failure lines are recorded: pytest's `FAILED` and `ERROR` lines,
-`file:line: error` from mypy and pyright, cargo's failed tests and errors, and otherwise any line
-with `error`, `FAIL` or `panicked`. Line numbers, durations and addresses are ignored, so an old
+The check and test commands have a baseline too. Before the first edit or Bash call they run on
+the untouched tree, and their failure lines are recorded: pytest's `FAILED` and `ERROR` lines,
+`file:line: error` from mypy and pyright, cargo's failed tests and errors (with the file the
+error points at), and otherwise any line with `error`, `FAIL` or `panicked`. Colour codes are
+stripped first. A pytest failure is its test id: a test that failed before and fails with another
+message is still old. Line numbers, durations and addresses are ignored, so an old
 error that an edit moved is still old. At the Stop, a command that fails only with lines it
 already had passes, with a note saying so once per session. A line that was not there blocks,
-and the block lists the new lines first. With no baseline (the run took longer than
-`gates.stop_timeout_s`, or the session changed files only through Bash), a failure blocks as
-before.
+and the block lists the new lines first. A command with no baseline (its run took longer than
+`gates.stop_timeout_s`, or could not start) blocks on any failure, as before; the next session
+on the same tree runs it again for the baseline.
+
+When pytest stopped at collection on the untouched tree (collection errors, and no test passed or
+failed), the baseline cannot say which tests failed before. A failed test at the Stop then does
+not block: the Stop names it in a note, for the model to check. A new collection error still
+blocks.
 
 ## Suppressions
 

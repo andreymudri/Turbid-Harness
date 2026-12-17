@@ -109,10 +109,14 @@ Rust, TypeScript, Python e Go são detectados por `Cargo.toml`, `package.json`,
 | --- | --- | --- | --- | --- | --- |
 | Rust | `rustfmt --edition <a da crate>` | `cargo clippy --all-targets -- -W clippy::cognitive_complexity` | `cargo check --all-targets` | `cargo test` | no lint |
 | TS | `biome format`, senão `prettier` | `biome lint`, senão `eslint` | `tsc --noEmit` | `npm test` quando o `package.json` tem script de teste | `knip` |
-| Python | `ruff format` | `ruff check --select E,F,C901` | `pyright`, senão `mypy` | `pytest` | `vulture` |
+| Python | `ruff format` | `ruff check --select E,F,C901` | `pyright`, senão `mypy` | `pytest` | `vulture --min-confidence 80` |
 | Go | `gofmt -w` | `golangci-lint run` (unused, gocognit), senão `go vet` | `go build ./...` | `go test ./...` | no lint |
 
 A duplicação usa o jscpd pelo `npx` quando os dois estão instalados.
+
+O vulture roda com 80% de confiança: imports sem uso e código inalcançável contam, e nomes sem uso
+(muitas vezes API pública) não. Um parâmetro de função sem uso, que o vulture relata como variável
+sem uso a 100%, também não conta: ele faz parte da assinatura.
 
 Um padrão cuja ferramenta falta é pulado, e a sessão fica sabendo uma vez. O `turbid doctor`
 lista as ferramentas que faltam em cada linguagem detectada. Defina seus próprios comandos por
@@ -130,22 +134,33 @@ só rodam depois do `turbid trust`, como as outras chaves que rodam código.
 ## A catraca
 
 Achados de lint, código morto e duplicação são contados por ferramenta, regra e arquivo. A base é
-tirada na árvore de trabalho antes da primeira edição da sessão, e fica em cache por árvore, então
+tirada na árvore de trabalho antes da primeira edição ou chamada de Bash da sessão, e fica em cache por árvore, então
 uma sessão nova na mesma árvore a reaproveita. Um achado só bloqueia quando a contagem dele passa
 da base, então um repo com avisos antigos usa os gates sem corrigi-los antes. As contagens só
 podem cair.
+As ferramentas de código morto julgam o programa inteiro (um nome só fica sem uso se nenhum
+arquivo o usa), então no Stop elas também rodam sobre todos os arquivos da linguagem no repo, como
+na base; só contam os achados dos arquivos tocados.
 
 Se um comando da base não consegue rodar (programa faltando, ou mais demorado que
 `gates.stop_timeout_s`), os achados só avisam naquela sessão.
 
-Os comandos de checagem e de teste também têm base. Antes da primeira edição, eles rodam na
-árvore intocada e as linhas de falha ficam registradas: as linhas `FAILED` e `ERROR` do pytest,
-`arquivo:linha: error` do mypy e do pyright, testes e erros do cargo e, fora isso, qualquer linha
-com `error`, `FAIL` ou `panicked`. Números de linha, durações e endereços são ignorados, então um
+Os comandos de checagem e de teste também têm base. Antes da primeira edição ou chamada de Bash,
+eles rodam na árvore intocada e as linhas de falha ficam registradas: as linhas `FAILED` e `ERROR`
+do pytest, `arquivo:linha: error` do mypy e do pyright, testes e erros do cargo (com o arquivo
+para onde o erro aponta) e, fora isso, qualquer linha com `error`, `FAIL` ou `panicked`. Códigos
+de cor são removidos antes. Uma falha do pytest é o id do teste: um teste que já falhava e passa a
+falhar com outra mensagem continua antigo. Números de linha, durações e endereços são ignorados, então um
 erro antigo que uma edição deslocou continua antigo. No Stop, um comando que falha só com linhas
 que já tinha passa, com uma nota dizendo isso uma vez por sessão. Uma linha que não estava lá
-bloqueia, e o bloqueio lista as linhas novas primeiro. Sem base (a rodada passou de
-`gates.stop_timeout_s`, ou a sessão só mudou arquivos pelo Bash), uma falha bloqueia como antes.
+bloqueia, e o bloqueio lista as linhas novas primeiro. Um comando sem base (a rodada passou de
+`gates.stop_timeout_s`, ou não conseguiu começar) bloqueia em qualquer falha, como antes; a
+próxima sessão na mesma árvore roda o comando de novo para a base.
+
+Quando o pytest parou na coleta na árvore intocada (erros de coleta, e nenhum teste passou ou
+falhou), a base não tem como dizer quais testes falhavam antes. Um teste que falha no Stop então
+não bloqueia: o Stop o cita numa nota, para o modelo conferir. Um erro de coleta novo continua
+bloqueando.
 
 ## Supressões
 
