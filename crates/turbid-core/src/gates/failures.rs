@@ -45,11 +45,12 @@ pub fn stopped_before_tests(output: &str) -> bool {
     if clean.contains("during collection") && clean.contains("Interrupted:") {
         return true;
     }
-    clean.lines().rev().map(str::trim).any(|l| {
-        PYTEST_SUMMARY
-            .captures(l)
-            .is_some_and(|c| c[1].contains("error") && !RAN_TESTS.is_match(&c[1]))
-    })
+    // The run's own summary is its last: an earlier one may be a nested run's captured output.
+    clean
+        .lines()
+        .rev()
+        .find_map(|l| PYTEST_SUMMARY.captures(l.trim()))
+        .is_some_and(|c| c[1].contains("error") && !RAN_TESTS.is_match(&c[1]))
 }
 
 /// The normalized failure lines of `output`: the first tool pattern that matches anything
@@ -126,17 +127,35 @@ pub fn strip_ansi(text: &str) -> String {
 }
 
 /// A pytest line up to the end of its test id: the first ` - ` after the parameters, since a
-/// parameter id (`test_p[a - b]`) may itself contain ` - `.
+/// parameter id (`test_p[a - b]`, `test_p[a[1] - b]`) may itself contain ` - ` and brackets.
 fn pytest_id(l: &str) -> &str {
     let dash = l.find(" - ").unwrap_or(l.len());
     let from = match l[..dash].find('[') {
-        Some(open) => l[open..].find(']').map_or(dash, |close| open + close),
+        Some(open) => closing(l, open).unwrap_or(dash),
         None => dash,
     };
     match l[from..].find(" - ") {
         Some(at) => &l[..from + at],
         None => l,
     }
+}
+
+/// The `]` that closes the `[` at byte `open`.
+fn closing(l: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in l[open..].char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn pytest(l: &str) -> bool {
@@ -339,6 +358,29 @@ mod tests {
         assert_eq!(
             lines("FAILED t.py::test_q - x [1] - y\n"),
             v(&["FAILED t.py::test_q"])
+        );
+    }
+
+    #[test]
+    fn only_the_last_summary_says_whether_tests_ran() {
+        // A nested run's bare summary in captured output is not the run's own.
+        assert!(!stopped_before_tests(
+            "1 error in 0.01s\n==== 1 failed, 5 passed in 2.00s ====\n"
+        ));
+        assert!(stopped_before_tests(
+            "5 passed in 0.01s\n==== 2 errors in 2.00s ====\n"
+        ));
+    }
+
+    #[test]
+    fn a_nested_bracket_in_a_parameter_id_keeps_the_whole_id() {
+        let out = "FAILED t.py::test_p[a[1] - b] - x\nFAILED t.py::test_p[a[1] - c] - x\n";
+        assert_eq!(
+            lines(out),
+            v(&[
+                "FAILED t.py::test_p[a[1] - b]",
+                "FAILED t.py::test_p[a[1] - c]"
+            ])
         );
     }
 

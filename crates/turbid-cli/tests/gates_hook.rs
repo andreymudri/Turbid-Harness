@@ -1292,6 +1292,13 @@ fn the_already_failing_note_counts_only_old_lines() {
     assert_ne!(out["decision"], "block", "{out}");
     assert!(message(&out).contains("(1 failure lines)"), "{out}");
     assert!(message(&out).contains("these 2 failing tests"), "{out}");
+    // A later Stop: the old-failures note is not repeated, the unknown tests are.
+    env.file("app/a.py", "import os\n\ndef f():\n    return 3\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(!message(&out).contains("already failing"), "{out}");
+    assert!(message(&out).contains("these 2 failing tests"), "{out}");
+    assert!(message(&out).contains("test_b.py::test_leap"), "{out}");
 }
 
 #[test]
@@ -1322,4 +1329,47 @@ fn parallel_first_bash_calls_take_one_baseline() {
         c.join().unwrap();
     }
     assert_eq!(env.test_runs(), 1);
+}
+
+#[test]
+fn unknown_failures_keep_the_suite_running_at_every_stop() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.test_out(
+        "ERROR tests/test_a.py - TypeError: x\n\
+         !!! Interrupted: 1 error during collection !!!\n",
+    );
+    env.bash("s1", "ls");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.test_out("FAILED tests/test_b.py::test_leap - x\n");
+    let out = env.stop("s1");
+    assert!(message(&out).contains("test_b.py::test_leap"), "{out}");
+    let runs = env.test_runs();
+    // No edit since: the tree is not green, so the suite and its note run again.
+    let out = env.stop("s1");
+    assert_eq!(env.test_runs(), runs + 1, "{out}");
+    assert!(message(&out).contains("test_b.py::test_leap"), "{out}");
+}
+
+#[test]
+fn a_baseline_does_not_wait_for_another_hooks_stop_lock() {
+    let env = Env::new();
+    env.fake_tests("stop_timeout_s = 2");
+    let repo = std::fs::canonicalize(env.repo()).unwrap();
+    let key = turbid_core::gates::repo_key(&repo.display().to_string());
+    // A live process holds the repo's Stop lock (another session's Stop, or `gates check`).
+    let mut holder = Command::new("sleep").arg("30").spawn().unwrap();
+    std::fs::create_dir_all(env.data().join("gates")).unwrap();
+    let lock = env.data().join(format!("gates/{key}.lock"));
+    std::fs::write(&lock, holder.id().to_string()).unwrap();
+    let out = env.bash("s1", "ls");
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    assert!(!context(&out).contains("timed out"), "{out}");
+    assert!(!context(&out).contains("no findings baseline"), "{out}");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.lint("app/a.py:1:8: F401 [*] `os` imported but unused\n");
+    let reason = blocked(&env.stop("s1")).to_string();
+    assert!(reason.contains("F401"), "{reason}");
 }

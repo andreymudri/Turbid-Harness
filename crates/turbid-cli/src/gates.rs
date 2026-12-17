@@ -852,8 +852,17 @@ fn take_baseline(ctx: &mut Ctx, notes: &mut Vec<String>) {
     ctx.state.baseline = Some(tree.clone());
     let timeout = Duration::from_secs(ctx.cfg.gates.stop_timeout_s);
     // Claude Code runs a turn's read-only Bash calls in parallel, and each first call gets here:
-    // one runs the suite while the others wait, then find its files.
-    let _lock = lock(ctx, ctx.left(timeout));
+    // one runs the suite while the others wait, then find its files. The lock is the tree's
+    // baseline lock, not the Stop's, so a Stop or `gates check` elsewhere does not hold it up.
+    let held = lock_at(ctx, &format!("{tree}.baseline"), ctx.left(timeout));
+    if held.is_none() {
+        notes.push(
+            "turbid gates: another hook was still taking this tree's baseline; the Stop uses \
+             what it saved"
+                .into(),
+        );
+        return;
+    }
     if !baseline_file(ctx, &tree).is_file() {
         findings_baseline(ctx, &tree, timeout, notes);
     }
@@ -1291,8 +1300,9 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::R
                 out.failed = Some(("check", m));
                 return Ok(out);
             }
-            // A suite that passed only on old failures is not green: the next Stop runs it again.
-            if session && run.old == 0 {
+            // A suite that passed only on old or unknown failures is not green: the next Stop runs
+            // it again.
+            if session && run.old == 0 && run.unknown == 0 {
                 ctx.state.last_green_tree = Some(tree.clone());
             }
         }
@@ -1320,6 +1330,8 @@ struct SuiteRun {
     failed: Option<Message>,
     /// Failure lines that were already there on the baseline tree.
     old: u32,
+    /// Failed tests that could not run on the baseline tree (it stopped at collection).
+    unknown: u32,
 }
 
 /// Each detected language's check and test commands; the first failure that is new against
@@ -1337,6 +1349,7 @@ fn suite(
     let mut run = SuiteRun {
         failed: None,
         old: 0,
+        unknown: 0,
     };
     for (l, template) in suite_templates(ctx) {
         let mine: Vec<String> = touched
@@ -1368,6 +1381,7 @@ fn suite(
                     let unknown = failures::split_new(b, &now).1;
                     let old = now.len() - unknown.len();
                     run.old += u32::try_from(old).unwrap_or(u32::MAX);
+                    run.unknown += u32::try_from(unknown.len()).unwrap_or(u32::MAX);
                     if old > 0 && !ctx.state.old_noted.contains(&template) {
                         notes.push(format!(
                             "turbid gates: `{}` was already failing before this session ({old} \
@@ -1471,11 +1485,18 @@ impl Drop for Lock {
 /// it names is gone (a hook Claude Code killed), or when it is older than the Stop's whole time
 /// plus two minutes. A lock that cannot be made at all does not stop the checks.
 fn lock(ctx: &Ctx, wait: Duration) -> Option<Lock> {
+    lock_at(ctx, "", wait)
+}
+
+/// `lock` on `<data_dir>/gates/<repo>[.<name>].lock`.
+fn lock_at(ctx: &Ctx, name: &str, wait: Duration) -> Option<Lock> {
     let dir = gates_dir(&ctx.paths);
-    let path = dir.join(format!(
-        "{}.lock",
-        gates::repo_key(&ctx.repo.display().to_string())
-    ));
+    let key = gates::repo_key(&ctx.repo.display().to_string());
+    let path = if name.is_empty() {
+        dir.join(format!("{key}.lock"))
+    } else {
+        dir.join(format!("{key}.{name}.lock"))
+    };
     if std::fs::create_dir_all(&dir).is_err() {
         return Some(Lock(None));
     }
