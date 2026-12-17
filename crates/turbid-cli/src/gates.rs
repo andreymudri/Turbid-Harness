@@ -395,6 +395,15 @@ fn relative(repo: &Path, path: &Path) -> Option<String> {
 }
 
 fn pre_tool(ctx: &mut Ctx, input: &HookInput) -> anyhow::Result<Option<Value>> {
+    // A Bash call can edit too, so the session's first one takes the baselines before it runs;
+    // after that, Bash passes without checks.
+    if input.tool_name == "Bash" {
+        let mut notes = Vec::new();
+        if ctx.git && ctx.state.baseline.is_none() {
+            take_baseline(ctx, &mut notes);
+        }
+        return Ok(context_answer("PreToolUse", None, &notes));
+    }
     let Some(path) = target(input) else {
         return Ok(None);
     };
@@ -815,8 +824,9 @@ fn baseline_file(ctx: &Ctx, tree: &str) -> PathBuf {
         .join(format!("{tree}.json"))
 }
 
-/// Takes the findings baseline on the tree before the session's first edit (reused when a
-/// baseline of that tree exists). A command that cannot run makes findings warn, not block.
+/// Takes the findings and suite baselines on the tree before the session's first edit or Bash
+/// call (reused when a baseline of that tree exists). A findings command that cannot run makes
+/// findings warn, not block.
 fn take_baseline(ctx: &mut Ctx, notes: &mut Vec<String>) {
     let tree = match tree_hash(ctx) {
         Ok(t) => t,
@@ -832,8 +842,9 @@ fn take_baseline(ctx: &mut Ctx, notes: &mut Vec<String>) {
     if !baseline_file(ctx, &tree).is_file() {
         findings_baseline(ctx, &tree, timeout, notes);
     }
-    if !suite_file(ctx, &tree).is_file() {
-        take_suite_baseline(ctx, &tree, timeout, notes);
+    let suite = read_suite(ctx, &tree);
+    if suite.as_ref().is_none_or(|s| !s.incomplete.is_empty()) {
+        take_suite_baseline(ctx, &tree, suite, timeout, notes);
     }
 }
 
@@ -858,8 +869,20 @@ fn findings_baseline(ctx: &mut Ctx, tree: &str, timeout: Duration, notes: &mut V
     }
 }
 
+/// The suite baseline file. `v2`: lines are taken after colour codes are stripped, so 0.4.1's
+/// files (without the suffix) are not read.
 fn suite_file(ctx: &Ctx, tree: &str) -> PathBuf {
-    baseline_file(ctx, tree).with_extension("suite.json")
+    baseline_file(ctx, tree).with_extension("suite.v2.json")
+}
+
+/// The suite baseline of one tree.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SuiteBaseline {
+    /// What each command (its template) did on the tree.
+    commands: BTreeMap<String, failures::Baseline>,
+    /// Commands that timed out or could not run: the next session on this tree tries again.
+    incomplete: Vec<String>,
 }
 
 /// Each detected language's check then test command, before `{file}`/`{files}` substitution:
@@ -879,10 +902,23 @@ fn suite_templates(ctx: &Ctx) -> Vec<(lang::Lang, String)> {
 }
 
 /// Runs the suite on the untouched tree and records each command's exit code and failure lines.
-/// A command that takes too long or cannot run gets no entry, so its failures block as before.
-fn take_suite_baseline(ctx: &Ctx, tree: &str, timeout: Duration, notes: &mut Vec<String>) {
-    let mut out: BTreeMap<String, failures::Baseline> = BTreeMap::new();
+/// With an earlier, incomplete baseline of the tree, only its incomplete commands run again. A
+/// command that takes too long or cannot run gets no entry, so its failures block as before, and
+/// is marked incomplete for the next session.
+fn take_suite_baseline(
+    ctx: &Ctx,
+    tree: &str,
+    earlier: Option<SuiteBaseline>,
+    timeout: Duration,
+    notes: &mut Vec<String>,
+) {
+    let retry = earlier.as_ref().map(|e| e.incomplete.clone());
+    let mut out = earlier.unwrap_or_default();
+    out.incomplete.clear();
     for (_, template) in suite_templates(ctx) {
+        if retry.as_ref().is_some_and(|r| !r.contains(&template)) {
+            continue;
+        }
         let cmd = substitute(&template, None, &[]);
         let ran = match run_cmd(&ctx.repo, &cmd, ctx.left(timeout)) {
             Ok(r) => r,
@@ -891,14 +927,22 @@ fn take_suite_baseline(ctx: &Ctx, tree: &str, timeout: Duration, notes: &mut Vec
                     "turbid gates: `{}` not run for the baseline ({e:#})",
                     short(&cmd)
                 ));
+                out.incomplete.push(template);
                 continue;
             }
         };
-        let Some(code) = ran.code else { continue };
         if ran.missing() {
             continue;
         }
-        out.insert(
+        let Some(code) = ran.code else {
+            notes.push(format!(
+                "turbid gates: `{}` timed out on the untouched tree, so its failures will block",
+                short(&cmd)
+            ));
+            out.incomplete.push(template);
+            continue;
+        };
+        out.commands.insert(
             template,
             failures::Baseline {
                 code,
@@ -916,12 +960,14 @@ fn take_suite_baseline(ctx: &Ctx, tree: &str, timeout: Duration, notes: &mut Vec
     }
 }
 
+fn read_suite(ctx: &Ctx, tree: &str) -> Option<SuiteBaseline> {
+    let text = std::fs::read_to_string(suite_file(ctx, tree)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 /// The suite baseline of `tree`; empty when there is none.
 fn suite_baseline(ctx: &Ctx, tree: &str) -> BTreeMap<String, failures::Baseline> {
-    std::fs::read_to_string(suite_file(ctx, tree))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    read_suite(ctx, tree).map(|s| s.commands).unwrap_or_default()
 }
 
 /// The session's baseline counts, or `None` when there is none to compare with.

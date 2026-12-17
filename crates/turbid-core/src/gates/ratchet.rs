@@ -414,6 +414,7 @@ error: could not compile `fx` (lib) due to 2 previous errors
             ("golangci-lint run ./...", "golangci-lint"),
             ("go vet ./...", "vet"),
             ("vulture {files}", "vulture"),
+            ("vulture --min-confidence 80 {files}", "vulture"),
             ("make lint", "generic"),
         ] {
             assert_eq!(tool_of(cmd), tool, "{cmd}");

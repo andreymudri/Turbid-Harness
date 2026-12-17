@@ -318,8 +318,8 @@ fn the_first_edit_takes_the_baseline_and_post_tool_blocks_only_new_findings() {
         .unwrap()
         .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
         .map(|f| f.unwrap().path())
-        // The suite's baseline is the sibling `<tree>.suite.json`.
-        .filter(|p| !p.to_string_lossy().ends_with(".suite.json"))
+        // The suite's baseline is the sibling `<tree>.suite.v2.json`.
+        .filter(|p| !p.to_string_lossy().ends_with(".suite.v2.json"))
         .collect();
     assert_eq!(baselines.len(), 1, "{baselines:?}");
     let base: Value =
@@ -478,14 +478,16 @@ impl Env {
             String::from_utf8(out.stdout).unwrap(),
         )
     }
-    /// A fake test command counting its runs in `test_runs`: while `test_out` exists it prints
-    /// it and fails, else it fails while `test_fail` exists.
+    /// A fake test command counting its runs in `test_runs`: it sleeps 3 s while `test_sleep`
+    /// exists; while `test_out` exists it prints it and fails, else it fails while `test_fail`
+    /// exists.
     fn fake_tests(&self, extra: &str) {
         let d = self.dir.path().display();
         self.script(
             "faketest",
             &format!(
                 "echo run >> {d}/test_runs\n\
+                 if [ -f {d}/test_sleep ]; then sleep 3; fi\n\
                  if [ -f {d}/test_out ]; then cat {d}/test_out; exit 1; fi\n\
                  if [ -f {d}/test_fail ]; then echo 'FAILED tests/test_a.py::test_f'; exit 1; fi\n\
                  echo '1 passed'"
@@ -1021,6 +1023,8 @@ fn an_old_error_that_moved_does_not_block() {
     env.test_out("app/a.py:14: error: Name x\n");
     let out = env.stop("s1");
     assert_ne!(out["decision"], "block", "{out}");
+    // The baseline and the Stop both ran the suite: the pass is not a skipped run.
+    assert_eq!(env.test_runs(), 2);
 }
 
 #[test]
@@ -1032,4 +1036,147 @@ fn no_suite_baseline_blocks_as_before() {
     env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
     let reason = blocked(&env.stop("s1")).to_string();
     assert!(reason.contains("test_old"), "{reason}");
+}
+
+// ---- The baseline from the first Bash call (0.4.2) ----
+
+impl Env {
+    fn bash(&self, session: &str, command: &str) -> Value {
+        self.hook(
+            "pre-tool",
+            json!({
+                "session_id": session,
+                "transcript_path": "/dev/null",
+                "cwd": self.repo(),
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+            }),
+        )
+    }
+    fn suite_baselines(&self) -> Vec<Value> {
+        std::fs::read_dir(self.data().join("gates/baselines"))
+            .map(|d| {
+                d.flat_map(|r| std::fs::read_dir(r.unwrap().path()).unwrap())
+                    .map(|f| f.unwrap().path())
+                    .filter(|p| p.to_string_lossy().ends_with(".suite.v2.json"))
+                    .map(|p| serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn a_bash_only_session_gets_a_baseline() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.test_out("FAILED tests/test_a.py::test_old - assert 1\n");
+    env.bash("s1", "ls");
+    // The session writes through Bash only.
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(
+        message(&out).contains("already failing before this session"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_bash_call_after_the_baseline_runs_nothing() {
+    let env = Env::new();
+    env.fake_tests("");
+    let first = env.bash("s1", "ls");
+    assert_eq!(env.test_runs(), 1, "{first}");
+    let out = env.bash("s1", "sed -i s/1/2/ app/a.py");
+    assert_eq!(env.test_runs(), 1);
+    assert_eq!(context(&out), "", "{out}");
+    // An edit after it takes no second baseline either.
+    env.tool(
+        "pre-tool",
+        "s1",
+        "Edit",
+        "app/a.py",
+        json!({"new_string": "x"}),
+    );
+    assert_eq!(env.test_runs(), 1);
+}
+
+#[test]
+fn a_timed_out_baseline_command_blocks_and_a_later_session_retries_it() {
+    let env = Env::new();
+    env.fake_tests("stop_timeout_s = 1");
+    env.test_out("FAILED tests/test_a.py::test_old - assert 1\n");
+    env.flag("test_sleep");
+    let out = env.bash("s1", "ls");
+    assert!(context(&out).contains("timed out"), "{out}");
+    let base = env.suite_baselines();
+    assert_eq!(base.len(), 1, "{base:?}");
+    assert_eq!(base[0]["incomplete"], json!(["faketest"]), "{base:?}");
+    assert!(base[0]["commands"].get("faketest").is_none(), "{base:?}");
+    env.unflag("test_sleep");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    // No entry for the command: its old failure blocks, as without a baseline.
+    blocked(&env.stop("s1"));
+
+    // A later session on the same untouched tree runs the command again.
+    env.git(&["checkout", "-q", "--", "app/a.py"]);
+    env.bash("s2", "ls");
+    let base = env.suite_baselines();
+    assert_eq!(base[0]["incomplete"], json!([]), "{base:?}");
+    assert_eq!(base[0]["commands"]["faketest"]["code"], 1, "{base:?}");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    let out = env.stop("s2");
+    assert_ne!(out["decision"], "block", "{out}");
+}
+
+#[test]
+fn gates_check_outside_a_session_uses_a_cached_baseline_of_the_base() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.test_out("FAILED tests/test_a.py::test_old - assert 1\n");
+    // A session on the untouched HEAD tree leaves its baseline behind.
+    env.bash("s1", "ls");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    let (code, out) = env.check(&[]);
+    assert_eq!(code, 0, "{out}");
+    // Without that baseline the same failure blocks.
+    std::fs::remove_dir_all(env.data().join("gates/baselines")).unwrap();
+    let (code, out) = env.check(&[]);
+    assert_eq!(code, 1, "{out}");
+}
+
+#[test]
+fn a_same_size_edit_in_the_index_timestamp_changes_the_tree() {
+    // git skips a file whose stat matches its index entry, unless the entry is "racily clean"
+    // (not older than the index file). The temp index the tree hash uses must keep the index's
+    // mtime, or that check never fires. Made deterministic: equal mtimes, ctime ignored.
+    let env = Env::new();
+    env.fake_tests("");
+    env.flag("test_fail");
+    env.git(&["config", "core.trustctime", "false"]);
+    let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let a = env.repo().join("app/a.py");
+    let set = |p: &Path| {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    };
+    set(&a);
+    env.git(&["add", "app/a.py"]);
+    set(&env.repo().join(".git/index"));
+    env.hook(
+        "session-start",
+        json!({"session_id": "s1", "cwd": env.repo(), "hook_event_name": "SessionStart"}),
+    );
+    // Same size, same inode, same mtime: only the content differs.
+    std::fs::write(&a, "import os\n\ndef f():\n    return 9\n").unwrap();
+    set(&a);
+    set(&env.repo().join(".git/index"));
+    blocked(&env.stop("s1"));
+    assert_eq!(env.test_runs(), 1, "the edit was missed");
 }

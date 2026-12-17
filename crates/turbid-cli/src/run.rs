@@ -577,13 +577,15 @@ impl Launch {
         let hook = |event: &str, timeout: u64| json!({"type": "command", "command": format!("{exe} hook {event}"), "timeout": timeout});
         let long = gates.stop_timeout_s + 60;
         let matcher = "Edit|Write|MultiEdit|NotebookEdit";
+        // Bash can edit too: its first call in a session takes the baselines.
+        let pre_matcher = "Edit|Write|MultiEdit|NotebookEdit|Bash";
         if let Some(obj) = self.settings.as_object_mut() {
             obj.insert(
                 "hooks".to_owned(),
                 json!({
                     "SessionStart": [{"hooks": [hook("session-start", 120)]}],
-                    // The first edit of a session takes the findings baseline.
-                    "PreToolUse": [{"matcher": matcher, "hooks": [hook("pre-tool", long)]}],
+                    // The first edit or Bash call of a session takes the baselines.
+                    "PreToolUse": [{"matcher": pre_matcher, "hooks": [hook("pre-tool", long)]}],
                     "PostToolUse": [{"matcher": matcher, "hooks": [hook("post-tool", 2 * gates.post_timeout_s + 30)]}],
                     "Stop": [{"hooks": [hook("stop", long)]}],
                 }),

@@ -159,7 +159,8 @@ fn python_defaults() -> [Choices; 5] {
             ("mypy", "mypy .".to_string()),
         ],
         one("pytest", "pytest -q"),
-        one("vulture", "vulture {files}"),
+        // 80: unused imports and code (90-100%), not the 60% names that are often public API.
+        one("vulture", "vulture --min-confidence 80 {files}"),
     ]
 }
 

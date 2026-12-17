@@ -12,19 +12,33 @@ pub struct Baseline {
 }
 
 /// The normalized failure lines of `output`: the first tool pattern that matches anything
-/// (pytest, then mypy and pyright, then cargo), else the generic error lines.
+/// (pytest, then mypy and pyright, then cargo), else the generic error lines. Colour codes are
+/// stripped first, so `--color=yes` output matches like plain output.
 pub fn lines(output: &str) -> Vec<String> {
-    let all: Vec<&str> = output
+    let clean = strip_ansi(output);
+    let all: Vec<&str> = clean
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
     let tools: [fn(&str) -> bool; 3] = [pytest, typecheck, cargo];
-    for matches in tools {
+    for (k, matches) in tools.into_iter().enumerate() {
+        let is_cargo = k == 2;
         let found: Vec<String> = all
             .iter()
-            .filter(|l| matches(l))
-            .map(|l| normalize(l))
+            .enumerate()
+            .filter(|(_, l)| matches(l))
+            .map(|(i, l)| {
+                // A cargo error names its place on the next line: keep the file in the key, so
+                // the same message in another file is a new failure.
+                let at = all.get(i + 1).filter(|n| n.starts_with("--> "));
+                match at {
+                    Some(at) if is_cargo && l.starts_with("error") => {
+                        normalize(&format!("{l} {at}"))
+                    }
+                    _ => normalize(l),
+                }
+            })
             .collect();
         if !found.is_empty() {
             return found;
@@ -34,6 +48,29 @@ pub fn lines(output: &str) -> Vec<String> {
         .filter(|l| generic(l))
         .map(|l| normalize(l))
         .collect()
+}
+
+/// `text` without ANSI escape sequences: CSI (`ESC [ … final byte`) and two-byte escapes.
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            for d in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&d) {
+                    break;
+                }
+            }
+        } else {
+            chars.next();
+        }
+    }
+    out
 }
 
 fn pytest(l: &str) -> bool {
@@ -174,6 +211,28 @@ mod tests {
                 "error[E0425]: cannot find value `x` in this scope"
             ])
         );
+    }
+
+    #[test]
+    fn colour_codes_do_not_change_the_lines() {
+        let plain = "FAILED tests/t.py::test_a - assert 1 == 2\nERROR tests/u.py\n";
+        let coloured = "\u{1b}[31mFAILED\u{1b}[0m tests/t.py::\u{1b}[1mtest_a\u{1b}[0m - assert 1 == 2\n\
+                        \u{1b}[31m\u{1b}[1mERROR\u{1b}[0m tests/u.py\n\u{1b}[31m=== 1 failed ===\u{1b}[0m\n";
+        assert_eq!(lines(coloured), lines(plain));
+        assert_eq!(strip_ansi("a\u{1b}[1;31mb\u{1b}[0mc"), "abc");
+    }
+
+    #[test]
+    fn a_cargo_error_keeps_its_file() {
+        let at = |f: &str| {
+            format!("error[E0425]: cannot find value `x` in this scope\n  --> {f}:4:5\n   |\n")
+        };
+        assert_eq!(
+            lines(&at("src/a.rs")),
+            v(&["error[E0425]: cannot find value `x` in this scope --> src/a.rs:#:#"])
+        );
+        assert_eq!(lines(&at("src/a.rs")), lines(&at("src/a.rs").replace(":4:5", ":9:1")));
+        assert_ne!(lines(&at("src/a.rs")), lines(&at("src/b.rs")));
     }
 
     #[test]
