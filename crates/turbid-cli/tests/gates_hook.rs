@@ -1087,9 +1087,11 @@ fn a_bash_only_session_gets_a_baseline() {
 fn a_bash_call_after_the_baseline_runs_nothing() {
     let env = Env::new();
     env.fake_tests("");
-    let first = env.bash("s1", "ls");
+    let first = env.bash("s1", "sed -i s/1/2/ app/a.py");
     assert_eq!(env.test_runs(), 1, "{first}");
-    let out = env.bash("s1", "sed -i s/1/2/ app/a.py");
+    // The first call changed the tree: a second baseline would run the suite on the new one.
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    let out = env.bash("s1", "ls");
     assert_eq!(env.test_runs(), 1);
     assert_eq!(context(&out), "", "{out}");
     // An edit after it takes no second baseline either.
@@ -1118,7 +1120,8 @@ fn a_timed_out_baseline_command_blocks_and_a_later_session_retries_it() {
     env.unflag("test_sleep");
     env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
     // No entry for the command: its old failure blocks, as without a baseline.
-    blocked(&env.stop("s1"));
+    let reason = blocked(&env.stop("s1")).to_string();
+    assert!(reason.contains("test_old"), "{reason}");
 
     // A later session on the same untouched tree runs the command again.
     env.git(&["checkout", "-q", "--", "app/a.py"]);
@@ -1202,6 +1205,15 @@ fn failed_tests_that_could_not_run_before_the_session_do_not_block() {
     assert_ne!(out["decision"], "block", "{out}");
     assert!(message(&out).contains("stopped at collection"), "{out}");
     assert!(message(&out).contains("test_b.py::test_leap"), "{out}");
+    assert!(
+        !message(&out).contains("already failing"),
+        "the unknown test is not an old failure: {out}"
+    );
+    // A later Stop with the test still failing lists it again.
+    env.file("app/a.py", "import os\n\ndef f():\n    return 4\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(message(&out).contains("test_b.py::test_leap"), "{out}");
     // A new collection error still blocks.
     env.file("app/a.py", "import os\n\ndef f():\n    return 3\n");
     env.test_out("ERROR tests/test_c.py - ImportError: y\n==== 1 error in 0.50s ====\n");
@@ -1247,4 +1259,117 @@ fn dead_code_at_the_stop_sees_the_same_files_as_the_baseline() {
     env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
     let out = env.stop("s1");
     assert_ne!(out["decision"], "block", "{out}");
+}
+
+// ---- 0.4.3 ----
+
+#[test]
+fn a_bash_only_session_blocks_a_new_lint_finding() {
+    let env = Env::new();
+    env.write_user_config("[gates]\nreviewer = \"off\"\n");
+    env.bash("s1", "ls");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.lint("app/a.py:1:8: F401 [*] `os` imported but unused\n");
+    let reason = blocked(&env.stop("s1")).to_string();
+    assert!(reason.contains("F401"), "{reason}");
+}
+
+#[test]
+fn the_already_failing_note_counts_only_old_lines() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.test_out(
+        "ERROR tests/test_a.py - TypeError: x\n\
+         !!! Interrupted: 1 error during collection !!!\n",
+    );
+    env.bash("s1", "ls");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.test_out(
+        "ERROR tests/test_a.py - TypeError: x\n\
+         FAILED tests/test_b.py::test_leap - x\nFAILED tests/test_b.py::test_day - x\n",
+    );
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(message(&out).contains("(1 failure lines)"), "{out}");
+    assert!(message(&out).contains("these 2 failing tests"), "{out}");
+    // A later Stop: the old-failures note is not repeated, the unknown tests are.
+    env.file("app/a.py", "import os\n\ndef f():\n    return 3\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(!message(&out).contains("already failing"), "{out}");
+    assert!(message(&out).contains("these 2 failing tests"), "{out}");
+    assert!(message(&out).contains("test_b.py::test_leap"), "{out}");
+}
+
+#[test]
+fn a_bash_call_that_changes_nothing_leaves_the_state_alone() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.bash("s1", "ls");
+    let state = env.data().join("gates/s1.json");
+    let ino = |p: &Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
+    let before = ino(&state);
+    env.bash("s1", "ls");
+    // The state is written by rename: an unchanged inode means it was not written.
+    assert_eq!(ino(&state), before);
+}
+
+#[test]
+fn parallel_first_bash_calls_take_one_baseline() {
+    let env = std::sync::Arc::new(Env::new());
+    env.fake_tests("");
+    env.flag("test_sleep");
+    let calls: Vec<_> = (0..3)
+        .map(|_| {
+            let env = env.clone();
+            std::thread::spawn(move || env.bash("s1", "ls"))
+        })
+        .collect();
+    for c in calls {
+        c.join().unwrap();
+    }
+    assert_eq!(env.test_runs(), 1);
+}
+
+#[test]
+fn unknown_failures_keep_the_suite_running_at_every_stop() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.test_out(
+        "ERROR tests/test_a.py - TypeError: x\n\
+         !!! Interrupted: 1 error during collection !!!\n",
+    );
+    env.bash("s1", "ls");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.test_out("FAILED tests/test_b.py::test_leap - x\n");
+    let out = env.stop("s1");
+    assert!(message(&out).contains("test_b.py::test_leap"), "{out}");
+    let runs = env.test_runs();
+    // No edit since: the tree is not green, so the suite and its note run again.
+    let out = env.stop("s1");
+    assert_eq!(env.test_runs(), runs + 1, "{out}");
+    assert!(message(&out).contains("test_b.py::test_leap"), "{out}");
+}
+
+#[test]
+fn a_baseline_does_not_wait_for_another_hooks_stop_lock() {
+    let env = Env::new();
+    env.fake_tests("stop_timeout_s = 2");
+    let repo = std::fs::canonicalize(env.repo()).unwrap();
+    let key = turbid_core::gates::repo_key(&repo.display().to_string());
+    // A live process holds the repo's Stop lock (another session's Stop, or `gates check`).
+    let mut holder = Command::new("sleep").arg("30").spawn().unwrap();
+    std::fs::create_dir_all(env.data().join("gates")).unwrap();
+    let lock = env.data().join(format!("gates/{key}.lock"));
+    std::fs::write(&lock, holder.id().to_string()).unwrap();
+    let out = env.bash("s1", "ls");
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    assert!(!context(&out).contains("timed out"), "{out}");
+    assert!(!context(&out).contains("no findings baseline"), "{out}");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.lint("app/a.py:1:8: F401 [*] `os` imported but unused\n");
+    let reason = blocked(&env.stop("s1")).to_string();
+    assert!(reason.contains("F401"), "{reason}");
 }
