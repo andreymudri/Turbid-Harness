@@ -36,6 +36,14 @@ fn side_width(s: &ChatState, w: usize, h: usize) -> usize {
     }
 }
 
+/// The right column can show `rows` tall at the current width (the rule of [`side_width`],
+/// content aside).
+fn side_can_show(s: &ChatState, rows: usize) -> bool {
+    use crate::state::{SIDE_MIN, side_max};
+    let w = usize::from(s.size.0);
+    !s.side_hidden && rows >= 6 && w >= SIDE_MIN_WIDTH && side_max(w) >= SIDE_MIN
+}
+
 pub fn route_style(s: &ChatState) -> Style {
     if s.status.route.starts_with("local") {
         s.theme.base.local
@@ -150,11 +158,20 @@ fn draw_screen(f: &mut Frame<'_>, s: &mut ChatState) {
     // Never more rows than leaves the rest of the screen its place.
     let work_room = h.saturating_sub(header_h + 1 + input_h + panel_h + below_h);
     s.work_shown &= work_room > 0;
+    // With the right column, the task list lives in its plan box: only the working line goes
+    // above the input (so the column's height is known before the working area's).
+    let side_rows = h.saturating_sub(header_h + 1 + input_h + panel_h + below_h + 1);
     let work = if s.work_shown {
-        work_lines(s, w, (h / 4).clamp(2, 7).min(work_room))
+        let max = if side_can_show(s, side_rows) {
+            1
+        } else {
+            (h / 4).clamp(2, 7).min(work_room)
+        };
+        work_lines(s, w, max)
     } else {
         Vec::new()
     };
+    s.work_list_shown = work.len() > 1 && !s.todos.is_empty();
     let work_h = work.len();
     let used = header_h + 1 + input_h + panel_h + below_h + work_h;
     let trans_h = h.saturating_sub(used);
@@ -726,10 +743,10 @@ pub fn work_lines(s: &ChatState, w: usize, max: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// The plan box shows in the right column while nothing else shows the list: when Claude is
-/// working, the list is under the working line instead.
+/// The plan box: the task list lives in the right column whenever it can show; without the
+/// column, the list goes under the working line while Claude works.
 fn plan_in_side(s: &ChatState) -> bool {
-    !s.todos.is_empty() && !s.work_shown
+    !s.todos.is_empty() && !s.work_list_shown
 }
 
 pub fn side_has_content(s: &ChatState) -> bool {
@@ -2376,7 +2393,9 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
     let mut right = String::new();
     let open = s.todos.iter().filter(|x| x.status != "completed").count();
     let todos = format!("☐ {open} todo{}  ", if open == 1 { "" } else { "s" });
-    if open > 0 && w < SIDE_MIN_WIDTH && (!urgent || left_w + width(&todos) + width(&hint) < w) {
+    // Only when no list is on screen: not under the working line, no right column.
+    let list_on_screen = s.work_list_shown || s.side_at.is_some();
+    if open > 0 && !list_on_screen && (!urgent || left_w + width(&todos) + width(&hint) < w) {
         right.push_str(&todos);
     }
     let room = w.saturating_sub(left_w + 1);

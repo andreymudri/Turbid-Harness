@@ -724,7 +724,8 @@ fn the_task_list_sits_under_the_working_line() {
     );
     let t = s.busy_since_ms + 444_000;
     update(&mut s, Msg::Tick(t));
-    let shown = text(&draw(&mut s, 120, 40));
+    // No right column at 100 columns: the list is under the working line.
+    let shown = text(&draw(&mut s, 100, 40));
     assert!(
         shown.contains("Doing task 560… (7m 24s · ↓ 23.6k tokens)"),
         "{shown}"
@@ -753,7 +754,7 @@ fn the_task_list_sits_under_the_working_line() {
     );
     let shown = text(&draw(&mut s, 120, 40));
     assert!(!shown.contains("Doing task 560…"), "{shown}");
-    assert!(shown.contains("plan"), "{shown}");
+    assert!(shown.contains("╭─ plan"), "{shown}");
 }
 
 #[test]
@@ -1521,4 +1522,46 @@ fn an_opened_goal_shows_whole_and_never_blanks_the_column() {
     let tall = text(&draw(&mut s, 140, 30));
     assert!(tall.contains("╭─ goal"), "{tall}");
     assert!(tall.contains("more"), "{tall}");
+}
+
+#[test]
+fn the_task_list_lives_in_the_right_column_while_claude_works() {
+    let mut s = on();
+    send(&mut s, "work");
+    tasks(&mut s, 3);
+    let shown = text(&draw(&mut s, 140, 30));
+    assert!(s.busy);
+    assert!(shown.contains("╭─ plan"), "{shown}");
+    assert!(shown.contains("task 558"), "{shown}");
+    // The working line stays above the input, without a second copy of the list.
+    assert!(shown.contains("Working…"), "{shown}");
+    assert!(!shown.contains("⎿"), "{shown}");
+    // Hidden column (Alt+P): the list goes back under the working line.
+    s.side_hidden = true;
+    let shown = text(&draw(&mut s, 140, 30));
+    assert!(shown.contains("⎿ ☐ #558 task 558"), "{shown}");
+}
+
+#[test]
+fn a_cramped_screen_never_loses_the_task_list() {
+    let mut s = on();
+    send(&mut s, "work");
+    tasks(&mut s, 3);
+    // A tall draft leaves the working area a single row.
+    for _ in 0..20 {
+        for c in "line".chars() {
+            update(&mut s, key(KeyCode::Char(c)));
+        }
+        update(
+            &mut s,
+            Msg::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+        );
+    }
+    for (w, h) in [(140u16, 12u16), (100, 12)] {
+        let shown = text(&draw(&mut s, w, h));
+        assert!(
+            shown.contains("task 558") || shown.contains("3 todos"),
+            "{w}x{h}\n{shown}"
+        );
+    }
 }

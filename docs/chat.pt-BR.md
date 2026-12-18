@@ -42,13 +42,15 @@ Ctrl+O devolve os blocos de raciocínio à conversa.
 
 **Enquanto o Claude trabalha**, uma linha acima do campo de texto diz o que ele está fazendo, há
 quanto tempo e quantos tokens escreveu (`✻ Running the tests… (7m 24s · ↓ 23.6k tokens ·
-thinking)`), com a lista de tarefas do Claude embaixo: a última concluída (riscada), a em
-andamento, as próximas e `… +N tasks (X open, Y done)` para o resto. A lista acompanha o
+thinking)`). A lista de tarefas do Claude fica na caixa *plan* da coluna da direita. Sem a
+coluna (abaixo de 120 colunas, ou escondida com Alt+P), ela vai para baixo da linha de trabalho:
+a última concluída (riscada), a em andamento, as próximas e `… +N tasks (X open, Y done)` para o
+resto; quando nenhum dos dois tem espaço, a barra de status diz `☐ N todos`. A lista acompanha o
 `TodoWrite` e as ferramentas de tarefas (`TaskCreate`, `TaskUpdate`, `TaskList`).
 
 **A coluna da direita** (120 colunas ou mais) mostra só as caixas que têm algo a dizer:
 *goal* (o `/goal` que o Claude Code está perseguindo, quantas checagens o acharam ainda não
-cumprido e o que a última disse; um clique mostra inteiro), *thinking*, *plan* (a lista de tarefas, quando o Claude não está trabalhando), *routes* (só depois de
+cumprido e o que a última disse; um clique mostra inteiro), *thinking*, *plan* (a lista de tarefas, enquanto o Claude trabalha e depois), *routes* (só depois de
 usar as duas rotas, por tokens), *pace* (tokens por segundo dos turnos locais recentes) e
 *context*. Sem nada para mostrar, a coluna fecha e a conversa ocupa a largura. A caixa de contexto
 vem do próprio Claude Code (o mesmo pedido `get_context_usage` por trás do `/context`): a janela,

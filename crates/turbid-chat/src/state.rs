@@ -717,6 +717,9 @@ pub struct ChatState {
     /// The last frame showed the working line and the task list above the input, so the
     /// status bar does not repeat it.
     pub work_shown: bool,
+    /// The last frame showed the task list under the working line; otherwise the right
+    /// column's plan box (or the status bar) shows it.
+    pub work_list_shown: bool,
     /// Bumped on every relaunch, so a context answer for an old child is dropped.
     pub context_epoch: u64,
     /// The right column's thinking box shows the whole text (a click toggles it).
@@ -854,6 +857,7 @@ impl ChatState {
             screen: Vec::new(),
             flash: None,
             work_shown: false,
+            work_list_shown: false,
             context_epoch: 0,
             thinking_open: false,
             goal_open: false,
