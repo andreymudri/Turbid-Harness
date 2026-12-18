@@ -41,4 +41,4 @@ expression: styled(&b)
 ⟦-/-⟧╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ⟦-/- b⟧ Search prompts ⟦-/-⟧filter: sum
 ⟦-/- b⟧› summarize⟦-/-⟧
-⟦-/- br⟧ LOCAL QWEN ⟦-/-⟧ claude-sonnet-5-5  default  ctx 12.0k  ^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel…
+⟦-/- br⟧ LOCAL QWEN ⟦-/-⟧ ctx 12.0k                    ^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel  F2 manage

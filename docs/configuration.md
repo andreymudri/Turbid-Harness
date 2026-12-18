@@ -322,7 +322,7 @@ The chat of `turbid run`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `recap_after_min` | `15` | Minutes away from the terminal after which, on return, a local model sums up where the session stopped (`/recap`). `0` turns it off |
-| `status_items` | `["route", "model", "mode", "context", "usage", "activity", "hints"]` | Which status bar items show, in this order. Leaving out `hints` hides the key hints; a hint about what a key does right now (a permission prompt, quitting) still shows. An unknown or repeated item is an error |
+| `status_items` | `["route", "model", "mode", "goal", "context", "usage", "activity", "hints"]` | Which status bar items show, in this order. A list set before `goal` existed must add it to show the active `/goal`. Leaving out `hints` hides the key hints; a hint about what a key does right now (a permission prompt, quitting) still shows. An unknown or repeated item is an error |
 
 `[chat.keys]` moves chat actions to other keys. Each key is `[ctrl+][alt+][shift+]<key>`, where
 `<key>` is one character, `f1`–`f12`, `tab`, `space`, `home`, `end`, `pageup` or `pagedown`:

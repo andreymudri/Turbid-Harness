@@ -25,4 +25,4 @@ expression: text(&b)
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯  Message Claude · / for commands · @ for files · shift+tab for modes       │
 ╰──────────────────────────────────────────────────────────────────────────────╯
- CLAUDE  claude-sonnet-5-5  ^T route  ^R history  ^F find  ^O details  alt+↑ to…
+ CLAUDE  claude-sonnet-5-5             ^T route  ^R history  ^F find  ^O details

@@ -47,7 +47,8 @@ andamento, as próximas e `… +N tasks (X open, Y done)` para o resto. A lista 
 `TodoWrite` e as ferramentas de tarefas (`TaskCreate`, `TaskUpdate`, `TaskList`).
 
 **A coluna da direita** (120 colunas ou mais) mostra só as caixas que têm algo a dizer:
-*thinking*, *plan* (a lista de tarefas, quando o Claude não está trabalhando), *routes* (só depois de
+*goal* (o `/goal` que o Claude Code está perseguindo, quantas checagens o acharam ainda não
+cumprido e o que a última disse; um clique mostra inteiro), *thinking*, *plan* (a lista de tarefas, quando o Claude não está trabalhando), *routes* (só depois de
 usar as duas rotas, por tokens), *pace* (tokens por segundo dos turnos locais recentes) e
 *context*. Sem nada para mostrar, a coluna fecha e a conversa ocupa a largura. A caixa de contexto
 vem do próprio Claude Code (o mesmo pedido `get_context_usage` por trás do `/context`): a janela,
@@ -82,7 +83,8 @@ aparecem como `servidor › ferramenta` com os primeiros campos, nunca como JSON
 **Cliques.** Quase tudo na tela aceita clique: um grupo de ferramentas ou sessão dobrada abre, uma
 opção de permissão ou de pergunta é escolhida, uma linha do menu `/` é escolhida, a caixa de
 raciocínio abre. Na barra de status, a rota abre o seletor de rotas, o modelo abre `/model`, o
-modo avança, o medidor de contexto abre `/context`. Caminhos de arquivo e URLs nas respostas
+modo avança (fora do `default`, que não tem bloco: Shift+Tab), o goal abre a caixa *goal*, o
+medidor de contexto abre `/context`. Caminhos de arquivo e URLs nas respostas
 ficam sublinhados: um clique abre a URL no navegador e o arquivo no `$VISUAL` ou `$EDITOR` (na
 linha, quando o caminho diz `arquivo.rs:42` e o editor aceita `+N`). Um clique age quando o botão sobe sem mover.
 
@@ -92,15 +94,21 @@ aparece invertida e é copiada quando o botão sobe, pelo terminal (OSC 52) e pe
 selecionar copia de novo e não interrompe nada. Shift+arrastar ainda dá a seleção do próprio
 terminal na maioria dos terminais.
 
-**A barra de status** é uma fileira de blocos: rota, modelo, modo de permissão, um medidor de
-contexto (com 100 colunas ou mais), o que o Claude Code está fazendo e as dicas. Quando uma tecla
+**A barra de status** é uma fileira de blocos: rota, modelo (não numa rota local, onde o Claude
+Code ainda diz um modelo Claude), o modo de permissão quando não é `default`, o goal enquanto há
+um `/goal` (`◎ goal · 2 checks`, ou `⏸ goal paused`; um clique abre a caixa *goal* ou, abaixo de
+120 colunas, escreve o goal na conversa), um medidor de contexto (com 100 colunas ou mais), o que
+o Claude Code está fazendo (`waiting for you` enquanto um pedido ou pergunta está aberto) e as
+dicas, que saem inteiras a partir do fim quando a linha é curta. Quando uma tecla
 faz algo agora (um pedido de permissão, saída armada, uma seleção, um turno rodando), a dica
 nunca é cortada: os outros blocos cedem antes.
 
 **O limite de uso do Claude** vem do `rate_limit_event` do Claude Code. Passado um limiar de
 aviso, a barra mostra `usage 85%`; no limite, mostra `limit · resets in 2h 5m`, e o chat avisa
 uma vez que Ctrl+T continua num modelo local. Nada troca sozinho, e nada volta sozinho quando o
-limite renova.
+limite renova. Só assinaturas recebem esse evento, e o `total_cost_usd` de uma assinatura não é
+conta a pagar: a partir do primeiro, nenhum valor em dólar aparece no cabeçalho, nos separadores
+de turno nem no `/status`.
 
 O primeiro quadro é desenhado antes de a rota ficar pronta. Digite logo: o que você enviar entra
 na fila e sai quando o Claude Code estiver pronto.

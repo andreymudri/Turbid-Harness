@@ -27,7 +27,6 @@ use route::*;
 
 /// Top-level line types Claude Code 2.1.346 writes that the chat has no use for.
 const QUIET_TYPES: &[&str] = &[
-    "active_goal",
     "autocompact_state",
     "keep_alive",
     "rate_limit_event",
@@ -82,6 +81,11 @@ pub struct Status {
     pub context_usage: Option<ContextUsage>,
     /// The Claude subscription's usage limit, from Claude Code's `rate_limit_event`.
     pub usage: Option<UsageLimit>,
+    /// Claude Code sent a `rate_limit_event`, which only subscriptions get: its dollar amounts
+    /// are not a bill, and are not shown.
+    pub subscription: bool,
+    /// The session's `/goal`, from Claude Code's `active_goal` (None when there is none).
+    pub goal: Option<Goal>,
 }
 
 /// A `/btw` question and its answer (`None` while the local model thinks).
@@ -89,6 +93,47 @@ pub struct Status {
 pub struct Btw {
     pub question: String,
     pub answer: Option<Result<String, String>>,
+}
+
+/// Claude Code's `active_goal` value. Its fields are read defensively: Claude Code documents
+/// `iterations` and `last_reason`; any non-null value is a goal, even of an unknown shape.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Goal {
+    pub condition: Option<String>,
+    /// How many times the goal's Stop hook found it not met yet.
+    pub checks: u64,
+    pub last_reason: Option<String>,
+    pub paused: bool,
+}
+
+impl Goal {
+    /// `None` for a `null` value (no goal).
+    pub fn parse(v: &Value) -> Option<Self> {
+        if v.is_null() {
+            return None;
+        }
+        let text = |x: &Value| {
+            x.as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        };
+        let field = |k: &str| v.get(k).and_then(text);
+        let condition = ["condition", "goal", "text"]
+            .iter()
+            .find_map(|k| field(k))
+            .or_else(|| text(v));
+        let paused = v.get("paused").and_then(Value::as_bool) == Some(true)
+            || ["status", "state"]
+                .iter()
+                .any(|k| v.get(*k).and_then(Value::as_str) == Some("paused"));
+        Some(Self {
+            condition,
+            checks: v.get("iterations").and_then(Value::as_u64).unwrap_or(0),
+            last_reason: field("last_reason"),
+            paused,
+        })
+    }
 }
 
 /// Claude Code's `rate_limit_info`: how much of the current window is used.
@@ -201,6 +246,9 @@ pub enum Click {
     Open(String),
     /// The right column's thinking box: show it whole or not.
     Thinking,
+    /// The status bar's goal block or the goal box: show the goal whole, or say it in the
+    /// conversation when the right column cannot show.
+    Goal,
 }
 
 /// A clickable area, drawn this frame.
@@ -673,6 +721,8 @@ pub struct ChatState {
     pub context_epoch: u64,
     /// The right column's thinking box shows the whole text (a click toggles it).
     pub thinking_open: bool,
+    /// The right column's goal box shows the whole goal (a click toggles it).
+    pub goal_open: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -733,6 +783,8 @@ impl ChatState {
                 cwd: String::new(),
                 context_usage: None,
                 usage: None,
+                subscription: false,
+                goal: None,
             },
             prompts: VecDeque::new(),
             queue: Vec::new(),
@@ -804,6 +856,7 @@ impl ChatState {
             work_shown: false,
             context_epoch: 0,
             thinking_open: false,
+            goal_open: false,
             side_drag: false,
         }
     }
@@ -982,6 +1035,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::Tick(now) => {
             s.now_ms = now;
+            s.transcript.tick(now);
             if let Some(at) = s.quit_armed
                 && now.saturating_sub(at) > QUIT_WINDOW_MS
             {
@@ -1048,6 +1102,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             s.status.route = route;
             s.status.context_window = None;
             s.status.context_usage = None;
+            s.status.goal = None;
             s.context_epoch += 1;
             s.status.engine = EngineState::Booting;
             for n in notes {
@@ -1970,8 +2025,13 @@ fn status_text(s: &ChatState) -> String {
     } else {
         s.add_dirs.join(", ")
     };
+    let cost = if s.status.subscription {
+        "cost included in the subscription".to_owned()
+    } else {
+        format!("cost ${:.2}", s.status.cost_usd)
+    };
     format!(
-        "Claude Code {version} · route {} · model {} · mode {}\nsession {} · context {} of {window} tokens · cost ${:.2}\nadded folders: {dirs}",
+        "Claude Code {version} · route {} · model {} · mode {}\nsession {} · context {} of {window} tokens · {cost}\nadded folders: {dirs}",
         s.status.route,
         if s.status.model.is_empty() {
             "default"
@@ -1987,7 +2047,6 @@ fn status_text(s: &ChatState) -> String {
             None => "none yet".to_owned(),
         },
         s.status.context_tokens,
-        s.status.cost_usd,
     )
 }
 
@@ -2544,6 +2603,28 @@ fn click(s: &mut ChatState, c: Click, fx: &mut Vec<Effect>) {
             }
         }
         Click::Thinking => s.thinking_open = !s.thinking_open,
+        Click::Goal => {
+            if usize::from(s.size.0) >= crate::view::SIDE_MIN_WIDTH {
+                s.goal_open = !s.goal_open;
+                if s.side_hidden {
+                    s.side_hidden = false;
+                    s.goal_open = true;
+                    fx.push(save_layout(s));
+                }
+            } else if let Some(g) = &s.status.goal {
+                let mut text = format!(
+                    "Goal: {}",
+                    g.condition
+                        .as_deref()
+                        .unwrap_or("(Claude Code did not say)")
+                );
+                if let Some(r) = &g.last_reason {
+                    text.push_str("\nLast check: ");
+                    text.push_str(r);
+                }
+                s.transcript.notice(text, Level::Info);
+            }
+        }
         Click::Open(target) => fx.push(Effect::Open(target)),
         Click::Menu(k) => {
             if let Some(p) = s.picker.as_mut() {

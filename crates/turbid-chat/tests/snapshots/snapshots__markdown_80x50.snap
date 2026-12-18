@@ -51,4 +51,4 @@ expression: text(&b)
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯  Message Claude · / for commands · @ for files · shift+tab for modes       │
 ╰──────────────────────────────────────────────────────────────────────────────╯
- CLAUDE  ^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel  F…
+ CLAUDE      ^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel

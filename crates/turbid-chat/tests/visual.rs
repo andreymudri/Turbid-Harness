@@ -342,7 +342,7 @@ fn the_status_bar_is_blocks_with_a_context_meter() {
     let shown = text(&b);
     let last = shown.lines().last().unwrap();
     assert!(
-        last.starts_with(" CLAUDE  claude-sonnet-5-5  default  ctx ━━━━━━━━━━ 50% of 200.0k "),
+        last.starts_with(" CLAUDE  claude-sonnet-5-5  ctx ━━━━━━━━━━ 50% of 200.0k "),
         "{last}"
     );
     let badge = &b[(1, 29)];
