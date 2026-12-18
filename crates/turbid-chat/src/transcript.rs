@@ -264,16 +264,25 @@ impl Transcript {
     /// The open turn's elapsed time: its separator is drawn again once a second, and nothing
     /// else.
     pub fn tick(&mut self, now_ms: u64) {
-        for b in self.blocks.iter_mut().rev() {
-            if let Kind::Turn(t) = &mut b.kind {
-                if t.duration_ms.is_none() && !t.abandoned {
-                    let ms = now_ms.saturating_sub(t.started_ms) / 1000 * 1000;
-                    if t.live_ms != Some(ms) {
-                        t.live_ms = Some(ms);
-                        b.touch();
-                    }
+        // The running turn is the oldest open one (as for `end_turn`); later open ones are
+        // messages queued behind it. Walk back only to the last turn that ended.
+        let mut running = None;
+        for (i, b) in self.blocks.iter().enumerate().rev() {
+            if let Kind::Turn(t) = &b.kind {
+                if t.duration_ms.is_some() || t.abandoned {
+                    break;
                 }
-                return;
+                running = Some(i);
+            }
+        }
+        let Some(b) = running.and_then(|i| self.blocks.get_mut(i)) else {
+            return;
+        };
+        if let Kind::Turn(t) = &mut b.kind {
+            let ms = now_ms.saturating_sub(t.started_ms) / 1000 * 1000;
+            if t.live_ms != Some(ms) {
+                t.live_ms = Some(ms);
+                b.touch();
             }
         }
     }
@@ -431,6 +440,7 @@ impl Transcript {
         *self = Self {
             detail: self.detail,
             local: self.local,
+            hide_cost: self.hide_cost,
             ..Self::default()
         };
     }

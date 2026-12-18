@@ -1416,3 +1416,109 @@ fn a_subscription_hides_dollar_amounts() {
     );
     assert!(!shown.contains('$'), "{shown}");
 }
+
+fn result(cost: f64) -> Msg {
+    line(
+        json!({"type": "result", "subtype": "success", "is_error": false,
+        "duration_ms": 1000, "num_turns": 1, "total_cost_usd": cost, "session_id": "s1",
+        "result": "ok", "usage": {"input_tokens": 1, "output_tokens": 1}}),
+    )
+}
+
+#[test]
+fn turns_after_the_subscription_is_seen_and_after_clear_show_no_cost() {
+    let mut s = on();
+    update(&mut s, rate_limit("allowed", 9000, 0.2));
+    send(&mut s, "first");
+    update(&mut s, result(0.31));
+    let shown = text(&draw(&mut s, 120, 24));
+    assert!(!shown.contains('$'), "{shown}");
+    send(&mut s, "/clear");
+    update(
+        &mut s,
+        Msg::Attached {
+            route: "claude".into(),
+            notes: vec![],
+        },
+    );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
+    update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+    send(&mut s, "second");
+    update(&mut s, result(0.57));
+    let shown = text(&draw(&mut s, 120, 24));
+    assert!(!shown.contains('$'), "{shown}");
+}
+
+#[test]
+fn the_running_turn_keeps_its_clock_when_a_message_is_queued() {
+    let mut s = on();
+    let t0 = s.now_ms;
+    send(&mut s, "first");
+    update(&mut s, Msg::Tick(t0 + 3_000));
+    send(&mut s, "second");
+    update(&mut s, Msg::Tick(t0 + 20_000));
+    let shown = text(&draw(&mut s, 80, 30));
+    assert!(shown.contains("1 · claude · 20s"), "{shown}");
+    assert!(!shown.contains("2 · claude · 1"), "{shown}");
+}
+
+#[test]
+fn a_goal_without_checks_says_only_goal() {
+    let mut s = on();
+    update(&mut s, goal(json!({"condition": "ship"})));
+    let shown = text(&draw(&mut s, 140, 30));
+    let bar = shown.lines().last().unwrap();
+    assert!(bar.contains(" ◎ goal "), "{bar}");
+    assert!(!bar.contains("check"), "{bar}");
+}
+
+#[test]
+fn an_opened_goal_shows_whole_and_never_blanks_the_column() {
+    let mut s = on();
+    let cond = format!(
+        "{}zenith",
+        "keep every test green and the frames fast ".repeat(4)
+    );
+    // "zenith" is the last word: shown only when the box is open.
+    update(
+        &mut s,
+        goal(
+            json!({"condition": cond, "last_reason": "two snapshots differ and the perf \
+            test is slow on the scroll case, which needs a look"}),
+        ),
+    );
+    let closed = text(&draw(&mut s, 140, 40));
+    assert!(closed.contains("…"), "{closed}");
+    assert!(!closed.contains("zenith"), "{closed}");
+    draw(&mut s, 140, 40);
+    // The status bar's goal block (the box's left edge is the column's drag handle).
+    let bar = s
+        .hits
+        .iter()
+        .filter(|h| h.click == Click::Goal)
+        .max_by_key(|h| h.y)
+        .cloned()
+        .unwrap();
+    for kind in [MouseKind::Down, MouseKind::Up] {
+        update(
+            &mut s,
+            Msg::Mouse {
+                kind,
+                col: bar.x + 1,
+                row: bar.y,
+            },
+        );
+    }
+    assert!(s.goal_open);
+    let open = text(&draw(&mut s, 140, 40));
+    assert!(open.contains("zenith"), "{open}");
+    assert!(open.contains("needs a look"), "{open}");
+    // Far longer than the column: the box is cut, the column is not blank.
+    update(
+        &mut s,
+        goal(json!({"condition": "make every test pass ".repeat(80)})),
+    );
+    let tall = text(&draw(&mut s, 140, 30));
+    assert!(tall.contains("╭─ goal"), "{tall}");
+    assert!(tall.contains("more"), "{tall}");
+}

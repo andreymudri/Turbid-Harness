@@ -994,6 +994,16 @@ fn side_lines(s: &ChatState, w: usize, h: usize) -> (Vec<Line<'static>>, Vec<(us
             why.truncate(if s.goal_open { usize::MAX } else { 2 });
             lines.extend(why);
         }
+        // Open, it still fits the column (borders and the gap below), or no box shows at all.
+        let room = h.saturating_sub(3).max(1);
+        if lines.len() > room {
+            let more = lines.len() - room + 1;
+            lines.truncate(room - 1);
+            lines.push(Line::from(Span::styled(
+                format!("… {more} more lines"),
+                t.base.dim,
+            )));
+        }
         let right = if g.paused {
             "paused".to_owned()
         } else if g.checks > 0 {
