@@ -88,10 +88,11 @@ with the same formatting as a finished turn's duration.
 
 ### 7. Model name on a local route
 
-The `timeline_and_panel` snapshot shows ` LOCAL QWEN  claude-sonnet-5-5`. First check if this
-happens for real (a local route's `system/init` model) or only in the fixture. If real: on a
-local route, the model segment shows the backend's model (from the route's config) and not the
-name Claude Code reports. If only the fixture: fix the fixture, no code change.
+The `timeline_and_panel` snapshot shows ` LOCAL QWEN  claude-sonnet-5-5`. Checked: it is real.
+Claude Code's `system/init` names its own model, and the proxy puts the requested model name
+back into `message_start` (`crates/turbid-daemon/src/proxy.rs:9`), so on a local route every
+source says `claude-…`. Fix: on a local route the model segment is hidden when the model name
+starts with `claude`; the route badge (` LOCAL QWEN `) already names the backend.
 
 ### 8. Cost on a subscription
 
