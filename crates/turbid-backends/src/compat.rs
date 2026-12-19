@@ -49,7 +49,11 @@ impl CompatKind {
             BackendKind::Vllm => Some(Self::Vllm),
             BackendKind::Sglang => Some(Self::Sglang),
             BackendKind::LmStudio => Some(Self::LmStudio),
-            BackendKind::Ollama | BackendKind::LlamaCpp | BackendKind::Anthropic => None,
+            BackendKind::Ollama
+            | BackendKind::LlamaCpp
+            | BackendKind::Anthropic
+            | BackendKind::Openai
+            | BackendKind::Qe => None,
         }
     }
 }

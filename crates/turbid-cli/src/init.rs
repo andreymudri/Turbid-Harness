@@ -404,6 +404,8 @@ pub fn render_config(server: &Server, model: &Model) -> String {
         BackendKind::Sglang => "sglang",
         BackendKind::LmStudio => "lm-studio",
         BackendKind::Anthropic => "anthropic",
+        BackendKind::Openai => "openai",
+        BackendKind::Qe => "qe",
     };
     let context = match (server.kind, model.context) {
         // Ollama is asked per request, so a number written now would only cap a window the

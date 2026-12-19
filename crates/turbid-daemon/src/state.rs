@@ -170,8 +170,12 @@ pub(crate) fn server_key(injected: bool, name: &str, cfg: Option<&BackendConfig>
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_else(|| format!("{:?}", b.kind));
+            let tunnel = b
+                .ssh
+                .as_deref()
+                .map_or_else(String::new, |d| format!("|ssh:{d}"));
             format!(
-                "{kind}|{}|{}",
+                "{kind}|{}|{}{tunnel}",
                 b.url.trim_end_matches('/'),
                 b.model.as_deref().unwrap_or("")
             )
@@ -670,5 +674,22 @@ impl Drop for InflightGuard {
     fn drop(&mut self) {
         self.0.inflight.fetch_sub(1, Ordering::SeqCst);
         self.0.touch();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_key_tells_a_tunnel_from_a_local_server() {
+        let local: BackendConfig =
+            serde_json::from_str(r#"{"kind":"vllm","url":"http://127.0.0.1:8000"}"#).unwrap();
+        let mut tunnel = local.clone();
+        tunnel.ssh = Some("dgx".into());
+        assert_ne!(
+            server_key(false, "a", Some(&local)),
+            server_key(false, "a", Some(&tunnel))
+        );
     }
 }

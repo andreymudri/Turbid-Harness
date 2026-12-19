@@ -107,6 +107,7 @@ fn backend() -> BackendConfig {
         enabled: true,
         api_key_env: None,
         trusted_remote: false,
+        ssh: None,
     }
 }
 

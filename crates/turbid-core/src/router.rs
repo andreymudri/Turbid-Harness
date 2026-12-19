@@ -664,6 +664,7 @@ mod tests {
             enabled: true,
             api_key_env: None,
             trusted_remote: false,
+            ssh: None,
         };
         let mut c = cfg();
         c.features.privacy_routing = true;
@@ -710,6 +711,7 @@ mod tests {
             enabled: true,
             api_key_env: None,
             trusted_remote,
+            ssh: None,
         };
         let mut c = cfg();
         c.features.privacy_routing = true;

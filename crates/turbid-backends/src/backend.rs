@@ -230,6 +230,7 @@ pub fn from_config_with_key_env(
         BackendKind::Vllm => compat(name, cfg, url, crate::compat::CompatKind::Vllm)?,
         BackendKind::Sglang => compat(name, cfg, url, crate::compat::CompatKind::Sglang)?,
         BackendKind::LmStudio => compat(name, cfg, url, crate::compat::CompatKind::LmStudio)?,
+        BackendKind::Openai | BackendKind::Qe => anyhow::bail!("kind not built yet"),
     })
 }
 
@@ -707,6 +708,7 @@ mod tests {
             enabled: true,
             api_key_env: None,
             trusted_remote: false,
+            ssh: None,
         }
     }
 

@@ -2342,6 +2342,8 @@ fn kind_label(k: BackendKind) -> &'static str {
         BackendKind::Sglang => "sglang",
         BackendKind::LmStudio => "lm-studio",
         BackendKind::Anthropic => "anthropic",
+        BackendKind::Openai => "openai",
+        BackendKind::Qe => "qe",
     }
 }
 
