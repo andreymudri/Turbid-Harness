@@ -41,13 +41,16 @@ in a *thinking* box in the right column; click it to read the whole block, click
 it. Ctrl+O puts the thinking blocks back in the conversation.
 
 **While Claude works**, a line above the input says what it is doing, for how long and how
-many tokens it wrote (`✻ Running the tests… (7m 24s · ↓ 23.6k tokens · thinking)`), with
-Claude's task list under it: the last task done (struck through), the one in progress, the
-next ones, and `… +N tasks (X open, Y done)` for the rest. The list follows `TodoWrite` and the
+many tokens it wrote (`✻ Running the tests… (7m 24s · ↓ 23.6k tokens · thinking)`). Claude's
+task list lives in the right column's *plan* box. Without the column (under 120 columns, or
+hidden with Alt+P) it goes under the working line instead: the last task done (struck
+through), the one in progress, the next ones, and `… +N tasks (X open, Y done)` for the rest;
+when neither has room, the status bar says `☐ N todos`. The list follows `TodoWrite` and the
 task tools (`TaskCreate`, `TaskUpdate`, `TaskList`).
 
 **The right column** (120 columns or more) shows only the boxes that have something to say:
-*thinking*, *plan* (the task list, while Claude is not working), *routes* (only once both
+*goal* (the `/goal` Claude Code is working towards, how many checks found it not met yet and
+what the last one said; a click shows it whole), *thinking*, *plan* (the task list, while Claude works and after), *routes* (only once both
 routes were used, by tokens), *pace* (tokens per second of recent local turns) and *context*.
 With nothing to show, the column closes and the conversation takes the width. The context box
 comes from Claude Code itself (the same `get_context_usage` request behind `/context`): the
@@ -78,8 +81,9 @@ as `server › tool` with their first fields, never as raw JSON.
 
 **Clicks.** Most things on screen take a click: a folded tool run or session opens, a permission
 choice or a question option is picked, a slash-menu row is chosen, the thinking box opens. In the
-status bar the route opens the route picker, the model opens `/model`, the mode cycles, the
-context meter opens `/context`. File paths and URLs in answers are underlined: a click opens a
+status bar the route opens the route picker, the model opens `/model`, the mode cycles (outside
+`default`, which has no block: Shift+Tab), the goal opens the *goal* box, the context meter opens
+`/context`. File paths and URLs in answers are underlined: a click opens a
 URL in the browser and a file in `$VISUAL` or `$EDITOR` (at its line when the path says
 `file.rs:42` and the editor takes `+N`). A click acts when the button comes up without moving.
 
@@ -89,15 +93,21 @@ shows reversed and is copied when the button comes up, through the terminal (OSC
 after selecting copies again and interrupts nothing. Shift+drag still gives the terminal's own
 selection in most terminals.
 
-**The status bar** is a row of blocks: route, model, permission mode, a context meter (at 100
-columns or more), what Claude Code is doing, then the hints. When a key does something right
+**The status bar** is a row of blocks: route, model (not on a local route, where Claude Code
+still names a Claude model), the permission mode when it is not `default`, the goal while a
+`/goal` is set (`◎ goal · 2 checks`, or `⏸ goal paused`; a click opens the *goal* box, or below
+120 columns writes the goal into the conversation), a context meter (at 100 columns or more),
+what Claude Code is doing (`waiting for you` while a prompt or question is open), then the
+hints, dropped whole from the end when the row is short. When a key does something right
 now (a permission prompt, quit armed, a selection, a running turn) its hint is never cut: the
 other blocks give way first.
 
 **The Claude usage limit** comes from Claude Code's `rate_limit_event`. Past a warning threshold
 the bar shows `usage 85%`; at the limit it shows `limit · resets in 2h 5m`, and the chat says
 once that Ctrl+T continues on a local model. Nothing switches by itself, and nothing switches
-back when the limit resets.
+back when the limit resets. Only subscriptions get this event, and a subscription's
+`total_cost_usd` is not a bill: from the first one on, no dollar amount shows in the header, the
+turn separators or `/status`.
 
 The first frame is drawn before the route is ready. Type at once: what you send is queued and
 goes out when Claude Code is ready.

@@ -395,16 +395,17 @@ fn a_status_bar_click_opens_the_route_and_model_pickers_and_cycles_the_mode() {
     update(
         &mut s,
         line(
-            json!({"type": "system", "subtype": "init", "session_id": "s1", "model": "claude-opus-5-5", "permissionMode": "default"}),
+            json!({"type": "system", "subtype": "init", "session_id": "s1", "model": "claude-opus-5-5", "permissionMode": "acceptEdits"}),
         ),
     );
     draw(&mut s, 120, 30);
     click(&mut s, &Click::Route);
     assert!(s.picker.is_some());
     s.picker = None;
+    // The default mode has no block; any other mode's block cycles on a click.
     draw(&mut s, 120, 30);
     let fx = click(&mut s, &Click::Mode);
-    assert_eq!(s.status.permission_mode, "acceptEdits");
+    assert_eq!(s.status.permission_mode, "plan");
     assert_eq!(fx.len(), 1);
 }
 
@@ -723,7 +724,8 @@ fn the_task_list_sits_under_the_working_line() {
     );
     let t = s.busy_since_ms + 444_000;
     update(&mut s, Msg::Tick(t));
-    let shown = text(&draw(&mut s, 120, 40));
+    // No right column at 100 columns: the list is under the working line.
+    let shown = text(&draw(&mut s, 100, 40));
     assert!(
         shown.contains("Doing task 560… (7m 24s · ↓ 23.6k tokens)"),
         "{shown}"
@@ -752,7 +754,7 @@ fn the_task_list_sits_under_the_working_line() {
     );
     let shown = text(&draw(&mut s, 120, 40));
     assert!(!shown.contains("Doing task 560…"), "{shown}");
-    assert!(shown.contains("plan"), "{shown}");
+    assert!(shown.contains("╭─ plan"), "{shown}");
 }
 
 #[test]
@@ -1282,4 +1284,284 @@ fn the_status_bar_follows_status_items() {
     send(&mut s, "/statusline");
     let screen = text(&draw(&mut s, 200, 40));
     assert!(screen.contains("Status bar: model, route"), "{screen}");
+}
+
+fn goal(value: Value) -> Msg {
+    line(json!({"type": "active_goal", "value": value, "session_id": "s1"}))
+}
+
+#[test]
+fn an_active_goal_shows_in_the_bar_and_the_right_column() {
+    let mut s = on();
+    let shown = text(&draw(&mut s, 140, 30));
+    assert!(!shown.contains("goal"), "{shown}");
+    update(
+        &mut s,
+        goal(json!({"condition": "all tests in crates/turbid-chat pass",
+            "iterations": 3, "last_reason": "two snapshots differ"})),
+    );
+    let shown = text(&draw(&mut s, 140, 30));
+    assert!(shown.contains("◎ goal · 3 checks"), "{shown}");
+    // The box is narrow: the condition and the reason wrap.
+    assert!(shown.contains("│ all tests in "), "{shown}");
+    assert!(shown.contains("│ crates/turbid-chat pass "), "{shown}");
+    assert!(shown.contains("│ last check: two snapshots "), "{shown}");
+    update(&mut s, goal(json!({"condition": "x", "paused": true})));
+    let shown = text(&draw(&mut s, 140, 30));
+    assert!(shown.contains("⏸ goal paused"), "{shown}");
+    update(&mut s, goal(Value::Null));
+    let shown = text(&draw(&mut s, 140, 30));
+    assert!(!shown.contains("goal"), "{shown}");
+}
+
+#[test]
+fn a_click_on_the_goal_opens_it_or_says_it_when_narrow() {
+    let mut s = on();
+    update(
+        &mut s,
+        goal(json!({"condition": "ship the goal indicator"})),
+    );
+    s.side_hidden = true;
+    draw(&mut s, 140, 30);
+    click(&mut s, &Click::Goal);
+    assert!(!s.side_hidden);
+    assert!(s.goal_open);
+    draw(&mut s, 80, 24);
+    click(&mut s, &Click::Goal);
+    assert_eq!(notice_count(&s, "Goal: ship the goal indicator"), 1);
+}
+
+#[test]
+fn the_bar_waits_for_you_while_a_prompt_is_open() {
+    let mut s = on();
+    send(&mut s, "Create hello.txt with hi");
+    update(
+        &mut s,
+        line(
+            json!({"type": "control_request", "request_id": "r1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Write", "tool_use_id": "t1",
+            "input": {"file_path": "/nonexistent/turbid-test/hello.txt", "content": "hi"}}}),
+        ),
+    );
+    let shown = text(&draw(&mut s, 80, 24));
+    let bar = shown.lines().last().unwrap();
+    assert!(bar.contains("waiting for you"), "{shown}");
+    assert!(!bar.contains("thinking"), "{shown}");
+}
+
+#[test]
+fn hints_are_dropped_whole_and_default_mode_is_not_shown() {
+    for w in [80u16, 100, 120, 140] {
+        let mut s = on();
+        let b = draw(&mut s, w, 24);
+        let shown = text(&b);
+        let bar = shown.lines().last().unwrap();
+        assert!(!bar.trim_end().ends_with('…'), "{w}: {bar}");
+        assert!(!bar.contains(" default "), "{w}: {bar}");
+    }
+}
+
+#[test]
+fn a_running_turn_says_esc_to_interrupt_once() {
+    let mut s = on();
+    send(&mut s, "hi");
+    let shown = text(&draw(&mut s, 80, 24));
+    assert_eq!(
+        shown.to_lowercase().matches("esc to interrupt").count(),
+        1,
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_local_route_never_shows_a_claude_model_name() {
+    let mut s = on();
+    s.status.route = "local:qwen".into();
+    s.status.model = "claude-sonnet-5-5".into();
+    let shown = text(&draw(&mut s, 140, 24));
+    assert!(!shown.contains("claude-sonnet"), "{shown}");
+}
+
+#[test]
+fn a_running_turn_shows_its_elapsed_time() {
+    let mut s = on();
+    send(&mut s, "hi");
+    let t0 = s.now_ms;
+    update(&mut s, Msg::Tick(t0 + 12_400));
+    let shown = text(&draw(&mut s, 80, 24));
+    assert!(shown.contains("1 · claude · 12s"), "{shown}");
+}
+
+#[test]
+fn a_subscription_hides_dollar_amounts() {
+    let mut s = on();
+    send(&mut s, "hi");
+    update(
+        &mut s,
+        line(
+            json!({"type": "result", "subtype": "success", "is_error": false,
+            "duration_ms": 1000, "num_turns": 1, "total_cost_usd": 0.42, "session_id": "s1",
+            "result": "ok", "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ),
+    );
+    let shown = text(&draw(&mut s, 120, 24));
+    assert!(shown.contains("$0.42"), "{shown}");
+    update(&mut s, rate_limit("allowed", 9000, 0.2));
+    let shown = text(&draw(&mut s, 120, 24));
+    assert!(!shown.contains('$'), "{shown}");
+    send(&mut s, "/status");
+    let shown = text(&draw(&mut s, 120, 24));
+    assert!(
+        shown.contains("cost included in the subscription"),
+        "{shown}"
+    );
+    assert!(!shown.contains('$'), "{shown}");
+}
+
+fn result(cost: f64) -> Msg {
+    line(
+        json!({"type": "result", "subtype": "success", "is_error": false,
+        "duration_ms": 1000, "num_turns": 1, "total_cost_usd": cost, "session_id": "s1",
+        "result": "ok", "usage": {"input_tokens": 1, "output_tokens": 1}}),
+    )
+}
+
+#[test]
+fn turns_after_the_subscription_is_seen_and_after_clear_show_no_cost() {
+    let mut s = on();
+    update(&mut s, rate_limit("allowed", 9000, 0.2));
+    send(&mut s, "first");
+    update(&mut s, result(0.31));
+    let shown = text(&draw(&mut s, 120, 24));
+    assert!(!shown.contains('$'), "{shown}");
+    send(&mut s, "/clear");
+    update(
+        &mut s,
+        Msg::Attached {
+            route: "claude".into(),
+            notes: vec![],
+        },
+    );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
+    update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+    send(&mut s, "second");
+    update(&mut s, result(0.57));
+    let shown = text(&draw(&mut s, 120, 24));
+    assert!(!shown.contains('$'), "{shown}");
+}
+
+#[test]
+fn the_running_turn_keeps_its_clock_when_a_message_is_queued() {
+    let mut s = on();
+    let t0 = s.now_ms;
+    send(&mut s, "first");
+    update(&mut s, Msg::Tick(t0 + 3_000));
+    send(&mut s, "second");
+    update(&mut s, Msg::Tick(t0 + 20_000));
+    let shown = text(&draw(&mut s, 80, 30));
+    assert!(shown.contains("1 · claude · 20s"), "{shown}");
+    assert!(!shown.contains("2 · claude · 1"), "{shown}");
+}
+
+#[test]
+fn a_goal_without_checks_says_only_goal() {
+    let mut s = on();
+    update(&mut s, goal(json!({"condition": "ship"})));
+    let shown = text(&draw(&mut s, 140, 30));
+    let bar = shown.lines().last().unwrap();
+    assert!(bar.contains(" ◎ goal "), "{bar}");
+    assert!(!bar.contains("check"), "{bar}");
+}
+
+#[test]
+fn an_opened_goal_shows_whole_and_never_blanks_the_column() {
+    let mut s = on();
+    let cond = format!(
+        "{}zenith",
+        "keep every test green and the frames fast ".repeat(4)
+    );
+    // "zenith" is the last word: shown only when the box is open.
+    update(
+        &mut s,
+        goal(
+            json!({"condition": cond, "last_reason": "two snapshots differ and the perf \
+            test is slow on the scroll case, which needs a look"}),
+        ),
+    );
+    let closed = text(&draw(&mut s, 140, 40));
+    assert!(closed.contains("…"), "{closed}");
+    assert!(!closed.contains("zenith"), "{closed}");
+    draw(&mut s, 140, 40);
+    // The status bar's goal block (the box's left edge is the column's drag handle).
+    let bar = s
+        .hits
+        .iter()
+        .filter(|h| h.click == Click::Goal)
+        .max_by_key(|h| h.y)
+        .cloned()
+        .unwrap();
+    for kind in [MouseKind::Down, MouseKind::Up] {
+        update(
+            &mut s,
+            Msg::Mouse {
+                kind,
+                col: bar.x + 1,
+                row: bar.y,
+            },
+        );
+    }
+    assert!(s.goal_open);
+    let open = text(&draw(&mut s, 140, 40));
+    assert!(open.contains("zenith"), "{open}");
+    assert!(open.contains("needs a look"), "{open}");
+    // Far longer than the column: the box is cut, the column is not blank.
+    update(
+        &mut s,
+        goal(json!({"condition": "make every test pass ".repeat(80)})),
+    );
+    let tall = text(&draw(&mut s, 140, 30));
+    assert!(tall.contains("╭─ goal"), "{tall}");
+    assert!(tall.contains("more"), "{tall}");
+}
+
+#[test]
+fn the_task_list_lives_in_the_right_column_while_claude_works() {
+    let mut s = on();
+    send(&mut s, "work");
+    tasks(&mut s, 3);
+    let shown = text(&draw(&mut s, 140, 30));
+    assert!(s.busy);
+    assert!(shown.contains("╭─ plan"), "{shown}");
+    assert!(shown.contains("task 558"), "{shown}");
+    // The working line stays above the input, without a second copy of the list.
+    assert!(shown.contains("Working…"), "{shown}");
+    assert!(!shown.contains("⎿"), "{shown}");
+    // Hidden column (Alt+P): the list goes back under the working line.
+    s.side_hidden = true;
+    let shown = text(&draw(&mut s, 140, 30));
+    assert!(shown.contains("⎿ ☐ #558 task 558"), "{shown}");
+}
+
+#[test]
+fn a_cramped_screen_never_loses_the_task_list() {
+    let mut s = on();
+    send(&mut s, "work");
+    tasks(&mut s, 3);
+    // A tall draft leaves the working area a single row.
+    for _ in 0..20 {
+        for c in "line".chars() {
+            update(&mut s, key(KeyCode::Char(c)));
+        }
+        update(
+            &mut s,
+            Msg::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+        );
+    }
+    for (w, h) in [(140u16, 12u16), (100, 12)] {
+        let shown = text(&draw(&mut s, w, h));
+        assert!(
+            shown.contains("task 558") || shown.contains("3 todos"),
+            "{w}x{h}\n{shown}"
+        );
+    }
 }

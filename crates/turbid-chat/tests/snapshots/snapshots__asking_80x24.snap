@@ -25,4 +25,4 @@ expression: text(&b)
 ╭ answer above ────────────────────────────────────────────────────────────────╮
 │ ❯                                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────╯
- CLAUDE  claude-sonnet-5-5  ✢ thinking… 0s         enter to choose · esc to deny
+ CLAUDE  claude-sonnet-5-5  waiting for you        enter to choose · esc to deny

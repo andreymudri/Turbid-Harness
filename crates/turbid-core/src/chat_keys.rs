@@ -7,7 +7,7 @@ use std::fmt;
 
 /// Every status bar item, in the default order.
 pub const STATUS_ITEMS: &[&str] = &[
-    "route", "model", "mode", "context", "usage", "activity", "hints",
+    "route", "model", "mode", "goal", "context", "usage", "activity", "hints",
 ];
 
 /// Every remappable chat action, with its default key and what it does.
@@ -293,6 +293,12 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn goal_is_a_default_status_item() {
+        assert!(STATUS_ITEMS.contains(&"goal"));
+        assert!(check_status_items(&["goal".into()]).is_empty());
     }
 
     #[test]

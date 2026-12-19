@@ -1,0 +1,44 @@
+---
+source: crates/turbid-chat/tests/styled_snapshots.rs
+expression: styled(&b)
+---
+⟦-/- b⟧◆ turbid⟦-/-⟧                                                                          session 45ec326a · ↑0 ↓78 · 0s · $0.00
+⟦-/-⟧                                                                                       ╭─ ⟦-/- b⟧goal⟦-/-⟧ ───────────── 2 checks ─╮
+⟦-/-⟧                                                                                       │ ⟦-/- b⟧all tests in⟦-/-⟧                  │
+⟦-/-⟧                                                                                       │ ⟦-/- b⟧crates/turbid-chat pass⟦-/-⟧       │
+⟦-/-⟧                                                                                       │ last check: two snapshots     │
+⟦-/-⟧                                                                                       │ still differ                  │
+⟦-/-⟧                                                                                       ╰───────────────────────────────╯
+⟦-/-⟧
+⟦-/-⟧                                                                                       ╭─ ⟦-/- b⟧routes⟦-/-⟧ ──────────── session ─╮
+⟦-/-⟧                                                                                       │ ░░░░░░░░░░░░░░░██████████████ │
+⟦-/-⟧                                                                                       │ ■ local 51%      ■ claude 49% │
+⟦-/-⟧── 1 · claude · 0s · $0.00 ─────────────────────────────────────────────────────────── │ by tokens · 1 local, 1 claude │
+⟦-/-⟧◉ ⟦-/- b⟧Create hello.txt with hi⟦-/-⟧                                                             ╰───────────────────────────────╯
+⟦-/-⟧┃
+⟦-/-⟧┃ I'll create the file.                                                                ╭─ ⟦-/- b⟧pace⟦-/-⟧ ──────────────── local ─╮
+⟦-/-⟧┃                                                                                      │ ⟦-/- u⟧█⟦-/-⟧                    ⟦-/- b⟧50 tok/s⟦-/-⟧ │
+⟦-/-⟧┃ ⟦-/- b⟧▸ 1 tool⟦-/-⟧  ✓ Write hello.txt +1 −0                                                    │ last turn             peak 50 │
+⟦-/-⟧┃                                                                                      ╰───────────────────────────────╯
+⟦-/-⟧┃ Done. ⟦-/- b⟧hi⟦-/-⟧ written.
+⟦-/-⟧
+⟦-/-⟧· Switching to local:qwen; the conversation continues
+⟦-/-⟧
+⟦-/-⟧── 2 · local qwen · 0s · free · ⟦-/- b⟧switched from claude, same session⟦-/-⟧ ───────────────────
+⟦-/-⟧◉ ⟦-/- b⟧summarize⟦-/-⟧
+⟦-/-⟧┃
+⟦-/-⟧┃ ⟦-/- b⟧Summary⟦-/-⟧
+⟦-/-⟧┃
+⟦-/-⟧┃  • wrote ⟦-/- b⟧hello.txt⟦-/-⟧
+⟦-/-⟧┃  • ⟦-/- b⟧one⟦-/-⟧ line
+⟦-/-⟧┃
+⟦-/-⟧┃ ┌───────────┬───────┐
+⟦-/-⟧┃ │ ⟦-/- b⟧file⟦-/-⟧      │ ⟦-/- b⟧lines⟦-/-⟧ │
+⟦-/-⟧┃ ├───────────┼───────┤
+⟦-/-⟧┃ │ hello.txt │     1 │
+⟦-/-⟧┃ └───────────┴───────┘
+⟦-/-⟧
+⟦-/-⟧╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+⟦-/-⟧│ ⟦-/- b⟧❯ ⟦-/-⟧ Message local qwen · / for commands · @ for files · shift+tab for modes                                           │
+⟦-/-⟧╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+⟦-/- br⟧ LOCAL QWEN ⟦-/-⟧ ◎ goal · 2 checks  ctx 12.0k            ^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel

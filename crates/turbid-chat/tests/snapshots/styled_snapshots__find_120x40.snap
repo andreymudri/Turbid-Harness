@@ -41,4 +41,4 @@ expression: styled(&b)
 ⟦5fd7c9/-⟧│ ⟦5fd7c9/- b⟧❯ ⟦-/-⟧ ⟦7d8590/-⟧Message local qwen · / for commands · @ for files · shift+tab for modes⟦-/-⟧                                          ⟦5fd7c9/-⟧ │
 ⟦5fd7c9/-⟧╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ⟦e6edf3/- b⟧ find hello⟦7d8590/-⟧  1/3  · enter older · shift+enter newer · esc close⟦-/-⟧
-⟦0d1117/5fd7c9 b⟧ LOCAL QWEN ⟦c9d1d9/222a35⟧ claude-sonnet-5-5 ⟦7d8590/1a212b⟧ default ⟦7d8590/141922⟧ ctx 12.0k ⟦-/-⟧ ⟦7d8590/-⟧^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel…
+⟦0d1117/5fd7c9 b⟧ LOCAL QWEN ⟦7d8590/141922⟧ ctx 12.0k ⟦-/-⟧                   ⟦7d8590/-⟧^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel  F2 manage

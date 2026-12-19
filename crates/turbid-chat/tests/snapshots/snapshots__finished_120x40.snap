@@ -41,4 +41,4 @@ expression: text(&b)
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ ❯  Message Claude · / for commands · @ for files · shift+tab for modes                                               │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- CLAUDE  claude-sonnet-5-5  default  ctx 120  ^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel  F2 m…
+ CLAUDE  claude-sonnet-5-5  ctx 120       ^T route  ^R history  ^F find  ^O details  alt+↑ tools  alt+p panel  F2 manage
