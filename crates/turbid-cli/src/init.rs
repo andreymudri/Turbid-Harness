@@ -177,6 +177,7 @@ impl Server {
         match self.kind {
             BackendKind::Ollama => "Ollama",
             BackendKind::LlamaCpp => "llama.cpp",
+            BackendKind::Qe => "qe",
             kind => CompatKind::from_backend_kind(kind).map_or("server", CompatKind::label),
         }
     }
@@ -194,8 +195,10 @@ pub async fn ollama_loaded(http: &Http, url: &str) -> Vec<(String, Option<u32>)>
                 .iter()
                 .filter_map(|m| {
                     let name = m.get("name").and_then(Value::as_str)?;
+                    // qe writes it under `details`.
                     let ctx = m
                         .get("context_length")
+                        .or_else(|| m.pointer("/details/context_length"))
                         .and_then(Value::as_u64)
                         .and_then(|c| u32::try_from(c).ok());
                     Some((name.to_owned(), ctx))
@@ -221,9 +224,16 @@ async fn probe_ollama(http: &Http, url: &str) -> Option<Server> {
                 name,
             })
         })
-        .collect();
+        .collect::<Vec<Model>>();
+    // qe answers Ollama's API with one model named `qe`, but serves no /v1/messages: it
+    // needs its own kind.
+    let kind = if models.iter().any(|m| m.name == "qe") {
+        BackendKind::Qe
+    } else {
+        BackendKind::Ollama
+    };
     Some(Server {
-        kind: BackendKind::Ollama,
+        kind,
         url: url.to_owned(),
         models,
     })
@@ -779,6 +789,31 @@ mod tests {
             loaded,
             context: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_qe_on_the_ollama_port_is_written_as_qe() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [{"name": "qe", "model": "qe", "size": 5}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/ps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [{"name": "qe", "model": "qe", "details": {"context_length": 40960}}]
+            })))
+            .mount(&server)
+            .await;
+        let http = Http::new().unwrap();
+        let s = probe_ollama(&http, &server.uri()).await.unwrap();
+        assert_eq!(s.kind, BackendKind::Qe);
+        assert_eq!(s.models[0].context, Some(40960));
+        let text = render_config(&s, &s.models[0]);
+        assert!(text.contains("kind = \"qe\""), "{text}");
     }
 
     #[test]
