@@ -1785,6 +1785,7 @@ mod tests {
                 queued: 0,
                 detail: detail.map(str::to_owned),
                 tunnel: Some(tunnel.into()),
+                remote: false,
             }],
             daemon_version: "0".into(),
             uptime_s: 0,

@@ -423,7 +423,7 @@ fn backend_state(b: &BackendStatus, status: &StatusReport) -> BackendState {
     let paused_detail = b.detail.as_deref().is_some_and(|d| d.starts_with("paused"));
     if !b.enabled {
         BackendState::Disabled
-    } else if status.gpu_paused.is_some() || paused_detail {
+    } else if (status.gpu_paused.is_some() && !b.remote) || paused_detail {
         BackendState::Paused
     } else if !b.healthy {
         BackendState::Down
@@ -443,10 +443,16 @@ fn note(b: &BackendStatus, status: &StatusReport) -> Option<String> {
             .trim()
             .to_owned()
     });
-    match detail {
+    let note = match detail {
         Some(d) if !d.is_empty() => Some(d),
-        _ if b.enabled && status.gpu_paused.is_some() => status.gpu_paused.clone(),
+        _ if b.enabled && !b.remote && status.gpu_paused.is_some() => status.gpu_paused.clone(),
         _ => None,
+    };
+    // A tunnel's own state is in the detail when it is down; otherwise say how it is reached.
+    match (note, &b.tunnel) {
+        (Some(n), Some(t)) if !n.contains("ssh tunnel") => Some(format!("{n} · {t}")),
+        (None, Some(t)) => Some(t.clone()),
+        (n, _) => n,
     }
 }
 

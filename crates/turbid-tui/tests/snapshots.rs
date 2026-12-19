@@ -62,6 +62,7 @@ fn backend(name: &str, kind: BackendKind, model: &str) -> BackendStatus {
         queued: 0,
         detail: None,
         tunnel: None,
+        remote: false,
     }
 }
 
@@ -1690,4 +1691,28 @@ fn overview_shows_todays_gates() {
     assert!(text.contains("│ gates         3 · 67% first try"), "{text}");
     // The Today panel grew by the line: cost avoided is still inside it.
     assert!(text.contains("│ cost avoided"), "{text}");
+}
+
+/// With the desktop GPU paused, a backend on another host stays ready, and a tunnelled one
+/// shows how it is reached.
+#[test]
+fn a_remote_backend_is_not_paused_and_shows_its_tunnel() {
+    let mut app = app();
+    let qe = backend("qe", BackendKind::Qe, "qe");
+    let mut dgx = backend("dgx", BackendKind::Vllm, "qwen3-32b");
+    dgx.remote = true;
+    dgx.tunnel = Some("via ssh dgx: up".to_owned());
+    let mut s = status(vec![qe, dgx]);
+    s.gpu_paused = Some("steam is using 6144 MB of VRAM".to_owned());
+    app.set_status(Some(s));
+    let (text, _) = render(&app, 120, 32);
+    let line = |name: &str| {
+        text.lines()
+            .find(|l| l.contains(&format!(" {name} ")) && l.contains('│'))
+            .unwrap_or_else(|| panic!("no row for {name}:\n{text}"))
+            .to_owned()
+    };
+    assert!(line("qe").contains("paused"), "{text}");
+    assert!(line("dgx").contains("ready"), "{text}");
+    assert!(text.contains("via ssh dgx: up"), "{text}");
 }

@@ -567,6 +567,7 @@ impl Shared {
                     .map_or_else(|| "not started".to_owned(), |t| t.state().describe());
                 format!("via ssh {dest}: {state}")
             }),
+            remote: !cfg.on_this_machine(),
         }
     }
 
