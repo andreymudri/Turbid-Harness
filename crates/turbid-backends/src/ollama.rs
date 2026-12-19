@@ -15,6 +15,9 @@ pub struct OllamaBackend {
     pub context: Option<u32>,
     pub slots: u32,
     pub http: reqwest::Client,
+    /// Environment variable holding this server's key, sent as `Authorization: Bearer <key>`
+    /// when set and non-empty ([`crate::backend::bearer`]).
+    pub api_key_env: Option<String>,
 }
 
 impl OllamaBackend {
@@ -32,7 +35,23 @@ impl OllamaBackend {
             context,
             slots,
             http: crate::backend::http_client()?,
+            api_key_env: None,
         })
+    }
+
+    /// This backend, sending `api_key_env`'s value as a bearer key.
+    #[must_use]
+    pub fn with_api_key_env(mut self, api_key_env: Option<String>) -> Self {
+        self.api_key_env = api_key_env;
+        self
+    }
+
+    fn http_get(&self, url: &str) -> reqwest::RequestBuilder {
+        crate::backend::bearer(self.http.get(url), self.api_key_env.as_deref())
+    }
+
+    fn http_post(&self, url: &str) -> reqwest::RequestBuilder {
+        crate::backend::bearer(self.http.post(url), self.api_key_env.as_deref())
     }
 
     fn endpoint(&self, path: &str) -> String {
@@ -41,7 +60,7 @@ impl OllamaBackend {
 
     async fn get(&self, path: &str) -> Result<Value, BackendError> {
         let url = self.endpoint(path);
-        let resp = send(self.http.get(&url), &self.name, &url).await?;
+        let resp = send(self.http_get(&url), &self.name, &url).await?;
         read_json(resp, self.context).await
     }
 
@@ -64,7 +83,7 @@ impl OllamaBackend {
             body["keep_alive"] = k;
         }
         let url = self.endpoint("/api/generate");
-        let resp = send(self.http.post(&url).json(&body), &self.name, &url).await?;
+        let resp = send(self.http_post(&url).json(&body), &self.name, &url).await?;
         read_json(resp, self.context).await?;
         Ok(())
     }
@@ -157,8 +176,7 @@ impl Backend for OllamaBackend {
         )?;
         let url = self.endpoint("/v1/messages");
         let req = self
-            .http
-            .post(&url)
+            .http_post(&url)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .json(&body);
         read_json(send(req, &self.name, &url).await?, self.context).await
@@ -178,8 +196,7 @@ impl Backend for OllamaBackend {
         )?;
         let url = self.endpoint("/v1/messages");
         let req = self
-            .http
-            .post(&url)
+            .http_post(&url)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .json(&body);
         raw_local(send(req, &self.name, &url).await?, self.context).await
@@ -213,7 +230,11 @@ impl Backend for OllamaBackend {
                         .is_some_and(|n| with_tag(n) == want)
                 })
             })
-            .and_then(|m| m.get("context_length"))
+            // qe writes it under `details`.
+            .and_then(|m| {
+                m.get("context_length")
+                    .or_else(|| m.pointer("/details/context_length"))
+            })
             .and_then(Value::as_u64)
             .and_then(|c| u32::try_from(c).ok()))
     }
@@ -786,6 +807,69 @@ mod tests {
                 .await
                 .unwrap(),
             None
+        );
+    }
+
+    /// The bearer header on every request of `reqs`: PATH's value, or none.
+    fn assert_bearer(reqs: &[wiremock::Request], expect: bool) {
+        let want = format!("Bearer {}", std::env::var("PATH").unwrap());
+        for r in reqs {
+            let got = r
+                .headers
+                .get("authorization")
+                .map(|v| v.to_str().unwrap().to_owned());
+            if expect {
+                assert_eq!(got.as_deref(), Some(want.as_str()), "{}", r.url);
+            } else {
+                assert_eq!(got, None, "{}", r.url);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn api_key_env_sends_a_bearer_on_gets_and_posts() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"type": "message", "models": [], "data": []})),
+            )
+            .mount(&server)
+            .await;
+        // PATH is always set; the key is its value.
+        let b = backend(&server.uri()).with_api_key_env(Some("PATH".into()));
+        let _ = b.health().await;
+        let _ = b.messages(json!({"messages": [], "max_tokens": 1})).await;
+        let reqs = server.received_requests().await.unwrap();
+        assert!(reqs.iter().any(|r| r.method.as_str() == "GET"));
+        assert!(reqs.iter().any(|r| r.method.as_str() == "POST"));
+        assert_bearer(&reqs, true);
+        server.reset().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"type": "message", "models": [], "data": []})),
+            )
+            .mount(&server)
+            .await;
+        let b = backend(&server.uri()).with_api_key_env(Some("TURBID_TEST_NO_SUCH_KEY_VAR".into()));
+        let _ = b.health().await;
+        let _ = b.messages(json!({"messages": [], "max_tokens": 1})).await;
+        assert_bearer(&server.received_requests().await.unwrap(), false);
+    }
+
+    #[tokio::test]
+    async fn served_context_reads_qes_details_context_length() {
+        let server = ps_mock(json!([
+            {"name": "qe", "model": "qe", "details": {"family": "qwen3", "context_length": 40960}}
+        ]))
+        .await;
+        assert_eq!(
+            with_model(&server.uri(), "qe")
+                .served_context()
+                .await
+                .unwrap(),
+            Some(40960)
         );
     }
 }

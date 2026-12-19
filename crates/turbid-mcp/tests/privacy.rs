@@ -105,6 +105,7 @@ fn resolved(privacy_routing: bool, allow_summaries: bool) -> Resolved {
             enabled: true,
             api_key_env: None,
             trusted_remote: false,
+            ssh: None,
         },
     );
     r.config.features.privacy_routing = privacy_routing;

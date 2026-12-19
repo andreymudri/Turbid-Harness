@@ -1039,6 +1039,8 @@ mod tests {
             busy: 0,
             queued: 0,
             detail: None,
+            tunnel: None,
+            remote: false,
         }
     }
 

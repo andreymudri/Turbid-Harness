@@ -68,6 +68,8 @@ impl Dialect {
             BackendKind::Vllm => Self::Vllm,
             BackendKind::Sglang => Self::Sglang,
             BackendKind::LmStudio => Self::LmStudio,
+            // Both send OpenAI-style function schemas, which vLLM's dialect describes.
+            BackendKind::Openai | BackendKind::Qe => Self::Vllm,
         }
     }
 
