@@ -1,6 +1,9 @@
 //! The ssh tunnel supervisor against a fake `ssh` script: what it runs, how it reports a
 //! failure, that it restarts, that dropping it stops ssh, and the stale-pid cleanup.
 
+// Test helpers outside `#[test]` fns fail loudly on setup errors, as the tests themselves do.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

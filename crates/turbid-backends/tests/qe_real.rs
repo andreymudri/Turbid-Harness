@@ -3,6 +3,9 @@
 //! ignored by default; run it with
 //! `QE_URL=http://127.0.0.1:8090 cargo test -p turbid-backends --test qe_real -- --ignored --nocapture`.
 
+// Test helpers outside `#[test]` fns fail loudly on setup errors, as the tests themselves do.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use serde_json::{Value, json};
 use turbid_backends::backend::Backend as _;
 use turbid_backends::openai::{Flavor, OpenAiBackend};
