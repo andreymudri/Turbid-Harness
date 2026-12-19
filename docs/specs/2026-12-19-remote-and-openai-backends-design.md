@@ -152,8 +152,14 @@ remote host** (for example `http://127.0.0.1:8000`).
   rejected at config load ("the tunnel carries plain HTTP; use http:// in url").
 - **Restart.** When ssh exits, the backend is marked unhealthy with the captured stderr's last
   line as the detail, and ssh is restarted after 1 s, doubling to a 60 s cap, reset after 5
-  minutes up. The same port is reused when free, otherwise a new one is picked and the adapter
-  rebuilt.
+  minutes up. The port is fixed for the backend's life in the daemon (the adapter is not
+  rebuilt); if it stays taken, ssh fails with `ExitOnForwardFailure` and the backend stays
+  unhealthy with that detail until it frees up.
+- **Stale tunnels.** The daemon writes its ssh children's pids to `tunnels.pid` in its data
+  directory and, at start, kills any listed pid whose `/proc/<pid>/cmdline` starts with `ssh`
+  and contains `-L 127.0.0.1:` (a daemon that crashed leaves no forward behind). Instances are
+  keyed by `server_key`, which now includes `ssh`, so a tunnelled `http://127.0.0.1:8000` never
+  shares an instance with a local one.
 - **Health.** The existing 10 s health poller covers tunnelled backends through the forward;
   until the first health check succeeds the backend counts as not checked (healthy, per
   `routing.rs:604`), and a failure falls back as today.
@@ -173,10 +179,11 @@ remote host** (for example `http://127.0.0.1:8000`).
   (`crates/turbid-daemon/src/state.rs:428-460`) pause only schedulers of on-machine backends,
   so MCP-tool work queued for a remote backend keeps running.
 - **Busy.** A local target counts as busy when all its `slots` are taken and its queue has
-  waiting work. `available` returns false for a busy target **only if** a later local target in
-  the same candidate list is available and not busy; otherwise the request queues on the busy
-  one as today. This makes "qe on the desktop, then the DGX" spill over without starving a
-  single-backend route.
+  waiting work. A new `RouteView::busy` (default `false`) lets the router, after the
+  availability step, move busy local targets behind the first local target that is not busy,
+  keeping their order; with no free local target the order is unchanged and the request queues
+  as today. Busy targets stay in the fallback list. This makes "qe on the desktop, then the
+  DGX" spill over without starving a single-backend route.
 - **Traces.** A skip records why (`paused`, `busy`, `unhealthy`) in the trace's routing
   reason, so `turbid why` explains a spill to the remote box.
 
@@ -198,7 +205,8 @@ remote host** (for example `http://127.0.0.1:8000`).
 
 ### 7. Observability
 
-- Each trace gets `backend_location`: `local`, `remote` or `ssh`.
+- A local trace's routing reason names where the backend runs when it is not on this machine
+  (`…on <host>` or `…via ssh <destination>`); no new trace column.
 - The dashboard's backend list shows `via ssh <destination>` and the tunnel state
   (`up`, `restarting in Ns`, `ssh not found`).
 - Translation problems (malformed tool-call JSON, unknown `finish_reason`) go through the
