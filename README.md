@@ -60,6 +60,14 @@ What M3 adds:
 - **vLLM, SGLang and LM Studio** backends (kinds `vllm`, `sglang` and `lm-studio`), found by
   `turbid init` on their default ports.
 
+- **qe and OpenAI-compatible backends** (kinds `qe` and `openai`): our own engine, qe, and any
+  server with OpenAI's `/v1/chat/completions` (TensorRT-LLM, NIM...), translated to and from
+  Anthropic Messages so the stream guard and escalation apply.
+- **Remote GPU boxes** (a DGX Spark, a datacenter server): `api_key_env` for every kind, an
+  optional `ssh` tunnel the daemon keeps up, and a GPU pause that holds only backends on this
+  machine, so work spills over to the remote box while a game holds your GPU
+  ([docs/configuration.md](docs/configuration.md#remote-gpu-boxes-and-qe)).
+
 - **Quality gates** (opt-in, `turbid run --gates`): hooks hold Claude Code (or the local model)
   to a task's files and estimate, refuse edits to existing tests and lint configs, block test
   skips and suppressions without a reason, run your checks and tests before it may stop, and

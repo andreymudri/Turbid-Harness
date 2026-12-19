@@ -650,3 +650,156 @@ fn an_incomplete_incident_fixture_fails_naming_itself() {
     assert!(e.contains("request, backend, expect"), "{e}");
     assert!(e.contains("turbid improve"), "{e}");
 }
+
+// ---------------------------------------------------------------------------------------
+// The same answers from an OpenAI-compatible backend
+
+/// The fixture's Anthropic SSE answer as OpenAI chat-completion chunks, the way an
+/// OpenAI-compatible server would stream it.
+fn to_openai_sse(frames: &[(String, Value)]) -> String {
+    let mut out = String::new();
+    let mut push = |v: Value| out.push_str(&format!("data: {v}\n\n"));
+    let mut kinds: std::collections::BTreeMap<u64, (String, u64)> = Default::default();
+    let mut tools = 0u64;
+    let chunk = |delta: Value| json!({"id": "c1", "choices": [{"index": 0, "delta": delta, "finish_reason": null}]});
+    for (event, data) in frames {
+        match event.as_str() {
+            "content_block_start" => {
+                let i = data["index"].as_u64().unwrap();
+                let block = &data["content_block"];
+                let kind = block["type"].as_str().unwrap().to_owned();
+                if kind == "tool_use" {
+                    push(chunk(
+                        json!({"tool_calls": [{"index": tools, "id": block["id"], "type": "function",
+                        "function": {"name": block["name"], "arguments": ""}}]}),
+                    ));
+                    kinds.insert(i, (kind, tools));
+                    tools += 1;
+                } else {
+                    kinds.insert(i, (kind, 0));
+                }
+            }
+            "content_block_delta" => {
+                let i = data["index"].as_u64().unwrap();
+                let d = &data["delta"];
+                match d["type"].as_str().unwrap() {
+                    "text_delta" => push(chunk(json!({"content": d["text"]}))),
+                    "thinking_delta" => push(chunk(json!({"reasoning_content": d["thinking"]}))),
+                    "input_json_delta" => {
+                        let tool = kinds[&i].1;
+                        push(chunk(json!({"tool_calls": [{"index": tool,
+                            "function": {"arguments": d["partial_json"]}}]})));
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                let finish = match data["delta"]["stop_reason"].as_str() {
+                    Some("tool_use") => "tool_calls",
+                    Some("max_tokens") => "length",
+                    _ => "stop",
+                };
+                push(
+                    json!({"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}),
+                );
+                let out_tokens = data["usage"]["output_tokens"].as_u64().unwrap_or(1);
+                push(
+                    json!({"id": "c1", "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": out_tokens}}),
+                );
+            }
+            _ => {}
+        }
+    }
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
+/// The `type` of each content block an SSE answer opens, in order.
+fn block_types(frames: &[(String, Value)]) -> Vec<String> {
+    frames
+        .iter()
+        .filter(|(e, _)| e == "content_block_start")
+        .map(|(_, d)| d["content_block"]["type"].as_str().unwrap_or("").to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_local_fixtures_replay_through_an_openai_backend() {
+    let mut failures = Vec::new();
+    let mut ran = 0;
+    for file in fixture_files() {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        let Ok(f) = parse(&file) else { continue };
+        let Answer::Sse(answer) = &f.backend.answer else {
+            continue;
+        };
+        if f.backend.kind != "local"
+            || f.backend.status != 200
+            || f.expect.verdict.as_deref() != Some("ok")
+            || answer.iter().any(|(e, _)| e == "ping" || e == "error")
+        {
+            continue;
+        }
+        ran += 1;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "m"}]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(to_openai_sse(answer), "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+        let anthropic = anthropic_mock(&f).await;
+        let toml = config(&f, &server.uri(), &anthropic.uri())
+            .replace("kind = \"ollama\"", "kind = \"openai\"")
+            .replace("model = \"qwen3:8b\"", "model = \"m\"");
+        let d = start(&toml).await;
+        let result = async {
+            let mut r = reqwest::Client::new()
+                .post(format!("{}{}", d.base, f.path))
+                .header("authorization", format!("Bearer {}", d.token));
+            for (k, v) in &f.headers {
+                r = r.header(k.as_str(), v.as_str());
+            }
+            let resp = r.json(&f.body).send().await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let body = resp.text().await.map_err(|e| e.to_string())?;
+            if status != 200 {
+                return Err(format!("status {status}: {body}"));
+            }
+            let got = frames(&body);
+            let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+            if names.first() != Some(&"message_start") || names.last() != Some(&"message_stop") {
+                return Err(format!("events {names:?}: {body}"));
+            }
+            if block_types(&got) != block_types(answer) {
+                return Err(format!(
+                    "blocks {:?}, expected {:?}",
+                    block_types(&got),
+                    block_types(answer)
+                ));
+            }
+            let (verdict, target) = d.trace().await?;
+            if verdict != "ok" || target != "local:qwen" {
+                return Err(format!("verdict {verdict} target {target}"));
+            }
+            if posts(&server, "/v1/chat/completions").await.len() != 1 {
+                return Err("the backend did not get exactly one request".into());
+            }
+            Ok(())
+        }
+        .await;
+        d.stop().await;
+        match result {
+            Ok(()) => eprintln!("openai conformance {name}: ok"),
+            Err(e) => failures.push(format!("{name}: {e}")),
+        }
+    }
+    assert!(ran >= 3, "only {ran} fixtures were eligible");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
