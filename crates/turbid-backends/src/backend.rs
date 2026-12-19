@@ -210,20 +210,26 @@ pub fn from_config_with_key_env(
     use turbid_core::config::BackendKind;
     let url = trim_url(&cfg.url);
     Ok(match cfg.kind {
-        BackendKind::Ollama => std::sync::Arc::new(crate::ollama::OllamaBackend::new(
-            name,
-            url,
-            cfg.model.clone(),
-            cfg.context,
-            cfg.slots,
-        )?),
-        BackendKind::LlamaCpp => std::sync::Arc::new(crate::llamacpp::LlamaCppBackend::new(
-            name,
-            url,
-            cfg.model.clone(),
-            cfg.context,
-            cfg.slots,
-        )?),
+        BackendKind::Ollama => std::sync::Arc::new(
+            crate::ollama::OllamaBackend::new(
+                name,
+                url,
+                cfg.model.clone(),
+                cfg.context,
+                cfg.slots,
+            )?
+            .with_api_key_env(cfg.api_key_env.clone()),
+        ),
+        BackendKind::LlamaCpp => std::sync::Arc::new(
+            crate::llamacpp::LlamaCppBackend::new(
+                name,
+                url,
+                cfg.model.clone(),
+                cfg.context,
+                cfg.slots,
+            )?
+            .with_api_key_env(cfg.api_key_env.clone()),
+        ),
         BackendKind::Anthropic => std::sync::Arc::new(
             crate::anthropic::AnthropicBackend::from_env(name, url, api_key_env)?,
         ),
@@ -251,6 +257,21 @@ fn compat(
         cfg.slots,
         cfg.api_key_env.clone(),
     )?))
+}
+
+/// `req` with `Authorization: Bearer <key>` when `api_key_env` names a set, non-empty
+/// variable. The key is never logged.
+pub(crate) fn bearer(
+    req: reqwest::RequestBuilder,
+    api_key_env: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match api_key_env
+        .and_then(|var| std::env::var(var).ok())
+        .filter(|k| !k.is_empty())
+    {
+        Some(k) => req.bearer_auth(k),
+        None => req,
+    }
 }
 
 /// `url` without trailing slashes.
