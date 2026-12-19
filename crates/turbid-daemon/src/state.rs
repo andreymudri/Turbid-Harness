@@ -47,6 +47,8 @@ pub(crate) struct Shared {
     pub instances: Mutex<BTreeMap<String, Arc<dyn Backend>>>,
     /// One scheduler per server identity, created on first use.
     pub schedulers: Mutex<BTreeMap<String, Arc<Scheduler>>>,
+    /// Keys of schedulers for backends not on this machine: the GPU pause leaves them alone.
+    pub remote_keys: Mutex<std::collections::HashSet<String>>,
     /// Configs resolved for the repos requests came from (`InferRequest::repo_dir`).
     pub repo_configs: Mutex<HashMap<RepoKey, Arc<Resolved>>>,
     pub traces: Mutex<TraceStore>,
@@ -226,6 +228,7 @@ impl Shared {
             backends: RwLock::new(injected.unwrap_or_default()),
             instances: Mutex::new(BTreeMap::new()),
             schedulers: Mutex::new(BTreeMap::new()),
+            remote_keys: Mutex::new(std::collections::HashSet::new()),
             repo_configs: Mutex::new(HashMap::new()),
             traces: Mutex::new(traces),
             events,
@@ -427,22 +430,27 @@ impl Shared {
         let _ = self.events.send(event);
     }
 
-    /// The scheduler for the server identified by `key`, created with `slots` and the
-    /// current GPU pause applied.
-    pub fn scheduler(&self, key: &str, slots: u32) -> Arc<Scheduler> {
+    /// The scheduler for the server identified by `key`, created with `slots` and, for a
+    /// server on this machine (`on_machine`), the current GPU pause applied.
+    pub fn scheduler(&self, key: &str, slots: u32, on_machine: bool) -> Arc<Scheduler> {
         let mut map = lock(&self.schedulers);
         if let Some(s) = map.get(key) {
             return s.clone();
         }
         let s = Scheduler::new(slots);
-        if let Some(reason) = lock(&self.gpu_paused).clone() {
-            s.pause(reason);
+        if on_machine {
+            if let Some(reason) = lock(&self.gpu_paused).clone() {
+                s.pause(reason);
+            }
+        } else {
+            lock(&self.remote_keys).insert(key.to_owned());
         }
         map.insert(key.to_owned(), s.clone());
         s
     }
 
-    /// Pauses (`Some`) or resumes (`None`) every scheduler and broadcasts the change.
+    /// Pauses (`Some`) or resumes (`None`) the schedulers of servers on this machine and
+    /// broadcasts the change.
     pub fn set_gpu_pause(&self, reason: Option<String>) {
         let mut current = lock(&self.gpu_paused);
         if *current == reason {
@@ -450,7 +458,12 @@ impl Shared {
         }
         *current = reason.clone();
         drop(current);
-        let scheds: Vec<_> = lock(&self.schedulers).values().cloned().collect();
+        let remote = lock(&self.remote_keys).clone();
+        let scheds: Vec<_> = lock(&self.schedulers)
+            .iter()
+            .filter(|(k, _)| !remote.contains(*k))
+            .map(|(_, s)| s.clone())
+            .collect();
         match reason {
             Some(r) => {
                 for s in &scheds {
@@ -680,6 +693,24 @@ impl Drop for InflightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_gpu_pause_leaves_remote_schedulers_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = turbid_core::paths::Paths::under(dir.path().to_path_buf());
+        let shared = Shared::new(paths, dir.path(), Some(BTreeMap::new()), None).unwrap();
+        let local = shared.scheduler("local", 1, true);
+        let remote = shared.scheduler("remote", 1, false);
+        shared.set_gpu_pause(Some("a game holds the GPU".into()));
+        assert!(local.paused().is_some());
+        assert!(remote.paused().is_none());
+        let late_remote = shared.scheduler("late", 1, false);
+        let late_local = shared.scheduler("late-local", 1, true);
+        assert!(late_remote.paused().is_none(), "created while paused");
+        assert!(late_local.paused().is_some());
+        shared.set_gpu_pause(None);
+        assert!(local.paused().is_none());
+    }
 
     #[test]
     fn server_key_tells_a_tunnel_from_a_local_server() {

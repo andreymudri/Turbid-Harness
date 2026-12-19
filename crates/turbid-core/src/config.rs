@@ -644,6 +644,27 @@ impl BackendConfig {
         None
     }
 
+    /// Where the server runs when it is not on this machine, for a routing reason:
+    /// `via ssh <dest>` or `on <host>`; `None` on this machine (and for `anthropic`).
+    pub fn location(&self) -> Option<String> {
+        if self.kind == BackendKind::Anthropic {
+            return None;
+        }
+        if let Some(dest) = &self.ssh {
+            return Some(format!("via ssh {dest}"));
+        }
+        if url_is_loopback(&self.url) {
+            return None;
+        }
+        let rest = self
+            .url
+            .split_once("://")
+            .map_or(self.url.as_str(), |(_, r)| r);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        Some(format!("on {host}"))
+    }
+
     /// Whether requests to this backend stay on this machine's GPU: a loopback or `unix:`
     /// URL and no `ssh` tunnel. The GPU pause applies only to these.
     pub fn on_this_machine(&self) -> bool {
@@ -1511,6 +1532,17 @@ mod tests {
         assert_eq!(c.backends["q"].kind, BackendKind::Qe);
         assert_eq!(c.backends["d"].ssh.as_deref(), Some("dgx"));
         assert_eq!(c.backends["a"].ssh, None);
+    }
+
+    #[test]
+    fn location_names_the_host_or_the_tunnel() {
+        let local = backend(BackendKind::Qe, "http://127.0.0.1:8090", None);
+        assert_eq!(local.location(), None);
+        let lan = backend(BackendKind::Vllm, "http://user:pw@10.0.0.2:8000/v1", None);
+        assert_eq!(lan.location().as_deref(), Some("on 10.0.0.2:8000"));
+        let mut tunnel = local.clone();
+        tunnel.ssh = Some("dgx".into());
+        assert_eq!(tunnel.location().as_deref(), Some("via ssh dgx"));
     }
 
     #[test]

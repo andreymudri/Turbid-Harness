@@ -19,7 +19,7 @@
 //!    dropped (rule `privacy`); nothing left is [`RouteError::PrivacyBlocked`];
 //! 8. nothing left is [`RouteError::NoTarget`].
 
-use crate::config::{Config, Mode};
+use crate::config::{BackendConfig, Config, Mode};
 use crate::types::{RequestClass, Target, TargetKind};
 
 pub struct RouteInput<'a> {
@@ -43,6 +43,12 @@ pub trait RouteView {
     fn sticky(&self, session: &str, class: RequestClass) -> Option<Target>;
     /// The pin for `session`, or the global pin when `session` is `None`.
     fn pin(&self, session: Option<&str>) -> Option<Target>;
+    /// A local target whose slots are all taken with work waiting: it goes behind a local
+    /// target that is free.
+    fn busy(&self, t: &Target) -> bool {
+        let _ = t;
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +284,26 @@ pub fn decide(
         }
     }
 
+    // (7b) busy: a busy local target first goes behind the free local targets, keeping
+    // order; with no free local target the order stays and the request queues.
+    if !pinned
+        && candidates
+            .first()
+            .is_some_and(|t| t.kind == TargetKind::Local && view.busy(t))
+        && candidates
+            .iter()
+            .any(|t| t.kind == TargetKind::Local && !view.busy(t))
+    {
+        let (busy, free): (Vec<Target>, Vec<Target>) = candidates
+            .drain(..)
+            .partition(|t| t.kind == TargetKind::Local && view.busy(t));
+        for t in &busy {
+            notes.push(format!("{t} moved back: busy"));
+        }
+        candidates = free;
+        candidates.extend(busy);
+    }
+
     // (8) nothing left
     if candidates.is_empty() {
         let detail = if skipped.is_empty() {
@@ -290,7 +316,15 @@ pub fn decide(
 
     let target = candidates.remove(0);
     notes.extend(skipped);
-    notes.push(format!("using {target}"));
+    match cfg
+        .backends
+        .get(&target.name)
+        .filter(|_| target.kind == TargetKind::Local)
+        .and_then(BackendConfig::location)
+    {
+        Some(at) => notes.push(format!("using {target} ({at})")),
+        None => notes.push(format!("using {target}")),
+    }
     Ok(Decision {
         target,
         fallbacks: candidates,
@@ -316,6 +350,7 @@ mod tests {
         quota: Option<f64>,
         sticky: HashMap<(String, RequestClass), Target>,
         pins: HashMap<Option<String>, Target>,
+        busy: HashSet<Target>,
     }
 
     impl View {
@@ -340,6 +375,9 @@ mod tests {
         }
         fn pin(&self, session: Option<&str>) -> Option<Target> {
             self.pins.get(&session.map(str::to_owned)).cloned()
+        }
+        fn busy(&self, target: &Target) -> bool {
+            self.busy.contains(target)
         }
     }
 
@@ -385,6 +423,56 @@ mod tests {
             model: "claude-haiku-4-5",
             private: false,
         }
+    }
+
+    fn two_locals() -> Config {
+        Config {
+            routes: vec![route(
+                &[RequestClass::Auxiliary],
+                None,
+                &["local:qe", "local:dgx", "claude:haiku"],
+            )],
+            ..Config::default()
+        }
+    }
+
+    fn both_pass() -> View {
+        View::default()
+            .passing("local:qe", RequestClass::Auxiliary)
+            .passing("local:dgx", RequestClass::Auxiliary)
+    }
+
+    #[test]
+    fn a_busy_local_target_goes_behind_a_free_one() {
+        let mut view = both_pass();
+        view.busy.insert(t("local:qe"));
+        let d = decide(&two_locals(), &input(RequestClass::Auxiliary), &view).unwrap();
+        assert_eq!(d.target, t("local:dgx"));
+        assert_eq!(d.fallbacks, vec![t("claude:haiku"), t("local:qe")]);
+        assert!(
+            d.reason.contains("local:qe moved back: busy"),
+            "{}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn busy_targets_keep_their_order_without_a_free_local() {
+        let mut view = both_pass();
+        view.busy.insert(t("local:qe"));
+        view.busy.insert(t("local:dgx"));
+        let d = decide(&two_locals(), &input(RequestClass::Auxiliary), &view).unwrap();
+        assert_eq!(d.target, t("local:qe"));
+        assert!(!d.reason.contains("moved back"));
+        let mut view = both_pass();
+        view.busy.insert(t("local:qe"));
+        view.down.insert(t("local:dgx"));
+        let d = decide(&two_locals(), &input(RequestClass::Auxiliary), &view).unwrap();
+        assert_eq!(
+            d.target,
+            t("local:qe"),
+            "the free one is unavailable: queue"
+        );
     }
 
     #[test]
