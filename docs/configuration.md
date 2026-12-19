@@ -81,7 +81,7 @@ Every capability is a toggle (ADR-015). A feature that is off costs nothing at r
 | --- | --- | --- |
 | `local_agents` | `true` | `local_explore` / `local_review` and the delegation guidance |
 | `repo_trust` | `true` | Gate repo-file keys behind `turbid trust` |
-| `gpu_scheduler` | `true` | Priority queue per backend; pause while another process holds the GPU |
+| `gpu_scheduler` | `true` | Priority queue per backend; pause backends on this machine while another process holds the GPU |
 | `privacy_routing` | `false` | Keep `privacy.local_only` content local (M2) |
 | `cache_sticky` | `true` | Prefer the backend that already holds the prompt cache |
 | `quota_routing` | `true` | Take subscription quota into account (M2) |
@@ -105,14 +105,60 @@ No backends by default; `turbid init` writes one for the server it finds.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `kind` | required | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` (`lmstudio` is accepted too) or `anthropic` |
+| `kind` | required | `ollama`, `llama-cpp`, `vllm`, `sglang`, `lm-studio` (`lmstudio` is accepted too), `openai` (any server with OpenAI's `/v1/chat/completions`), `qe` (our own engine) or `anthropic` |
 | `url` | required | `http://` or `https://` base URL of the server |
 | `model` | none | Model name the server should use |
 | `context` | none | Context window in tokens. Unset, Turbid follows what the server serves (Ollama `/api/ps`, llama.cpp `/props`); set, it caps Turbid at the smaller of it and the served window. See [reliability.md](reliability.md#served-context-and-truncation) |
-| `slots` | `1` | How many requests it runs at once (at least 1) |
+| `slots` | `1` | How many requests it runs at once (at least 1; `qe` serves one at a time, so 1) |
 | `enabled` | `true` | Set `false` to keep a backend declared but unused |
-| `api_key_env` | none | `vllm`, `sglang`, `lm-studio`: environment variable whose value is sent as `Authorization: Bearer <key>` (nothing when unset or empty) |
-| `trusted_remote` | `false` | A backend on another host that you control. Local-only content never goes to a backend that leaves this machine: an `anthropic` backend, an Ollama cloud model (`:cloud`, `-cloud`), or a URL that is not `localhost`, a loopback address or `unix:`. Set it to `true` to let local-only content go to such a host anyway; it does not apply to cloud models |
+| `api_key_env` | none | Every kind but `anthropic`: environment variable whose value is sent as `Authorization: Bearer <key>` on every request, health checks included (nothing when unset or empty) |
+| `trusted_remote` | `false` | A backend on another host that you control. Local-only content never goes to a backend that leaves this machine: an `anthropic` backend, an Ollama cloud model (`:cloud`, `-cloud`), or a URL that is not `localhost`, a loopback address or `unix:`. A backend with `ssh` counts as another host too. Set it to `true` to let local-only content go to such a host anyway; it does not apply to cloud models |
+| `ssh` | none | Reach the server through an SSH tunnel: `user@host` or a `Host` alias from `~/.ssh/config`. The daemon runs `ssh -N -L` (no password prompts: use a key or an agent) and restarts it when it drops; `url` is then the server's `http://` address as seen from that host. See [Remote GPU boxes and qe](#remote-gpu-boxes-and-qe) |
+
+#### Remote GPU boxes and qe
+
+`qe` and `openai` backends speak OpenAI's chat completions: Turbid translates each request
+and the streamed answer to and from Anthropic Messages, so the stream guard, escalation and
+traces work as with any other backend. Images are not accepted, and thinking is not
+requested. With no `model`, an `openai` backend uses the first model `/v1/models` lists; a
+`qe` backend uses `qe`.
+
+A backend is *on this machine* when its URL is `localhost`, a loopback address or `unix:`
+and it has no `ssh`. Only those are held while another program uses the GPU
+(`features.gpu_scheduler`): a DGX or any other box keeps serving while you game. When the
+first local target of a route is paused or busy (all slots taken, work waiting), the router
+moves on to the next local target in the route, and `turbid why` names where it went
+(`using local:dgx (via ssh dgx)`).
+
+```toml
+# qe on this machine
+[backends.qe]
+kind = "qe"
+url = "http://127.0.0.1:11500"
+
+# vLLM on a DGX Spark, reached through ssh; the port stays closed on the network
+[backends.dgx]
+kind = "vllm"
+url = "http://127.0.0.1:8000"     # as seen from the DGX
+ssh = "dgx"                        # a Host in ~/.ssh/config
+model = "Qwen/Qwen3-32B"
+slots = 8
+trusted_remote = true              # your box: local-only content may go there
+
+# a datacenter server with an OpenAI-compatible API and a key
+[backends.h100]
+kind = "openai"
+url = "https://gpu.example.com"
+api_key_env = "H100_API_KEY"
+slots = 16
+
+[[routes]]
+match.class = ["auxiliary", "compaction"]
+to = ["local:qe", "local:dgx", "claude:haiku"]
+```
+
+`turbid doctor` checks each one: remote backends with their round-trip time, a 401 or 403
+asking for `api_key_env`, and tunnelled backends through the running daemon (start it first).
 
 ### `[[routes]]`
 
@@ -365,7 +411,9 @@ Beyond the schema, a loaded config is checked for:
 - route targets that are empty, or that name a `local:<backend>` not in `backends`;
 - agents whose `backend` is not in `backends`;
 - `slots` of 0;
-- backend URLs that are not `http://` or `https://`;
+- backend URLs that are not `http://` or `https://`, an `https://` URL with `ssh` (the tunnel
+  carries plain HTTP), an `ssh` that is empty or starts with `-`, and a `qe` backend with
+  `slots` above 1;
 - `max_steps` outside 1 to 64;
 - agent tools outside `read`, `grep`, `glob`, `list`, `vault_search`;
 - a `pin` that names a `local:<backend>` not in `backends`;

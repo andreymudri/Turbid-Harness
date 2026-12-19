@@ -260,6 +260,14 @@ pub struct BackendStatus {
     pub busy: u32,
     pub queued: u32,
     pub detail: Option<String>,
+    /// For a backend with `ssh`: `via ssh <dest>: up`, `…: starting` or
+    /// `…: restarting in Ns: <ssh's last error line>`.
+    #[serde(default)]
+    pub tunnel: Option<String>,
+    /// Not on this machine's GPU (another host or an ssh tunnel): the GPU pause does not
+    /// hold it.
+    #[serde(default)]
+    pub remote: bool,
 }
 
 /// A non-streaming Anthropic Messages request for a named local backend.

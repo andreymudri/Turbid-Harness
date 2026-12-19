@@ -1920,6 +1920,7 @@ mod tests {
             enabled: true,
             api_key_env: None,
             trusted_remote: false,
+            ssh: None,
         }
     }
 
@@ -2252,6 +2253,7 @@ mod chat_launch_tests {
                             enabled: true,
                             api_key_env: None,
                             trusted_remote: false,
+                            ssh: None,
                         },
                     );
                 }),
@@ -2290,6 +2292,7 @@ mod chat_launch_tests {
                     enabled: true,
                     api_key_env: None,
                     trusted_remote: false,
+                    ssh: None,
                 },
             );
         });
@@ -2328,6 +2331,7 @@ mod chat_launch_tests {
                     enabled: true,
                     api_key_env: None,
                     trusted_remote: false,
+                    ssh: None,
                 },
             );
         });
@@ -2373,6 +2377,7 @@ mod chat_launch_tests {
                     enabled: true,
                     api_key_env: None,
                     trusted_remote: false,
+                    ssh: None,
                 },
             );
         });

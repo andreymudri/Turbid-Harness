@@ -47,6 +47,12 @@ pub(crate) struct Shared {
     pub instances: Mutex<BTreeMap<String, Arc<dyn Backend>>>,
     /// One scheduler per server identity, created on first use.
     pub schedulers: Mutex<BTreeMap<String, Arc<Scheduler>>>,
+    /// The ssh tunnels of backends with `ssh`, by [`server_key`].
+    pub tunnels: Mutex<BTreeMap<String, Arc<crate::tunnel::Tunnel>>>,
+    /// The ssh program tunnels run (`ssh` from PATH; tests point it at a fake).
+    pub ssh_binary: RwLock<PathBuf>,
+    /// Keys of schedulers for backends not on this machine: the GPU pause leaves them alone.
+    pub remote_keys: Mutex<std::collections::HashSet<String>>,
     /// Configs resolved for the repos requests came from (`InferRequest::repo_dir`).
     pub repo_configs: Mutex<HashMap<RepoKey, Arc<Resolved>>>,
     pub traces: Mutex<TraceStore>,
@@ -163,6 +169,9 @@ pub(crate) fn is_trusted(paths: &Paths, file: &Path) -> bool {
 
 /// The physical server a backend config points at: kind, URL and model. Injected test
 /// backends are identified by name.
+/// The file, in the data directory, listing the pids of the daemon's ssh tunnels.
+pub const TUNNELS_PID: &str = "tunnels.pid";
+
 pub(crate) fn server_key(injected: bool, name: &str, cfg: Option<&BackendConfig>) -> String {
     match cfg {
         Some(b) if !injected => {
@@ -170,8 +179,12 @@ pub(crate) fn server_key(injected: bool, name: &str, cfg: Option<&BackendConfig>
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_else(|| format!("{:?}", b.kind));
+            let tunnel = b
+                .ssh
+                .as_deref()
+                .map_or_else(String::new, |d| format!("|ssh:{d}"));
             format!(
-                "{kind}|{}|{}",
+                "{kind}|{}|{}{tunnel}",
                 b.url.trim_end_matches('/'),
                 b.model.as_deref().unwrap_or("")
             )
@@ -222,6 +235,9 @@ impl Shared {
             backends: RwLock::new(injected.unwrap_or_default()),
             instances: Mutex::new(BTreeMap::new()),
             schedulers: Mutex::new(BTreeMap::new()),
+            remote_keys: Mutex::new(std::collections::HashSet::new()),
+            tunnels: Mutex::new(BTreeMap::new()),
+            ssh_binary: RwLock::new(PathBuf::from("ssh")),
             repo_configs: Mutex::new(HashMap::new()),
             traces: Mutex::new(traces),
             events,
@@ -304,16 +320,55 @@ impl Shared {
     }
 
     /// The instance serving backend `name` as `cfg` describes it, built on first use and
-    /// shared with every other config naming the same server.
+    /// shared with every other config naming the same server. A backend with `ssh` gets its
+    /// tunnel started here and talks to the forwarded port.
     pub fn instance(&self, name: &str, cfg: &BackendConfig) -> anyhow::Result<Arc<dyn Backend>> {
         let key = server_key(false, name, Some(cfg));
         let mut pool = lock(&self.instances);
         if let Some(b) = pool.get(&key) {
             return Ok(b.clone());
         }
-        let b = turbid_backends::backend::from_config(name, cfg)?;
+        let b = match &cfg.ssh {
+            Some(dest) => {
+                let tunnel = self.tunnel(&key, dest, &cfg.url)?;
+                let mut via = cfg.clone();
+                via.url = tunnel.local_url();
+                turbid_backends::backend::from_config(name, &via)?
+            }
+            None => turbid_backends::backend::from_config(name, cfg)?,
+        };
         pool.insert(key, b.clone());
         Ok(b)
+    }
+
+    /// The running tunnel for `key`, started when there is none.
+    fn tunnel(
+        &self,
+        key: &str,
+        dest: &str,
+        url: &str,
+    ) -> anyhow::Result<Arc<crate::tunnel::Tunnel>> {
+        let mut tunnels = lock(&self.tunnels);
+        if let Some(t) = tunnels.get(key) {
+            return Ok(t.clone());
+        }
+        let t = Arc::new(crate::tunnel::Tunnel::start_with(
+            read(&self.ssh_binary).clone(),
+            dest,
+            url,
+            self.paths.data_dir.join(TUNNELS_PID),
+            crate::tunnel::FIRST_BACKOFF,
+        )?);
+        tunnels.insert(key.to_owned(), t.clone());
+        Ok(t)
+    }
+
+    /// The tunnel state of backend `name`, when it has `ssh` and its tunnel runs.
+    pub fn tunnel_state(&self, name: &str) -> Option<crate::tunnel::TunnelState> {
+        let cfg = self.config();
+        let b = cfg.backends.get(name).filter(|b| b.ssh.is_some())?;
+        let key = server_key(false, name, Some(b));
+        lock(&self.tunnels).get(&key).map(|t| t.state())
     }
 
     /// Points the daemon's own backends at the instances for `cfg` (enabled ones only);
@@ -343,6 +398,24 @@ impl Shared {
             }
         }
         *write(&self.backends) = built;
+        // Stop tunnels no enabled backend names any more, in this config or in a repo's
+        // cached one (a request may be using it), and forget their instances.
+        let repos: Vec<Arc<Resolved>> = lock(&self.repo_configs).values().cloned().collect();
+        let keep: std::collections::HashSet<String> = std::iter::once(&cfg.backends)
+            .chain(repos.iter().map(|r| &r.config.backends))
+            .flatten()
+            .filter(|(_, b)| b.enabled && b.ssh.is_some())
+            .map(|(n, b)| server_key(false, n, Some(b)))
+            .collect();
+        let gone: Vec<String> = lock(&self.tunnels)
+            .keys()
+            .filter(|k| !keep.contains(*k))
+            .cloned()
+            .collect();
+        for key in gone {
+            lock(&self.tunnels).remove(&key);
+            lock(&self.instances).remove(&key);
+        }
         let mut health = lock(&self.health);
         for (name, h) in failed {
             health.insert(name, h);
@@ -423,22 +496,27 @@ impl Shared {
         let _ = self.events.send(event);
     }
 
-    /// The scheduler for the server identified by `key`, created with `slots` and the
-    /// current GPU pause applied.
-    pub fn scheduler(&self, key: &str, slots: u32) -> Arc<Scheduler> {
+    /// The scheduler for the server identified by `key`, created with `slots` and, for a
+    /// server on this machine (`on_machine`), the current GPU pause applied.
+    pub fn scheduler(&self, key: &str, slots: u32, on_machine: bool) -> Arc<Scheduler> {
         let mut map = lock(&self.schedulers);
         if let Some(s) = map.get(key) {
             return s.clone();
         }
         let s = Scheduler::new(slots);
-        if let Some(reason) = lock(&self.gpu_paused).clone() {
-            s.pause(reason);
+        if on_machine {
+            if let Some(reason) = lock(&self.gpu_paused).clone() {
+                s.pause(reason);
+            }
+        } else {
+            lock(&self.remote_keys).insert(key.to_owned());
         }
         map.insert(key.to_owned(), s.clone());
         s
     }
 
-    /// Pauses (`Some`) or resumes (`None`) every scheduler and broadcasts the change.
+    /// Pauses (`Some`) or resumes (`None`) the schedulers of servers on this machine and
+    /// broadcasts the change.
     pub fn set_gpu_pause(&self, reason: Option<String>) {
         let mut current = lock(&self.gpu_paused);
         if *current == reason {
@@ -446,7 +524,12 @@ impl Shared {
         }
         *current = reason.clone();
         drop(current);
-        let scheds: Vec<_> = lock(&self.schedulers).values().cloned().collect();
+        let remote = lock(&self.remote_keys).clone();
+        let scheds: Vec<_> = lock(&self.schedulers)
+            .iter()
+            .filter(|(k, _)| !remote.contains(*k))
+            .map(|(_, s)| s.clone())
+            .collect();
         match reason {
             Some(r) => {
                 for s in &scheds {
@@ -485,6 +568,14 @@ impl Shared {
             busy: sched.as_ref().map_or(0, |s| s.busy()),
             queued: sched.as_ref().map_or(0, |s| s.queued()),
             detail,
+            tunnel: cfg.ssh.as_ref().map(|dest| {
+                // Tunnels are keyed as the instances are, whatever `injected` says.
+                let state = lock(&self.tunnels)
+                    .get(&server_key(false, name, Some(cfg)))
+                    .map_or_else(|| "not started".to_owned(), |t| t.state().describe());
+                format!("via ssh {dest}: {state}")
+            }),
+            remote: !cfg.on_this_machine(),
         }
     }
 
@@ -670,5 +761,168 @@ impl Drop for InflightGuard {
     fn drop(&mut self) {
         self.0.inflight.fetch_sub(1, Ordering::SeqCst);
         self.0.touch();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_gpu_pause_leaves_remote_schedulers_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = turbid_core::paths::Paths::under(dir.path().to_path_buf());
+        let shared = Shared::new(paths, dir.path(), Some(BTreeMap::new()), None).unwrap();
+        let local = shared.scheduler("local", 1, true);
+        let remote = shared.scheduler("remote", 1, false);
+        shared.set_gpu_pause(Some("a game holds the GPU".into()));
+        assert!(local.paused().is_some());
+        assert!(remote.paused().is_none());
+        let late_remote = shared.scheduler("late", 1, false);
+        let late_local = shared.scheduler("late-local", 1, true);
+        assert!(late_remote.paused().is_none(), "created while paused");
+        assert!(late_local.paused().is_some());
+        shared.set_gpu_pause(None);
+        assert!(local.paused().is_none());
+    }
+
+    /// A fake `ssh` that forwards the `-L` port to `target_port` on this machine, whatever
+    /// host the arguments name, so a request can only arrive through it.
+    fn forwarding_ssh(dir: &Path, target_port: u16) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.join("ssh");
+        let body = format!(
+            r#"#!/bin/sh
+port=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-L" ]; then port="${{a#127.0.0.1:}}"; port="${{port%%:*}}"; fi
+  prev="$a"
+done
+exec python3 -c '
+import socket, sys, threading
+lp, tp = int(sys.argv[1]), int(sys.argv[2])
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", lp)); s.listen()
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d: break
+            b.sendall(d)
+    except Exception: pass
+    finally:
+        try: b.shutdown(socket.SHUT_WR)
+        except Exception: pass
+while True:
+    c, _ = s.accept()
+    try: u = socket.create_connection(("127.0.0.1", tp))
+    except Exception: c.close(); continue
+    threading.Thread(target=pipe, args=(c, u), daemon=True).start()
+    threading.Thread(target=pipe, args=(u, c), daemon=True).start()
+' "$port" {target_port}
+"#
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// A backend with `ssh` is served through the tunnel (its url is not reachable here),
+    /// its status shows the tunnel, and a reload without it stops ssh.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ssh_backend_goes_through_its_tunnel_and_a_reload_stops_it() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data": [{"id": "m"}]})),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = turbid_core::paths::Paths::under(dir.path().to_path_buf());
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let shared = Shared::new(paths, dir.path(), Some(BTreeMap::new()), None).unwrap();
+        *write(&shared.ssh_binary) = forwarding_ssh(dir.path(), server.address().port());
+        // Port 1: nothing listens there on this machine.
+        let cfg: BackendConfig = serde_json::from_value(serde_json::json!({
+            "kind": "openai", "url": "http://127.0.0.1:1", "ssh": "dgx", "model": "m"
+        }))
+        .unwrap();
+        let backend = shared.instance("dgx", &cfg).unwrap();
+        let start = std::time::Instant::now();
+        let health = loop {
+            match backend.health().await {
+                Ok(h) if h.ok => break h,
+                other => {
+                    assert!(
+                        start.elapsed() < std::time::Duration::from_secs(10),
+                        "never healthy through the tunnel: {other:?}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        };
+        assert!(health.ok);
+        assert!(!server.received_requests().await.unwrap().is_empty());
+        let start = std::time::Instant::now();
+        while shared.backend_status("dgx", &cfg).tunnel.as_deref() != Some("via ssh dgx: up") {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "{:?}",
+                shared.backend_status("dgx", &cfg).tunnel
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(shared.backend_status("dgx", &cfg).remote);
+        let pidfile = shared.paths.data_dir.join(TUNNELS_PID);
+        let pid: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        drop(backend);
+        // A repo's config still names the box: its tunnel stays.
+        let mut repo = config::Resolved::default();
+        repo.config.backends.insert("dgx".into(), cfg.clone());
+        lock(&shared.repo_configs).insert((None, None, true), Arc::new(repo));
+        shared.install_backends(&config::Config::default());
+        assert_eq!(lock(&shared.tunnels).len(), 1, "a repo's tunnel is kept");
+        lock(&shared.repo_configs).clear();
+        shared.install_backends(&config::Config::default());
+        assert!(lock(&shared.tunnels).is_empty());
+        let start = std::time::Instant::now();
+        while std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.split_whitespace().nth(2) != Some("Z"))
+        {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "ssh {pid} still runs after the reload"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !std::fs::read_to_string(&pidfile)
+                .unwrap()
+                .contains(&pid.to_string())
+        );
+    }
+
+    #[test]
+    fn server_key_tells_a_tunnel_from_a_local_server() {
+        let local: BackendConfig =
+            serde_json::from_str(r#"{"kind":"vllm","url":"http://127.0.0.1:8000"}"#).unwrap();
+        let mut tunnel = local.clone();
+        tunnel.ssh = Some("dgx".into());
+        assert_ne!(
+            server_key(false, "a", Some(&local)),
+            server_key(false, "a", Some(&tunnel))
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! The backend contract (ADR-002). Adapters in `ollama`, `llamacpp`, `compat` (vLLM,
-//! SGLang, LM Studio) and `anthropic`.
+//! SGLang, LM Studio), `openai` (OpenAI-compatible servers and qe) and `anthropic`.
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -210,26 +210,34 @@ pub fn from_config_with_key_env(
     use turbid_core::config::BackendKind;
     let url = trim_url(&cfg.url);
     Ok(match cfg.kind {
-        BackendKind::Ollama => std::sync::Arc::new(crate::ollama::OllamaBackend::new(
-            name,
-            url,
-            cfg.model.clone(),
-            cfg.context,
-            cfg.slots,
-        )?),
-        BackendKind::LlamaCpp => std::sync::Arc::new(crate::llamacpp::LlamaCppBackend::new(
-            name,
-            url,
-            cfg.model.clone(),
-            cfg.context,
-            cfg.slots,
-        )?),
+        BackendKind::Ollama => std::sync::Arc::new(
+            crate::ollama::OllamaBackend::new(
+                name,
+                url,
+                cfg.model.clone(),
+                cfg.context,
+                cfg.slots,
+            )?
+            .with_api_key_env(cfg.api_key_env.clone()),
+        ),
+        BackendKind::LlamaCpp => std::sync::Arc::new(
+            crate::llamacpp::LlamaCppBackend::new(
+                name,
+                url,
+                cfg.model.clone(),
+                cfg.context,
+                cfg.slots,
+            )?
+            .with_api_key_env(cfg.api_key_env.clone()),
+        ),
         BackendKind::Anthropic => std::sync::Arc::new(
             crate::anthropic::AnthropicBackend::from_env(name, url, api_key_env)?,
         ),
         BackendKind::Vllm => compat(name, cfg, url, crate::compat::CompatKind::Vllm)?,
         BackendKind::Sglang => compat(name, cfg, url, crate::compat::CompatKind::Sglang)?,
         BackendKind::LmStudio => compat(name, cfg, url, crate::compat::CompatKind::LmStudio)?,
+        BackendKind::Openai => openai(name, cfg, url, crate::openai::Flavor::Openai)?,
+        BackendKind::Qe => openai(name, cfg, url, crate::openai::Flavor::Qe)?,
     })
 }
 
@@ -250,6 +258,39 @@ fn compat(
         cfg.slots,
         cfg.api_key_env.clone(),
     )?))
+}
+
+/// An [`crate::openai::OpenAiBackend`] for `cfg`.
+fn openai(
+    name: &str,
+    cfg: &turbid_core::config::BackendConfig,
+    url: &str,
+    flavor: crate::openai::Flavor,
+) -> anyhow::Result<std::sync::Arc<dyn Backend>> {
+    Ok(std::sync::Arc::new(crate::openai::OpenAiBackend::new(
+        name,
+        flavor,
+        url,
+        cfg.model.clone(),
+        cfg.context,
+        cfg.slots,
+        cfg.api_key_env.clone(),
+    )?))
+}
+
+/// `req` with `Authorization: Bearer <key>` when `api_key_env` names a set, non-empty
+/// variable. The key is never logged.
+pub(crate) fn bearer(
+    req: reqwest::RequestBuilder,
+    api_key_env: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match api_key_env
+        .and_then(|var| std::env::var(var).ok())
+        .filter(|k| !k.is_empty())
+    {
+        Some(k) => req.bearer_auth(k),
+        None => req,
+    }
 }
 
 /// `url` without trailing slashes.
@@ -707,6 +748,58 @@ mod tests {
             enabled: true,
             api_key_env: None,
             trusted_remote: false,
+            ssh: None,
+        }
+    }
+
+    /// The factory passes `api_key_env` through: every request of every local-API kind,
+    /// health GETs and message POSTs alike, carries the key; none does when it is unset.
+    #[tokio::test]
+    async fn from_config_wires_the_bearer_key_for_each_kind() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let want = format!("Bearer {}", std::env::var("PATH").unwrap());
+        for kind in [
+            BackendKind::Ollama,
+            BackendKind::LlamaCpp,
+            BackendKind::Openai,
+            BackendKind::Qe,
+        ] {
+            for (var, keyed) in [("PATH", true), ("TURBID_TEST_SURELY_UNSET_KEY", false)] {
+                let server = MockServer::start().await;
+                Mock::given(any())
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                    .mount(&server)
+                    .await;
+                let mut c = cfg(kind);
+                c.url = server.uri();
+                c.api_key_env = Some(var.into());
+                let b = from_config("k", &c).unwrap();
+                let _ = b.health().await;
+                let _ = b
+                    .messages(json!({"model": "m", "max_tokens": 8,
+                        "messages": [{"role": "user", "content": "hi"}]}))
+                    .await;
+                let got = server.received_requests().await.unwrap();
+                assert!(
+                    got.iter().any(|r| r.method.as_str() == "GET"),
+                    "{kind:?}: no GET"
+                );
+                assert!(
+                    got.iter().any(|r| r.method.as_str() == "POST"),
+                    "{kind:?}: no POST"
+                );
+                for r in &got {
+                    let auth = r.headers.get("authorization").map(|h| h.to_str().unwrap());
+                    assert_eq!(
+                        auth,
+                        keyed.then_some(want.as_str()),
+                        "{kind:?} {} {}",
+                        r.method,
+                        r.url.path()
+                    );
+                }
+            }
         }
     }
 

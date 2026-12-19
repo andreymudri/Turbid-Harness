@@ -154,7 +154,8 @@ pub(crate) async fn infer(
     let key = server_key(shared.injected, &name, backend_cfg);
     let slots = backend_cfg.map_or_else(|| backend.capabilities().slots, |b| b.slots);
 
-    let scheduler = shared.scheduler(&key, slots);
+    let on_machine = backend_cfg.is_none_or(turbid_core::config::BackendConfig::on_this_machine);
+    let scheduler = shared.scheduler(&key, slots, on_machine);
     let permit = match scheduler
         .acquire(req.priority, req.session.as_deref())
         .await

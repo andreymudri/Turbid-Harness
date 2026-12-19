@@ -37,7 +37,7 @@ The run's proxy token is bound to the local backend. For every request with that
 - if the backend is down, the request fails with an error (status 529). It is not sent to Claude;
 - if the backend does not exist, the request fails with status 400.
 - if the backend leaves this machine (an `anthropic` backend, an Ollama cloud model such as
-  `gpt-oss:cloud`, or a URL on another host not marked `trusted_remote`), `turbid run` says so
+  `gpt-oss:cloud`, or a URL on another host or an `ssh` tunnel not marked `trusted_remote`), `turbid run` says so
   when it starts, and a request that carries local-only content (`privacy.local_only`) fails
   instead of going there. Local-only content never goes to such a backend through routing,
   the MCP tools or the local agents either.

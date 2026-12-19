@@ -49,7 +49,11 @@ impl CompatKind {
             BackendKind::Vllm => Some(Self::Vllm),
             BackendKind::Sglang => Some(Self::Sglang),
             BackendKind::LmStudio => Some(Self::LmStudio),
-            BackendKind::Ollama | BackendKind::LlamaCpp | BackendKind::Anthropic => None,
+            BackendKind::Ollama
+            | BackendKind::LlamaCpp
+            | BackendKind::Anthropic
+            | BackendKind::Openai
+            | BackendKind::Qe => None,
         }
     }
 }
@@ -96,15 +100,7 @@ impl CompatBackend {
 
     /// `req` with `Authorization: Bearer <key>` when `api_key_env` names a set variable.
     fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let key = self
-            .api_key_env
-            .as_deref()
-            .and_then(|var| std::env::var(var).ok())
-            .filter(|k| !k.is_empty());
-        match key {
-            Some(k) => req.bearer_auth(k),
-            None => req,
-        }
+        crate::backend::bearer(req, self.api_key_env.as_deref())
     }
 
     async fn get(&self, path: &str) -> Result<reqwest::Response, BackendError> {

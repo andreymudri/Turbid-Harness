@@ -445,7 +445,8 @@ pub(crate) fn local_backend(
         .ok_or_else(|| format!("no backend named {name}; check `backends` in the turbid config"))?;
     let key = server_key(shared.injected, name, bcfg);
     let slots = bcfg.map_or_else(|| backend.capabilities().slots, |b| b.slots);
-    Ok((backend, shared.scheduler(&key, slots)))
+    let on_machine = bcfg.is_none_or(turbid_core::config::BackendConfig::on_this_machine);
+    Ok((backend, shared.scheduler(&key, slots, on_machine)))
 }
 
 /// The session a proxied request belongs to: the `x-claude-code-session-id` header, else
@@ -591,7 +592,18 @@ impl RouteView for View<'_> {
         match t.kind {
             TargetKind::Claude => api_key(self.cfg).is_some(),
             TargetKind::Local => {
-                if !self.cfg.features.local_agents || lock(&self.shared.gpu_paused).is_some() {
+                if !self.cfg.features.local_agents {
+                    return false;
+                }
+                // The GPU pause holds only servers on this machine's GPU.
+                let paused = lock(&self.shared.gpu_paused).is_some();
+                if paused
+                    && self
+                        .cfg
+                        .backends
+                        .get(&t.name)
+                        .is_none_or(turbid_core::config::BackendConfig::on_this_machine)
+                {
                     return false;
                 }
                 let Some(b) = self.cfg.backends.get(&t.name) else {
@@ -605,6 +617,19 @@ impl RouteView for View<'_> {
                 lock(&self.shared.health).get(&t.name).is_none_or(|h| h.ok)
             }
         }
+    }
+
+    fn busy(&self, t: &Target) -> bool {
+        if t.kind != TargetKind::Local {
+            return false;
+        }
+        let bcfg = self.cfg.backends.get(&t.name);
+        let key = server_key(self.shared.injected, &t.name, bcfg);
+        let Some(s) = lock(&self.shared.schedulers).get(&key).cloned() else {
+            return false;
+        };
+        let slots = bcfg.map_or(1, |b| b.slots).max(1);
+        s.busy() >= slots && s.queued() > 0
     }
 
     fn probe_passed(&self, t: &Target, class: RequestClass) -> Option<bool> {
@@ -756,5 +781,108 @@ mod tests {
         assert_eq!(r.sticky("other", RequestClass::Auxiliary), Some(t.clone()));
         r.set_pin(None, Some(t.clone()));
         assert_eq!(r.sticky("other", RequestClass::Auxiliary), None);
+    }
+}
+
+#[cfg(test)]
+mod pause_scope_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use turbid_core::config::BackendConfig;
+
+    fn backend(url: &str, ssh: Option<&str>) -> BackendConfig {
+        let mut b: BackendConfig =
+            serde_json::from_value(serde_json::json!({"kind": "vllm", "url": url})).unwrap();
+        b.ssh = ssh.map(str::to_owned);
+        b
+    }
+
+    #[tokio::test]
+    async fn the_gpu_pause_holds_only_backends_on_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = turbid_core::paths::Paths::under(dir.path().to_path_buf());
+        let shared = Shared::new(paths, dir.path(), Some(BTreeMap::new()), None).unwrap();
+        let mut cfg = Config::default();
+        cfg.backends
+            .insert("desk".into(), backend("http://127.0.0.1:8000", None));
+        cfg.backends
+            .insert("lan".into(), backend("http://10.0.0.2:8000", None));
+        cfg.backends
+            .insert("dgx".into(), backend("http://127.0.0.1:8000", Some("dgx")));
+        let t = |n: &str| -> Target { format!("local:{n}").parse().unwrap() };
+        shared.set_gpu_pause(Some("a game holds the GPU".into()));
+        let view = View::new(&shared, &cfg);
+        assert!(!view.available(&t("desk")));
+        assert!(view.available(&t("lan")));
+        assert!(view.available(&t("dgx")));
+        shared.set_gpu_pause(None);
+        assert!(View::new(&shared, &cfg).available(&t("desk")));
+    }
+
+    /// With the desktop GPU paused, a route through it moves on to the box behind the
+    /// tunnel, and the reason says where that box is.
+    #[tokio::test]
+    async fn a_paused_desktop_routes_to_the_ssh_box() {
+        use turbid_core::config::{Route, RouteMatch};
+        use turbid_core::types::RequestClass;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = turbid_core::paths::Paths::under(dir.path().to_path_buf());
+        let shared = Shared::new(paths, dir.path(), Some(BTreeMap::new()), None).unwrap();
+        let mut cfg = Config::default();
+        cfg.probes.required = false;
+        cfg.backends
+            .insert("desk".into(), backend("http://127.0.0.1:8000", None));
+        cfg.backends
+            .insert("dgx".into(), backend("http://127.0.0.1:8000", Some("dgx")));
+        cfg.routes = vec![Route {
+            matcher: RouteMatch {
+                class: vec![RequestClass::Auxiliary],
+                agent_type: None,
+            },
+            to: vec!["local:desk".parse().unwrap(), "local:dgx".parse().unwrap()],
+        }];
+        shared.set_gpu_pause(Some("a game holds the GPU".into()));
+        let input = RouteInput {
+            class: RequestClass::Auxiliary,
+            agent_type: None,
+            session: None,
+            model: "haiku",
+            private: false,
+        };
+        let d = decide(&shared, &cfg, &input, true, None).unwrap();
+        assert_eq!(d.target, "local:dgx".parse::<Target>().unwrap());
+        assert!(d.reason.contains("(via ssh dgx)"), "{}", d.reason);
+    }
+
+    #[tokio::test]
+    async fn busy_reads_the_schedulers_slots_and_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = turbid_core::paths::Paths::under(dir.path().to_path_buf());
+        let shared = Shared::new(paths, dir.path(), Some(BTreeMap::new()), None).unwrap();
+        let mut cfg = Config::default();
+        cfg.backends
+            .insert("qe".into(), backend("http://127.0.0.1:8090", None));
+        let t: Target = "local:qe".parse().unwrap();
+        assert!(!View::new(&shared, &cfg).busy(&t), "no scheduler yet");
+        let key = server_key(shared.injected, "qe", cfg.backends.get("qe"));
+        let s = shared.scheduler(&key, 1, true);
+        let held = s
+            .acquire(turbid_core::types::Priority::Interactive, None)
+            .await
+            .unwrap();
+        assert!(!View::new(&shared, &cfg).busy(&t), "full but nothing waits");
+        let s2 = s.clone();
+        let waiter = tokio::spawn(async move {
+            s2.acquire(turbid_core::types::Priority::Interactive, None)
+                .await
+                .map(drop)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.queued() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(View::new(&shared, &cfg).busy(&t));
+        drop(held);
+        waiter.await.unwrap().unwrap();
     }
 }

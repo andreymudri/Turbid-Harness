@@ -588,6 +588,11 @@ pub enum BackendKind {
     #[serde(alias = "lmstudio")]
     LmStudio,
     Anthropic,
+    /// Any server with OpenAI's `/v1/chat/completions` (TensorRT-LLM, NIM, vLLM's OpenAI
+    /// API...); requests are translated to and from Anthropic Messages.
+    Openai,
+    /// qe (our own engine): the `openai` adapter with qe's defaults.
+    Qe,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -606,15 +611,20 @@ pub struct BackendConfig {
     pub slots: u32,
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// For `vllm`, `sglang` and `lm-studio`: an environment variable holding a key sent as
-    /// `Authorization: Bearer <key>` (nothing is sent when it is unset or empty). Not used by
-    /// the other kinds; `anthropic` reads `proxy.api_key_env`.
+    /// For every kind but `anthropic`: an environment variable holding a key sent as
+    /// `Authorization: Bearer <key>` (nothing is sent when it is unset or empty); `anthropic`
+    /// reads `proxy.api_key_env`.
     #[serde(default)]
     pub api_key_env: Option<String>,
     /// A backend on another host that you control: local-only content may go to it. Without
     /// it, a backend whose URL is not on this machine never gets local-only content.
     #[serde(default)]
     pub trusted_remote: bool,
+    /// Reach the server through `ssh -N -L` to this destination (`user@host` or a `Host`
+    /// alias). `url` is then the server's address as seen from that host. Counts as another
+    /// host for privacy unless `trusted_remote`.
+    #[serde(default)]
+    pub ssh: Option<String>,
 }
 
 impl BackendConfig {
@@ -628,10 +638,37 @@ impl BackendConfig {
         if self.kind == BackendKind::Ollama && self.model.as_deref().is_some_and(is_cloud) {
             return Some("an Ollama cloud model");
         }
-        if !self.trusted_remote && !url_is_loopback(&self.url) {
+        if !self.trusted_remote && (self.ssh.is_some() || !url_is_loopback(&self.url)) {
             return Some("a backend on another host");
         }
         None
+    }
+
+    /// Where the server runs when it is not on this machine, for a routing reason:
+    /// `via ssh <dest>` or `on <host>`; `None` on this machine (and for `anthropic`).
+    pub fn location(&self) -> Option<String> {
+        if self.kind == BackendKind::Anthropic {
+            return None;
+        }
+        if let Some(dest) = &self.ssh {
+            return Some(format!("via ssh {dest}"));
+        }
+        if url_is_loopback(&self.url) {
+            return None;
+        }
+        let rest = self
+            .url
+            .split_once("://")
+            .map_or(self.url.as_str(), |(_, r)| r);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        Some(format!("on {host}"))
+    }
+
+    /// Whether requests to this backend stay on this machine's GPU: a loopback or `unix:`
+    /// URL and no `ssh` tunnel. The GPU pause applies only to these.
+    pub fn on_this_machine(&self) -> bool {
+        self.kind != BackendKind::Anthropic && self.ssh.is_none() && url_is_loopback(&self.url)
     }
 }
 
@@ -916,22 +953,23 @@ pub fn load(sources: &Sources) -> anyhow::Result<Resolved> {
     }
     merge(&mut merged, live, Layer::Live, "", &mut provenance);
 
-    let config: Config = toml::Value::Table(merged)
-        .try_into()
-        .map_err(|e: toml::de::Error| {
-            let message = e.message().to_owned();
-            // Name the file the problem came from when one layer reproduces it on its own.
-            let origin = layers.iter().find_map(|(path, t)| {
-                let mut alone = defaults.clone();
-                merge(&mut alone, t, Layer::User, "", &mut BTreeMap::new());
-                match toml::Value::Table(alone).try_into::<Config>() {
-                    Err(e2) if e2.message() == message => Some(path.display().to_string()),
-                    _ => None,
-                }
-            });
-            let origin = origin.unwrap_or_else(|| "the merged configuration".to_owned());
-            anyhow::anyhow!("invalid config in {origin}: {message}; fix that key and try again")
-        })?;
+    let mut config: Config =
+        toml::Value::Table(merged)
+            .try_into()
+            .map_err(|e: toml::de::Error| {
+                let message = e.message().to_owned();
+                // Name the file the problem came from when one layer reproduces it on its own.
+                let origin = layers.iter().find_map(|(path, t)| {
+                    let mut alone = defaults.clone();
+                    merge(&mut alone, t, Layer::User, "", &mut BTreeMap::new());
+                    match toml::Value::Table(alone).try_into::<Config>() {
+                        Err(e2) if e2.message() == message => Some(path.display().to_string()),
+                        _ => None,
+                    }
+                });
+                let origin = origin.unwrap_or_else(|| "the merged configuration".to_owned());
+                anyhow::anyhow!("invalid config in {origin}: {message}; fix that key and try again")
+            })?;
 
     let turns_privacy_on = |t: &toml::Table| {
         t.get("features")
@@ -943,6 +981,7 @@ pub fn load(sources: &Sources) -> anyhow::Result<Resolved> {
         || repo.as_ref().is_some_and(|(_, t)| turns_privacy_on(t))
         || turns_privacy_on(live);
 
+    clamp_qe_slots(&mut config);
     Ok(Resolved {
         config,
         provenance,
@@ -1084,6 +1123,21 @@ fn record_leaves(
     }
 }
 
+/// qe serves one request at a time: a `qe` backend with more `slots` gets 1, with a warning,
+/// so the scheduler never sends it concurrent requests.
+fn clamp_qe_slots(config: &mut Config) {
+    for (name, b) in &mut config.backends {
+        if b.kind == BackendKind::Qe && b.slots > 1 {
+            tracing::warn!(
+                backend = %name,
+                slots = b.slots,
+                "qe serves one request at a time; slots set to 1"
+            );
+            b.slots = 1;
+        }
+    }
+}
+
 /// Validate a resolved config: empty route targets, unknown backend names in routes, `pin`
 /// and agents, slots of 0, backend URLs that are not http(s), `max_steps` outside 1..=64,
 /// agent tools Turbid does not have, a `proxy.listen` that is not a loopback `host:port`, a
@@ -1128,6 +1182,20 @@ pub fn check(config: &Config) -> Vec<String> {
             problems.push(format!(
                 "backends.{name}.url: \"{}\" is not an http:// or https:// URL",
                 backend.url
+            ));
+        }
+        if backend.ssh.is_some() && backend.url.starts_with("https://") {
+            problems.push(format!(
+                "backends.{name}.url: the ssh tunnel carries plain HTTP; use http:// in url"
+            ));
+        }
+        if backend
+            .ssh
+            .as_deref()
+            .is_some_and(|d| d.trim().is_empty() || d.starts_with('-'))
+        {
+            problems.push(format!(
+                "backends.{name}.ssh: give a destination such as user@host or a Host alias"
             ));
         }
     }
@@ -1407,6 +1475,7 @@ mod tests {
             enabled: true,
             api_key_env: None,
             trusted_remote: false,
+            ssh: None,
         }
     }
 
@@ -1465,6 +1534,69 @@ mod tests {
         assert!(!c.backends["b"].trusted_remote);
     }
 
+    #[test]
+    fn openai_and_qe_kinds_and_ssh_parse() {
+        let c: Config = toml::from_str(
+            "[backends.a]\nkind = \"openai\"\nurl = \"http://h:8000\"\n[backends.q]\nkind = \"qe\"\nurl = \"http://127.0.0.1:8090\"\n[backends.d]\nkind = \"vllm\"\nurl = \"http://127.0.0.1:8000\"\nssh = \"dgx\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.backends["a"].kind, BackendKind::Openai);
+        assert_eq!(c.backends["q"].kind, BackendKind::Qe);
+        assert_eq!(c.backends["d"].ssh.as_deref(), Some("dgx"));
+        assert_eq!(c.backends["a"].ssh, None);
+    }
+
+    #[test]
+    fn location_names_the_host_or_the_tunnel() {
+        let local = backend(BackendKind::Qe, "http://127.0.0.1:8090", None);
+        assert_eq!(local.location(), None);
+        let lan = backend(BackendKind::Vllm, "http://user:pw@10.0.0.2:8000/v1", None);
+        assert_eq!(lan.location().as_deref(), Some("on 10.0.0.2:8000"));
+        let mut tunnel = local.clone();
+        tunnel.ssh = Some("dgx".into());
+        assert_eq!(tunnel.location().as_deref(), Some("via ssh dgx"));
+    }
+
+    #[test]
+    fn an_ssh_backend_leaves_the_machine_unless_trusted() {
+        let mut b = backend(BackendKind::Vllm, "http://127.0.0.1:8000", None);
+        assert_eq!(b.leaves_machine(), None);
+        assert!(b.on_this_machine());
+        b.ssh = Some("dgx".into());
+        assert_eq!(b.leaves_machine(), Some("a backend on another host"));
+        assert!(!b.on_this_machine());
+        b.trusted_remote = true;
+        assert_eq!(b.leaves_machine(), None);
+        assert!(
+            !b.on_this_machine(),
+            "trusted, but still not this machine's GPU"
+        );
+        let lan = backend(BackendKind::Qe, "http://10.0.0.2:8090", None);
+        assert!(!lan.on_this_machine());
+        let api = backend(BackendKind::Anthropic, "http://127.0.0.1:1", None);
+        assert!(!api.on_this_machine());
+    }
+
+    #[test]
+    fn check_rejects_https_with_ssh_and_a_dash_destination() {
+        let mut c = Config::default();
+        let mut tunnel = backend(BackendKind::Vllm, "https://127.0.0.1:8000", None);
+        tunnel.ssh = Some("dgx".into());
+        c.backends.insert("t".into(), tunnel);
+        let mut dash = backend(BackendKind::Vllm, "http://127.0.0.1:8000", None);
+        dash.ssh = Some("-oProxyCommand=x".into());
+        c.backends.insert("d".into(), dash);
+        let problems = check(&c).join("\n");
+        assert!(
+            problems.contains("backends.t.url: the ssh tunnel carries plain HTTP"),
+            "{problems}"
+        );
+        assert!(
+            problems.contains("backends.d.ssh: give a destination"),
+            "{problems}"
+        );
+    }
+
     struct Fixture {
         _dir: tempfile::TempDir,
         user: PathBuf,
@@ -1501,6 +1633,19 @@ mod tests {
                 repo_trusted: false,
             }
         }
+    }
+
+    #[test]
+    fn loading_a_qe_backend_clamps_its_slots_to_one() {
+        let fx = Fixture::new();
+        fx.write_user(
+            "[backends.q]\nkind = \"qe\"\nurl = \"http://127.0.0.1:8090\"\nslots = 4\n\
+             [backends.v]\nkind = \"vllm\"\nurl = \"http://127.0.0.1:8000\"\nslots = 4\n",
+        );
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.backends["q"].slots, 1);
+        assert_eq!(r.config.backends["v"].slots, 4, "other kinds keep theirs");
+        assert!(check(&r.config).is_empty(), "{:?}", check(&r.config));
     }
 
     const USER: &str = r#"

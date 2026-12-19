@@ -166,6 +166,9 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
         }
     }
     let status = check_daemon(&mut report, &paths).await;
+    if let Some(resolved) = &resolved {
+        check_tunnels(&mut report, resolved, status.as_ref());
+    }
     let local = match &resolved {
         Some(r) => check_local_only(&mut report, r, args.local.as_deref()).await,
         None => false,
@@ -290,6 +293,11 @@ async fn check_backends(report: &mut Report, resolved: &Resolved) {
         if let Some(f) = leaves_machine_finding(name, cfg) {
             report.add(f);
         }
+        if cfg.ssh.is_some() {
+            // Its url is the address on the remote host: checked through the daemon's
+            // tunnel once the daemon's status is known (`check_tunnels`).
+            continue;
+        }
         // The context fix edits the user file, so it applies only when that file is where
         // `context` comes from (a trusted repo file can set it too).
         let in_user_file =
@@ -303,6 +311,54 @@ async fn check_backends(report: &mut Report, resolved: &Resolved) {
             config.features.served_context,
         )
         .await;
+    }
+}
+
+/// Whether a health detail or error says the server refused for lack of a key.
+fn wants_key(text: &str) -> bool {
+    ["401", "403", "set api_key_env"]
+        .iter()
+        .any(|p| text.contains(p))
+}
+
+fn key_hint(name: &str) -> String {
+    format!("the server wants a key: set backends.{name}.api_key_env to the variable that holds it")
+}
+
+/// Backends reached through an ssh tunnel, checked from the daemon's status: doctor cannot
+/// reach them itself, since their url is the address on the remote host.
+fn check_tunnels(report: &mut Report, resolved: &Resolved, status: Option<&StatusReport>) {
+    for (name, cfg) in &resolved.config.backends {
+        let Some(dest) = cfg.ssh.as_deref().filter(|_| cfg.enabled) else {
+            continue;
+        };
+        let Some(b) = status.and_then(|s| s.backends.iter().find(|b| &b.name == name)) else {
+            report.add(
+                Finding::warn(format!("backend {name}: reached via ssh {dest}; not checked"))
+                    .hint("start the daemon (`turbid`), then run `turbid doctor` again to check it through the tunnel"),
+            );
+            continue;
+        };
+        let tunnel = b
+            .tunnel
+            .clone()
+            .unwrap_or_else(|| format!("via ssh {dest}"));
+        if b.healthy {
+            report.add(Finding::ok(format!("backend {name}: healthy ({tunnel})")));
+            continue;
+        }
+        let detail = b.detail.clone().unwrap_or_else(|| "no detail".to_owned());
+        let hint = if wants_key(&detail) {
+            key_hint(name)
+        } else if tunnel.contains("ssh not found") {
+            "install OpenSSH's client (`ssh`) on this machine".to_owned()
+        } else {
+            format!(
+                "check that `ssh {dest}` logs in without a prompt (BatchMode) and that the server listens on {} there",
+                cfg.url
+            )
+        };
+        report.add(Finding::fail(format!("backend {name}: {detail} ({tunnel})")).hint(hint));
     }
 }
 
@@ -330,6 +386,8 @@ async fn check_backend(
     let label = match cfg.kind {
         BackendKind::Ollama => "Ollama",
         BackendKind::LlamaCpp => "llama.cpp",
+        BackendKind::Openai => "OpenAI-compatible server",
+        BackendKind::Qe => "qe",
         BackendKind::Anthropic => {
             report.add(Finding::ok(format!(
                 "backend {name}: Anthropic API, not a local server; the API-key checks cover it"
@@ -354,27 +412,42 @@ async fn check_backend(
         }
     };
     let url = cfg.url.trim_end_matches('/');
+    let asked = std::time::Instant::now();
     match tokio::time::timeout(BACKEND_TIMEOUT, backend.health()).await {
         Ok(Ok(h)) if h.ok => {
             let version = h.version.map(|v| format!(" {v}")).unwrap_or_default();
+            let remote = if cfg.on_this_machine() {
+                String::new()
+            } else {
+                format!(", remote, {} ms", asked.elapsed().as_millis())
+            };
             report.add(Finding::ok(format!(
-                "backend {name}: healthy ({label}{version} at {url})"
+                "backend {name}: healthy ({label}{version} at {url}{remote})"
             )));
         }
         Ok(Ok(h)) => {
+            let detail = h.detail.unwrap_or_else(|| "no detail".to_owned());
+            let hint = if wants_key(&detail) {
+                key_hint(name)
+            } else {
+                "wait for the model to load, then run `turbid doctor` again".to_owned()
+            };
             report.add(
                 Finding::fail(format!(
-                    "backend {name}: {label} at {url} is not ready ({})",
-                    h.detail.unwrap_or_else(|| "no detail".to_owned())
+                    "backend {name}: {label} at {url} is not ready ({detail})"
                 ))
-                .hint("wait for the model to load, then run `turbid doctor` again"),
+                .hint(hint),
             );
             return;
         }
         Ok(Err(e)) => {
+            let hint = if wants_key(&e.to_string()) {
+                key_hint(name)
+            } else {
+                format!("start the server or fix backends.{name}.url")
+            };
             report.add(
-                Finding::fail(format!("backend {name}: {label} at {url} failed ({e})"))
-                    .hint(format!("start the server or fix backends.{name}.url")),
+                Finding::fail(format!("backend {name}: {label} at {url} failed ({e})")).hint(hint),
             );
             return;
         }
@@ -405,6 +478,15 @@ async fn check_backend(
         }
     };
     let available: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+    if cfg.kind == BackendKind::Ollama && available.contains(&"qe") {
+        report.add(
+            Finding::fail(format!(
+                "backend {name}: this looks like qe, which does not serve /v1/messages"
+            ))
+            .hint(format!("set backends.{name}.kind = \"qe\"")),
+        );
+        return;
+    }
     match &cfg.model {
         None => report.add(
             Finding::warn(format!("backend {name}: no model configured")).hint(format!(
@@ -1487,6 +1569,7 @@ mod tests {
             enabled: true,
             api_key_env: None,
             trusted_remote: false,
+            ssh: None,
         }
     }
 
@@ -1560,6 +1643,181 @@ mod tests {
             ),
             "{texts:?}"
         );
+    }
+
+    fn resolved_with(backends: &[(&str, BackendConfig)]) -> Resolved {
+        let mut config = turbid_core::config::Config::default();
+        for (n, b) in backends {
+            config.backends.insert((*n).to_owned(), b.clone());
+        }
+        Resolved {
+            config,
+            provenance: Default::default(),
+            repo_file: None,
+            untrusted_ignored: Vec::new(),
+            privacy_routing_any: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_qe_configured_as_ollama_is_named() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version": "0.1"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"models": [{"name": "qe", "model": "qe"}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"models": [{"name": "qe", "model": "qe"}]})),
+            )
+            .mount(&server)
+            .await;
+        let b = backend_cfg(BackendKind::Ollama, &server.uri(), "qe", 8192, 1);
+        let mut r = report();
+        check_backend(&mut r, None, "q", &b, false, false).await;
+        let t = texts(&r);
+        assert!(
+            t.iter()
+                .any(|(_, text, hint)| text.contains("this looks like qe")
+                    && hint.as_deref() == Some("set backends.q.kind = \"qe\"")),
+            "{t:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_new_kinds_get_the_full_check_and_a_401_names_api_key_env() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version": "qe-1"})))
+            .mount(&server)
+            .await;
+        let mut r = report();
+        let b = backend_cfg(BackendKind::Openai, &server.uri(), "m", 8192, 1);
+        check_backend(&mut r, None, "nim", &b, false, false).await;
+        let b = backend_cfg(BackendKind::Qe, &server.uri(), "qe", 8192, 1);
+        check_backend(&mut r, None, "qe", &b, false, false).await;
+        let t = texts(&r);
+        assert!(
+            !t.iter()
+                .any(|(_, text, _)| text.contains("no check for this kind")),
+            "{t:?}"
+        );
+        assert!(
+            t.iter().any(|(m, text, hint)| *m == Mark::Fail
+                && text.starts_with("backend nim: OpenAI-compatible server")
+                && hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("backends.nim.api_key_env"))),
+            "{t:?}"
+        );
+        assert!(
+            t.iter()
+                .any(|(_, text, _)| text.starts_with("backend qe: healthy (qe qe-1 at")),
+            "{t:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remote_backend_reports_its_round_trip() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version": "x"})))
+            .mount(&server)
+            .await;
+        // 0.0.0.0 reaches this machine on Linux but is not a loopback address, so the
+        // config counts it as another host.
+        let mut b = backend_cfg(BackendKind::Qe, &server.uri(), "qe", 8192, 1);
+        b.url = b.url.replace("127.0.0.1", "0.0.0.0");
+        assert!(!b.on_this_machine());
+        let mut r = report();
+        check_backend(&mut r, None, "lan", &b, false, false).await;
+        assert!(
+            texts(&r).iter().any(|(_, t, _)| t
+                .starts_with("backend lan: healthy (qe x at http://0.0.0.0:")
+                && t.contains(", remote, ")
+                && t.ends_with(" ms)")),
+            "{:?}",
+            texts(&r)
+        );
+    }
+
+    #[test]
+    fn tunnelled_backends_are_checked_from_the_daemons_status() {
+        let mut b = backend_cfg(BackendKind::Vllm, "http://127.0.0.1:8000", "m", 8192, 1);
+        b.ssh = Some("dgx".into());
+        let resolved = resolved_with(&[("dgx", b)]);
+        let mut r = report();
+        check_tunnels(&mut r, &resolved, None);
+        assert!(
+            texts(&r).iter().any(|(m, t, _)| *m == Mark::Warn
+                && t == "backend dgx: reached via ssh dgx; not checked"),
+            "{:?}",
+            texts(&r)
+        );
+        let status = |healthy: bool, detail: Option<&str>, tunnel: &str| StatusReport {
+            backends: vec![turbid_core::protocol::BackendStatus {
+                name: "dgx".into(),
+                kind: BackendKind::Vllm,
+                healthy,
+                enabled: true,
+                model: None,
+                context: None,
+                slots: 1,
+                busy: 0,
+                queued: 0,
+                detail: detail.map(str::to_owned),
+                tunnel: Some(tunnel.into()),
+                remote: false,
+            }],
+            daemon_version: "0".into(),
+            uptime_s: 0,
+            mode: Default::default(),
+            auth: Default::default(),
+            features: Default::default(),
+            gpu_paused: None,
+            repo_file: None,
+            proxy: None,
+            pins: Vec::new(),
+            escalations: Vec::new(),
+            open_incidents: 0,
+            inflight: 0,
+        };
+        let mut r = report();
+        check_tunnels(
+            &mut r,
+            &resolved,
+            Some(&status(true, None, "via ssh dgx: up")),
+        );
+        assert_eq!(texts(&r)[0].1, "backend dgx: healthy (via ssh dgx: up)");
+        let mut r = report();
+        let down = status(
+            false,
+            Some("ssh tunnel restarting in 4s: Permission denied (publickey)"),
+            "via ssh dgx: restarting in 4s: Permission denied (publickey)",
+        );
+        check_tunnels(&mut r, &resolved, Some(&down));
+        let (m, text, hint) = &texts(&r)[0];
+        assert_eq!(*m, Mark::Fail);
+        assert!(text.contains("Permission denied"), "{text}");
+        assert!(hint.as_deref().unwrap().contains("ssh dgx"), "{hint:?}");
     }
 
     /// A `/v1/messages` mock that expects the 1-token probe `n` times.
