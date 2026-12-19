@@ -494,6 +494,12 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
                 .to_owned();
             if kind == "rate_limit_event" {
                 usage_limit(s, &v["rate_limit_info"]);
+                s.status.subscription = true;
+                s.transcript.hide_cost();
+            }
+            if kind == "active_goal" {
+                s.status.goal = crate::state::Goal::parse(&v["value"]);
+                return;
             }
             // Each unknown type is shown once, so a chatty new event cannot flood the screen.
             if !QUIET_TYPES.contains(&kind.as_str()) && s.unknown_seen.insert(kind.clone()) {

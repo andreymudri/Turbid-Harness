@@ -532,3 +532,61 @@ fn copying_wide_characters_adds_no_spaces() {
     let text: String = row.concat();
     assert_eq!(text.trim_end(), "日本語 ok");
 }
+
+fn goal(value: Value) -> Msg {
+    line(json!({"type": "active_goal", "value": value, "session_id": "s1"}))
+}
+
+#[test]
+fn an_active_goal_line_sets_and_clears_the_goal() {
+    let mut s = ready();
+    update(
+        &mut s,
+        goal(json!({"condition": "tests pass", "iterations": 2,
+            "last_reason": "3 tests fail"})),
+    );
+    let g = s.status.goal.clone().unwrap();
+    assert_eq!(g.condition.as_deref(), Some("tests pass"));
+    assert_eq!(g.checks, 2);
+    assert_eq!(g.last_reason.as_deref(), Some("3 tests fail"));
+    assert!(!g.paused);
+    update(&mut s, goal(Value::Null));
+    assert!(s.status.goal.is_none());
+    // Never an "unsupported event" row.
+    assert!(
+        !s.transcript
+            .blocks
+            .iter()
+            .any(|b| matches!(&b.kind, Kind::Unsupported { kind } if kind == "active_goal"))
+    );
+}
+
+#[test]
+fn a_goal_of_an_unknown_shape_still_counts_and_paused_is_read() {
+    let mut s = ready();
+    update(&mut s, goal(json!({"something": 1})));
+    assert_eq!(s.status.goal.clone().unwrap().condition, None);
+    update(&mut s, goal(json!({"goal": "ship it", "paused": true})));
+    assert!(s.status.goal.clone().unwrap().paused);
+    update(&mut s, goal(json!({"text": "ship it", "status": "paused"})));
+    assert!(s.status.goal.clone().unwrap().paused);
+    update(&mut s, goal(json!("bare condition")));
+    assert_eq!(
+        s.status.goal.clone().unwrap().condition.as_deref(),
+        Some("bare condition")
+    );
+}
+
+#[test]
+fn a_relaunch_forgets_the_goal() {
+    let mut s = ready();
+    update(&mut s, goal(json!({"condition": "x"})));
+    update(
+        &mut s,
+        Msg::Attached {
+            route: "local:qwen".into(),
+            notes: vec![],
+        },
+    );
+    assert!(s.status.goal.is_none());
+}

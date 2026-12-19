@@ -82,8 +82,12 @@ pub struct TurnInfo {
     pub label: String,
     pub started_ms: u64,
     pub duration_ms: Option<u64>,
+    /// While the turn runs: its elapsed time, in whole seconds (see [`Transcript::tick`]).
+    pub live_ms: Option<u64>,
     /// Claude's cost for the turn; never shown for a local turn ("free").
     pub cost: Option<f64>,
+    /// No cost in the separator: the session runs on a subscription.
+    pub hide_cost: bool,
     pub out_tokens: u64,
     /// The turn will never get a result (its conversation was left).
     pub abandoned: bool,
@@ -210,6 +214,8 @@ pub struct Transcript {
     boundaries: Vec<usize>,
     /// What `new_session` changed, to put back if the new session never starts.
     undo: Option<SessionMarks>,
+    /// Turn separators show no cost (a subscription's cost is not a bill).
+    hide_cost: bool,
 }
 
 impl Transcript {
@@ -232,11 +238,53 @@ impl Transcript {
             label,
             started_ms: now_ms,
             duration_ms: None,
+            live_ms: None,
             cost: None,
+            hide_cost: self.hide_cost,
             out_tokens: 0,
             abandoned: false,
             note,
         }));
+    }
+
+    /// From now on no turn separator shows a cost, the ones already drawn included.
+    pub fn hide_cost(&mut self) {
+        if self.hide_cost {
+            return;
+        }
+        self.hide_cost = true;
+        for b in &mut self.blocks {
+            if let Kind::Turn(t) = &mut b.kind {
+                t.hide_cost = true;
+                b.touch();
+            }
+        }
+    }
+
+    /// The open turn's elapsed time: its separator is drawn again once a second, and nothing
+    /// else.
+    pub fn tick(&mut self, now_ms: u64) {
+        // The running turn is the oldest open one (as for `end_turn`); later open ones are
+        // messages queued behind it. Walk back only to the last turn that ended.
+        let mut running = None;
+        for (i, b) in self.blocks.iter().enumerate().rev() {
+            if let Kind::Turn(t) = &b.kind {
+                if t.duration_ms.is_some() || t.abandoned {
+                    break;
+                }
+                running = Some(i);
+            }
+        }
+        let Some(b) = running.and_then(|i| self.blocks.get_mut(i)) else {
+            return;
+        };
+        if let Kind::Turn(t) = &mut b.kind {
+            let ms = now_ms.saturating_sub(t.started_ms) / 1000 * 1000;
+            if t.live_ms != Some(ms) {
+                t.live_ms = Some(ms);
+                b.touch();
+            }
+        }
     }
 
     /// Claude Code's result for the oldest turn still open.
@@ -392,6 +440,7 @@ impl Transcript {
         *self = Self {
             detail: self.detail,
             local: self.local,
+            hide_cost: self.hide_cost,
             ..Self::default()
         };
     }
@@ -1654,9 +1703,9 @@ fn turn_line(t: &TurnInfo, width: usize, theme: &ChatTheme) -> Line<'static> {
     match t.duration_ms {
         Some(d) => meta.push(duration(d)),
         None if t.abandoned => meta.push("not answered".to_owned()),
-        None => meta.push("…".to_owned()),
+        None => meta.push(t.live_ms.map_or_else(|| "…".to_owned(), duration)),
     }
-    if t.duration_ms.is_some() {
+    if t.duration_ms.is_some() && (t.local || !t.hide_cost) {
         meta.push(match (t.local, t.cost) {
             (true, _) => "free".to_owned(),
             (false, Some(c)) => format!("${c:.2}"),

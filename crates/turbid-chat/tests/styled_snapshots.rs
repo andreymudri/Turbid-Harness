@@ -185,6 +185,18 @@ type Scene = fn(ChatTheme) -> ChatState;
 fn scenes() -> Vec<(&'static str, Scene)> {
     vec![
         ("timeline_and_panel", conversation as Scene),
+        ("goal_active", |t| {
+            let mut s = conversation(t);
+            update(
+                &mut s,
+                line(
+                    serde_json::json!({"type": "active_goal", "session_id": "s1",
+                    "value": {"condition": "all tests in crates/turbid-chat pass",
+                        "iterations": 2, "last_reason": "two snapshots still differ"}}),
+                ),
+            );
+            s
+        }),
         ("command_menu", |t| {
             let mut s = conversation(t);
             typed(&mut s, "/m");

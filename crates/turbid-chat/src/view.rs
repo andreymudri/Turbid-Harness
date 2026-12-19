@@ -36,6 +36,14 @@ fn side_width(s: &ChatState, w: usize, h: usize) -> usize {
     }
 }
 
+/// The right column can show `rows` tall at the current width (the rule of [`side_width`],
+/// content aside).
+fn side_can_show(s: &ChatState, rows: usize) -> bool {
+    use crate::state::{SIDE_MIN, side_max};
+    let w = usize::from(s.size.0);
+    !s.side_hidden && rows >= 6 && w >= SIDE_MIN_WIDTH && side_max(w) >= SIDE_MIN
+}
+
 pub fn route_style(s: &ChatState) -> Style {
     if s.status.route.starts_with("local") {
         s.theme.base.local
@@ -150,11 +158,20 @@ fn draw_screen(f: &mut Frame<'_>, s: &mut ChatState) {
     // Never more rows than leaves the rest of the screen its place.
     let work_room = h.saturating_sub(header_h + 1 + input_h + panel_h + below_h);
     s.work_shown &= work_room > 0;
+    // With the right column, the task list lives in its plan box: only the working line goes
+    // above the input (so the column's height is known before the working area's).
+    let side_rows = h.saturating_sub(header_h + 1 + input_h + panel_h + below_h + 1);
     let work = if s.work_shown {
-        work_lines(s, w, (h / 4).clamp(2, 7).min(work_room))
+        let max = if side_can_show(s, side_rows) {
+            1
+        } else {
+            (h / 4).clamp(2, 7).min(work_room)
+        };
+        work_lines(s, w, max)
     } else {
         Vec::new()
     };
+    s.work_list_shown = work.len() > 1 && !s.todos.is_empty();
     let work_h = work.len();
     let used = header_h + 1 + input_h + panel_h + below_h + work_h;
     let trans_h = h.saturating_sub(used);
@@ -432,7 +449,10 @@ fn welcome_lines(s: &ChatState, w: usize) -> Vec<Line<'static>> {
     field("folder", folder, t.base.text);
     field("branch", s.branch.clone().unwrap_or_default(), t.base.text);
     field("route", s.target_route().to_owned(), accent);
-    field("model", s.status.model.clone(), t.base.text);
+    // A local route's Claude Code still names a Claude model: the route says the backend.
+    if !(local && s.status.model.starts_with("claude")) {
+        field("model", s.status.model.clone(), t.base.text);
+    }
     field("mode", s.status.permission_mode.clone(), t.base.text);
     rows.push(Line::default());
     for pair in [
@@ -723,10 +743,10 @@ pub fn work_lines(s: &ChatState, w: usize, max: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// The plan box shows in the right column while nothing else shows the list: when Claude is
-/// working, the list is under the working line instead.
+/// The plan box: the task list lives in the right column whenever it can show; without the
+/// column, the list goes under the working line while Claude works.
 fn plan_in_side(s: &ChatState) -> bool {
-    !s.todos.is_empty() && !s.work_shown
+    !s.todos.is_empty() && !s.work_list_shown
 }
 
 pub fn side_has_content(s: &ChatState) -> bool {
@@ -744,6 +764,7 @@ pub fn side_has_content(s: &ChatState) -> bool {
         || local_rate
         || s.status.context_usage.is_some()
         || latest_thinking(s).is_some()
+        || s.status.goal.is_some()
 }
 
 /// The right column: boxes for Claude's thinking, the plan, how the session split between
@@ -962,6 +983,57 @@ fn side_lines(s: &ChatState, w: usize, h: usize) -> (Vec<Line<'static>>, Vec<(us
         }
     }
 
+    // Goal: what Claude Code keeps working towards, and what its last check said.
+    if let Some(g) = &s.status.goal {
+        let cond = g
+            .condition
+            .clone()
+            .unwrap_or_else(|| "Claude Code did not say the condition".to_owned());
+        let cap = if s.goal_open { usize::MAX } else { 4 };
+        let mut lines = wrap(&[Piece::new(cond, t.base.bright)], inner, &[], &[]);
+        if lines.len() > cap {
+            lines.truncate(cap);
+            if let Some(last) = lines.last_mut() {
+                let txt = line_text(last);
+                *last = Line::from(Span::styled(
+                    truncate(&format!("{txt}…"), inner),
+                    t.base.bright,
+                ));
+            }
+        }
+        if let Some(r) = &g.last_reason {
+            let mut why = wrap(
+                &[Piece::new(format!("last check: {r}"), t.base.dim)],
+                inner,
+                &[],
+                &[],
+            );
+            why.truncate(if s.goal_open { usize::MAX } else { 2 });
+            lines.extend(why);
+        }
+        // Open, it still fits the column (borders and the gap below), or no box shows at all.
+        let room = h.saturating_sub(3).max(1);
+        if lines.len() > room {
+            let more = lines.len() - room + 1;
+            lines.truncate(room - 1);
+            lines.push(Line::from(Span::styled(
+                format!("… {more} more lines"),
+                t.base.dim,
+            )));
+        }
+        let right = if g.paused {
+            "paused".to_owned()
+        } else if g.checks > 0 {
+            checks(g.checks)
+        } else if s.goal_open {
+            "click to fold".to_owned()
+        } else {
+            String::new()
+        };
+        boxes.push((boxed("goal", &right, lines, bw, t), Some(Click::Goal)));
+    }
+    let goal_rows: usize = boxes.iter().map(|(b, _)| b.len() + 1).sum();
+
     // Thinking: the end of the latest, live while Claude writes it; a click shows it whole.
     if let Some((text, live)) = latest_thinking(s) {
         let all = wrap(&[Piece::new(text, t.thinking)], inner, &[], &[]);
@@ -969,7 +1041,8 @@ fn side_lines(s: &ChatState, w: usize, h: usize) -> (Vec<Line<'static>>, Vec<(us
             .iter()
             .filter(|n| **n > 0)
             .map(|n| n + 3)
-            .sum();
+            .sum::<usize>()
+            + goal_rows;
         let cap = if s.thinking_open {
             h.saturating_sub(others + 3).max(4)
         } else {
@@ -1127,7 +1200,9 @@ fn header_line(s: &ChatState, w: usize) -> Line<'static> {
     }
     if s.transcript.turns().next().is_some() {
         right.push(crate::transcript::duration(s.now_ms));
-        right.push(format!("${:.2}", s.status.cost_usd));
+        if !s.status.subscription {
+            right.push(format!("${:.2}", s.status.cost_usd));
+        }
     }
     let right = right.join(" · ");
     let lw: usize = left.iter().map(|x| width(&x.content)).sum();
@@ -1352,7 +1427,7 @@ fn placeholder(s: &ChatState) -> String {
         EngineState::Preparing | EngineState::Booting if !s.attached || s.queue.is_empty() => {
             "Type now; it is sent as soon as Claude Code is ready".to_owned()
         }
-        _ if s.busy => "Esc to interrupt · type the next message".to_owned(),
+        _ if s.busy => "Type the next message".to_owned(),
         _ => {
             // Who the message goes to: a local model is not "Claude".
             let to = match s.target_route().strip_prefix("local:") {
@@ -1821,6 +1896,28 @@ fn ask_lines(
     (out, hits)
 }
 
+/// The key hints that fit in `room` columns, whole, joined by two spaces.
+fn fit_hints(parts: &[String], room: usize) -> String {
+    let mut out = String::new();
+    for p in parts {
+        let next = if out.is_empty() {
+            p.clone()
+        } else {
+            format!("{out}  {p}")
+        };
+        if width(&next) > room {
+            break;
+        }
+        out = next;
+    }
+    out
+}
+
+/// `1 check`, `3 checks`.
+fn checks(n: u64) -> String {
+    format!("{n} check{}", if n == 1 { "" } else { "s" })
+}
+
 fn tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1e6)
@@ -2080,7 +2177,9 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
             Some(Click::Route),
         )],
     ));
-    if !s.status.model.is_empty() {
+    // On a local route Claude Code (and the proxy, which puts the requested name back) still
+    // says a Claude model; the route badge already names the backend.
+    if !s.status.model.is_empty() && !(local && s.status.model.starts_with("claude")) {
         items.push((
             "model",
             vec![(
@@ -2095,7 +2194,7 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
         "bypassPermissions" => ("⏵⏵ bypass", t.seg_mode.patch(t.base.fail)),
         _ => ("default", t.seg_mode),
     };
-    if w >= 100 || mode != "default" {
+    if mode != "default" {
         items.push((
             "mode",
             vec![(
@@ -2103,6 +2202,19 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
                 Some(Click::Mode),
             )],
         ));
+    }
+    if let Some(g) = &s.status.goal {
+        let (text, style) = if g.paused {
+            (" ⏸ goal paused ".to_owned(), t.seg_mode.patch(t.base.warn))
+        } else if g.checks > 0 {
+            (
+                format!(" ◎ goal · {} ", checks(g.checks)),
+                t.seg_mode.patch(t.base.ok),
+            )
+        } else {
+            (" ◎ goal ".to_owned(), t.seg_mode.patch(t.base.ok))
+        };
+        items.push(("goal", vec![(Span::styled(text, style), Some(Click::Goal))]));
     }
     // Narrow: the hints matter more than the meter.
     if w >= 100 {
@@ -2189,6 +2301,9 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
         }
         EngineState::Dead(_) => Some(("Claude Code stopped".to_owned(), t.base.fail)),
         EngineState::Stopped => Some(("stopped".to_owned(), t.base.dim)),
+        EngineState::Ready if !s.prompts.is_empty() => {
+            Some(("waiting for you".to_owned(), t.base.warn))
+        }
         EngineState::Ready if s.busy && !s.work_shown => {
             let secs = s.now_ms.saturating_sub(s.busy_since_ms) / 1000;
             let what = s
@@ -2224,6 +2339,8 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
         .as_ref()
         .filter(|(_, until)| s.now_ms < *until)
         .map(|(t, _)| t.clone());
+    // The default key hints, dropped whole from the end when the row is short.
+    let mut parts: Vec<String> = Vec::new();
     let hint = if let Some(f) = flash {
         f
     } else if s.quit_armed() {
@@ -2241,15 +2358,16 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
     } else {
         let k = |a| s.keys.short(a);
         if s.status_items.iter().any(|i| i == "hints") {
-            format!(
-                "{} route  {} history  {} find  {} details  alt+↑ tools  {} panel  {} manage",
-                k("route"),
-                k("history"),
-                k("find"),
-                k("details"),
-                k("panel"),
-                k("manage")
-            )
+            parts = vec![
+                format!("{} route", k("route")),
+                format!("{} history", k("history")),
+                format!("{} find", k("find")),
+                format!("{} details", k("details")),
+                "alt+↑ tools".to_owned(),
+                format!("{} panel", k("panel")),
+                format!("{} manage", k("manage")),
+            ];
+            parts.join("  ")
         } else {
             String::new()
         }
@@ -2275,11 +2393,17 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
     let mut right = String::new();
     let open = s.todos.iter().filter(|x| x.status != "completed").count();
     let todos = format!("☐ {open} todo{}  ", if open == 1 { "" } else { "s" });
-    if open > 0 && w < SIDE_MIN_WIDTH && (!urgent || left_w + width(&todos) + width(&hint) < w) {
+    // Only when no list is on screen: not under the working line, no right column.
+    let list_on_screen = s.work_list_shown || s.side_at.is_some();
+    if open > 0 && !list_on_screen && (!urgent || left_w + width(&todos) + width(&hint) < w) {
         right.push_str(&todos);
     }
-    right.push_str(&hint);
     let room = w.saturating_sub(left_w + 1);
+    if parts.is_empty() {
+        right.push_str(&hint);
+    } else {
+        right.push_str(&fit_hints(&parts, room.saturating_sub(width(&right))));
+    }
     let right = truncate(&right, room);
     let gap = w.saturating_sub(left_w + width(&right));
     left.push(Span::raw(" ".repeat(gap)));
