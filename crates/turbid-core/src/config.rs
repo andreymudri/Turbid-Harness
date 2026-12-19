@@ -953,22 +953,23 @@ pub fn load(sources: &Sources) -> anyhow::Result<Resolved> {
     }
     merge(&mut merged, live, Layer::Live, "", &mut provenance);
 
-    let config: Config = toml::Value::Table(merged)
-        .try_into()
-        .map_err(|e: toml::de::Error| {
-            let message = e.message().to_owned();
-            // Name the file the problem came from when one layer reproduces it on its own.
-            let origin = layers.iter().find_map(|(path, t)| {
-                let mut alone = defaults.clone();
-                merge(&mut alone, t, Layer::User, "", &mut BTreeMap::new());
-                match toml::Value::Table(alone).try_into::<Config>() {
-                    Err(e2) if e2.message() == message => Some(path.display().to_string()),
-                    _ => None,
-                }
-            });
-            let origin = origin.unwrap_or_else(|| "the merged configuration".to_owned());
-            anyhow::anyhow!("invalid config in {origin}: {message}; fix that key and try again")
-        })?;
+    let mut config: Config =
+        toml::Value::Table(merged)
+            .try_into()
+            .map_err(|e: toml::de::Error| {
+                let message = e.message().to_owned();
+                // Name the file the problem came from when one layer reproduces it on its own.
+                let origin = layers.iter().find_map(|(path, t)| {
+                    let mut alone = defaults.clone();
+                    merge(&mut alone, t, Layer::User, "", &mut BTreeMap::new());
+                    match toml::Value::Table(alone).try_into::<Config>() {
+                        Err(e2) if e2.message() == message => Some(path.display().to_string()),
+                        _ => None,
+                    }
+                });
+                let origin = origin.unwrap_or_else(|| "the merged configuration".to_owned());
+                anyhow::anyhow!("invalid config in {origin}: {message}; fix that key and try again")
+            })?;
 
     let turns_privacy_on = |t: &toml::Table| {
         t.get("features")
@@ -980,6 +981,7 @@ pub fn load(sources: &Sources) -> anyhow::Result<Resolved> {
         || repo.as_ref().is_some_and(|(_, t)| turns_privacy_on(t))
         || turns_privacy_on(live);
 
+    clamp_qe_slots(&mut config);
     Ok(Resolved {
         config,
         provenance,
@@ -1121,6 +1123,21 @@ fn record_leaves(
     }
 }
 
+/// qe serves one request at a time: a `qe` backend with more `slots` gets 1, with a warning,
+/// so the scheduler never sends it concurrent requests.
+fn clamp_qe_slots(config: &mut Config) {
+    for (name, b) in &mut config.backends {
+        if b.kind == BackendKind::Qe && b.slots > 1 {
+            tracing::warn!(
+                backend = %name,
+                slots = b.slots,
+                "qe serves one request at a time; slots set to 1"
+            );
+            b.slots = 1;
+        }
+    }
+}
+
 /// Validate a resolved config: empty route targets, unknown backend names in routes, `pin`
 /// and agents, slots of 0, backend URLs that are not http(s), `max_steps` outside 1..=64,
 /// agent tools Turbid does not have, a `proxy.listen` that is not a loopback `host:port`, a
@@ -1179,11 +1196,6 @@ pub fn check(config: &Config) -> Vec<String> {
         {
             problems.push(format!(
                 "backends.{name}.ssh: give a destination such as user@host or a Host alias"
-            ));
-        }
-        if backend.kind == BackendKind::Qe && backend.slots > 1 {
-            problems.push(format!(
-                "backends.{name}.slots: qe serves one request at a time; set slots = 1"
             ));
         }
     }
@@ -1566,7 +1578,7 @@ mod tests {
     }
 
     #[test]
-    fn check_rejects_https_with_ssh_a_dash_destination_and_qe_slots() {
+    fn check_rejects_https_with_ssh_and_a_dash_destination() {
         let mut c = Config::default();
         let mut tunnel = backend(BackendKind::Vllm, "https://127.0.0.1:8000", None);
         tunnel.ssh = Some("dgx".into());
@@ -1574,9 +1586,6 @@ mod tests {
         let mut dash = backend(BackendKind::Vllm, "http://127.0.0.1:8000", None);
         dash.ssh = Some("-oProxyCommand=x".into());
         c.backends.insert("d".into(), dash);
-        let mut qe = backend(BackendKind::Qe, "http://127.0.0.1:8090", None);
-        qe.slots = 4;
-        c.backends.insert("q".into(), qe);
         let problems = check(&c).join("\n");
         assert!(
             problems.contains("backends.t.url: the ssh tunnel carries plain HTTP"),
@@ -1584,10 +1593,6 @@ mod tests {
         );
         assert!(
             problems.contains("backends.d.ssh: give a destination"),
-            "{problems}"
-        );
-        assert!(
-            problems.contains("backends.q.slots: qe serves one request at a time"),
             "{problems}"
         );
     }
@@ -1628,6 +1633,19 @@ mod tests {
                 repo_trusted: false,
             }
         }
+    }
+
+    #[test]
+    fn loading_a_qe_backend_clamps_its_slots_to_one() {
+        let fx = Fixture::new();
+        fx.write_user(
+            "[backends.q]\nkind = \"qe\"\nurl = \"http://127.0.0.1:8090\"\nslots = 4\n\
+             [backends.v]\nkind = \"vllm\"\nurl = \"http://127.0.0.1:8000\"\nslots = 4\n",
+        );
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.backends["q"].slots, 1);
+        assert_eq!(r.config.backends["v"].slots, 4, "other kinds keep theirs");
+        assert!(check(&r.config).is_empty(), "{:?}", check(&r.config));
     }
 
     const USER: &str = r#"

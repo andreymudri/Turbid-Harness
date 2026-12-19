@@ -12,7 +12,7 @@ use crate::sse::SseParser;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Which server an [`OpenAiBackend`] talks to.
@@ -121,7 +121,17 @@ impl OpenAiBackend {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.starts_with("application/json"));
-        let translator = Translator::new(model);
+        let stops = body
+            .get("stop_sequences")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let translator = Translator::new(model, stops);
         if is_json {
             // A server that ignored `stream: true`: translate the whole completion at once.
             let v = read_json(resp, self.context).await?;
@@ -491,9 +501,20 @@ enum Open {
     Tool(usize),
 }
 
+/// A tool call whose arguments are still arriving.
+struct PendingTool {
+    id: String,
+    name: String,
+    args: String,
+}
+
 /// Turns OpenAI chat-completion chunks into the Anthropic event sequence: `message_start`,
 /// one content block per run of reasoning, text or tool call, `message_delta` with the stop
 /// reason and usage, `message_stop`.
+///
+/// Tool calls are buffered per OpenAI index and sent as whole blocks, in index order, when
+/// other content arrives or the stream ends: servers may interleave the arguments of
+/// parallel calls, and Anthropic blocks cannot overlap.
 pub(crate) struct Translator {
     model: String,
     id: Option<String>,
@@ -501,8 +522,16 @@ pub(crate) struct Translator {
     finished: bool,
     open: Option<Open>,
     next_index: usize,
-    /// OpenAI tool-call index → Anthropic block index.
-    tools: BTreeMap<u64, usize>,
+    /// Tool calls not sent yet, by OpenAI index.
+    pending: BTreeMap<u64, PendingTool>,
+    /// OpenAI indices already sent as blocks.
+    flushed: BTreeSet<u64>,
+    /// The stop sequences the request asked for.
+    stops: Vec<String>,
+    /// The end of the text so far, long enough to hold any stop sequence.
+    tail: String,
+    /// The matched stop sequence, when the server names it (vLLM's `stop_reason`).
+    stop_named: Option<String>,
     /// Content chunks seen, the output count when the server sends no usage.
     chunks: u64,
     usage: Option<(u64, u64)>,
@@ -510,7 +539,7 @@ pub(crate) struct Translator {
 }
 
 impl Translator {
-    pub(crate) fn new(model: String) -> Self {
+    pub(crate) fn new(model: String, stops: Vec<String>) -> Self {
         Self {
             model,
             id: None,
@@ -518,11 +547,67 @@ impl Translator {
             finished: false,
             open: None,
             next_index: 0,
-            tools: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            flushed: BTreeSet::new(),
+            stops,
+            tail: String::new(),
+            stop_named: None,
             chunks: 0,
             usage: None,
             finish_reason: None,
         }
+    }
+
+    /// Sends the buffered tool calls as whole blocks, in index order.
+    fn flush_tools(&mut self, out: &mut Vec<Bytes>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.close(out);
+        for (index, t) in std::mem::take(&mut self.pending) {
+            let b = self.open_block(
+                out,
+                "tool_use",
+                json!({"type": "tool_use", "id": t.id, "name": t.name, "input": {}}),
+            );
+            if !t.args.is_empty() {
+                Self::delta(
+                    out,
+                    b,
+                    json!({"type": "input_json_delta", "partial_json": t.args}),
+                );
+            }
+            self.close(out);
+            self.flushed.insert(index);
+        }
+    }
+
+    /// Keeps the end of the text, enough to match the longest stop sequence.
+    fn remember_text(&mut self, t: &str) {
+        let keep = self.stops.iter().map(String::len).max().unwrap_or(0);
+        if keep == 0 {
+            return;
+        }
+        self.tail.push_str(t);
+        if self.tail.len() > keep.saturating_mul(2).max(64) {
+            let mut cut = self.tail.len() - keep;
+            while !self.tail.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            self.tail.drain(..cut);
+        }
+    }
+
+    /// The requested stop sequence that ended the answer, if one did.
+    fn matched_stop(&self) -> Option<String> {
+        if let Some(named) = &self.stop_named {
+            return self.stops.iter().find(|s| *s == named).cloned();
+        }
+        self.stops
+            .iter()
+            .filter(|s| !s.is_empty())
+            .find(|s| self.tail.ends_with(s.as_str()))
+            .cloned()
     }
 
     /// Frames for one SSE `data:` payload: a chunk, or `[DONE]`.
@@ -627,6 +712,7 @@ impl Translator {
             .find_map(|k| delta.get(*k).and_then(Value::as_str))
             .filter(|s| !s.is_empty());
         if let Some(r) = reasoning {
+            self.flush_tools(&mut out);
             let i = match self.open {
                 Some(Open::Thinking(i)) => i,
                 _ => {
@@ -650,6 +736,8 @@ impl Translator {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
+            self.flush_tools(&mut out);
+            self.remember_text(t);
             let i = match self.open {
                 Some(Open::Text(i)) => i,
                 _ => {
@@ -666,59 +754,46 @@ impl Translator {
                     .get("index")
                     .and_then(Value::as_u64)
                     .unwrap_or(pos as u64);
-                let block = match self.tools.get(&index) {
-                    Some(&b) => {
-                        if self.open != Some(Open::Tool(b)) {
-                            return Err(BackendError::Invalid(format!(
-                                "tool call {index}'s arguments arrived after another block started"
-                            )));
-                        }
-                        b
-                    }
-                    None => {
-                        self.close(&mut out);
-                        let id = call
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map_or_else(
-                                || {
-                                    format!(
-                                        "toolu_{}_{index}",
-                                        self.id.as_deref().unwrap_or("turbid")
-                                    )
-                                },
-                                str::to_owned,
-                            );
-                        let name = call
-                            .pointer("/function/name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let b = self.open_block(
-                            &mut out,
-                            "tool_use",
-                            json!({"type": "tool_use", "id": id, "name": name, "input": {}}),
-                        );
-                        self.tools.insert(index, b);
-                        b
-                    }
-                };
+                if self.flushed.contains(&index) {
+                    return Err(BackendError::Invalid(format!(
+                        "tool call {index}'s arguments arrived after another block started"
+                    )));
+                }
+                let made_up = format!("toolu_{}_{index}", self.id.as_deref().unwrap_or("turbid"));
+                let t = self.pending.entry(index).or_insert_with(|| PendingTool {
+                    id: made_up,
+                    name: String::new(),
+                    args: String::new(),
+                });
+                if let Some(id) = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    id.clone_into(&mut t.id);
+                }
+                if let Some(name) = call
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    name.clone_into(&mut t.name);
+                }
                 if let Some(args) = call
                     .pointer("/function/arguments")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    Self::delta(
-                        &mut out,
-                        block,
-                        json!({"type": "input_json_delta", "partial_json": args}),
-                    );
+                    t.args.push_str(args);
                     self.chunks += 1;
                 }
             }
         }
         if let Some(f) = choice.get("finish_reason").and_then(Value::as_str) {
             self.finish_reason = Some(f.to_owned());
+        }
+        if let Some(named) = choice.get("stop_reason").and_then(Value::as_str) {
+            self.stop_named = Some(named.to_owned());
         }
         Ok(out)
     }
@@ -733,7 +808,13 @@ impl Translator {
                 "the stream ended before the server said why it stopped".to_owned(),
             ));
         };
+        let stop_sequence = if reason == "stop" {
+            self.matched_stop()
+        } else {
+            None
+        };
         let stop_reason = match reason {
+            "stop" if stop_sequence.is_some() => "stop_sequence",
             "stop" => "end_turn",
             "length" => "max_tokens",
             "tool_calls" | "function_call" => "tool_use",
@@ -749,13 +830,14 @@ impl Translator {
         self.finished = true;
         let mut out = Vec::new();
         self.start(&mut out);
+        self.flush_tools(&mut out);
         self.close(&mut out);
         let (input, output) = self.usage.unwrap_or((0, self.chunks));
         out.push(frame(
             "message_delta",
             &json!({
                 "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+                "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
                 "usage": {"input_tokens": input, "output_tokens": output},
             }),
         ));
@@ -1035,7 +1117,7 @@ mod tests {
     }
 
     fn run(chunks: &[Value]) -> Result<Vec<(String, Value)>, BackendError> {
-        let mut tr = Translator::new("m".into());
+        let mut tr = Translator::new("m".into(), Vec::new());
         let mut frames = Vec::new();
         for c in chunks {
             frames.extend(tr.event(&c.to_string())?);
@@ -1140,14 +1222,110 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_tool_arguments_are_an_error() {
+    fn interleaved_tool_arguments_are_buffered_per_call() {
+        let ev = run(&[
+            chunk(json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "x", "arguments": "{\"p\":"}}]}), None),
+            chunk(json!({"tool_calls": [{"index": 1, "id": "b", "function": {"name": "y", "arguments": "{}"}}]}), None),
+            chunk(json!({"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}), None),
+            chunk(json!({}), Some("tool_calls")),
+        ])
+        .unwrap();
+        let starts: Vec<(u64, &Value)> = ev
+            .iter()
+            .filter(|(n, _)| n == "content_block_start")
+            .map(|(_, v)| (v["index"].as_u64().unwrap(), &v["content_block"]))
+            .collect();
+        assert_eq!(starts.len(), 2);
+        assert_eq!((starts[0].0, &starts[0].1["id"]), (0, &json!("a")));
+        assert_eq!((starts[1].0, &starts[1].1["id"]), (1, &json!("b")));
+        let args = |i: u64| -> String {
+            ev.iter()
+                .filter(|(_, v)| v["index"] == i && v["delta"]["type"] == "input_json_delta")
+                .map(|(_, v)| v["delta"]["partial_json"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(args(0), "{\"p\":1}");
+        assert_eq!(args(1), "{}");
+        // Blocks never overlap: each start is followed by its own stop before the next start.
+        let order: Vec<&str> = names(&ev)
+            .into_iter()
+            .filter(|n| n.starts_with("content_block_s"))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "content_block_start",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_stop"
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_calls_flush_before_later_text() {
+        let ev = run(&[
+            chunk(json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "x", "arguments": "{}"}}]}), None),
+            chunk(json!({"content": "done"}), None),
+            chunk(json!({}), Some("stop")),
+        ])
+        .unwrap();
+        let kinds: Vec<&Value> = ev
+            .iter()
+            .filter(|(n, _)| n == "content_block_start")
+            .map(|(_, v)| &v["content_block"]["type"])
+            .collect();
+        assert_eq!(kinds, [&json!("tool_use"), &json!("text")]);
+    }
+
+    #[test]
+    fn arguments_for_a_flushed_call_are_an_error() {
         let e = run(&[
             chunk(json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "x", "arguments": "{"}}]}), None),
-            chunk(json!({"tool_calls": [{"index": 1, "id": "b", "function": {"name": "y", "arguments": "{}"}}]}), None),
+            chunk(json!({"content": "hm"}), None),
             chunk(json!({"tool_calls": [{"index": 0, "function": {"arguments": "}"}}]}), None),
         ])
         .unwrap_err();
-        assert!(e.to_string().contains("arrived after another block"), "{e}");
+        assert!(e.to_string().contains("after another block"), "{e}");
+    }
+
+    fn run_with_stops(chunks: &[Value], stops: &[&str]) -> Vec<(String, Value)> {
+        let mut tr = Translator::new("m".into(), stops.iter().map(|s| (*s).to_owned()).collect());
+        let mut frames = Vec::new();
+        for c in chunks {
+            frames.extend(tr.event(&c.to_string()).unwrap());
+        }
+        frames.extend(tr.event("[DONE]").unwrap());
+        events(&frames)
+    }
+
+    #[test]
+    fn a_requested_stop_sequence_is_reported() {
+        // vLLM names the matched sequence in `stop_reason`.
+        let vllm = json!({"id": "c1", "choices": [{"index": 0, "delta": {"content": "a"},
+            "finish_reason": "stop", "stop_reason": "END"}]});
+        let ev = run_with_stops(&[vllm], &["END", "STOP"]);
+        let d = &ev[ev.len() - 2].1["delta"];
+        assert_eq!(d["stop_reason"], "stop_sequence");
+        assert_eq!(d["stop_sequence"], "END");
+        // A server that keeps the sequence in the text: matched on the text's tail.
+        let ev = run_with_stops(
+            &[
+                chunk(json!({"content": "abc ST"}), None),
+                chunk(json!({"content": "OP"}), Some("stop")),
+            ],
+            &["END", "STOP"],
+        );
+        let d = &ev[ev.len() - 2].1["delta"];
+        assert_eq!(d["stop_reason"], "stop_sequence");
+        assert_eq!(d["stop_sequence"], "STOP");
+        // A natural stop stays end_turn, and so does a `stop_reason` nobody asked for.
+        let other = json!({"id": "c1", "choices": [{"index": 0, "delta": {"content": "a"},
+            "finish_reason": "stop", "stop_reason": 151645}]});
+        let ev = run_with_stops(&[other], &["END"]);
+        let d = &ev[ev.len() - 2].1["delta"];
+        assert_eq!(d["stop_reason"], "end_turn");
+        assert_eq!(d["stop_sequence"], Value::Null);
     }
 
     #[test]
@@ -1189,7 +1367,7 @@ mod tests {
 
     #[test]
     fn a_stream_without_a_finish_reason_is_an_error() {
-        let mut tr = Translator::new("m".into());
+        let mut tr = Translator::new("m".into(), Vec::new());
         tr.event(&chunk(json!({"content": "x"}), None).to_string())
             .unwrap();
         assert!(matches!(tr.finish(), Err(BackendError::Unreachable(_))));
@@ -1378,6 +1556,115 @@ mod tests {
                 .unwrap(),
             Some(40960)
         );
+    }
+
+    #[tokio::test]
+    async fn the_requested_stop_sequences_reach_the_translator() {
+        let server = chat_server(sse(&[json!({"id": "c1", "choices": [{"index": 0,
+            "delta": {"content": "a"}, "finish_reason": "stop", "stop_reason": "END"}]})]))
+        .await;
+        let m = backend(Flavor::Openai, &server.uri(), Some("x"))
+            .messages(req(json!({"stop_sequences": ["END"]})))
+            .await
+            .unwrap();
+        assert_eq!(m["stop_reason"], "stop_sequence");
+        assert_eq!(m["stop_sequence"], "END");
+    }
+
+    #[tokio::test]
+    async fn messages_raw_without_stream_answers_one_json_message() {
+        let server = chat_server(sse(&[chunk(json!({"content": "hi"}), Some("stop"))])).await;
+        let raw = backend(Flavor::Openai, &server.uri(), Some("x"))
+            .messages_raw(req(json!({"stream": false})), &[])
+            .await
+            .unwrap();
+        assert_eq!(raw.header("content-type"), Some("application/json"));
+        let body: Value = serde_json::from_slice(&raw.collect().await.unwrap()).unwrap();
+        assert_eq!(body["type"], "message");
+        assert_eq!(body["content"][0], json!({"type": "text", "text": "hi"}));
+        assert_eq!(body["stop_reason"], "end_turn");
+    }
+
+    #[tokio::test]
+    async fn openai_models_context_and_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+                {"id": "llama-70b", "max_model_len": 32768},
+                {"id": "other"}
+            ]})))
+            .mount(&server)
+            .await;
+        let b = backend(Flavor::Openai, &server.uri(), Some("llama-70b"));
+        assert_eq!(b.served_context().await.unwrap(), Some(32768));
+        let names: Vec<String> = b
+            .list_models()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(names, ["llama-70b", "other"]);
+        let h = b.health().await.unwrap();
+        assert!(h.ok, "{h:?}");
+    }
+
+    /// Every request, GETs included, carries the key; none does when the variable is unset.
+    #[tokio::test]
+    async fn bearer_on_every_request_and_flavor() {
+        async fn server() -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "m1"}]})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/version"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version": "1"})))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(sse(&[chunk(json!({"content": "x"}), Some("stop"))])),
+                )
+                .mount(&server)
+                .await;
+            server
+        }
+        let want = format!("Bearer {}", std::env::var("PATH").unwrap());
+        for flavor in [Flavor::Openai, Flavor::Qe] {
+            let server = server().await;
+            let mut b = backend(flavor, &server.uri(), None);
+            b.api_key_env = Some("PATH".into());
+            assert!(b.health().await.unwrap().ok);
+            b.messages(req(json!({}))).await.unwrap();
+            let got = server.received_requests().await.unwrap();
+            assert!(got.len() >= 2, "{flavor:?}: {got:?}");
+            for r in &got {
+                assert_eq!(
+                    r.headers.get("authorization").map(|h| h.to_str().unwrap()),
+                    Some(want.as_str()),
+                    "{flavor:?} {} {}",
+                    r.method,
+                    r.url.path()
+                );
+            }
+        }
+        let server = server().await;
+        let mut b = backend(Flavor::Openai, &server.uri(), None);
+        b.api_key_env = Some("TURBID_TEST_SURELY_UNSET_KEY".into());
+        b.health().await.unwrap();
+        b.messages(req(json!({}))).await.unwrap();
+        for r in server.received_requests().await.unwrap() {
+            assert!(r.headers.get("authorization").is_none(), "{}", r.url.path());
+        }
     }
 
     #[tokio::test]

@@ -398,10 +398,12 @@ impl Shared {
             }
         }
         *write(&self.backends) = built;
-        // Stop tunnels no enabled backend names any more, and forget their instances.
-        let keep: std::collections::HashSet<String> = cfg
-            .backends
-            .iter()
+        // Stop tunnels no enabled backend names any more, in this config or in a repo's
+        // cached one (a request may be using it), and forget their instances.
+        let repos: Vec<Arc<Resolved>> = lock(&self.repo_configs).values().cloned().collect();
+        let keep: std::collections::HashSet<String> = std::iter::once(&cfg.backends)
+            .chain(repos.iter().map(|r| &r.config.backends))
+            .flatten()
             .filter(|(_, b)| b.enabled && b.ssh.is_some())
             .map(|(n, b)| server_key(false, n, Some(b)))
             .collect();
@@ -886,6 +888,13 @@ while True:
             .parse()
             .unwrap();
         drop(backend);
+        // A repo's config still names the box: its tunnel stays.
+        let mut repo = config::Resolved::default();
+        repo.config.backends.insert("dgx".into(), cfg.clone());
+        lock(&shared.repo_configs).insert((None, None, true), Arc::new(repo));
+        shared.install_backends(&config::Config::default());
+        assert_eq!(lock(&shared.tunnels).len(), 1, "a repo's tunnel is kept");
+        lock(&shared.repo_configs).clear();
         shared.install_backends(&config::Config::default());
         assert!(lock(&shared.tunnels).is_empty());
         let start = std::time::Instant::now();

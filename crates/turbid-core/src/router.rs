@@ -284,24 +284,28 @@ pub fn decide(
         }
     }
 
-    // (7b) busy: a busy local target first goes behind the free local targets, keeping
-    // order; with no free local target the order stays and the request queues.
-    if !pinned
-        && candidates
-            .first()
-            .is_some_and(|t| t.kind == TargetKind::Local && view.busy(t))
-        && candidates
+    // (7b) busy: when the route starts with local targets and the first is busy, the busy
+    // ones in that leading run go right behind its first free one, keeping their order.
+    // Targets after the run (Claude, say) keep their places: with no free local target in
+    // the run, the order stays and the request queues rather than going to Claude.
+    if !pinned {
+        let run = candidates
             .iter()
-            .any(|t| t.kind == TargetKind::Local && !view.busy(t))
-    {
-        let (busy, free): (Vec<Target>, Vec<Target>) = candidates
-            .drain(..)
-            .partition(|t| t.kind == TargetKind::Local && view.busy(t));
-        for t in &busy {
-            notes.push(format!("{t} moved back: busy"));
+            .take_while(|t| t.kind == TargetKind::Local)
+            .count();
+        let lead = &candidates[..run];
+        if lead.first().is_some_and(|t| view.busy(t))
+            && let Some(free) = lead.iter().position(|t| !view.busy(t))
+        {
+            let moved: Vec<Target> = candidates.drain(..free).collect();
+            for t in &moved {
+                notes.push(format!("{t} moved back: busy"));
+            }
+            // The first free target is now at 0; the moved ones follow it.
+            for (k, t) in moved.into_iter().enumerate() {
+                candidates.insert(1 + k, t);
+            }
         }
-        candidates = free;
-        candidates.extend(busy);
     }
 
     // (8) nothing left
@@ -448,12 +452,37 @@ mod tests {
         view.busy.insert(t("local:qe"));
         let d = decide(&two_locals(), &input(RequestClass::Auxiliary), &view).unwrap();
         assert_eq!(d.target, t("local:dgx"));
-        assert_eq!(d.fallbacks, vec![t("claude:haiku"), t("local:qe")]);
+        assert_eq!(
+            d.fallbacks,
+            vec![t("local:qe"), t("claude:haiku")],
+            "the busy one queues before Claude is tried"
+        );
         assert!(
             d.reason.contains("local:qe moved back: busy"),
             "{}",
             d.reason
         );
+    }
+
+    #[test]
+    fn a_busy_local_never_gives_way_to_claude() {
+        let cfg = Config {
+            routes: vec![route(
+                &[RequestClass::Auxiliary],
+                None,
+                &["local:qe", "claude:haiku", "local:dgx"],
+            )],
+            ..Config::default()
+        };
+        let mut view = both_pass();
+        view.busy.insert(t("local:qe"));
+        let d = decide(&cfg, &input(RequestClass::Auxiliary), &view).unwrap();
+        assert_eq!(
+            d.target,
+            t("local:qe"),
+            "the free local is behind Claude: queue"
+        );
+        assert_eq!(d.fallbacks, vec![t("claude:haiku"), t("local:dgx")]);
     }
 
     #[test]

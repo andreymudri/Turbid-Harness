@@ -77,7 +77,7 @@ async fn a_failing_ssh_reports_its_error_and_restarts() {
         "dgx",
         "http://127.0.0.1:8000/v1",
         dir.path().join("tunnels.pid"),
-        Duration::from_millis(50),
+        Duration::from_millis(100),
     )
     .unwrap();
     assert!(t.local_url().starts_with("http://127.0.0.1:"));
@@ -86,9 +86,25 @@ async fn a_failing_ssh_reports_its_error_and_restarts() {
         .trim_end_matches("/v1")
         .parse()
         .unwrap();
+    // Each restart waits twice as long as the last. The state is read inside the wait from
+    // the start, as the next start may already be under way when the test looks again.
+    let mut waits: Vec<Duration> = Vec::new();
+    let mut detail = String::new();
     wait_for(
-        || std::fs::read_to_string(&log).is_ok_and(|l| l.lines().count() >= 2),
-        "a second start",
+        || {
+            if let TunnelState::Down {
+                detail: d,
+                retry_in,
+            } = t.state()
+            {
+                if waits.last() != Some(&retry_in) {
+                    waits.push(retry_in);
+                }
+                detail = d;
+            }
+            waits.len() >= 3
+        },
+        "three restarts",
     )
     .await;
     let argv = std::fs::read_to_string(&log).unwrap();
@@ -98,17 +114,18 @@ async fn a_failing_ssh_reports_its_error_and_restarts() {
         format!(
             "-N -T -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
              -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new \
+             -o ControlMaster=no -o ControlPath=none \
              -L 127.0.0.1:{port}:127.0.0.1:8000 dgx"
         )
     );
-    wait_for(
-        || matches!(t.state(), TunnelState::Down { .. }),
-        "the down state",
-    )
-    .await;
-    let TunnelState::Down { detail, .. } = t.state() else {
-        unreachable!()
-    };
+    assert_eq!(
+        waits[..3],
+        [
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(400)
+        ]
+    );
     assert_eq!(
         detail,
         "ssh: connect to host dgx port 22: Connection refused"
@@ -130,7 +147,17 @@ async fn a_listening_forward_is_up_and_drop_stops_ssh() {
     )
     .unwrap();
     wait_for(|| t.state() == TunnelState::Up, "the tunnel to come up").await;
-    let pid = *pids(&pidfile).first().expect("the pid file lists ssh");
+    // The pid list is shared by every tunnel in the process, and other tests run alongside:
+    // ours is the fake ssh (exec'd into python) listening on this tunnel's port.
+    let port = t.local_url()["http://127.0.0.1:".len()..].to_owned();
+    let forward = format!("\x00{port}\x00");
+    let pid = pids(&pidfile)
+        .into_iter()
+        .find(|p| {
+            std::fs::read(format!("/proc/{p}/cmdline"))
+                .is_ok_and(|c| String::from_utf8_lossy(&c).ends_with(&forward))
+        })
+        .expect("the pid file lists this tunnel's ssh");
     assert!(alive(pid));
     drop(t);
     wait_for(|| !alive(pid), "ssh to stop").await;
@@ -177,28 +204,58 @@ fn kill_stale_kills_only_listed_ssh_forwards() {
     let ssh = dir.path().join("ssh");
     std::fs::write(
         &ssh,
-        format!("#!/bin/sh\necho \"$@\" >> {}\nsleep 600\n", log.display()),
+        format!("#!/bin/sh\necho \"$@\" >> {}\nsleep 60\n", log.display()),
     )
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut ours = std::process::Command::new(&ssh)
         .args(["-N", "-L", "127.0.0.1:1:127.0.0.1:2", "dgx"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let mut other = std::process::Command::new("sleep")
-        .arg("600")
+    // Decoys: an unrelated process, an ssh that forwards nothing, and a non-ssh process
+    // whose arguments look like a forward.
+    let other = std::process::Command::new("sleep")
+        .arg("60")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    let ssh_no_forward = std::process::Command::new(&ssh)
+        .args(["-N", "dgx"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let lookalike = dir.path().join("sleeper");
+    std::fs::write(&lookalike, "#!/bin/sh\nsleep 60\n").unwrap();
+    std::fs::set_permissions(&lookalike, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let not_ssh = std::process::Command::new(&lookalike)
+        .args(["-L", "127.0.0.1:1:127.0.0.1:2"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut decoys = [other, ssh_no_forward, not_ssh];
     let pidfile = dir.path().join("tunnels.pid");
-    std::fs::write(&pidfile, format!("{}\n{}\n", ours.id(), other.id())).unwrap();
+    let mut listed = format!("{}\n", ours.id());
+    for d in &decoys {
+        listed.push_str(&format!("{}\n", d.id()));
+    }
+    std::fs::write(&pidfile, listed).unwrap();
     kill_stale(&pidfile);
     let status = ours.wait().unwrap();
     assert!(!status.success(), "the forward was killed");
-    assert!(
-        other.try_wait().unwrap().is_none(),
-        "an unrelated pid is left alone"
-    );
+    for (d, what) in decoys
+        .iter_mut()
+        .zip(["unrelated", "ssh without -L", "-L but not ssh"])
+    {
+        assert!(d.try_wait().unwrap().is_none(), "{what} is left alone");
+    }
     assert!(!pidfile.exists());
-    other.kill().unwrap();
-    other.wait().unwrap();
+    for d in &mut decoys {
+        d.kill().unwrap();
+        d.wait().unwrap();
+    }
 }

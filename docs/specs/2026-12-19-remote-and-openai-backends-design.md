@@ -146,7 +146,8 @@ remote host** (for example `http://127.0.0.1:8000`).
 - **Supervisor.** New module `crates/turbid-daemon/src/tunnel.rs`. For each enabled backend
   with `ssh`, the daemon picks a free loopback port P and spawns
   `ssh -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15
-  -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new -L 127.0.0.1:P:<url host>:<url port> <destination>`,
+  -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new -o ControlMaster=no
+  -o ControlPath=none -L 127.0.0.1:P:<url host>:<url port> <destination>`,
   with stdin closed and stderr captured (last 4 KiB kept). The adapter is built with
   `url` rewritten to `http://127.0.0.1:P` + the URL's path. `https://` URLs with `ssh` are
   rejected at config load ("the tunnel carries plain HTTP; use http:// in url").
@@ -250,3 +251,28 @@ remote host** (for example `http://127.0.0.1:8000`).
 `~/Projects/llm`: port qe to DGX-class GPUs. Reopens when this spec has shipped. Once qe runs
 there, it plugs into Turbid with `kind = "qe"` plus a remote `url` or `ssh`, with no Turbid
 change expected; any `slots > 1` support in a ported qe would reopen item 2's clamp.
+
+## Amendments after the final review (2026-12-19)
+
+These replace the text above where they disagree:
+
+- **Thinking.** The adapter does not forward `thinking` for either flavor: qe rejects `think`
+  on `/v1/chat/completions` (`~/Projects/llm/src/server.c:847`), and the OpenAI API has no
+  common switch. Capabilities say `thinking: false`, so the request's `thinking` is stripped.
+  Reasoning a server streams back (`reasoning_content`) still becomes a `thinking` block.
+- **Parallel tool calls.** Tool calls are buffered per OpenAI index (id, name, arguments) and
+  sent as whole `tool_use` blocks in index order when reasoning or text arrives, or at the
+  end. Servers that interleave the argument fragments of parallel calls now translate
+  correctly; blocks never overlap. Arguments for a call already sent are an error.
+- **Stop sequences.** On `finish_reason: "stop"`, the matched sequence is the requested one
+  the server names in the choice's `stop_reason` (vLLM), or else the requested one the text
+  ends with. A match gives `stop_reason: "stop_sequence"` and `stop_sequence` set; otherwise
+  `end_turn`.
+- **qe slots.** The clamp to 1 happens in `config::load`, with the `warn`, rather than as a
+  `check()` problem.
+- **Busy targets.** Only the leading run of local candidates is reordered: busy locals move
+  right behind the first free local in that run. A busy local never gives way to a Claude
+  target.
+- **Tunnels.** ssh also gets `-o ControlMaster=no -o ControlPath=none`, so a user's shared
+  connection setting cannot hand the forward to a master that outlives the tunnel. A reload
+  keeps the tunnels that a cached repo config still names.

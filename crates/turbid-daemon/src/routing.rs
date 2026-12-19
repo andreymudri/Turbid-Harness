@@ -819,6 +819,41 @@ mod pause_scope_tests {
         assert!(View::new(&shared, &cfg).available(&t("desk")));
     }
 
+    /// With the desktop GPU paused, a route through it moves on to the box behind the
+    /// tunnel, and the reason says where that box is.
+    #[tokio::test]
+    async fn a_paused_desktop_routes_to_the_ssh_box() {
+        use turbid_core::config::{Route, RouteMatch};
+        use turbid_core::types::RequestClass;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = turbid_core::paths::Paths::under(dir.path().to_path_buf());
+        let shared = Shared::new(paths, dir.path(), Some(BTreeMap::new()), None).unwrap();
+        let mut cfg = Config::default();
+        cfg.probes.required = false;
+        cfg.backends
+            .insert("desk".into(), backend("http://127.0.0.1:8000", None));
+        cfg.backends
+            .insert("dgx".into(), backend("http://127.0.0.1:8000", Some("dgx")));
+        cfg.routes = vec![Route {
+            matcher: RouteMatch {
+                class: vec![RequestClass::Auxiliary],
+                agent_type: None,
+            },
+            to: vec!["local:desk".parse().unwrap(), "local:dgx".parse().unwrap()],
+        }];
+        shared.set_gpu_pause(Some("a game holds the GPU".into()));
+        let input = RouteInput {
+            class: RequestClass::Auxiliary,
+            agent_type: None,
+            session: None,
+            model: "haiku",
+            private: false,
+        };
+        let d = decide(&shared, &cfg, &input, true, None).unwrap();
+        assert_eq!(d.target, "local:dgx".parse::<Target>().unwrap());
+        assert!(d.reason.contains("(via ssh dgx)"), "{}", d.reason);
+    }
+
     #[tokio::test]
     async fn busy_reads_the_schedulers_slots_and_queue() {
         let dir = tempfile::tempdir().unwrap();
@@ -842,12 +877,9 @@ mod pause_scope_tests {
                 .await
                 .map(drop)
         });
-        tokio::task::yield_now().await;
-        for _ in 0..50 {
-            if s.queued() > 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.queued() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(View::new(&shared, &cfg).busy(&t));
         drop(held);

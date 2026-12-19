@@ -752,6 +752,57 @@ mod tests {
         }
     }
 
+    /// The factory passes `api_key_env` through: every request of every local-API kind,
+    /// health GETs and message POSTs alike, carries the key; none does when it is unset.
+    #[tokio::test]
+    async fn from_config_wires_the_bearer_key_for_each_kind() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let want = format!("Bearer {}", std::env::var("PATH").unwrap());
+        for kind in [
+            BackendKind::Ollama,
+            BackendKind::LlamaCpp,
+            BackendKind::Openai,
+            BackendKind::Qe,
+        ] {
+            for (var, keyed) in [("PATH", true), ("TURBID_TEST_SURELY_UNSET_KEY", false)] {
+                let server = MockServer::start().await;
+                Mock::given(any())
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                    .mount(&server)
+                    .await;
+                let mut c = cfg(kind);
+                c.url = server.uri();
+                c.api_key_env = Some(var.into());
+                let b = from_config("k", &c).unwrap();
+                let _ = b.health().await;
+                let _ = b
+                    .messages(json!({"model": "m", "max_tokens": 8,
+                        "messages": [{"role": "user", "content": "hi"}]}))
+                    .await;
+                let got = server.received_requests().await.unwrap();
+                assert!(
+                    got.iter().any(|r| r.method.as_str() == "GET"),
+                    "{kind:?}: no GET"
+                );
+                assert!(
+                    got.iter().any(|r| r.method.as_str() == "POST"),
+                    "{kind:?}: no POST"
+                );
+                for r in &got {
+                    let auth = r.headers.get("authorization").map(|h| h.to_str().unwrap());
+                    assert_eq!(
+                        auth,
+                        keyed.then_some(want.as_str()),
+                        "{kind:?} {} {}",
+                        r.method,
+                        r.url.path()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn from_config_builds_ollama_and_llamacpp() {
         let o = from_config("qwen8b", &cfg(BackendKind::Ollama)).unwrap();

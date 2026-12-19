@@ -125,6 +125,10 @@ fn ssh_args(dest: &str, local_port: u16, host: &str, port: u16) -> Vec<String> {
         "ServerAliveInterval=15",
         "ServerAliveCountMax=3",
         "StrictHostKeyChecking=accept-new",
+        // A user's ControlMaster setting would hand the forward to a shared master that
+        // outlives this process; the tunnel must live and die with its own ssh.
+        "ControlMaster=no",
+        "ControlPath=none",
     ] {
         args.push("-o".to_owned());
         args.push(opt.to_owned());
@@ -136,13 +140,13 @@ fn ssh_args(dest: &str, local_port: u16, host: &str, port: u16) -> Vec<String> {
     args
 }
 
-/// The wait after a run that lasted `up_for`, given the previous wait `last`: back to
-/// `first` after a stable run, else twice `last` up to [`MAX_BACKOFF`].
-pub fn next_backoff(last: Duration, up_for: Duration, first: Duration) -> Duration {
-    if up_for >= STABLE_AFTER {
-        first
-    } else {
-        (last * 2).min(MAX_BACKOFF)
+/// The wait before restarting ssh after a run that lasted `up_for`, given the previous
+/// wait `last`: `first` for the first restart and after a stable run, else twice `last` up
+/// to [`MAX_BACKOFF`].
+pub fn next_backoff(last: Option<Duration>, up_for: Duration, first: Duration) -> Duration {
+    match last {
+        Some(last) if up_for < STABLE_AFTER => (last * 2).min(MAX_BACKOFF),
+        _ => first,
     }
 }
 
@@ -235,7 +239,7 @@ async fn supervise(
     pidfile: PathBuf,
     first: Duration,
 ) {
-    let mut backoff = first;
+    let mut last_wait: Option<Duration> = None;
     loop {
         set(&state, TunnelState::Starting);
         let started = Instant::now();
@@ -315,11 +319,8 @@ async fn supervise(
                 }
             }
         };
-        backoff = if started.elapsed() >= STABLE_AFTER {
-            first
-        } else {
-            backoff
-        };
+        let backoff = next_backoff(last_wait, started.elapsed(), first);
+        last_wait = Some(backoff);
         tracing::warn!(detail = %detail, retry_in_s = backoff.as_secs_f64(), "ssh tunnel down");
         set(
             &state,
@@ -329,7 +330,6 @@ async fn supervise(
             },
         );
         tokio::time::sleep(backoff).await;
-        backoff = next_backoff(backoff, Duration::ZERO, first);
     }
 }
 
@@ -399,6 +399,7 @@ mod tests {
             a.join(" "),
             "-N -T -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
              -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new \
+             -o ControlMaster=no -o ControlPath=none \
              -L 127.0.0.1:4000:127.0.0.1:8000 dgx"
         );
         assert!(ssh_args("d", 1, "::1", 2).contains(&"127.0.0.1:1:[::1]:2".to_owned()));
@@ -407,15 +408,24 @@ mod tests {
     #[test]
     fn backoff_doubles_to_a_cap_and_resets_after_a_stable_run() {
         let first = Duration::from_secs(1);
+        assert_eq!(next_backoff(None, Duration::ZERO, first), first);
         assert_eq!(
-            next_backoff(first, Duration::ZERO, first),
+            next_backoff(Some(first), Duration::ZERO, first),
             Duration::from_secs(2)
         );
         assert_eq!(
-            next_backoff(Duration::from_secs(40), Duration::ZERO, first),
+            next_backoff(Some(Duration::from_secs(40)), Duration::ZERO, first),
             MAX_BACKOFF
         );
-        assert_eq!(next_backoff(MAX_BACKOFF, STABLE_AFTER, first), first);
+        assert_eq!(
+            next_backoff(
+                Some(MAX_BACKOFF),
+                STABLE_AFTER - Duration::from_secs(1),
+                first
+            ),
+            MAX_BACKOFF
+        );
+        assert_eq!(next_backoff(Some(MAX_BACKOFF), STABLE_AFTER, first), first);
     }
 
     #[test]
