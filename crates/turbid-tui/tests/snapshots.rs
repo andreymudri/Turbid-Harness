@@ -61,6 +61,7 @@ fn backend(name: &str, kind: BackendKind, model: &str) -> BackendStatus {
         busy: 0,
         queued: 0,
         detail: None,
+        tunnel: None,
     }
 }
 

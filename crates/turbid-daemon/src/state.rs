@@ -47,6 +47,8 @@ pub(crate) struct Shared {
     pub instances: Mutex<BTreeMap<String, Arc<dyn Backend>>>,
     /// One scheduler per server identity, created on first use.
     pub schedulers: Mutex<BTreeMap<String, Arc<Scheduler>>>,
+    /// The ssh tunnels of backends with `ssh`, by [`server_key`].
+    pub tunnels: Mutex<BTreeMap<String, Arc<crate::tunnel::Tunnel>>>,
     /// Keys of schedulers for backends not on this machine: the GPU pause leaves them alone.
     pub remote_keys: Mutex<std::collections::HashSet<String>>,
     /// Configs resolved for the repos requests came from (`InferRequest::repo_dir`).
@@ -165,6 +167,9 @@ pub(crate) fn is_trusted(paths: &Paths, file: &Path) -> bool {
 
 /// The physical server a backend config points at: kind, URL and model. Injected test
 /// backends are identified by name.
+/// The file, in the data directory, listing the pids of the daemon's ssh tunnels.
+pub const TUNNELS_PID: &str = "tunnels.pid";
+
 pub(crate) fn server_key(injected: bool, name: &str, cfg: Option<&BackendConfig>) -> String {
     match cfg {
         Some(b) if !injected => {
@@ -229,6 +234,7 @@ impl Shared {
             instances: Mutex::new(BTreeMap::new()),
             schedulers: Mutex::new(BTreeMap::new()),
             remote_keys: Mutex::new(std::collections::HashSet::new()),
+            tunnels: Mutex::new(BTreeMap::new()),
             repo_configs: Mutex::new(HashMap::new()),
             traces: Mutex::new(traces),
             events,
@@ -311,16 +317,53 @@ impl Shared {
     }
 
     /// The instance serving backend `name` as `cfg` describes it, built on first use and
-    /// shared with every other config naming the same server.
+    /// shared with every other config naming the same server. A backend with `ssh` gets its
+    /// tunnel started here and talks to the forwarded port.
     pub fn instance(&self, name: &str, cfg: &BackendConfig) -> anyhow::Result<Arc<dyn Backend>> {
         let key = server_key(false, name, Some(cfg));
         let mut pool = lock(&self.instances);
         if let Some(b) = pool.get(&key) {
             return Ok(b.clone());
         }
-        let b = turbid_backends::backend::from_config(name, cfg)?;
+        let b = match &cfg.ssh {
+            Some(dest) => {
+                let tunnel = self.tunnel(&key, dest, &cfg.url)?;
+                let mut via = cfg.clone();
+                via.url = tunnel.local_url();
+                turbid_backends::backend::from_config(name, &via)?
+            }
+            None => turbid_backends::backend::from_config(name, cfg)?,
+        };
         pool.insert(key, b.clone());
         Ok(b)
+    }
+
+    /// The running tunnel for `key`, started when there is none.
+    fn tunnel(
+        &self,
+        key: &str,
+        dest: &str,
+        url: &str,
+    ) -> anyhow::Result<Arc<crate::tunnel::Tunnel>> {
+        let mut tunnels = lock(&self.tunnels);
+        if let Some(t) = tunnels.get(key) {
+            return Ok(t.clone());
+        }
+        let t = Arc::new(crate::tunnel::Tunnel::start(
+            dest,
+            url,
+            self.paths.data_dir.join(TUNNELS_PID),
+        )?);
+        tunnels.insert(key.to_owned(), t.clone());
+        Ok(t)
+    }
+
+    /// The tunnel state of backend `name`, when it has `ssh` and its tunnel runs.
+    pub fn tunnel_state(&self, name: &str) -> Option<crate::tunnel::TunnelState> {
+        let cfg = self.config();
+        let b = cfg.backends.get(name).filter(|b| b.ssh.is_some())?;
+        let key = server_key(false, name, Some(b));
+        lock(&self.tunnels).get(&key).map(|t| t.state())
     }
 
     /// Points the daemon's own backends at the instances for `cfg` (enabled ones only);
@@ -350,6 +393,22 @@ impl Shared {
             }
         }
         *write(&self.backends) = built;
+        // Stop tunnels no enabled backend names any more, and forget their instances.
+        let keep: std::collections::HashSet<String> = cfg
+            .backends
+            .iter()
+            .filter(|(_, b)| b.enabled && b.ssh.is_some())
+            .map(|(n, b)| server_key(false, n, Some(b)))
+            .collect();
+        let gone: Vec<String> = lock(&self.tunnels)
+            .keys()
+            .filter(|k| !keep.contains(*k))
+            .cloned()
+            .collect();
+        for key in gone {
+            lock(&self.tunnels).remove(&key);
+            lock(&self.instances).remove(&key);
+        }
         let mut health = lock(&self.health);
         for (name, h) in failed {
             health.insert(name, h);
@@ -502,6 +561,12 @@ impl Shared {
             busy: sched.as_ref().map_or(0, |s| s.busy()),
             queued: sched.as_ref().map_or(0, |s| s.queued()),
             detail,
+            tunnel: cfg.ssh.as_ref().map(|dest| {
+                let state = lock(&self.tunnels)
+                    .get(&key)
+                    .map_or_else(|| "not started".to_owned(), |t| t.state().describe());
+                format!("via ssh {dest}: {state}")
+            }),
         }
     }
 

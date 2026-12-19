@@ -22,6 +22,7 @@ mod server;
 mod shadow;
 mod state;
 mod tuning;
+pub mod tunnel;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -111,6 +112,8 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     };
 
     let _pid_guard = PidFile::write(paths.pid_file());
+    // Before any backend starts: ssh forwards an earlier daemon left would hold its ports.
+    tunnel::kill_stale(&paths.data_dir.join(state::TUNNELS_PID));
     let shared = Shared::new(paths, &start_dir, backends, gpu)?;
     tracing::info!(socket = %socket.display(), "turbid daemon listening");
 
@@ -296,6 +299,15 @@ async fn health_poller(shared: Arc<Shared>) {
                     version: None,
                     detail: Some("health check timed out after 5 s".into()),
                 },
+            };
+            // A tunnel that is down says why better than the refused connection does.
+            let health = match shared.tunnel_state(&name) {
+                Some(state @ tunnel::TunnelState::Down { .. }) => Health {
+                    ok: false,
+                    version: None,
+                    detail: Some(format!("ssh tunnel {}", state.describe())),
+                },
+                _ => health,
             };
             let changed = lock(&shared.health).insert(name.clone(), health.clone()) != Some(health);
             if changed {
