@@ -1,5 +1,5 @@
 //! The backend contract (ADR-002). Adapters in `ollama`, `llamacpp`, `compat` (vLLM,
-//! SGLang, LM Studio) and `anthropic`.
+//! SGLang, LM Studio), `openai` (OpenAI-compatible servers and qe) and `anthropic`.
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -236,7 +236,8 @@ pub fn from_config_with_key_env(
         BackendKind::Vllm => compat(name, cfg, url, crate::compat::CompatKind::Vllm)?,
         BackendKind::Sglang => compat(name, cfg, url, crate::compat::CompatKind::Sglang)?,
         BackendKind::LmStudio => compat(name, cfg, url, crate::compat::CompatKind::LmStudio)?,
-        BackendKind::Openai | BackendKind::Qe => anyhow::bail!("kind not built yet"),
+        BackendKind::Openai => openai(name, cfg, url, crate::openai::Flavor::Openai)?,
+        BackendKind::Qe => openai(name, cfg, url, crate::openai::Flavor::Qe)?,
     })
 }
 
@@ -251,6 +252,24 @@ fn compat(
     Ok(std::sync::Arc::new(crate::compat::CompatBackend::new(
         name,
         kind,
+        url,
+        cfg.model.clone(),
+        cfg.context,
+        cfg.slots,
+        cfg.api_key_env.clone(),
+    )?))
+}
+
+/// An [`crate::openai::OpenAiBackend`] for `cfg`.
+fn openai(
+    name: &str,
+    cfg: &turbid_core::config::BackendConfig,
+    url: &str,
+    flavor: crate::openai::Flavor,
+) -> anyhow::Result<std::sync::Arc<dyn Backend>> {
+    Ok(std::sync::Arc::new(crate::openai::OpenAiBackend::new(
+        name,
+        flavor,
         url,
         cfg.model.clone(),
         cfg.context,
