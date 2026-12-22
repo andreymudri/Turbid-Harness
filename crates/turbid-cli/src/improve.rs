@@ -419,8 +419,14 @@ pub async fn run(args: ImproveArgs) -> anyhow::Result<ExitCode> {
                     plan.incident.count,
                     plan.branch
                 );
-                commands::file_learning(config, &learning_title(&plan.incident), &body, args.yes)
-                    .await;
+                commands::file_learning(
+                    config,
+                    &learning_title(&plan.incident),
+                    &body,
+                    &format!("turbid improve {}", plan.incident.id),
+                    args.yes,
+                )
+                .await;
             }
             Err(e) => {
                 style.line(Mark::Fail, &format!("{e:#}"));

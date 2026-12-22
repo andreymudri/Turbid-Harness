@@ -895,10 +895,16 @@ async fn check_vault(report: &mut Report, config: &Config) {
             if learn {
                 let tool = turbid_mcp::vault::LEARN_TOOL;
                 match v.offers(tool).await {
-                    Ok(true) => report.add(Finding::ok(format!(
-                        "vault: vault-mcp offers {tool}, so learnings are filed under {} (vault.learn)",
-                        config.vault.learn_domain
-                    ))),
+                    Ok(true) => report.add(match v.check_learn(&config.vault.learn_domain).await {
+                        Ok(()) => Finding::ok(format!(
+                            "vault: vault-mcp takes learnings under {} (vault.learn; tried with a preview, nothing written)",
+                            config.vault.learn_domain
+                        )),
+                        Err(e) => Finding::warn(format!(
+                            "vault: vault.learn is on but vault-mcp refuses learnings: {e:#}"
+                        ))
+                        .hint("update turbid and vault-mcp, or set vault.learn = false"),
+                    }),
                     Ok(false) => report.add(
                         Finding::warn(format!(
                             "vault: vault.learn is on but vault-mcp does not offer {tool}, so no learning can be filed"
