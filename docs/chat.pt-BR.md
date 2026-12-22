@@ -115,6 +115,11 @@ de turno nem no `/status`.
 O primeiro quadro é desenhado antes de a rota ficar pronta. Digite logo: o que você enviar entra
 na fila e sai quando o Claude Code estiver pronto.
 
+**Editar uma mensagem na fila.** Uma mensagem enviada enquanto o Claude trabalha mostra `(queued)`
+até o Claude começar nela. ↑ com o campo vazio traz de volta a última da fila, com as imagens e a
+saída dos comandos `!`: edite e aperte Enter para enviar de novo, ou Ctrl+C para descartar. Se o
+Claude já a recebeu, a barra de status avisa e nada muda.
+
 ## Teclas
 
 | Tecla | O que faz |
@@ -130,19 +135,20 @@ na fila e sai quando o Claude Code estiver pronto.
 | Alt+, / Alt+. | estreita / alarga a coluna da direita |
 | Alt+P | esconde ou mostra a coluna da direita |
 | Shift+Tab | próximo modo de permissão |
+| ↑ (campo vazio) | edita a última mensagem na fila; sem nenhuma na fila, o prompt anterior |
 | Ctrl+T | próxima rota (Claude, cada backend local) |
 | PgUp / PgDn, roda do mouse | rola |
 | Ctrl+R | busca prompts anteriores (todas as sessões) e põe um de volta no campo |
 | Ctrl+F | busca texto na conversa: Enter mais antigo, Shift+Enter mais novo, Esc fecha |
-| Ctrl+V | cola uma imagem da área de transferência (precisa de `wl-paste` ou `xclip`) |
+| Ctrl+V | cola uma imagem da área de transferência (precisa de `wl-paste` ou `xclip`; Alt+V no Windows) |
 | `@` | anexa um arquivo: lista fuzzy dos arquivos do projeto (ignora o que o git ignora) |
 | `/` | comandos: os do Turbid, depois os do Claude Code (embutidos, seus, skills de plugins) |
 | F2 | telas de gestão do Turbid; q, F2 ou Ctrl+C voltam |
-| Ctrl+Z | suspende; `fg` retoma |
+| Ctrl+Z | suspende; `fg` retoma (desfaz no Windows) |
 | Ctrl+K / Ctrl+Y | recorta do cursor até o fim da linha / cola o que foi recortado (Ctrl+U e Ctrl+W também recortam) |
 | Ctrl+_ (ou Ctrl+/) | desfaz a última edição do campo |
 | Ctrl+S | guarda o rascunho e limpa o campo; Ctrl+S com o campo vazio traz de volta o último (vários rascunhos se empilham) |
-| Ctrl+G | edita o campo no `$VISUAL` ou `$EDITOR` (senão `vi`), rodado pelo `sh` como o git faz; Ctrl+C lá é do editor, Ctrl+Z suspende o editor e o chat juntos |
+| Ctrl+G | edita o campo no `$VISUAL` ou `$EDITOR` (senão `vi`, ou o Bloco de Notas no Windows), rodado pelo `sh` como o git faz; Ctrl+C lá é do editor, Ctrl+Z suspende o editor e o chat juntos |
 | `!comando` | roda o comando na pasta do projeto, sem o terminal (um pedido de senha falha em vez de ler suas teclas); é parado junto com tudo o que iniciou após 120 s; a saída vai junto com a sua próxima mensagem. Enquanto a entrada começa com `!`, a caixa fica roxa e mostra `bash mode`; apague o `!` para sair |
 
 Ctrl+T, Ctrl+R, Ctrl+F, Ctrl+O, Alt+P, Ctrl+S, Ctrl+_, Ctrl+K, Ctrl+Y, Ctrl+G, F2 e Ctrl+V
@@ -225,6 +231,8 @@ numa rota local também não vão para um início no Claude (troca, `/clear` ou 
 
 ## Suspender
 
+Não existe no Windows, onde Ctrl+Z desfaz a última edição do campo ([windows.pt-BR.md](windows.pt-BR.md)).
+
 Ctrl+Z (ou `kill -TSTP`) devolve o terminal e para o chat; `fg` traz de volta. Quando o terminal
 não tem controle de jobs, como em `tmux new 'turbid run'`, nada poderia retomar um chat parado,
 então ele não para e explica o motivo.
@@ -237,7 +245,7 @@ Conferidas a cada push pelo job de CI `chat-gates`, num pseudoterminal real com 
 | Meta | Limite |
 |---|---|
 | Primeiro quadro (p95 de 20 aberturas, preparo da rota atrasado em 2 s) | < 50 ms |
-| Tecla até o quadro com o Claude transmitindo 5.000 tokens/s (p99) | < 16 ms |
+| Tecla até o quadro com o Claude transmitindo 5.000 tokens/s (p99) | < 16 ms (< 32 ms por um pseudoconsole do Windows, que soma até 16 ms) |
 | Quadro de rolagem com 10.000 mensagens (p99) | < 16 ms |
 | Memória residente com 10.000 mensagens | < 60 MB |
 | Terminal restaurado após SIGTERM, SIGHUP, panic e Ctrl+Z | sempre |

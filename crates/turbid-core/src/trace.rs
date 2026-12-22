@@ -27,7 +27,7 @@ impl TraceStore {
         }
         // Create the file 0600 before SQLite opens it; its -wal and -shm files copy that mode.
         {
-            use std::os::unix::fs::OpenOptionsExt as _;
+            use crate::fsutil::OpenOptionsExt as _;
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -363,19 +363,18 @@ mod tests {
 
     #[test]
     fn database_and_new_data_dir_are_private() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mode = |p: &Path| crate::fsutil::mode_of(&std::fs::metadata(p).unwrap());
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let path = data.join("traces.db");
         let store = TraceStore::open(&path).unwrap();
-        assert_eq!(mode(&data), 0o700);
-        assert_eq!(mode(&path), 0o600);
+        assert!(mode(&data).is_none_or(|m| m == 0o700));
+        assert!(mode(&path).is_none_or(|m| m == 0o600));
         drop(store);
         // An existing database is tightened on open.
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        crate::fsutil::set_mode(&path, 0o644).unwrap();
         TraceStore::open(&path).unwrap();
-        assert_eq!(mode(&path), 0o600);
+        assert!(mode(&path).is_none_or(|m| m == 0o600));
     }
 
     #[test]

@@ -156,7 +156,7 @@ pub fn toplevel(cwd: &Path) -> PathBuf {
         .filter(|o| o.status.success())
         .map_or_else(
             || cwd.to_path_buf(),
-            |o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim_end()),
+            |o| turbid_core::platform::native(String::from_utf8_lossy(&o.stdout).trim_end()),
         )
 }
 
@@ -797,9 +797,9 @@ mod tests {
 
     /// Fifty changed files cost two `git cat-file` calls, and an old version over
     /// `MAX_READ` is sized but never read.
+    #[cfg(unix)]
     #[test]
     fn the_diff_reads_old_versions_in_two_batches_and_skips_huge_blobs() {
-        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let d = tmp.path().join("repo");
         std::fs::create_dir(&d).unwrap_or_else(|e| panic!("{e}"));
@@ -845,8 +845,7 @@ mod tests {
             ),
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|e| panic!("{e}"));
+        turbid_core::fsutil::set_mode(&wrapper, 0o755).unwrap_or_else(|e| panic!("{e}"));
         GIT.with(|g| *g.borrow_mut() = Some(wrapper));
         let files = load_diff(&d);
         GIT.with(|g| *g.borrow_mut() = None);

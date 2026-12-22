@@ -342,16 +342,40 @@ pub fn kill_stale(pidfile: &Path) {
     for pid in text.lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
         if is_our_ssh(pid) {
             tracing::info!(pid, "stopping an ssh tunnel left by an earlier daemon");
-            let _ = std::process::Command::new("kill")
-                .arg(pid.to_string())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            turbid_core::platform::signal_process(pid, "TERM");
         }
     }
     let _ = std::fs::remove_file(pidfile);
 }
 
+/// The command line comes from WMI, asked through PowerShell: slow, but only when a daemon
+/// was killed with tunnels open.
+#[cfg(windows)]
+fn is_our_ssh(pid: u32) -> bool {
+    let ask = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').CommandLine");
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ask])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| ssh_forward_line(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// Whether a Windows command line runs `ssh` with a forward from loopback.
+#[cfg(any(windows, test))]
+fn ssh_forward_line(line: &str) -> bool {
+    let line = line.trim();
+    let program = match line.strip_prefix('"') {
+        Some(rest) => rest.split('"').next(),
+        None => line.split_whitespace().next(),
+    };
+    let name = program
+        .and_then(|p| p.rsplit(['\\', '/']).next())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    (name == "ssh" || name == "ssh.exe") && line.contains(" -L 127.0.0.1:")
+}
+
+#[cfg(not(windows))]
 fn is_our_ssh(pid: u32) -> bool {
     let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
         return false;
@@ -390,6 +414,21 @@ mod tests {
         );
         assert!(split_url("https://h:1").is_err());
         assert!(split_url("http://h:x").is_err());
+    }
+
+    #[test]
+    fn a_windows_command_line_is_matched_on_program_and_forward() {
+        let fwd = "-N -T -L 127.0.0.1:4000:127.0.0.1:8000 dgx";
+        for exe in [
+            "ssh",
+            r"C:\Windows\System32\OpenSSH\ssh.exe",
+            r#""C:\Program Files\Git\usr\bin\ssh.exe""#,
+        ] {
+            assert!(ssh_forward_line(&format!("{exe} {fwd}\r\n")), "{exe}");
+        }
+        assert!(!ssh_forward_line(&format!("notssh.exe {fwd}")));
+        assert!(!ssh_forward_line("ssh.exe user@host"));
+        assert!(!ssh_forward_line(""));
     }
 
     #[test]

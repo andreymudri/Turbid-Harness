@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Drives Claude Code headless over stream-json for Turbid's chat"
 
 [dependencies]
+turbid-core.workspace = true
 anyhow.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

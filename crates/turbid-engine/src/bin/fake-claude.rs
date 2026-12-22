@@ -261,6 +261,10 @@ impl Player {
         for piece in chars.chunks(chunk) {
             let t: String = piece.iter().collect();
             self.emit(&json!({"type": "stream_event", "session_id": "$SESSION", "parent_tool_use_id": null, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}}));
+            // Nobody reads it any more: a long answer must not go on under the next test.
+            if std::io::stdout().flush().is_err() {
+                std::process::exit(0);
+            }
             sent += 1;
             if per_s > 0 {
                 // `per_s` counts deltas per second (one delta stands for one token).

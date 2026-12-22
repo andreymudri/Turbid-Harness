@@ -6,7 +6,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use serde_json::json;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use turbid_core::config::Plugins;
@@ -17,11 +16,13 @@ use turbid_daemon::plugins::PluginHost;
 
 const WAIT: Duration = Duration::from_secs(10);
 
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 /// Whether python3 runs. Missing, the test skips with a printed reason, except under CI
 /// (the `CI` variable set), where a missing python3 fails the test instead of passing it
 /// without checking anything.
 fn have_python() -> bool {
-    let ok = std::process::Command::new("python3")
+    let ok = std::process::Command::new(PYTHON)
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
@@ -54,10 +55,17 @@ for line in sys.stdin:
     write_exe(dir, name, &src)
 }
 
+/// On Windows, which starts no script by its first line, a `.cmd` file runs it.
 fn write_exe(dir: &Path, name: &str, src: &str) -> String {
+    if cfg!(windows) {
+        std::fs::write(dir.join(format!("{name}.py")), src).unwrap();
+        let path = dir.join(format!("{name}.cmd"));
+        std::fs::write(&path, format!("@{PYTHON} \"%~dp0{name}.py\"\r\n")).unwrap();
+        return path.to_string_lossy().into_owned();
+    }
     let path = dir.join(name);
     std::fs::write(&path, src).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    turbid_core::fsutil::set_mode(&path, 0o755).unwrap();
     path.to_string_lossy().into_owned()
 }
 
@@ -379,7 +387,7 @@ else:
     wait_for(|| std::fs::read_to_string(&log).is_ok_and(|s| s.contains("event tr-b"))).await;
     let text = std::fs::read_to_string(&log).unwrap();
     assert_eq!(text.lines().filter(|l| l.starts_with("start")).count(), 1);
-    assert!(text.contains("event tr-a\n"));
+    assert!(text.lines().any(|l| l == "event tr-a"), "{text}");
 }
 
 #[tokio::test]
@@ -444,6 +452,16 @@ async fn the_example_plugin_sends_compaction_local_in_office_hours() {
     }
     let dir = tempfile::tempdir().unwrap();
     let wrap = |name: &str, hours: &str| {
+        if cfg!(windows) {
+            let path = dir.path().join(format!("{name}.cmd"));
+            let script = example_plugin();
+            let text = format!(
+                "@set TURBID_OFFICE_HOURS={hours}\r\n@{PYTHON} \"{}\"\r\n",
+                script.display()
+            );
+            std::fs::write(&path, text).unwrap();
+            return path.to_string_lossy().into_owned();
+        }
         write_exe(
             dir.path(),
             name,

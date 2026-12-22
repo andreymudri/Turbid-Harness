@@ -183,7 +183,11 @@ pub async fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
         .as_ref()
         .is_none_or(|r| r.config.features.socket_activation)
     {
-        check_systemd(&mut report);
+        if cfg!(windows) {
+            check_shell(&mut report);
+        } else {
+            check_systemd(&mut report);
+        }
     }
 
     let failed = report.findings.iter().any(|f| f.mark == Mark::Fail);
@@ -1001,9 +1005,37 @@ async fn check_otel(report: &mut Report, config: &Config) {
     }
 }
 
+/// Whether the system starts the program at `path`: by its mode, or on Windows its extension.
+fn may_run(path: &Path, meta: &std::fs::Metadata) -> bool {
+    match turbid_core::fsutil::mode_of(meta) {
+        Some(mode) => mode & 0o111 != 0,
+        None => path.extension().is_some_and(|e| {
+            ["exe", "cmd", "bat", "com"]
+                .iter()
+                .any(|x| e.eq_ignore_ascii_case(x))
+        }),
+    }
+}
+
+/// On Windows, the shell that `!` commands and the quality gates run in.
+fn check_shell(report: &mut Report) {
+    use turbid_core::platform::{Shell, shell};
+    match shell() {
+        Shell::Posix(bash) => report.add(Finding::ok(format!(
+            "shell: `!` commands and gate checks run in Git Bash ({})",
+            bash.display()
+        ))),
+        Shell::Cmd => report.add(
+            Finding::warn(
+                "shell: Git Bash was not found, so `!` commands and gate checks run in cmd.exe",
+            )
+            .hint("install Git for Windows (`winget install Git.Git`), or set CLAUDE_CODE_GIT_BASH_PATH to its bash.exe"),
+        ),
+    }
+}
+
 /// Every executable in `[plugins]` exists and may be run.
 fn check_plugins(report: &mut Report, config: &Config) {
-    use std::os::unix::fs::PermissionsExt as _;
     let p = &config.plugins;
     let hooks: [(&str, &Vec<String>); 4] = [
         ("route", &p.route),
@@ -1024,14 +1056,17 @@ fn check_plugins(report: &mut Report, config: &Config) {
         let path = crate::improve::expand_home(Path::new(&exe));
         let hooks = hooks.join(", ");
         match std::fs::metadata(&path) {
-            Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {
+            Ok(m) if m.is_file() && may_run(&path, &m) => {
                 report.add(Finding::ok(format!("plugin {exe}: executable ({hooks})")))
             }
             Ok(m) if m.is_file() => report.add(
-                Finding::fail(format!("plugin {exe}: is not executable ({hooks})")).hint(format!(
-                    "make it executable with `chmod +x {}`",
-                    path.display()
-                )),
+                Finding::fail(format!("plugin {exe}: is not executable ({hooks})")).hint(
+                    if cfg!(windows) {
+                        "Windows starts only .exe, .cmd and .bat files; for a script, point the entry at a .cmd that runs it".to_owned()
+                    } else {
+                        format!("make it executable with `chmod +x {}`", path.display())
+                    },
+                ),
             ),
             Ok(_) => report.add(
                 Finding::fail(format!("plugin {exe}: is not a file ({hooks})"))
@@ -1734,6 +1769,8 @@ mod tests {
         );
     }
 
+    // Windows does not take 0.0.0.0 for this machine.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_remote_backend_reports_its_round_trip() {
         let server = MockServer::start().await;

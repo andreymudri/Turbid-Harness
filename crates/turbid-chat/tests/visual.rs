@@ -571,9 +571,8 @@ fn the_layout_file_round_trips_privately_and_ignores_junk() {
     assert_eq!(turbid_chat::run::load_layout(&path), Some((48, true)));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let mode = turbid_core::fsutil::mode_of(&std::fs::metadata(&path).unwrap());
+        assert!(mode.is_none_or(|m| m == 0o600));
     }
     std::fs::write(&path, "not json").unwrap();
     assert_eq!(turbid_chat::run::load_layout(&path), None);
@@ -931,6 +930,7 @@ fn gate_a_queued_turn_survives_a_same_session_switch() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn gate_git_branch_reads_only_small_regular_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -1224,6 +1224,7 @@ fn gate_an_opened_earlier_turn_closes_again() {
     assert!(!text(&draw(&mut s, 100, 30)).contains("LOCAL ANSWER"));
 }
 
+#[cfg(unix)]
 #[test]
 fn gate_the_layout_file_refuses_links_and_big_files() {
     let dir = tempfile::tempdir().unwrap();

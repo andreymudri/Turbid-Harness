@@ -6,6 +6,7 @@
 
 pub mod ask;
 pub mod commands;
+pub mod console;
 pub mod diff;
 pub mod highlight;
 pub mod images;

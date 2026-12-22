@@ -13,9 +13,9 @@ use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::task::JoinHandle;
+use turbid_core::ipc;
+use turbid_core::ipc::{ReadHalf as OwnedReadHalf, WriteHalf as OwnedWriteHalf};
 use turbid_core::paths::Paths;
 use turbid_core::trace::TraceStore;
 use turbid_daemon::{DaemonOptions, run};
@@ -365,7 +365,7 @@ async fn start(toml: &str) -> Daemon {
         idle_exit: None,
     }));
     let deadline = Instant::now() + WAIT;
-    while UnixStream::connect(paths.control_socket()).await.is_err() {
+    while ipc::connect(&paths.control_socket()).await.is_err() {
         assert!(Instant::now() < deadline, "daemon socket never came up");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -454,7 +454,7 @@ struct Conn {
 
 impl Conn {
     async fn open(path: &Path) -> Conn {
-        let s = UnixStream::connect(path).await.unwrap();
+        let s = ipc::connect(path).await.unwrap();
         let (r, w) = s.into_split();
         let mut c = Conn {
             lines: BufReader::new(r).lines(),

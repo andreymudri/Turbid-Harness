@@ -181,16 +181,34 @@ fn exit_on_broken_pipe() {
             .map(String::as_str)
             .or_else(|| payload.downcast_ref::<&str>().copied())
             .unwrap_or("");
-        if message.starts_with("failed printing to stdout") && message.contains("Broken pipe") {
+        // Windows words it in the user's language: its two codes for a closed pipe tell.
+        let closed = ["Broken pipe", "(os error 109)", "(os error 232)"];
+        if message.starts_with("failed printing to stdout")
+            && closed.iter().any(|c| message.contains(c))
+        {
             std::process::exit(141);
         }
         default(info);
     }));
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// The stack Linux gives a main thread. Windows gives 1 MB.
+const STACK: usize = 8 * 1024 * 1024;
+
+fn main() -> ExitCode {
+    turbid_core::platform::keep_std_handles();
     exit_on_broken_pipe();
+    if cfg!(windows)
+        && let Ok(main) = std::thread::Builder::new().stack_size(STACK).spawn(start)
+    {
+        // A panic has been reported by its hook.
+        return main.join().unwrap_or(ExitCode::from(101));
+    }
+    start()
+}
+
+#[tokio::main]
+async fn start() -> ExitCode {
     let cli = Cli::parse();
     let default_level = match &cli.command {
         // The TUI owns the terminal; log lines would tear it.

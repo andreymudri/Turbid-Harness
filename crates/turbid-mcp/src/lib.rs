@@ -64,7 +64,7 @@ impl Inference for NoDaemon {
 pub async fn serve_stdio(opts: McpOptions) -> anyhow::Result<()> {
     use rmcp::ServiceExt;
 
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = turbid_core::platform::home_dir();
     let (root, file_tools) = sandbox_root(&opts.start_dir, home.as_deref());
     if !file_tools {
         tracing::warn!(dir = %root.display(), "not inside a project; file tools are off");

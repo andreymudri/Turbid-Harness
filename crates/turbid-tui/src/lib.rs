@@ -27,6 +27,7 @@ use turbid_core::probe::Scorecard;
 use turbid_core::protocol::{
     Event, Hello, Method, PROTOCOL_VERSION, RpcRequest, RpcResponse, ServerMessage, ShadowRun,
 };
+use turbid_core::signal;
 use turbid_core::tuner::Proposal;
 use turbid_core::types::Target;
 
@@ -121,8 +122,8 @@ async fn event_loop(
     opts: &TuiOptions,
     input: &mut mpsc::Receiver<TermEvent>,
 ) -> anyhow::Result<()> {
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut sigterm = signal::listen(signal::Kind::Terminate)?;
+    let mut sighup = signal::listen(signal::Kind::Hangup)?;
     let mut tick = tokio::time::interval(TICK);
     let mut retry = tokio::time::interval(RECONNECT);
     let mut conn = connect(&opts.socket, app).await;
@@ -378,8 +379,8 @@ async fn rpc<T: DeserializeOwned>(socket: &Path, method: Method) -> anyhow::Resu
         )
     };
     let opened = tokio::time::timeout(OPEN_TIMEOUT, async {
-        check_socket_owner(socket)?;
-        let stream = tokio::net::UnixStream::connect(socket).await.map_err(|_| {
+        turbid_core::client::verify_socket(socket)?;
+        let stream = turbid_core::ipc::connect(socket).await.map_err(|_| {
             anyhow::anyhow!(
                 "no turbid daemon on {}; start one with `turbid daemon` or `turbid run`",
                 socket.display()
@@ -450,26 +451,6 @@ async fn rpc<T: DeserializeOwned>(socket: &Path, method: Method) -> anyhow::Resu
             "the daemon's reply did not match this turbid's protocol ({e}); restart the daemon"
         )
     })
-}
-
-/// Refuse a socket another user owns (compared with the owner of `$HOME`): talking to it
-/// would hand them every request.
-fn check_socket_owner(socket: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-    let Ok(meta) = std::fs::metadata(socket) else {
-        return Ok(());
-    };
-    let me = std::env::var_os("HOME")
-        .and_then(|h| std::fs::metadata(h).ok())
-        .map(|m| m.uid());
-    match me {
-        Some(me) if me != meta.uid() => anyhow::bail!(
-            "the socket {} belongs to another user (uid {}); refusing to connect",
-            socket.display(),
-            meta.uid()
-        ),
-        _ => Ok(()),
-    }
 }
 
 /// Reads the Claude Code plugins from disk and `[claude_plugins]` from the user config
@@ -676,7 +657,12 @@ pub fn day_start_ms(now_ms: i64, utc_offset_s: i32) -> i64 {
     (local_s - local_s.rem_euclid(86_400) - i64::from(utc_offset_s)) * 1000
 }
 
-/// The local UTC offset from `date +%z`; 0 (UTC) when that fails.
+/// The local UTC offset (from `date +%z` on Unix; 0, UTC, when that fails).
+#[cfg(windows)]
+pub async fn local_utc_offset() -> i32 {
+    turbid_core::platform::utc_offset_s()
+}
+#[cfg(not(windows))]
 pub async fn local_utc_offset() -> i32 {
     let output = tokio::time::timeout(
         Duration::from_millis(500),
@@ -772,7 +758,7 @@ mod tests {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_file(&socket);
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = turbid_core::ipc::Listener::bind(&socket).unwrap();
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (r, mut w) = stream.into_split();
@@ -859,7 +845,7 @@ mod tests {
         let socket =
             std::env::temp_dir().join(format!("turbid-tui-mute-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket);
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = turbid_core::ipc::Listener::bind(&socket).unwrap();
         tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {

@@ -23,6 +23,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
+mod windows;
+
 /// How much damage a command could do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RiskLevel {
@@ -78,16 +80,29 @@ const MAX_DEPTH: u32 = 4;
 /// lies under `/home/<user>`, `/Users/<user>` or `/root`. No file is read and no environment
 /// variable is consulted.
 pub fn assess(command: &str, workspace: Option<&Path>) -> Assessment {
-    let ws = workspace.map(normalize);
+    assess_at(command, &context(workspace), 0)
+}
+
+/// [`assess`], in the language of the shell tool `tool`: PowerShell for `PowerShell`, else
+/// the POSIX shell.
+pub fn assess_tool(tool: &str, command: &str, workspace: Option<&Path>) -> Assessment {
+    if tool.eq_ignore_ascii_case("powershell") {
+        windows::assess_powershell(command, &context(workspace), 0)
+    } else {
+        assess(command, workspace)
+    }
+}
+
+fn context(workspace: Option<&Path>) -> Ctx {
+    let ws = workspace.map(|p| normalize(Path::new(&*windows::drive_path(&p.to_string_lossy()))));
     let home = ws.as_deref().and_then(home_of);
-    let ctx = Ctx {
+    Ctx {
         ws,
         home,
         cwd: Cwd::Ws,
         stack: Vec::new(),
         vars: HashMap::new(),
-    };
-    assess_at(command, &ctx, 0)
+    }
 }
 
 /// The working directory Claude Code states in its system prompt (`Working directory: <path>`
@@ -108,7 +123,7 @@ pub fn workspace_from_system(system: &Value) -> Option<PathBuf> {
             for key in ["Primary working directory:", "Working directory:"] {
                 if let Some(rest) = line.strip_prefix(key) {
                     let path = rest.trim();
-                    if path.starts_with('/') {
+                    if path.starts_with('/') || windows::is_absolute(path) {
                         return Some(PathBuf::from(path));
                     }
                 }
@@ -733,7 +748,14 @@ const SHELL_RC: &[&str] = &[
 ];
 
 fn basename(t: &str) -> &str {
-    t.rsplit('/').next().unwrap_or(t)
+    let name = t.rsplit(['/', '\\']).next().unwrap_or(t);
+    // `git.exe` is `git`.
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+/// `w` is a path from the root, not an option of a Windows program (`/f`).
+fn locate_is_path(w: &Word) -> bool {
+    w.text.starts_with('/') && w.text.trim_start_matches('/').contains('/')
 }
 
 fn is_assignment(t: &str) -> bool {
@@ -1326,7 +1348,9 @@ fn rate_invocation(
         "setpriv" | "taskset" | "chrt" | "nsenter" | "firejail" | "bwrap" | "fakeroot"
         | "prlimit" => rate_wrapped(inv.args, ctx, depth),
         "source" | "." => downloaded(inv, cmd, prior),
-        n => rate_infra(n, inv.args).unwrap_or_else(Assessment::safe),
+        n => rate_infra(n, inv.args)
+            .or_else(|| windows::program(&n.to_ascii_lowercase(), inv.args, ctx, depth))
+            .unwrap_or_else(Assessment::safe),
     }
 }
 
@@ -1849,7 +1873,7 @@ fn locate(w: &Word, ctx: &Ctx) -> Loc {
         Root,
         Cwd,
     }
-    let t = w.text.as_str();
+    let t = &*windows::drive_path(&w.text);
     if t.is_empty() {
         return Loc::Is(Place::Unknown);
     }
@@ -1908,7 +1932,10 @@ fn place(w: &Word, ctx: &Ctx) -> Place {
     if w.glob {
         path = before_glob(&path);
     }
-    if path == Path::new("/") || ctx.home.as_ref().is_some_and(|h| *h == path) {
+    if path == Path::new("/")
+        || windows::is_drive_root(&path)
+        || ctx.home.as_ref().is_some_and(|h| *h == path)
+    {
         return Place::RootOrHome;
     }
     if !w.glob && is_null_device(&path) {
@@ -2002,6 +2029,16 @@ fn home_of(ws: &Path) -> Option<PathBuf> {
             Component::Normal(user),
             ..,
         ] if *top == "home" || *top == "Users" => Some(Path::new("/").join(top).join(user)),
+        // `/c/users/<user>`: a drive path in the common form.
+        [
+            Component::RootDir,
+            Component::Normal(drive),
+            Component::Normal(top),
+            Component::Normal(user),
+            ..,
+        ] if drive.len() == 1 && *top == "users" => {
+            Some(Path::new("/").join(drive).join(top).join(user))
+        }
         [Component::RootDir, Component::Normal(top), ..] if *top == "root" => {
             Some(PathBuf::from("/root"))
         }
@@ -2020,6 +2057,7 @@ fn is_temp(p: &Path) -> bool {
     ["/tmp", "/var/tmp"]
         .iter()
         .any(|t| p.starts_with(t) && p != Path::new(t))
+        || windows::is_temp(p)
 }
 
 /// Options (with `with_value` options taking the next word) and operands of `args`.

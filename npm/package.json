@@ -1,7 +1,7 @@
 {
   "name": "@andreymudri/turbid",
   "version": "0.0.0",
-  "description": "Connects Claude Code to local LLMs: routing, a stream guard and a terminal UI (prebuilt Linux x64 binary)",
+  "description": "Connects Claude Code to local LLMs: routing, a stream guard and a terminal UI (prebuilt Linux and Windows x64 binaries)",
   "keywords": ["claude-code", "llm", "ollama", "llama.cpp", "mcp", "cli"],
   "homepage": "https://github.com/andreymudri/Turbid-Harness#readme",
   "bugs": "https://github.com/andreymudri/Turbid-Harness/issues",
@@ -13,8 +13,18 @@
   "bin": {
     "turbid": "bin/turbid"
   },
-  "files": ["bin/turbid", "README.md", "LICENSE"],
-  "os": ["linux"],
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "files": [
+    "bin/turbid",
+    "bin/linux-x64/turbid",
+    "bin/win32-x64/turbid.exe",
+    "install.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "os": ["linux", "win32"],
   "cpu": ["x64"],
   "engines": {
     "node": ">=18"

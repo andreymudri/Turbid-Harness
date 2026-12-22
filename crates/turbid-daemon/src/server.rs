@@ -1,6 +1,7 @@
 //! The control socket: binding, the accept loop and one task per connection.
 
-use std::os::unix::fs::PermissionsExt as _;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -9,16 +10,16 @@ use std::time::Duration;
 use anyhow::Context as _;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
+use turbid_core::fsutil;
 use turbid_core::incident::{Incident, IncidentKind, IncidentState, redact, safe_name};
+use turbid_core::ipc::{self, Inherited, Listener, ReadHalf, Stream, WriteHalf};
 use turbid_core::protocol::{
     Event, EventEnvelope, Hello, Method, PROTOCOL_VERSION, RpcError, RpcErrorCode, RpcRequest,
     RpcResponse, ServerMessage, TraceRecord, Verdict, WhyReport,
 };
+use turbid_core::signal::{self, Kind};
 use turbid_core::types::{Priority, Target, TargetKind};
 
 use crate::state::{ClientGuard, InflightGuard, Shared, lock, read};
@@ -48,22 +49,19 @@ const KNOWN_METHODS: &[&str] = &[
 ];
 
 /// Wraps a listener handed over by systemd.
-pub(crate) fn adopt(listener: std::os::unix::net::UnixListener) -> anyhow::Result<UnixListener> {
-    listener
-        .set_nonblocking(true)
-        .context("could not use the socket passed by systemd; restart turbid.socket")?;
-    UnixListener::from_std(listener)
+pub(crate) fn adopt(listener: Inherited) -> anyhow::Result<Listener> {
+    ipc::adopt(listener)
         .context("could not use the socket passed by systemd; restart turbid.socket")
 }
 
 /// Binds `path` (parent 0700 and owned by this user, socket 0600), replacing a stale socket
 /// file and refusing to touch one a daemon still answers on.
-pub(crate) fn bind(path: &Path) -> anyhow::Result<UnixListener> {
+pub(crate) fn bind(path: &Path) -> anyhow::Result<Listener> {
     if let Some(parent) = path.parent() {
         private_socket_dir(parent)?;
     }
     if std::fs::symlink_metadata(path).is_ok() {
-        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+        if ipc::answers(path) {
             return Err(crate::AlreadyRunning {
                 socket: path.to_path_buf(),
             }
@@ -76,13 +74,13 @@ pub(crate) fn bind(path: &Path) -> anyhow::Result<UnixListener> {
             )
         })?;
     }
-    let listener = UnixListener::bind(path).with_context(|| {
+    let listener = Listener::bind(path).with_context(|| {
         format!(
             "could not listen on {}; check that the runtime directory is writable",
             path.display()
         )
     })?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).with_context(|| {
+    fsutil::set_mode(path, fsutil::PRIVATE_FILE).with_context(|| {
         format!(
             "could not restrict {}; check the runtime directory permissions",
             path.display()
@@ -94,8 +92,7 @@ pub(crate) fn bind(path: &Path) -> anyhow::Result<UnixListener> {
 /// Makes sure `dir` is a real directory (not a symlink) owned by this user and mode 0700,
 /// creating it if needed. Anything else is fatal: another user could swap the socket.
 fn private_socket_dir(dir: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-    turbid_core::fsutil::create_private_dir(dir).with_context(|| {
+    fsutil::create_private_dir(dir).with_context(|| {
         format!(
             "could not create {}; check that the runtime directory is writable",
             dir.display()
@@ -109,7 +106,19 @@ fn private_socket_dir(dir: &Path) -> anyhow::Result<()> {
             dir.display()
         );
     }
-    // Our uid is the owner of a file we just created.
+    #[cfg(unix)]
+    check_owner(dir, meta.uid(), own_uid_in(dir)?)?;
+    fsutil::set_mode(dir, fsutil::PRIVATE_DIR).with_context(|| {
+        format!(
+            "could not restrict the socket directory {} to your user; fix its owner or permissions",
+            dir.display()
+        )
+    })
+}
+
+/// Our uid: the owner of a file we create in `dir`.
+#[cfg(unix)]
+fn own_uid_in(dir: &Path) -> anyhow::Result<u32> {
     let probe = dir.join(format!(
         ".turbid-owner-{}-{}",
         std::process::id(),
@@ -122,24 +131,18 @@ fn private_socket_dir(dir: &Path) -> anyhow::Result<()> {
         .open(&probe)
         .and_then(|f| f.metadata());
     let _ = std::fs::remove_file(&probe);
-    let me = created
+    Ok(created
         .with_context(|| {
             format!(
                 "could not create a file in {}; check that the runtime directory is writable",
                 dir.display()
             )
         })?
-        .uid();
-    check_owner(dir, meta.uid(), me)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).with_context(|| {
-        format!(
-            "could not restrict the socket directory {} to your user; fix its owner or permissions",
-            dir.display()
-        )
-    })
+        .uid())
 }
 
 /// Refuses a socket directory whose owner is not `me`.
+#[cfg(unix)]
 fn check_owner(dir: &Path, owner: u32, me: u32) -> anyhow::Result<()> {
     if owner != me {
         anyhow::bail!(
@@ -168,13 +171,13 @@ async fn idle(shared: &Shared, idle: Option<Duration>) {
 /// in-flight requests to finish.
 pub(crate) async fn serve(
     shared: Arc<Shared>,
-    listener: UnixListener,
+    listener: Listener,
     idle_exit: Option<Duration>,
 ) -> anyhow::Result<()> {
     let mut stop = shared.stop.subscribe();
-    let mut sigterm = signal(SignalKind::terminate())
+    let mut sigterm = signal::listen(Kind::Terminate)
         .context("could not install the SIGTERM handler; check the process limits")?;
-    let mut sigint = signal(SignalKind::interrupt())
+    let mut sigint = signal::listen(Kind::Interrupt)
         .context("could not install the SIGINT handler; check the process limits")?;
     let mut conns = JoinSet::new();
     loop {
@@ -247,7 +250,7 @@ fn to_value<T: serde::Serialize>(id: u64, v: &T) -> ServerMessage {
     }
 }
 
-async fn send(w: &mut OwnedWriteHalf, msg: &ServerMessage) -> std::io::Result<()> {
+async fn send(w: &mut WriteHalf, msg: &ServerMessage) -> std::io::Result<()> {
     let mut line = serde_json::to_string(msg).map_err(std::io::Error::other)?;
     line.push('\n');
     w.write_all(line.as_bytes()).await
@@ -296,7 +299,7 @@ fn parse(shared: &Shared, line: &str) -> Result<RpcRequest, Box<ServerMessage>> 
 }
 
 /// Serves one connection until it closes or turns into an event stream.
-async fn handle(shared: Arc<Shared>, stream: UnixStream) {
+async fn handle(shared: Arc<Shared>, stream: Stream) {
     let _client = ClientGuard::new(&shared);
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
@@ -697,8 +700,8 @@ fn explain(t: &TraceRecord) -> Vec<String> {
 /// so it refetches state instead of being disconnected.
 async fn stream_events(
     mut rx: broadcast::Receiver<Event>,
-    mut lines: Lines<BufReader<OwnedReadHalf>>,
-    mut w: OwnedWriteHalf,
+    mut lines: Lines<BufReader<ReadHalf>>,
+    mut w: WriteHalf,
 ) {
     loop {
         let event = tokio::select! {

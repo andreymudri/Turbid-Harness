@@ -15,8 +15,7 @@ const VIEW_LIMIT: Duration = Duration::from_secs(30);
 
 /// Whether the binary at `path` lives inside the npm package (and npm may replace it).
 pub fn npm_owned(path: &Path) -> bool {
-    path.to_string_lossy()
-        .contains(&format!("/node_modules/{PACKAGE}/"))
+    turbid_core::platform::slashed(path).contains(&format!("/node_modules/{PACKAGE}/"))
 }
 
 /// `major.minor.patch` with an optional pre-release suffix.
@@ -57,12 +56,73 @@ fn this_exe() -> anyhow::Result<PathBuf> {
         return Ok(PathBuf::from(p));
     }
     let exe = std::env::current_exe().context("could not find the turbid binary")?;
-    Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+    Ok(turbid_core::fsutil::canonicalize(&exe).unwrap_or(exe))
+}
+
+/// `npm`; on Windows the `npm.cmd` on `PATH`, which is not found by its bare name.
+fn npm() -> tokio::process::Command {
+    let found = if cfg!(windows) {
+        which::which("npm").ok()
+    } else {
+        None
+    };
+    tokio::process::Command::new(found.unwrap_or_else(|| PathBuf::from("npm")))
+}
+
+/// The names a running binary is set aside under while npm replaces its package.
+const ASIDE: &str = ".turbid-old-";
+
+/// Windows does not let npm delete a program that runs, this one and the daemon included, but
+/// it lets it be renamed: moves `exe` out of the package, next to it in `node_modules`.
+/// Returns where it went; dropped without [`Aside::done`], it goes back.
+struct Aside {
+    exe: PathBuf,
+    kept: Option<PathBuf>,
+}
+
+impl Aside {
+    fn take(exe: &Path) -> anyhow::Result<Self> {
+        let package = exe
+            .ancestors()
+            .find(|d| d.ends_with(PACKAGE))
+            .and_then(Path::parent)
+            .context("could not find the npm package this turbid is in")?;
+        // Those of earlier updates, whose programs have ended since.
+        for old in std::fs::read_dir(package).into_iter().flatten().flatten() {
+            if old.file_name().to_string_lossy().starts_with(ASIDE) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+        let kept = package.join(format!("{ASIDE}{}.exe", uuid::Uuid::new_v4().simple()));
+        std::fs::rename(exe, &kept)
+            .with_context(|| format!("could not move {} aside for the update", exe.display()))?;
+        Ok(Self {
+            exe: exe.to_path_buf(),
+            kept: Some(kept),
+        })
+    }
+
+    fn done(mut self) {
+        // Fails while it runs; the next update removes it.
+        if let Some(kept) = self.kept.take() {
+            let _ = std::fs::remove_file(kept);
+        }
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        if let Some(kept) = &self.kept
+            && !self.exe.exists()
+        {
+            let _ = std::fs::rename(kept, &self.exe);
+        }
+    }
 }
 
 /// The latest published version, from `npm view`.
 async fn latest() -> anyhow::Result<String> {
-    let run = tokio::process::Command::new("npm")
+    let run = npm()
         .args(["view", PACKAGE, "version"])
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -140,13 +200,22 @@ pub async fn run(check: bool) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     }
     let spec = format!("{PACKAGE}@{latest}");
-    let status = tokio::process::Command::new("npm")
+    let aside = if cfg!(windows) {
+        Some(Aside::take(&exe)?)
+    } else {
+        None
+    };
+    let status = npm()
         .args(["install", "-g", &spec])
         .stdin(Stdio::null())
         .status()
         .await;
     match status {
-        Ok(s) if s.success() => {}
+        Ok(s) if s.success() => {
+            if let Some(a) = aside {
+                a.done();
+            }
+        }
         Ok(s) => {
             style.line(
                 Mark::Fail,
@@ -217,6 +286,24 @@ async fn restart_daemon(style: &Style) -> anyhow::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_binary_set_aside_comes_back_unless_npm_replaced_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("node_modules").join(PACKAGE).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("turbid.exe");
+        std::fs::write(&exe, "old").unwrap();
+        drop(Aside::take(&exe).unwrap());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        let aside = Aside::take(&exe).unwrap();
+        assert!(!exe.exists());
+        std::fs::write(&exe, "new").unwrap();
+        aside.done();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
+        let scope = bin.ancestors().nth(2).unwrap();
+        assert_eq!(std::fs::read_dir(scope).unwrap().count(), 1);
+    }
 
     #[test]
     fn newer_compares_versions() {

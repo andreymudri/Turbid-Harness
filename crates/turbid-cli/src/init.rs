@@ -50,7 +50,7 @@ pub struct InitArgs {
     #[arg(long)]
     pub install_skill: bool,
     /// Also install systemd user units for socket activation (they are not enabled)
-    #[arg(long)]
+    #[arg(long, hide = cfg!(windows))]
     pub systemd: bool,
 }
 
@@ -499,12 +499,12 @@ pub fn render_local_repo(backend: &str) -> String {
     )
 }
 
-/// `$HOME`, required for the files under `~/.claude` and `~/.config`.
+/// The home folder, required for the files under `~/.claude` and `~/.config`.
 pub fn home() -> anyhow::Result<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("HOME is not set; set it to your home directory and retry"))
+    turbid_core::platform::home_dir().ok_or_else(|| {
+        let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        anyhow::anyhow!("{var} is not set; set it to your home directory and retry")
+    })
 }
 
 /// `$XDG_CONFIG_HOME/systemd/user`, or `~/.config/systemd/user`.
@@ -597,6 +597,11 @@ fn choose<'a>(
 }
 
 pub async fn run(args: InitArgs) -> anyhow::Result<ExitCode> {
+    if args.systemd && cfg!(windows) {
+        anyhow::bail!(
+            "Windows has no systemd; run without --systemd: `turbid run` starts the daemon and keeps it alive by itself"
+        );
+    }
     let style = Style::detect();
     let paths = Paths::resolve()?;
     let config_path = paths.user_config();

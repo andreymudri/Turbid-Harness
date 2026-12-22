@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use turbid_core::platform::native;
 
 use anyhow::Context as _;
 
@@ -97,12 +98,13 @@ pub fn plan(cwd: &Path, name: &str) -> anyhow::Result<(PathBuf, PathBuf, String)
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
     .ok()
-    .map(PathBuf::from);
+    .map(|p| native(&p));
+    let top = native(&top);
     let top = match common {
-        Some(c) if c.file_name().is_some_and(|n| n == ".git") => c
-            .parent()
-            .map_or_else(|| PathBuf::from(&top), Path::to_path_buf),
-        _ => PathBuf::from(top),
+        Some(c) if c.file_name().is_some_and(|n| n == ".git") => {
+            c.parent().map_or_else(|| top.clone(), Path::to_path_buf)
+        }
+        _ => top,
     };
     Ok((
         top.clone(),
@@ -162,8 +164,8 @@ impl Worktree {
     /// The folder to work in: the same subfolder of the worktree as `cwd` is of the
     /// repository, when it exists there, else the worktree's top.
     pub fn work_dir(&self, cwd: &Path) -> PathBuf {
-        let top = self.top.canonicalize().unwrap_or_else(|_| self.top.clone());
-        let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let top = turbid_core::fsutil::canonicalize(&self.top).unwrap_or_else(|_| self.top.clone());
+        let cwd = turbid_core::fsutil::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         cwd.strip_prefix(&top)
             .ok()
             .filter(|rel| !rel.as_os_str().is_empty())

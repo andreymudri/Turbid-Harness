@@ -381,7 +381,6 @@ impl QuirkStore {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt as _;
 
     const UNSUPPORTED: &[&str] = &[
         "not",
@@ -657,8 +656,8 @@ mod tests {
         let reopened = QuirkStore::open(path.clone());
         assert_eq!(reopened.learned("ollama"), ["contains", "not"]);
         assert_eq!(reopened.learned("vllm"), ["if"]);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let mode = crate::fsutil::mode_of(&std::fs::metadata(&path).unwrap());
+        assert!(mode.is_none_or(|m| m == 0o600));
     }
 
     #[test]

@@ -17,6 +17,7 @@ use turbid_core::gates::lang;
 use turbid_core::gates::ratchet::{self, Finding};
 use turbid_core::gates::{self, Decision, Message, Task};
 use turbid_core::paths::Paths;
+use turbid_core::platform::{self, DetachExt as _};
 
 #[derive(Debug, Clone, Copy, clap::Subcommand)]
 pub enum HookEvent {
@@ -152,7 +153,7 @@ fn context(input: &HookInput) -> anyhow::Result<Option<Ctx>> {
     }
     let top = git(&cwd, &["rev-parse", "--show-toplevel"]).ok();
     let (repo, git) = match top {
-        Some(t) => (PathBuf::from(t.trim()), true),
+        Some(t) => (platform::native(t.trim()), true),
         None => (cwd, false),
     };
     let task = load_task(&repo)?;
@@ -230,7 +231,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".tmp-{}", std::process::id()));
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+    turbid_core::fsutil::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -390,19 +391,19 @@ fn relative(repo: &Path, path: &Path) -> Option<String> {
                 rest = Path::new(existing.file_name()?).join(&rest);
                 existing = existing.parent()?;
             }
-            let real = std::fs::canonicalize(existing).ok()?.join(rest);
-            let repo = std::fs::canonicalize(repo).ok()?;
+            let real = turbid_core::fsutil::canonicalize(existing).ok()?.join(rest);
+            let repo = turbid_core::fsutil::canonicalize(repo).ok()?;
             real.strip_prefix(repo).ok()?.to_path_buf()
         }
     };
-    let rel = rel.to_string_lossy().trim_end_matches('/').to_string();
+    let rel = platform::slashed(&rel).trim_end_matches('/').to_string();
     (!rel.is_empty()).then_some(rel)
 }
 
 fn pre_tool(ctx: &mut Ctx, input: &HookInput) -> anyhow::Result<Option<Value>> {
     // A Bash call can edit too, so the session's first one takes the baselines before it runs;
     // after that, Bash passes without checks.
-    if input.tool_name == "Bash" {
+    if matches!(input.tool_name.as_str(), "Bash" | "PowerShell") {
         let mut notes = Vec::new();
         if ctx.git && ctx.state.baseline.is_none() {
             take_baseline(ctx, &mut notes);
@@ -485,7 +486,7 @@ fn neighbors(repo: &Path, rel: &str) -> Option<String> {
             let name = dir.join(p.file_name()?);
             Some(format!(
                 "--- {} ---\n{}",
-                name.to_string_lossy(),
+                platform::slashed(&name),
                 head.join("\n")
             ))
         })
@@ -522,27 +523,30 @@ impl Ran {
 /// the baseline's findings for most files, so old findings looked new at the Stop.
 const OUTPUT_CAP: usize = 32 * 1024 * 1024;
 
-/// Runs `cmd` with `sh -c` in `repo`, under `nice -n 19`, killing its process group after
-/// `timeout`; stdout then stderr, the last 64 KB of each.
-pub(crate) fn run_cmd(repo: &Path, cmd: &str, timeout: Duration) -> anyhow::Result<Ran> {
-    use std::os::unix::process::CommandExt as _;
-    let mut c = if which::which("nice").is_ok() {
+/// `cmd` for the shell, at the lowest priority.
+fn quiet_job(cmd: &str) -> Command {
+    let shell = platform::shell();
+    if cfg!(unix) && which::which("nice").is_ok() {
         let mut c = Command::new("nice");
         c.args(["-n", "19", "sh", "-c", cmd]);
         c
     } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd]);
-        c
-    };
-    let mut child = c
+        shell.command(cmd)
+    }
+}
+
+/// Runs `cmd` with [`platform::shell`] in `repo`, under `nice -n 19` where there is one,
+/// killing its process group after `timeout`; stdout then stderr, the last 64 KB of each.
+pub(crate) fn run_cmd(repo: &Path, cmd: &str, timeout: Duration) -> anyhow::Result<Ran> {
+    let mut child = quiet_job(cmd)
         .current_dir(repo)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
+        .own_group()
         .spawn()
         .with_context(|| format!("could not run `{cmd}`"))?;
+    let mut group = platform::Group::of(&child);
     // Each reader sends its text; a background process the command left holding the pipes
     // keeps a reader open, so the readers get a grace period, then the group is killed.
     let (tx, rx) = std::sync::mpsc::channel::<(usize, String)>();
@@ -580,20 +584,13 @@ pub(crate) fn run_cmd(repo: &Path, cmd: &str, timeout: Duration) -> anyhow::Resu
             .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
     );
     drop(tx);
-    let group = child.id();
-    let kill_group = || {
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{group}")])
-            .stderr(Stdio::null())
-            .status();
-    };
     let deadline = Instant::now() + timeout;
     let code = loop {
         if let Some(status) = child.try_wait()? {
-            break Some(status.code().unwrap_or(-1));
+            break Some(platform::exit_code(status.code()).unwrap_or(-1));
         }
         if Instant::now() >= deadline {
-            kill_group();
+            group.kill();
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -610,7 +607,7 @@ pub(crate) fn run_cmd(repo: &Path, cmd: &str, timeout: Duration) -> anyhow::Resu
                 got += 1;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !group_killed => {
-                kill_group();
+                group.kill();
                 group_killed = true;
             }
             Err(_) => break,
@@ -627,8 +624,8 @@ fn quote(s: &str) -> String {
 }
 
 /// Bytes of quoted file names one command may carry: Linux refuses a single argument (the
-/// `sh -c` string) over 128 KiB.
-const ARG_BUDGET: usize = 96 * 1024;
+/// `sh -c` string) over 128 KiB, and Windows a whole command line over 32 KiB.
+const ARG_BUDGET: usize = if cfg!(windows) { 24 } else { 96 } * 1024;
 
 /// `files` cut into runs whose quoted names fit in `budget` bytes, in order.
 fn batches(files: &[String], budget: usize) -> Vec<Vec<String>> {
@@ -1182,7 +1179,7 @@ fn base_tree(ctx: &Ctx, rev: &str) -> anyhow::Result<String> {
     if rev != "HEAD" {
         bail!("{rev} is not a commit or tree in this repo");
     }
-    Ok(git(&ctx.repo, &["hash-object", "-t", "tree", "/dev/null"])?
+    Ok(git(&ctx.repo, &["hash-object", "-t", "tree", "--stdin"])?
         .trim()
         .to_string())
 }
@@ -1517,12 +1514,12 @@ fn lock_at(ctx: &Ctx, name: &str, wait: Duration) -> Option<Lock> {
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.elapsed().ok());
-                // Only where /proc tells (Linux); elsewhere the age alone decides.
-                let holder_gone = Path::new("/proc/self").exists()
-                    && std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|t| t.trim().parse::<u32>().ok())
-                        .is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists());
+                // Where that can be told; elsewhere the age alone decides.
+                let holder_gone = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                    .and_then(platform::is_running)
+                    == Some(false);
                 if holder_gone || age.is_some_and(|a| a > stale) {
                     let _ = std::fs::remove_file(&path);
                     continue;
@@ -1739,7 +1736,7 @@ pub fn check(base: &str, task: Option<PathBuf>) -> anyhow::Result<ExitCode> {
     let cfg = crate::commands::load_config(&paths, &cwd)?.config;
     let top = git(&cwd, &["rev-parse", "--show-toplevel"])
         .context("`turbid gates check` runs inside a git repo")?;
-    let repo = PathBuf::from(top.trim());
+    let repo = platform::native(top.trim());
     let task = match task {
         Some(f) => {
             let text = std::fs::read_to_string(&f)
@@ -1816,7 +1813,7 @@ pub fn report(days: u32) -> anyhow::Result<ExitCode> {
 /// For `turbid doctor`: each detected language and the default gate tools it is missing.
 pub(crate) fn tool_report(cfg: &Config, cwd: &Path) -> Vec<(String, Vec<String>)> {
     let repo = git(cwd, &["rev-parse", "--show-toplevel"])
-        .map_or_else(|_| cwd.to_path_buf(), |t| PathBuf::from(t.trim()));
+        .map_or_else(|_| cwd.to_path_buf(), |t| platform::native(t.trim()));
     let has = has_tool(&repo);
     lang::detect(&repo)
         .into_iter()

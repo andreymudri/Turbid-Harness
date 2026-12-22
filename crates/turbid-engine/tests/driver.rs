@@ -724,3 +724,88 @@ async fn a_fork_passes_fork_session_until_the_new_session_is_known() {
         argvs[2]
     );
 }
+
+/// A message taken back before Claude Code started on it is not sent again after a crash; one
+/// it already took is.
+#[tokio::test]
+async fn a_message_taken_back_is_never_sent_again() {
+    let fake = Fake::new(&[
+        json!({"expect": "user"}),
+        json!({"expect": "user"}),
+        json!({"expect": "control:cancel_async_message", "reply": {"cancelled": true}}),
+        json!({"expect": "control:cancel_async_message", "reply": {"cancelled": false}}),
+        // Its session is known, so the restart resumes it with the other scenario.
+        json!({"emit": {"type": "system", "subtype": "init", "session_id": "$SESSION"}}),
+        json!({"die": 1}),
+    ]);
+    write_scenario(
+        &fake.path("resumed.jsonl"),
+        &[json!({"expect": "user", "echo": true}), result_line()],
+    );
+    let mut spec = fake.spec(&[]);
+    spec.env.push((
+        "FAKE_CLAUDE_SCENARIO_RESUME".into(),
+        fake.path("resumed.jsonl").into(),
+    ));
+    let (h, mut rx) = start(EngineConfig {
+        spec,
+        chat: "chat-w".into(),
+        journal: Journal::open(&fake.path("journal.db")).unwrap(),
+        resume: None,
+    });
+    let kept = h.send_user(vec![out::text("kept")], "kept");
+    h.send_user_as("back", vec![out::text("back")], "back");
+    let taken = h.withdraw("back").await.unwrap().unwrap();
+    assert_eq!(taken["cancelled"], true);
+    let taken = h.withdraw(&kept).await.unwrap().unwrap();
+    assert_eq!(taken["cancelled"], false);
+    until(&mut rx, |e| match e {
+        EngineEvent::Line(l) => matches!(**l, Inbound::Result(_)).then_some(()),
+        _ => None,
+    })
+    .await;
+    let sent: Vec<String> = fake
+        .stdin_lines()
+        .iter()
+        .filter(|l| l["type"] == "user")
+        .map(|l| {
+            l["message"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(sent, ["kept", "back", "kept"]);
+    assert_eq!(fake.echoed(), [kept]);
+    let ask = fake
+        .stdin_lines()
+        .into_iter()
+        .find(|l| l["request"]["subtype"] == "cancel_async_message")
+        .unwrap();
+    assert_eq!(ask["request"]["message_uuid"], "back");
+    h.shutdown();
+}
+
+/// With nothing running, the journal alone decides.
+#[tokio::test]
+async fn a_message_kept_for_a_dead_child_can_be_taken_back() {
+    let fake = Fake::new(&[]);
+    let mut spec = fake.spec(&[]);
+    spec.program = fake.path("missing");
+    let (h, mut rx) = start(EngineConfig {
+        spec,
+        chat: "chat-d".into(),
+        journal: Journal::open(&fake.path("journal.db")).unwrap(),
+        resume: None,
+    });
+    until(&mut rx, |e| {
+        matches!(e, EngineEvent::Dead { .. }).then_some(())
+    })
+    .await;
+    let id = h.send_user(vec![out::text("x")], "x");
+    assert_eq!(h.withdraw(&id).await.unwrap().unwrap()["cancelled"], true);
+    assert_eq!(h.withdraw(&id).await.unwrap().unwrap()["cancelled"], false);
+    let j = Journal::open(&fake.path("journal.db")).unwrap();
+    assert!(j.unacked("chat-d").unwrap().is_empty());
+    h.shutdown();
+}

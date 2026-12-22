@@ -500,7 +500,7 @@ impl TurbidMcp {
                 // spelling of it (`src/../secrets/x`, an absolute path, a symlink).
                 let rel = self.canonical_rel(path);
                 if guard.is_local_only(&rel) {
-                    private.push(rel.to_string_lossy().into_owned());
+                    private.push(turbid_core::platform::slashed(&rel));
                 }
             }
             if let Some(text) = &text
@@ -769,7 +769,7 @@ pub fn manifests_for(resolved: &Resolved, config_dir: &Path) -> (Vec<Manifest>, 
         _ => None,
     };
     let base = repo_dir.unwrap_or_else(|| config_dir.to_path_buf());
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = turbid_core::platform::home_dir();
     let mut paths = Vec::new();
     let user_dir = config_dir.join("tools");
     if user_dir.is_dir() {

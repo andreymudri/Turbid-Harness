@@ -7,9 +7,12 @@
 use crate::state::{ChatState, Effect, MouseKind, Msg, update};
 use crate::view;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseEventKind,
+};
+#[cfg(not(windows))]
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use crossterm::{cursor, execute, queue, terminal};
@@ -20,8 +23,9 @@ use std::io::{Stdout, stdout};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
+use turbid_core::platform::{self, DetachExt as _};
+use turbid_core::signal::{self, Kind, Signal};
 use turbid_engine::protocol::ControlOut;
 use turbid_engine::{EngineConfig, EngineEvent, EngineHandle, Journal, LaunchSpec};
 use turbid_tui::theme::ChatTheme;
@@ -91,18 +95,6 @@ pub struct ChatOptions {
     pub gates: bool,
 }
 
-// Signal numbers differ between Linux and the BSDs (macOS): SIGCONT 18/19, SIGTSTP 20/18.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const SIGCONT: i32 = 18;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const SIGTSTP: i32 = 20;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-const SIGCONT: i32 = 19;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-const SIGTSTP: i32 = 18;
-/// The same everywhere.
-const SIGINT: i32 = 2;
-
 /// Minimum time between two frames.
 const FRAME: Duration = Duration::from_millis(16);
 /// Tick while something animates.
@@ -121,24 +113,31 @@ fn enter() -> std::io::Result<()> {
     execute!(
         out,
         terminal::EnterAlternateScreen,
-        EnableBracketedPaste,
         EnableMouseCapture,
         // Focus reports: a turn that ends while the user is elsewhere notifies them.
         event::EnableFocusChange,
+    )?;
+    // The Windows console has neither, and crossterm refuses them there: pastes are put back
+    // together from keys ([`crate::console`]), and Shift+Enter is reported as it is.
+    #[cfg(not(windows))]
+    execute!(
+        out,
+        EnableBracketedPaste,
         // Terminals without the kitty protocol ignore this; those with it report Shift+Enter.
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )
+    )?;
+    Ok(())
 }
 
 /// Put the terminal back the way it was. Safe to call twice.
 pub fn restore() {
     let mut out = stdout();
+    #[cfg(not(windows))]
+    let _ = execute!(out, PopKeyboardEnhancementFlags, DisableBracketedPaste);
     let _ = execute!(
         out,
-        PopKeyboardEnhancementFlags,
         event::DisableFocusChange,
         DisableMouseCapture,
-        DisableBracketedPaste,
         terminal::LeaveAlternateScreen,
         cursor::Show
     );
@@ -226,6 +225,31 @@ impl ReaderPause {
     }
 }
 
+/// What the terminal has to say, once it has something.
+#[cfg(not(windows))]
+fn read_events() -> std::io::Result<Vec<Event>> {
+    event::read().map(|e| vec![e])
+}
+
+/// Everything the console has now, and the rest of a paste while it keeps coming.
+#[cfg(windows)]
+fn read_events() -> std::io::Result<Vec<Event>> {
+    /// A pause this long ends a paste.
+    const PASTE_GAP: Duration = Duration::from_millis(15);
+    let mut events = vec![event::read()?];
+    loop {
+        let wait = if crate::console::may_be_paste(&events) {
+            PASTE_GAP
+        } else {
+            Duration::ZERO
+        };
+        if !event::poll(wait)? {
+            return Ok(crate::console::translate(events));
+        }
+        events.push(event::read()?);
+    }
+}
+
 fn spawn_reader(pause: ReaderPause) -> mpsc::UnboundedReceiver<Input> {
     use std::sync::atomic::Ordering;
     let (tx, rx) = mpsc::unbounded_channel();
@@ -244,9 +268,9 @@ fn spawn_reader(pause: ReaderPause) -> mpsc::UnboundedReceiver<Input> {
                     break;
                 }
             }
-            match event::read() {
-                Ok(e) => {
-                    if tx.send(Input::Term(e)).is_err() {
+            match read_events() {
+                Ok(events) => {
+                    if events.into_iter().any(|e| tx.send(Input::Term(e)).is_err()) {
                         break;
                     }
                 }
@@ -262,19 +286,32 @@ fn spawn_reader(pause: ReaderPause) -> mpsc::UnboundedReceiver<Input> {
 
 /// The signals the chat handles itself, which matter while another program owns the terminal.
 struct JobSignals {
-    tstp: tokio::signal::unix::Signal,
-    cont: tokio::signal::unix::Signal,
+    tstp: Signal,
+    cont: Signal,
     /// Ctrl+C is a key in raw mode; SIGINT only comes from `kill`, or from the terminal while
     /// an editor owns it (then it is the editor's). Handled, so the terminal is always restored.
-    int: tokio::signal::unix::Signal,
+    int: Signal,
 }
 
 /// Stop this process like any job (`fg` sends SIGCONT). SIGSTOP, not SIGTSTP: this process
 /// handles SIGTSTP itself.
 fn stop_self() {
-    let _ = std::process::Command::new("kill")
-        .args(["-STOP", &std::process::id().to_string()])
-        .status();
+    platform::signal_process(std::process::id(), "STOP");
+}
+
+/// Whether Ctrl+C ended the program.
+fn interrupted(st: std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        /// The same everywhere.
+        const SIGINT: i32 = 2;
+        std::os::unix::process::ExitStatusExt::signal(&st) == Some(SIGINT)
+    }
+    #[cfg(windows)]
+    {
+        // STATUS_CONTROL_C_EXIT, as the signed number `code` gives.
+        st.code() == Some(0xC000_013A_u32.cast_signed())
+    }
 }
 
 /// Run `argv` (an editor) on the real terminal, the chat stepped aside; whether it ran.
@@ -291,6 +328,13 @@ async fn hand_terminal(
     };
     pause.pause().await;
     restore();
+    if cfg!(windows) {
+        // Often a window of its own (Notepad): say what the empty terminal waits for.
+        println!(
+            "Editing in {}; close it to come back.",
+            editor_name(prog, args)
+        );
+    }
     let status = match tokio::process::Command::new(prog)
         .args(args)
         .arg(file)
@@ -304,7 +348,7 @@ async fn hand_terminal(
                     // before the chat's own SIGINT is seen, which would then quit the chat.
                     // Take it here.
                     if let Ok(st) = &st
-                        && std::os::unix::process::ExitStatusExt::signal(st) == Some(SIGINT)
+                        && interrupted(*st)
                     {
                         let _ = tokio::time::timeout(Duration::from_millis(300), sigs.int.recv()).await;
                     }
@@ -328,30 +372,35 @@ async fn hand_terminal(
     status.map(|st| st.success())
 }
 
-/// A `!` command, kept away from the chat's terminal: in a session of its own (`setsid`), so it
-/// cannot open /dev/tty and read the keys meant for the chat; where there is no `setsid`, in a
-/// process group of its own. At `limit` its whole group is killed. Output and exit code.
-pub async fn run_shell(cmd: &str, dir: &Path, limit: Duration) -> (String, Option<i32>) {
-    use std::process::Stdio;
+/// `cmd` for the user's shell, kept away from the chat's terminal: in a session of its own
+/// (`setsid`), so it cannot open /dev/tty and read the keys meant for the chat; where there is
+/// no `setsid`, in a process group of its own; on Windows, on a console of its own.
+fn shell_job(cmd: &str) -> tokio::process::Command {
     let setsid = ["/usr/bin/setsid", "/bin/setsid"]
         .into_iter()
         .map(Path::new)
-        .find(|p| p.exists());
-    let mut c = match setsid {
+        .find(|p| p.exists())
+        .filter(|_| cfg!(unix));
+    match setsid {
         Some(bin) => {
             let mut c = tokio::process::Command::new(bin);
-            c.arg("sh");
+            c.args(["sh", "-c", cmd]);
             c
         }
         None => {
-            let mut c = tokio::process::Command::new("sh");
-            c.process_group(0);
+            let mut c = tokio::process::Command::from(platform::shell().command(cmd));
+            c.own_group();
             c
         }
-    };
-    c.arg("-c")
-        .arg(cmd)
-        .current_dir(dir)
+    }
+}
+
+/// A `!` command, run by [`platform::shell`]. At `limit` it is killed with everything it
+/// started. Output and exit code.
+pub async fn run_shell(cmd: &str, dir: &Path, limit: Duration) -> (String, Option<i32>) {
+    use std::process::Stdio;
+    let mut c = shell_job(cmd);
+    c.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -360,8 +409,8 @@ pub async fn run_shell(cmd: &str, dir: &Path, limit: Duration) -> (String, Optio
         Ok(c) => c,
         Err(e) => return (format!("could not run: {e}"), Some(127)),
     };
-    // Leader of its session or group: the group id is its pid.
-    let pid = child.id();
+    // It leads its session or group.
+    let mut group = platform::Group::of_tokio(&child);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let done = async move {
@@ -370,18 +419,14 @@ pub async fn run_shell(cmd: &str, dir: &Path, limit: Duration) -> (String, Optio
         status.map(|st| {
             let mut text = out;
             text.push_str(&err);
-            (text, st.code())
+            (text, platform::exit_code(st.code()))
         })
     };
     match tokio::time::timeout(limit, done).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => (format!("could not run: {e}"), Some(127)),
         Err(_) => {
-            if let Some(pid) = pid {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{pid}")])
-                    .status();
-            }
+            group.kill();
             (format!("stopped after {} s", limit.as_secs()), Some(124))
         }
     }
@@ -413,12 +458,6 @@ async fn read_capped(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String 
     text
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
-
 /// What a click on a link or a path does.
 #[derive(Debug, PartialEq)]
 enum OpenPlan {
@@ -441,6 +480,12 @@ fn write_task(cwd: &Path, toml: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// The part of `path` after `~/` (or `~\` on Windows).
+fn under_home(path: &str) -> Option<&str> {
+    path.strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\").filter(|_| cfg!(windows)))
+}
+
 /// `https://…` opens in the browser; `path` or `path:line`, relative to the project folder
 /// or absolute (`~/` too), opens in the editor when it is a file.
 fn open_plan(target: &str, cwd: &Path) -> OpenPlan {
@@ -460,8 +505,8 @@ fn open_plan(target: &str, cwd: &Path) -> OpenPlan {
         Some((p, n)) if digits(n) => (p, n.parse().ok()),
         _ => (target_nocol, None),
     };
-    let p = if let Some(rest) = path.strip_prefix("~/") {
-        home().map_or_else(|| PathBuf::from(path), |h| h.join(rest))
+    let p = if let Some(rest) = under_home(path) {
+        platform::home_dir().map_or_else(|| PathBuf::from(path), |h| h.join(rest))
     } else if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
@@ -486,6 +531,14 @@ fn takes_plus_line(prog: &str) -> bool {
     )
 }
 
+/// The editor `argv` runs, for a message: what `sh -c` was given, or the program.
+fn editor_name(prog: &str, args: &[String]) -> String {
+    match args {
+        [flag, script, ..] if flag == "-c" => script.trim_end_matches(" \"$1\"").to_owned(),
+        _ => prog.to_owned(),
+    }
+}
+
 fn editor_argv() -> Vec<String> {
     let v = std::env::var("VISUAL").ok();
     let e = std::env::var("EDITOR").ok();
@@ -494,9 +547,7 @@ fn editor_argv() -> Vec<String> {
 
 /// Claude Code's config folder: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
 fn claude_config_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let home = platform::home_dir().unwrap_or_default();
     let config = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
     crate::sessions::claude_dir(&home, config.as_deref())
 }
@@ -562,7 +613,7 @@ async fn load_stats(
 
 /// Put text on the clipboard: through the terminal (OSC 52, which also reaches a local
 /// clipboard over ssh and in most terminals), and through `wl-copy` or `xclip` when they are
-/// there, for terminals that ignore OSC 52.
+/// there (`clip.exe` on Windows), for terminals that ignore OSC 52.
 fn copy_to_clipboard(text: &str) {
     use base64::Engine as _;
     use std::io::Write;
@@ -570,7 +621,9 @@ fn copy_to_clipboard(text: &str) {
     let mut out = stdout();
     let _ = write!(out, "\x1b]52;c;{b64}\x07");
     let _ = out.flush();
-    let tools: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+    let tools: &[(&str, &[&str])] = if cfg!(windows) {
+        &[("clip.exe", &[])]
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
     } else {
         &[("xclip", &["-selection", "clipboard"]), ("wl-copy", &[])]
@@ -584,7 +637,7 @@ fn copy_to_clipboard(text: &str) {
             .spawn();
         if let Ok(mut c) = child {
             if let Some(mut stdin) = c.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
+                let _ = stdin.write_all(&clipboard_bytes(text));
             }
             // xclip and wl-copy stay to serve the selection; reap them in the background.
             std::thread::spawn(move || {
@@ -592,6 +645,19 @@ fn copy_to_clipboard(text: &str) {
             });
             return;
         }
+    }
+}
+
+/// `text` as the clipboard programs read it: UTF-8, or for `clip.exe`, which takes anything else
+/// for the console's code page, UTF-16 with its mark.
+fn clipboard_bytes(text: &str) -> Vec<u8> {
+    if cfg!(windows) {
+        std::iter::once(0xFEFF)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    } else {
+        text.as_bytes().to_vec()
     }
 }
 
@@ -684,9 +750,18 @@ fn rewound<T, E>(answer: Result<Result<T, String>, E>) -> Msg {
     )
 }
 
+/// What Claude Code said about a message asked back.
+fn withdrawn<E>(answer: Result<Result<serde_json::Value, String>, E>) -> Result<bool, String> {
+    answer
+        .unwrap_or_else(|_| Err("no answer".to_owned()))?
+        .get("cancelled")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| "this Claude Code cannot".to_owned())
+}
+
 /// A new private file for the input being edited (0600, created only if absent).
 fn input_file() -> std::io::Result<(PathBuf, std::fs::File)> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use turbid_core::fsutil::OpenOptionsExt as _;
     let dir = input_dir(std::env::var_os("XDG_RUNTIME_DIR"));
     for _ in 0..8 {
         let p = dir.join(format!("turbid-input-{}.md", uuid::Uuid::new_v4()));
@@ -706,6 +781,8 @@ fn input_file() -> std::io::Result<(PathBuf, std::fs::File)> {
 
 fn to_msg(e: Event) -> Option<Msg> {
     match e {
+        // The Windows console reports keys going up too.
+        Event::Key(k) if k.kind == KeyEventKind::Release => None,
         Event::Key(k) => Some(Msg::Key(k)),
         Event::Paste(p) => Some(Msg::Paste(p)),
         Event::Resize(w, h) => Some(Msg::Resize(w, h)),
@@ -866,6 +943,10 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
         state.branch = git_branch(&dir);
     }
     update(&mut state, Msg::Resize(size.width, size.height));
+    term.frame(&mut state)?;
+    let mut last_draw = Instant::now();
+    // After the first frame, which does not show it: opening the database waits for the disk.
+    // Before the first key is read, so ↑ always has it.
     if let Ok(j) = Journal::open(&opts.journal)
         && let Ok(prompts) = j.prompts(500)
     {
@@ -873,8 +954,6 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
             .input
             .set_history(prompts.into_iter().rev().map(|p| p.text).collect());
     }
-    term.frame(&mut state)?;
-    let mut last_draw = Instant::now();
 
     // A prepared launch: generation, chat id, session to resume, result.
     type Prep = (u64, String, Option<String>, Result<Launched, String>);
@@ -914,14 +993,14 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     }
     let mut engine: Option<Engine> = None;
     let mut guards: Vec<Box<dyn Guard>> = Vec::new();
-    let mut term_sig = signal(SignalKind::terminate())?;
-    let mut hup_sig = signal(SignalKind::hangup())?;
+    let mut term_sig = signal::listen(Kind::Terminate)?;
+    let mut hup_sig = signal::listen(Kind::Hangup)?;
     // An external `kill -TSTP` would stop the chat with the terminal still raw; handled, it
     // suspends like Ctrl+Z.
     let mut job = JobSignals {
-        tstp: signal(SignalKind::from_raw(SIGTSTP))?,
-        cont: signal(SignalKind::from_raw(SIGCONT))?,
-        int: signal(SignalKind::interrupt())?,
+        tstp: signal::listen(Kind::Suspend)?,
+        cont: signal::listen(Kind::Continue)?,
+        int: signal::listen(Kind::Interrupt)?,
     };
     let mut urgent = false;
     let mut dirty = false;
@@ -1023,7 +1102,25 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                 match fx {
                     Effect::Send(o) => {
                         if let Some(e) = &engine {
-                            e.handle.send_user(o.content, &o.text);
+                            e.handle.send_user_as(&o.id, o.content, &o.text);
+                        }
+                    }
+                    Effect::TakeBack(id) => {
+                        if let Some(e) = &engine {
+                            let rx = e.handle.withdraw(&id);
+                            let tx = aux_tx.clone();
+                            tokio::spawn(async move {
+                                let taken = withdrawn(rx.await);
+                                let _ = tx.send(Msg::TakenBack { id, taken });
+                            });
+                        } else {
+                            effects_after.extend(update(
+                                &mut state,
+                                Msg::TakenBack {
+                                    id,
+                                    taken: Err("Claude Code is not running".to_owned()),
+                                },
+                            ));
                         }
                     }
                     Effect::Permission { request_id, answer } => {
@@ -1076,12 +1173,16 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                     }
                     Effect::Open(target) => match open_plan(&target, &cwd) {
                         OpenPlan::Url(url) => {
-                            let opener = if cfg!(target_os = "macos") {
-                                "open"
+                            // On Windows not `start`: cmd would read the `&` of a URL.
+                            let (opener, first): (&str, &[&str]) = if cfg!(windows) {
+                                ("rundll32.exe", &["url.dll,FileProtocolHandler"])
+                            } else if cfg!(target_os = "macos") {
+                                ("open", &[])
                             } else {
-                                "xdg-open"
+                                ("xdg-open", &[])
                             };
                             let spawned = std::process::Command::new(opener)
+                                .args(first)
                                 .arg(&url)
                                 .stdin(std::process::Stdio::null())
                                 .stdout(std::process::Stdio::null())
@@ -1213,7 +1314,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                                     .unwrap_or_default();
                                 cwd.join(format!("turbid-export-{secs}.md"))
                             },
-                            |p| crate::parity::resolve_path(&cwd, home().as_deref(), &p),
+                            |p| crate::parity::resolve_path(&cwd, platform::home_dir().as_deref(), &p),
                         );
                         let m = match crate::parity::write_new_private(&target, markdown.as_bytes()) {
                             Ok(()) => Msg::Info(format!(
@@ -1388,7 +1489,12 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                             let r = crate::images::clipboard_png()
                                 .map(|b| crate::images::block("image/png", &b))
                                 .ok_or_else(|| {
-                                    "No image on the clipboard (needs wl-paste or xclip)".to_owned()
+                                    if cfg!(windows) {
+                                        "No image on the clipboard"
+                                    } else {
+                                        "No image on the clipboard (needs wl-paste or xclip)"
+                                    }
+                                    .to_owned()
                                 });
                             let _ = tx.send(Msg::ClipboardImage(r));
                         });
@@ -1490,15 +1596,11 @@ fn write_private(path: &std::path::Path, body: &str) -> std::io::Result<()> {
     let _ = std::fs::remove_file(&tmp);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
+    turbid_core::fsutil::OpenOptionsExt::mode(&mut o, 0o600);
     let mut f = o.open(&tmp)?;
     f.write_all(body.as_bytes())?;
     f.sync_all()?;
-    std::fs::rename(&tmp, path)
+    turbid_core::fsutil::rename(&tmp, path)
 }
 
 /// The checked-out branch, read from `.git/HEAD` (a worktree's `.git` file is followed).

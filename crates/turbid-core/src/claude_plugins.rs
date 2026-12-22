@@ -281,7 +281,7 @@ pub fn claude_home() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    directories::BaseDirs::new().map(|d| d.home_dir().join(".claude"))
+    crate::platform::home_dir().map(|d| d.join(".claude"))
 }
 
 /// Where marketplace plugins and their records live: `$CLAUDE_CODE_PLUGIN_CACHE_DIR`, else
@@ -989,7 +989,7 @@ pub fn set_in_config(
     inv: &Inventory,
 ) -> anyhow::Result<bool> {
     // A symlinked config (a dotfiles manager) is written through, not replaced.
-    let resolved = std::fs::canonicalize(path).ok();
+    let resolved = crate::fsutil::canonicalize(path).ok();
     let path = resolved.as_deref().unwrap_or(path);
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -1069,8 +1069,7 @@ pub fn set_in_config(
         *value.decor_mut() = old.decor().clone();
     }
     table.insert(key, toml_edit::Item::Value(value));
-    use std::os::unix::fs::PermissionsExt as _;
-    let mode = std::fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o777);
+    let mode = crate::fsutil::mode_to_keep(path);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| {
             anyhow::anyhow!(
@@ -1409,7 +1408,11 @@ mod tests {
         assert_eq!(tool["env"]["CLAUDE_PROJECT_DIR"], "/repo");
         assert_eq!(
             tool["env"]["CLAUDE_PLUGIN_DATA"],
-            home.join("plugins/data/fleet-mk").display().to_string()
+            home.join("plugins")
+                .join("data")
+                .join("fleet-mk")
+                .display()
+                .to_string()
         );
         // Remote servers get no process environment.
         assert!(servers["plugin_fleet_web"].get("env").is_none());
@@ -1561,13 +1564,9 @@ mod tests {
             "# mine\n[claude_plugins]\nlocal_off = [\"fleet-entry@mk\", \"other\"] # why\n",
         )
         .unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        crate::fsutil::set_mode(&cfg, 0o600).unwrap();
         assert!(set_in_config(&cfg, PluginList::LocalOff, &p, false, &inv).unwrap());
-        assert_eq!(
-            fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert!(crate::fsutil::mode_of(&fs::metadata(&cfg).unwrap()).is_none_or(|m| m == 0o600));
         let text = fs::read_to_string(&cfg).unwrap();
         assert!(text.contains("# mine") && text.contains("# why"), "{text}");
         assert!(text.contains("local_off = [\"other\"]"), "{text}");
@@ -1711,6 +1710,7 @@ mod tests {
         assert!(!set_in_config(&cfg, PluginList::ClaudeOff, &pb, false, &inv).unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn fifos_devices_and_files_linked_from_outside_are_not_read() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1747,6 +1747,7 @@ mod tests {
         assert!(p.mcp.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn manifest_paths_cannot_leave_the_plugin_directory() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1786,6 +1787,7 @@ mod tests {
         assert!(inside(&dir, "lnk").is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_agent_folders_are_not_walked() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1876,6 +1878,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_config_is_written_through() {
         let tmp = tempfile::tempdir().unwrap();

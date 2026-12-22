@@ -11,7 +11,7 @@ and OpenTelemetry export are in [reliability.md](reliability.md); plugins are in
 
 ## What you need
 
-- Linux x64 with Node.js to install turbid from npm, or a Rust toolchain (1.97 or newer) to build
+- Linux or Windows (x64; see [windows.md](windows.md)) with Node.js to install turbid from npm, or a Rust toolchain (1.97 or newer) to build
   it from source.
 - A local model server: [Ollama](https://ollama.com) on `http://127.0.0.1:11434`, a
   llama.cpp server on `http://127.0.0.1:8080`, [vLLM](https://docs.vllm.ai) on `:8000`,
@@ -26,8 +26,8 @@ and OpenTelemetry export are in [reliability.md](reliability.md); plugins are in
 npm i -g @andreymudri/turbid
 ```
 
-This installs a prebuilt, statically linked `turbid` binary for Linux x64; npm links it on your
-`PATH` and no Node runs when you use it. To build from source instead:
+This installs a prebuilt, statically linked `turbid` binary for Linux or Windows x64; npm links it on
+your `PATH`. On Linux no Node runs when you use it. To build from source instead:
 
 ```sh
 cargo install --path crates/turbid-cli
@@ -434,7 +434,8 @@ socket is active, `turbid daemon stop` stops the daemon until the next connectio
 | Control socket | `$XDG_RUNTIME_DIR/turbid/turbid.sock`, or `~/.local/share/turbid/run/turbid.sock` when `XDG_RUNTIME_DIR` is unset |
 | Daemon pid file (`pid` in `turbid daemon status --json`) | `turbid.pid` next to the control socket |
 
-Set `TURBID_HOME` to put all of them under one folder instead.
+Set `TURBID_HOME` to put all of them under one folder instead. On Windows they are under
+`%APPDATA%\turbid\`: see [windows.md](windows.md#where-files-are).
 
 ## Troubleshooting
 

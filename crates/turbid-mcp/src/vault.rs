@@ -9,6 +9,7 @@ use rmcp::model::Tool;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use turbid_core::config::VaultConfig;
+use turbid_core::fsutil;
 
 /// The vault-mcp tools Turbid may list and call. Everything else (writes included) is refused.
 pub const READ_TOOLS: &[&str] = &[
@@ -156,7 +157,9 @@ impl McpVault {
         let Some((program, args)) = cfg.command.split_first() else {
             anyhow::bail!("vault.command is empty");
         };
-        let mut cmd = tokio::process::Command::new(program);
+        // On Windows `npx` is `npx.cmd`, which is not found by its bare name.
+        let found = cfg!(windows).then(|| which::which(program).ok()).flatten();
+        let mut cmd = tokio::process::Command::new(found.unwrap_or_else(|| program.into()));
         cmd.args(args);
         if let Some(path) = &cfg.path {
             cmd.env("VAULT_PATH", path);
@@ -584,13 +587,13 @@ impl DirectVault {
 
     /// Read one note; only `*.md` files inside the root.
     pub fn get_note(&self, path: &str) -> anyhow::Result<String> {
-        let root = self.root.canonicalize().map_err(|e| {
+        let root = fsutil::canonicalize(&self.root).map_err(|e| {
             anyhow::anyhow!(
                 "cannot open vault folder {}: {e}; check vault.path",
                 self.root.display()
             )
         })?;
-        let full = root.join(path).canonicalize().map_err(|_| {
+        let full = fsutil::canonicalize(root.join(path)).map_err(|_| {
             anyhow::anyhow!("note {path} does not exist; find it with vault_search")
         })?;
         if !full.starts_with(&root) {
@@ -673,7 +676,13 @@ mod tests {
                 if m.is_dir() {
                     stack.push(e.path());
                 }
-                out.push((e.path(), m.modified().unwrap(), m.len()));
+                // NTFS writes the time of a folder late.
+                let time = if m.is_dir() && cfg!(windows) {
+                    std::time::UNIX_EPOCH
+                } else {
+                    m.modified().unwrap()
+                };
+                out.push((e.path(), time, m.len()));
             }
         }
         out.sort();

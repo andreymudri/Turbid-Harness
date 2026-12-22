@@ -1055,6 +1055,14 @@ fn restrain_repo(repo: &mut toml::Table, base: &toml::Table, ignored: &mut Vec<S
     }
 }
 
+/// Whether `line` has a path like `"C:\Users"` in double quotes, where TOML takes each `\` for
+/// an escape.
+fn escaped_drive_path(line: &str) -> bool {
+    line.as_bytes()
+        .windows(4)
+        .any(|w| w[0] == b'"' && w[1].is_ascii_alphabetic() && &w[2..] == br":\")
+}
+
 /// Read one layer. A missing file is not an error.
 fn read_layer(path: &Path) -> anyhow::Result<Option<(PathBuf, toml::Table)>> {
     let text = match std::fs::read_to_string(path) {
@@ -1070,8 +1078,13 @@ fn read_layer(path: &Path) -> anyhow::Result<Option<(PathBuf, toml::Table)>> {
             .span()
             .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1)
             .unwrap_or(1);
+        let fix = if text.lines().nth(line - 1).is_some_and(escaped_drive_path) {
+            r"write a Windows path in single quotes, like 'C:\dir\file.exe'"
+        } else {
+            "fix the file and try again"
+        };
         anyhow::anyhow!(
-            "{}:{line}: TOML syntax error at line {line}: {}; fix the file and try again",
+            "{}:{line}: TOML syntax error at line {line}: {}; {fix}",
             path.display(),
             e.message().trim_end()
         )
@@ -1477,6 +1490,21 @@ mod tests {
             trusted_remote: false,
             ssh: None,
         }
+    }
+
+    #[test]
+    fn a_windows_path_in_double_quotes_says_which_quotes_to_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let read = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            read_layer(&file).map(|_| ()).map_err(|e| e.to_string())
+        };
+        let e = read("[plugins]\nroute = [\"C:\\Users\\me\\p.cmd\"]\n").unwrap_err();
+        assert!(e.contains(":2:") && e.contains("single quotes"), "{e}");
+        let e = read("[plugins\n").unwrap_err();
+        assert!(e.contains("fix the file"), "{e}");
+        read("[plugins]\nroute = ['C:\\Users\\me\\p.cmd']\n").unwrap();
     }
 
     #[test]
