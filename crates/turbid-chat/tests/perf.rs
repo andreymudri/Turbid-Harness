@@ -2,11 +2,14 @@
 //! Run by the `chat-gates` CI job:
 //! `cargo test --release -p turbid-chat --test perf -- --ignored --test-threads=1 --nocapture`.
 //!
-//! - First frame < 50 ms (p95 of 20 launches), while preparing the route takes 2 s.
+//! - First frame < 50 ms (p95 of 20 launches), while preparing the route takes 2 s. On Windows,
+//!   on top of what a bare `cmd.exe` takes to show a word in the same kind of terminal.
 //! - Key to frame < 16 ms (p99) while Claude streams 5,000 tokens a second.
 //! - The same deep into a long markdown answer (past 150,000 characters) at 320x90.
 //! - A scroll frame over 10,000 messages < 16 ms (p99).
 //! - Resident memory < 60 MB holding those 10,000 messages.
+//!
+//! On Windows a key to frame, scrolling included, has 16 ms more: see [`KEY_TO_FRAME_MS`].
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -51,7 +54,17 @@ fn report(name: &str, xs: &mut [Duration], p: f64, target_ms: f64) {
 #[ignore = "PTY perf: run by the chat-gates job on a release build"]
 fn the_first_frame_does_not_wait_for_the_route() {
     let mut times = Vec::new();
+    let mut bare = Vec::new();
     for _ in 0..20 {
+        // In turns with the chat, so both meet the same machine.
+        if cfg!(windows) {
+            let mut p = Pty::spawn(Opts {
+                program: Some("cmd.exe"),
+                args: vec!["/d", "/c", "echo ready"],
+                ..Opts::default()
+            });
+            bare.push(p.wait(b"ready", LIMIT) - p.started);
+        }
         let mut p = Pty::spawn(Opts {
             scenario: vec![json!({"expect": "user"})],
             env: vec![("HARNESS_PREP_MS", "2000".to_owned())],
@@ -64,7 +77,15 @@ fn the_first_frame_does_not_wait_for_the_route() {
             "the route was not ready yet: the frame came first"
         );
     }
-    report("first frame", &mut times, 95.0, 50.0);
+    // Starting any program in a Windows pseudoconsole costs tens of ms on a slow machine, and
+    // none of it is the chat's. The median: a slow `cmd.exe` must not buy the chat time.
+    let start = if bare.is_empty() {
+        0.0
+    } else {
+        ms(percentile(&mut bare, 50.0))
+    };
+    println!("a bare program in this terminal: median {start:.2} ms");
+    report("first frame", &mut times, 95.0, 50.0 + start);
 }
 
 /// Lower-case words only: the keys typed below are capitals, so seeing one means the input
@@ -226,9 +247,16 @@ fn ten_thousand_messages_scroll_fast_in_little_memory() {
             find(&out[from..], b"message number").is_some()
         });
         times.push(at - sent);
-        p.drain(Duration::from_millis(10));
+        // The rest of this frame, which a Windows pseudoconsole may send some ticks later: read
+        // after the next key it would pass for that key's frame.
+        p.drain(Duration::from_millis(if cfg!(windows) { 60 } else { 10 }));
     }
-    report("scroll frame, 10,000 messages", &mut times, 99.0, 16.0);
+    report(
+        "scroll frame, 10,000 messages",
+        &mut times,
+        99.0,
+        KEY_TO_FRAME_MS,
+    );
     let bytes = rss(p.pid());
     println!(
         "resident memory: {:.1} MB, target < 60 MB",

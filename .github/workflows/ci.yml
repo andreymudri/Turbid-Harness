@@ -61,7 +61,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins
-      - run: cargo test --locked --release -p turbid-chat --test pty_windows --test perf --test real_launcher -- --include-ignored --test-threads=1 --nocapture
+      - run: cargo test --locked --release --no-fail-fast -p turbid-chat --test pty_windows --test perf --test real_launcher -- --include-ignored --test-threads=1 --nocapture
   bench:
     # Performance regression gate: proxy overhead, daemon RSS growth and CLI startup against
     # bench/baseline.json (see bench/README.md).
