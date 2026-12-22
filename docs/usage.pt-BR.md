@@ -97,8 +97,8 @@ O `doctor` mostra uma linha por verificação, marcada com `✓`, `!` ou `✗` (
 - a GPU e qualquer outro processo que a esteja ocupando;
 - o `claude` no `PATH` e a versão dele;
 - um `ANTHROPIC_BASE_URL` em `~/.claude/settings.json`, que conflita com o modo assinatura;
-- o vault-mcp, quando `features.vault` está ligado, e se ele oferece `vault_learn` quando
-  `vault.learn` está ligado;
+- o vault-mcp, quando `features.vault` está ligado, e se ele aceita um
+  aprendizado quando `vault.learn` está ligado (pede só uma prévia, que não escreve nada);
 - o `self_repair.repo`, quando definido: um checkout git do Turbid-Harness para o
   `turbid improve`;
 - com `features.otel`, se um coletor responde em `otel.endpoint` (só um aviso);
@@ -376,8 +376,9 @@ Toda vez, o turbid primeiro pede ao vault-mcp uma prévia e mostra ela, depois p
 comando ele registra sem perguntar. Quando o vault-mcp não está disponível ou não oferece
 `vault_learn`, o turbid mostra um aviso e não registra nada; o comando em si já fez o trabalho
 dele. O fallback só-leitura que busca direto em `vault.path` nunca grava: aprendizados precisam
-do vault-mcp. O `turbid doctor` diz se o vault-mcp oferece `vault_learn` quando `vault.learn`
-está ligado.
+do vault-mcp. Com `vault.learn` ligado, o
+`turbid doctor` pede uma prévia ao vault-mcp para ver se ele aceita aprendizados. Um
+`learn_domain` que ainda não existe no vault é criado com a primeira nota.
 
 ## Config do repositório e confiança
 

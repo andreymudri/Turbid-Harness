@@ -1,0 +1,60 @@
+{
+  "type": "object",
+  "properties": {
+    "preview": {
+      "type": "boolean"
+    },
+    "force_new": {
+      "type": "boolean"
+    },
+    "preview_time": {
+      "type": "string"
+    },
+    "expected_revision": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "insight": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200000
+    },
+    "context": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 20000
+    },
+    "domain": {
+      "type": "string",
+      "minLength": 1
+    },
+    "project": {
+      "type": "string"
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "confirm_new_domain": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "title",
+    "insight",
+    "context",
+    "domain"
+  ],
+  "additionalProperties": false
+}

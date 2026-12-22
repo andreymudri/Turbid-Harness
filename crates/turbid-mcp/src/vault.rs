@@ -25,6 +25,18 @@ pub const READ_TOOLS: &[&str] = &[
 /// [`Vault::learn`]).
 pub const LEARN_TOOL: &str = "vault_learn";
 
+/// One learning, as vault-mcp's `vault_learn` takes it.
+#[derive(Debug, Clone, Copy)]
+pub struct Learning<'a> {
+    /// Folder under the vault's wiki; created with its first note.
+    pub domain: &'a str,
+    pub title: &'a str,
+    /// The learning itself, in markdown.
+    pub insight: &'a str,
+    /// Where it came from.
+    pub context: &'a str,
+}
+
 /// How long vault-mcp gets to start and answer the MCP handshake.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -92,15 +104,9 @@ impl Vault {
     /// Files a learning with vault-mcp's `vault_learn` under `domain`, or with `preview`
     /// only shows what it would change; returns the tool's text. Callers use it only when
     /// `vault.learn` is on. The direct-folder fallback stays read-only and returns an error.
-    pub async fn learn(
-        &self,
-        domain: &str,
-        title: &str,
-        body: &str,
-        preview: bool,
-    ) -> anyhow::Result<String> {
+    pub async fn learn(&self, learning: Learning<'_>, preview: bool) -> anyhow::Result<String> {
         match self {
-            Vault::Mcp(v) => v.learn(domain, title, body, preview).await,
+            Vault::Mcp(v) => v.learn(learning, preview).await,
             Vault::Direct(d) => anyhow::bail!(
                 "learnings need vault-mcp, which did not start; turbid only reads {} directly and never writes to it",
                 d.root.display()
@@ -193,18 +199,35 @@ impl McpVault {
         Ok(tools.iter().any(|t| t.name == name))
     }
 
-    /// `vault_learn` with `{domain, title, body, preview}`; see [`Vault::learn`].
-    pub async fn learn(
-        &self,
-        domain: &str,
-        title: &str,
-        body: &str,
-        preview: bool,
-    ) -> anyhow::Result<String> {
+    /// Whether the server would take a learning under `domain`: asks it for the preview of one,
+    /// which writes nothing. A server whose `vault_learn` has no `preview` is not asked.
+    pub async fn check_learn(&self, domain: &str) -> anyhow::Result<()> {
+        let tools = self.service.peer().list_all_tools().await?;
+        let tool = tools.iter().find(|t| t.name == LEARN_TOOL);
+        let previews = tool
+            .and_then(|t| t.input_schema.get("properties"))
+            .is_some_and(|p| p.get("preview").is_some());
+        if !previews {
+            anyhow::bail!("its {LEARN_TOOL} cannot preview a note");
+        }
+        let learning = Learning {
+            domain,
+            title: "Turbid: doctor check",
+            insight: "Not filed: only a preview.",
+            context: "`turbid doctor`",
+        };
+        self.learn(learning, true).await.map(|_| ())
+    }
+
+    /// `vault_learn`; see [`Vault::learn`].
+    pub async fn learn(&self, learning: Learning<'_>, preview: bool) -> anyhow::Result<String> {
         let args = serde_json::json!({
-            "domain": domain,
-            "title": title,
-            "body": body,
+            "domain": learning.domain,
+            "title": learning.title,
+            "insight": learning.insight,
+            "context": learning.context,
+            // Without it a new domain is refused; the preview shows that it would be created.
+            "confirm_new_domain": true,
             "preview": preview,
         });
         Ok(result_text(&self.call_tool(LEARN_TOOL, args).await?))
@@ -807,6 +830,37 @@ mod tests {
         }
     }
 
+    /// The input schema vault-mcp 0.6.0 lists for `vault_learn` (descriptions and patterns
+    /// left out).
+    fn learn_schema() -> Value {
+        serde_json::from_str(include_str!("../tests/fixtures/vault_learn.schema.json")).unwrap()
+    }
+
+    /// What vault-mcp says to `args`: it refuses unknown and missing fields, and a domain it
+    /// does not have (here, any) unless told to create it.
+    fn learn_answer(args: &serde_json::Map<String, Value>) -> Result<(), String> {
+        let schema = learn_schema();
+        for f in schema["required"].as_array().unwrap() {
+            if args
+                .get(f.as_str().unwrap())
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Err(format!("{f}: required field"));
+            }
+        }
+        if let Some(k) = args
+            .keys()
+            .find(|k| schema["properties"].get(k.as_str()).is_none())
+        {
+            return Err(format!("unknown argument: {k}"));
+        }
+        if args.get("confirm_new_domain") != Some(&Value::Bool(true)) {
+            return Err("the domain does not exist under 02-wiki/".to_owned());
+        }
+        Ok(())
+    }
+
     /// A fake vault-mcp: lists read and write tools, records every call.
     #[derive(Clone, Default)]
     struct FakeVaultMcp {
@@ -824,7 +878,7 @@ mod tests {
             _request: Option<PaginatedRequestParams>,
             _context: RequestContext<RoleServer>,
         ) -> Result<ListToolsResult, McpError> {
-            let schema = json!({"type": "object"}).as_object().unwrap().clone();
+            let any = json!({"type": "object"});
             let tools = [
                 "vault_search",
                 "vault_get_note",
@@ -833,7 +887,14 @@ mod tests {
                 "vault_status",
             ]
             .into_iter()
-            .map(|n| Tool::new(n, "fake", schema.clone()))
+            .map(|n| {
+                let schema = if n == LEARN_TOOL {
+                    learn_schema()
+                } else {
+                    any.clone()
+                };
+                Tool::new(n, "fake", schema.as_object().unwrap().clone())
+            })
             .collect();
             Ok(ListToolsResult::with_all_items(tools))
         }
@@ -872,6 +933,9 @@ mod tests {
                 "vault_status" => CallToolResult::error(vec![ContentBlock::text("index broken")]),
                 "vault_learn" => {
                     let args = request.arguments.clone().unwrap_or_default();
+                    if let Err(e) = learn_answer(&args) {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into());
+                    }
                     let preview = args.get("preview").and_then(Value::as_bool) == Some(true);
                     let title = args.get("title").and_then(Value::as_str).unwrap_or("");
                     let text = if preview {
@@ -900,18 +964,31 @@ mod tests {
         (Vault::Mcp(vault), fake)
     }
 
+    const LEARNING: Learning<'static> = Learning {
+        domain: "turbid",
+        title: "Turbid: a title",
+        insight: "what",
+        context: "where",
+    };
+
+    #[tokio::test]
+    async fn checking_a_learning_only_previews_it() {
+        let (v, fake) = fake_vault().await;
+        let Vault::Mcp(m) = &v else {
+            panic!("expected an MCP vault");
+        };
+        m.check_learn("turbid").await.unwrap();
+        let args = fake.args.lock().unwrap();
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0]["preview"], true);
+    }
+
     #[tokio::test]
     async fn learn_calls_vault_learn_with_preview_first() {
         let (v, fake) = fake_vault().await;
-        let out = v
-            .learn("turbid", "Turbid: a title", "the body", true)
-            .await
-            .unwrap();
+        let out = v.learn(LEARNING, true).await.unwrap();
         assert_eq!(out, "would file Turbid: a title");
-        let out = v
-            .learn("turbid", "Turbid: a title", "the body", false)
-            .await
-            .unwrap();
+        let out = v.learn(LEARNING, false).await.unwrap();
         assert_eq!(out, "filed Turbid: a title");
         assert_eq!(
             *fake.calls.lock().unwrap(),
@@ -919,7 +996,7 @@ mod tests {
         );
         assert_eq!(
             fake.args.lock().unwrap()[0],
-            json!({"domain": "turbid", "title": "Turbid: a title", "body": "the body", "preview": true})
+            json!({"domain": "turbid", "title": "Turbid: a title", "insight": "what", "context": "where", "confirm_new_domain": true, "preview": true})
         );
         assert_eq!(fake.args.lock().unwrap()[1]["preview"], false);
     }
@@ -930,7 +1007,7 @@ mod tests {
         let before = snapshot(dir.path());
         let v = Vault::Direct(DirectVault::new(dir.path()));
         for preview in [true, false] {
-            let e = v.learn("turbid", "t", "b", preview).await.unwrap_err();
+            let e = v.learn(LEARNING, preview).await.unwrap_err();
             assert!(e.to_string().contains("vault-mcp"), "{e}");
         }
         assert_eq!(before, snapshot(dir.path()));

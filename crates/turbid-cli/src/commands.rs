@@ -1516,6 +1516,7 @@ pub async fn probe(target: Target, yes: bool) -> anyhow::Result<ExitCode> {
             &resolved.config,
             &format!("Turbid: probe of {model} on {}", card.target),
             &body,
+            &format!("turbid probe {}", card.target),
             yes,
         )
         .await;
@@ -1675,6 +1676,7 @@ pub async fn proposals(cmd: Option<ProposalsCmd>) -> anyhow::Result<ExitCode> {
                     &resolved.config,
                     &format!("Turbid: {}", p.title),
                     &body,
+                    &format!("turbid proposals approve {}", p.id),
                     yes,
                 )
                 .await;
@@ -1710,7 +1712,14 @@ const LEARN_TIMEOUT: Duration = Duration::from_secs(20);
 /// `vault.learn` is on: shows the preview first, then files it when `yes` or the user
 /// answers "y". Problems are printed as warnings; the command that learned something has
 /// already done its work.
-pub async fn file_learning(config: &config::Config, title: &str, body: &str, yes: bool) {
+/// `command` is the one that learned it.
+pub async fn file_learning(
+    config: &config::Config,
+    title: &str,
+    body: &str,
+    command: &str,
+    yes: bool,
+) {
     if !config.vault.learn {
         return;
     }
@@ -1735,7 +1744,13 @@ pub async fn file_learning(config: &config::Config, title: &str, body: &str, yes
             return;
         }
     };
-    let preview = match vault.learn(domain, title, body, true).await {
+    let learning = turbid_mcp::vault::Learning {
+        domain,
+        title,
+        insight: body,
+        context: &format!("`{command}`, Turbid {}", env!("CARGO_PKG_VERSION")),
+    };
+    let preview = match vault.learn(learning, true).await {
         Ok(p) => p,
         Err(e) => {
             style.line(Mark::Warn, &format!("learning not filed: {e:#}"));
@@ -1750,7 +1765,7 @@ pub async fn file_learning(config: &config::Config, title: &str, body: &str, yes
         println!("learning not filed; pass --yes to file it without asking");
         return;
     }
-    match vault.learn(domain, title, body, false).await {
+    match vault.learn(learning, false).await {
         Ok(done) => {
             let done = done.lines().next().unwrap_or("done").to_owned();
             style.line(Mark::Ok, &format!("learning filed under {domain}: {done}"));

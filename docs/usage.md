@@ -96,8 +96,8 @@ turbid doctor
 - the GPU, and any other process holding it;
 - `claude` on `PATH` and its version;
 - an `ANTHROPIC_BASE_URL` in `~/.claude/settings.json`, which conflicts with subscription mode;
-- vault-mcp, when `features.vault` is on, and that it offers `vault_learn` when `vault.learn`
-  is on;
+- vault-mcp, when `features.vault` is on, and that it takes a learning when `vault.learn` is on
+  (it asks for a preview, which writes nothing);
 - `self_repair.repo`, when it is set: a git checkout of Turbid-Harness for `turbid improve`;
 - with `features.otel`, whether a collector answers at `otel.endpoint` (a warning only);
 - every executable in `[plugins]` exists and may be run;
@@ -364,7 +364,8 @@ Each time, turbid first asks vault-mcp for a preview and prints it, then asks
 filed without asking. When vault-mcp is not available or does not offer `vault_learn`, turbid
 prints a warning and files nothing; the command itself has already done its work. The
 read-only fallback that searches `vault.path` directly never writes: learnings need vault-mcp.
-`turbid doctor` says whether vault-mcp offers `vault_learn` when `vault.learn` is on.
+With `vault.learn` on, `turbid doctor` asks vault-mcp for a preview to see whether it takes
+learnings. A `learn_domain` the vault does not have yet is created with its first note.
 
 ## Repo config and trust
 

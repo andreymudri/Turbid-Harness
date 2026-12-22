@@ -851,9 +851,11 @@ fn python3() -> Option<PathBuf> {
 }
 
 /// A fake vault-mcp speaking MCP over stdio: offers `tools`, logs `started` and every
-/// `tools/call` params object to `log`, and answers a preview with "PREVIEW: <title>".
+/// `tools/call` params object to `log`, and answers a preview with "PREVIEW: <title>". Like the
+/// real one it refuses a `vault_learn` whose arguments do not fit its schema.
 const FAKE_VAULT: &str = r#"
 import json, sys
+LEARN = json.loads(r'''LEARN_SCHEMA''')
 log, tools = sys.argv[1], [t for t in sys.argv[2].split(",") if t]
 with open(log, "a") as f:
     f.write("started\n")
@@ -869,14 +871,21 @@ for line in sys.stdin:
                   "serverInfo": {"name": "fake-vault", "version": "0"}}
     elif m == "tools/list":
         result = {"tools": [{"name": t, "description": "fake",
-                             "inputSchema": {"type": "object"}} for t in tools]}
+                             "inputSchema": LEARN if t == "vault_learn" else {"type": "object"}}
+                            for t in tools]}
     elif m == "tools/call":
         p = msg["params"]
         with open(log, "a") as f:
             f.write(json.dumps(p) + "\n")
         a = p.get("arguments") or {}
         text = ("PREVIEW: " if a.get("preview") else "filed: ") + str(a.get("title"))
-        result = {"content": [{"type": "text", "text": text}], "isError": False}
+        bad = p["name"] == "vault_learn" and (
+            [k + ": required field" for k in LEARN["required"] if not a.get(k)]
+            + ["unknown argument: " + k for k in a if k not in LEARN["properties"]]
+            + ([] if a.get("confirm_new_domain") is True else ["the domain does not exist"]))
+        if bad:
+            text = "; ".join(bad)
+        result = {"content": [{"type": "text", "text": text}], "isError": bool(bad)}
     else:
         print(json.dumps({"jsonrpc": "2.0", "id": mid,
                           "error": {"code": -32601, "message": "unknown"}}), flush=True)
@@ -896,7 +905,8 @@ fn fake_vault(env: &Env, tools: &str, learn: bool) -> Option<(String, PathBuf)> 
         return None;
     };
     let script = env.dir.path().join("fake_vault.py");
-    std::fs::write(&script, FAKE_VAULT).unwrap();
+    let schema = include_str!("../../turbid-mcp/tests/fixtures/vault_learn.schema.json");
+    std::fs::write(&script, FAKE_VAULT.replace("LEARN_SCHEMA", schema)).unwrap();
     let log = env.dir.path().join("vault.log");
     let command = json!([python, script, log, tools]);
     Some((
@@ -934,7 +944,7 @@ fn improve_files_a_learning_after_a_preview_only_with_yes() {
     assert_eq!(calls[0]["name"], "vault_learn");
     assert_eq!(calls[0]["arguments"]["preview"], true);
     assert_eq!(calls[0]["arguments"]["domain"], "turbid-test");
-    let body = calls[0]["arguments"]["body"].as_str().unwrap();
+    let body = calls[0]["arguments"]["insight"].as_str().unwrap();
     assert!(body.contains(&format!("improve/{}", a.id)), "{body}");
     assert!(!body.contains(SENTINEL), "{body}");
 
@@ -1021,7 +1031,7 @@ async fn an_approved_proposal_is_filed_as_a_learning() {
         args["title"],
         "Turbid: route auxiliary locally (p-0123456789ab)"
     );
-    let body = args["body"].as_str().unwrap();
+    let body = args["insight"].as_str().unwrap();
     assert!(body.contains("succeeded locally 40 times"), "{body}");
     assert!(body.contains("2 traces"), "{body}");
     assert!(body.contains("+cache_sticky = false"), "{body}");
@@ -1086,7 +1096,7 @@ async fn probing_a_first_seen_model_files_a_learning_after_a_preview() {
         calls[0]["arguments"]["title"],
         calls[1]["arguments"]["title"]
     );
-    let body = calls[1]["arguments"]["body"].as_str().unwrap();
+    let body = calls[1]["arguments"]["insight"].as_str().unwrap();
     assert!(body.contains("for the first time"), "{body}");
     assert!(body.contains("cases passed"), "{body}");
 
@@ -1248,6 +1258,42 @@ fn doctor_checks_self_repair_plugins_otel_and_vault_learn() {
         assert!(line("vault_learn").starts_with("warn"), "{text}");
     }
     assert_eq!(out.code(), 1);
+}
+
+/// The `doctor` line about learnings, for a vault that answers as the real one or, with
+/// `other`, one that wants a field turbid does not send.
+fn doctor_on_learnings(other: bool) -> Option<(String, Vec<Value>)> {
+    let env = Env::new();
+    let (vault, log) = fake_vault(&env, "vault_search,vault_learn", true)?;
+    if other {
+        let script = env.dir.path().join("fake_vault.py");
+        let text = std::fs::read_to_string(&script).unwrap();
+        std::fs::write(&script, text.replace("\"insight\"", "\"lesson\"")).unwrap();
+    }
+    env.write_user_config(&format!("[features]\ngpu_scheduler = false\n\n{vault}"));
+    let text = env.run(&["doctor"]).stdout();
+    let line = text.lines().find(|l| l.contains("vault.learn"));
+    let line = line.unwrap_or_else(|| panic!("nothing on learnings in:\n{text}"));
+    Some((line.to_owned(), vault_calls(&log)))
+}
+
+#[test]
+fn doctor_tries_a_learning_with_a_preview() {
+    let Some((line, calls)) = doctor_on_learnings(false) else {
+        return;
+    };
+    assert!(line.starts_with("ok"), "{line}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["arguments"]["preview"], true);
+}
+
+#[test]
+fn doctor_warns_when_the_vault_refuses_learnings() {
+    let Some((line, _)) = doctor_on_learnings(true) else {
+        return;
+    };
+    assert!(line.starts_with("warn"), "{line}");
+    assert!(line.contains("lesson: required field"), "{line}");
 }
 
 #[test]
