@@ -287,7 +287,7 @@ pub fn is_running(pid: u32) -> Option<bool> {
 /// The local time's offset from UTC, in seconds.
 #[cfg(windows)]
 pub fn utc_offset_s() -> i32 {
-    chrono::Local::now().offset().local_minus_utc()
+    time::UtcOffset::current_local_offset().map_or(0, time::UtcOffset::whole_seconds)
 }
 
 /// Keeps the programs this process starts from holding on to its stdin, stdout and stderr:
@@ -321,7 +321,10 @@ mod tests {
             )
         };
         if matches!(shell(), Shell::Posix(_)) {
-            assert_eq!(run(r#"echo "a  b" 'c"d' \\e"#).0, r#"a  b c"d \e"#);
+            assert_eq!(
+                run(r#"printf '%s %s %s' "a  b" 'c"d' \\e"#).0,
+                r#"a  b c"d \e"#
+            );
             assert_eq!(run("printf '%s' '*'").0, "*");
         }
         assert_eq!(run("exit 3").1, Some(3));

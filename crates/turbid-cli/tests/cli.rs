@@ -512,6 +512,8 @@ fn ids(out: &str) -> Vec<String> {
 async fn traces_filters_client_side() {
     let env = Env::new();
     env.quiet_config();
+    // Taken now: the commands before its use take longer than this on a busy machine.
+    let since = (now_ms() - 1_500).to_string();
     insert_traces(&env, &sample_traces());
     let _daemon = env.daemon().await;
 
@@ -533,7 +535,6 @@ async fn traces_filters_client_side() {
         ids(&q(&["--since", "4d", "--limit", "2"]).await.ok()),
         ["t1", "t2"]
     );
-    let since = (now_ms() - 1_500).to_string();
     let mut cmd = env.cmd(&["traces", "--json", "--since", &since]);
     cmd.stdin(Stdio::null());
     assert_eq!(ids(&run_async(cmd).await.ok()), ["t1"]);

@@ -28,7 +28,7 @@ tracing.workspace = true
 which.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-chrono.workspace = true
+time.workspace = true
 filedescriptor.workspace = true
 win32job.workspace = true
 
