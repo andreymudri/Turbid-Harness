@@ -41,8 +41,12 @@ pub fn pasted_path(text: &str) -> Option<PathBuf> {
             if !rest.starts_with('/') {
                 return None;
             }
-            path_from_bytes(percent_decode(rest)?)?
+            // `file:///C:/…`: the slash before a drive is not part of the path.
+            let drive = cfg!(windows) && rest.as_bytes().get(2) == Some(&b':');
+            path_from_bytes(percent_decode(if drive { &rest[1..] } else { rest })?)?
         }
+        // A `\` before a space is an escape, but on Windows a separator.
+        None if cfg!(windows) => PathBuf::from(t),
         None => PathBuf::from(t.replace("\\ ", " ")),
     };
     media_type(&p)?;
@@ -103,8 +107,25 @@ pub fn load(path: &Path) -> Result<serde_json::Value, String> {
     Ok(block(mt, &bytes))
 }
 
+/// A PNG on the clipboard, read through PowerShell: its data goes out as it is, so nothing
+/// touches the disk.
+#[cfg(windows)]
+pub fn clipboard_png() -> Option<Vec<u8>> {
+    const SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \
+        $i = [System.Windows.Forms.Clipboard]::GetImage(); if ($i) { \
+        $m = New-Object System.IO.MemoryStream; \
+        $i.Save($m, [System.Drawing.Imaging.ImageFormat]::Png); \
+        $o = [Console]::OpenStandardOutput(); $o.Write($m.ToArray(), 0, $m.Length); $o.Flush() }";
+    png_from(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-STA", "-Command", SCRIPT],
+        Duration::from_secs(10),
+    )
+}
+
 /// A PNG on the clipboard, read with `wl-paste` (Wayland) or `xclip` (X11), each given two
 /// seconds. `None` when neither has one.
+#[cfg(not(windows))]
 pub fn clipboard_png() -> Option<Vec<u8>> {
     let tries: [(&str, &[&str]); 2] = [
         ("wl-paste", &["--no-newline", "--type", "image/png"]),
@@ -172,12 +193,18 @@ mod tests {
         let s = p.to_string_lossy().into_owned();
         assert_eq!(pasted_path(&s), Some(p.clone()));
         assert_eq!(pasted_path(&format!("'{s}'")), Some(p.clone()));
-        assert_eq!(pasted_path(&format!("file://{s}")), Some(p.clone()));
-        assert_eq!(pasted_path(&s.replace(' ', "\\ ")), Some(p.clone()));
-        let encoded = format!("file://{}", s.replace(' ', "%20"));
+        // `/tmp/…`, or `/C:/…`.
+        let url = if cfg!(windows) {
+            format!("/{}", s.replace('\\', "/"))
+        } else {
+            assert_eq!(pasted_path(&s.replace(' ', "\\ ")), Some(p.clone()));
+            s.clone()
+        };
+        assert_eq!(pasted_path(&format!("file://{url}")), Some(p.clone()));
+        let encoded = format!("file://{}", url.replace(' ', "%20"));
         assert_eq!(pasted_path(&encoded), Some(p.clone()));
         assert_eq!(
-            pasted_path(&format!("file://localhost{s}")),
+            pasted_path(&format!("file://localhost{url}")),
             Some(p.clone())
         );
         assert_eq!(pasted_path("file://%zz.png"), None);

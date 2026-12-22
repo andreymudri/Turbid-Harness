@@ -23,7 +23,12 @@ pub const ACTIONS: &[(&str, &str, &str)] = &[
     ("paste_cut", "ctrl+y", "paste what was cut"),
     ("editor", "ctrl+g", "edit the input in $EDITOR"),
     ("manage", "f2", "manage"),
-    ("image", "ctrl+v", "paste an image"),
+    // Windows terminals keep Ctrl+V for pasting text; Claude Code uses Alt+V there too.
+    (
+        "image",
+        if cfg!(windows) { "alt+v" } else { "ctrl+v" },
+        "paste an image",
+    ),
 ];
 
 /// Ctrl and Alt keys the chat keeps for itself.

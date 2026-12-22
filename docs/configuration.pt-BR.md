@@ -394,7 +394,7 @@ stash = "alt+s"
 | `find` | `ctrl+f` | `cut_to_end` | `ctrl+k` |
 | `details` | `ctrl+o` | `paste_cut` | `ctrl+y` |
 | `panel` | `alt+p` | `editor` | `ctrl+g` |
-| `manage` | `f2` | `image` | `ctrl+v` |
+| `manage` | `f2` | `image` | `ctrl+v` (`alt+v` no Windows) |
 
 Ação desconhecida, tecla que não se lê, duas ações na mesma tecla, ou uma das teclas fixas do
 chat é erro: Ctrl+C/D/Z/J/A/E/U/W, Ctrl+M/I/[/H (o terminal as envia como Enter, Tab, Esc e

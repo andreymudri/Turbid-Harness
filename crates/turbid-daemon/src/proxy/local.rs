@@ -289,14 +289,14 @@ impl Job {
     }
 
     /// The command-risk check for this request's local answer (`features.command_risk`):
-    /// Claude Code's `Bash` plus `command_risk.extra_tools`, in the working directory the
+    /// Claude Code's `Bash` and `PowerShell` plus `command_risk.extra_tools`, in the working directory the
     /// system prompt names.
     pub(super) fn risk_policy(&self) -> Option<RiskPolicy> {
         if !self.p.cfg.features.command_risk {
             return None;
         }
         let cfg = &self.p.cfg.command_risk;
-        let mut tools = vec!["Bash".to_owned()];
+        let mut tools = vec!["Bash".to_owned(), "PowerShell".to_owned()];
         tools.extend(cfg.extra_tools.iter().cloned());
         Some(RiskPolicy {
             action: cfg.action,

@@ -346,6 +346,7 @@ mod tests {
                 images: 0,
                 queued: false,
                 dropped: false,
+                waiting: false,
             });
             t.push(Kind::Assistant {
                 text: format!("answer {i} {}", "a".repeat(900)),

@@ -405,6 +405,7 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
                 && let Some(id) = &u.uuid
             {
                 s.transcript.ack_user(id);
+                s.started(id);
             }
         }
         Inbound::Result(r) => {
@@ -496,6 +497,13 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
                 usage_limit(s, &v["rate_limit_info"]);
                 s.status.subscription = true;
                 s.transcript.hide_cost();
+            }
+            // Sooner than the echo, which waits for the first words of the answer.
+            if kind == "command_lifecycle"
+                && v["state"] == "started"
+                && let Some(id) = v["command_uuid"].as_str()
+            {
+                s.started(id);
             }
             if kind == "active_goal" {
                 s.status.goal = crate::state::Goal::parse(&v["value"]);

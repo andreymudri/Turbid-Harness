@@ -103,7 +103,9 @@ pub fn is_known_server(base: &str) -> bool {
 }
 
 fn basename(process: &str) -> &str {
-    process.rsplit('/').next().unwrap_or(process)
+    // nvidia-smi names processes by their full path, with `\` on Windows.
+    let name = process.rsplit(['/', '\\']).next().unwrap_or(process);
+    name.strip_suffix(".exe").unwrap_or(name)
 }
 
 /// Parses `name, memory.total, memory.free` (MB) for the first GPU listed.
@@ -145,7 +147,6 @@ pub fn pause_reason(s: &GpuSnapshot, foreign_threshold_mb: u64) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn parse_gpu_reads_first_gpu() {
@@ -247,17 +248,15 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn write_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perm = std::fs::metadata(&path).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&path, perm).unwrap();
+        turbid_core::fsutil::set_mode(&path, 0o755).unwrap();
         path
     }
 
-    // All process-spawning cases live in one test so no other test in this binary
-    // forks while a script's write handle is open (which would give ETXTBSY).
+    #[cfg(unix)]
     #[tokio::test]
     async fn nvidia_smi_probe_with_fake_binaries() {
         let dir = std::env::temp_dir().join(format!("turbid-gpu-test-{}", std::process::id()));

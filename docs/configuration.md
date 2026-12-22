@@ -386,7 +386,7 @@ stash = "alt+s"
 | `find` | `ctrl+f` | `cut_to_end` | `ctrl+k` |
 | `details` | `ctrl+o` | `paste_cut` | `ctrl+y` |
 | `panel` | `alt+p` | `editor` | `ctrl+g` |
-| `manage` | `f2` | `image` | `ctrl+v` |
+| `manage` | `f2` | `image` | `ctrl+v` (`alt+v` on Windows) |
 
 An unknown action, a key that does not parse, two actions on one key, or one of the chat's
 fixed keys is an error: Ctrl+C/D/Z/J/A/E/U/W, Ctrl+M/I/[/H (terminals send them as Enter,

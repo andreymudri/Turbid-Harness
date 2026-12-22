@@ -84,7 +84,7 @@ Status: pré-lançamento, em desenvolvimento ativo. Nada foi publicado ainda.
 
 ## Início rápido
 
-Você precisa de Linux x64 com Node.js (para o npm), um servidor de modelos local (Ollama,
+Você precisa de Linux ou Windows (x64) com Node.js (para o npm), um servidor de modelos local (Ollama,
 llama.cpp, vLLM, SGLang ou LM Studio) com um modelo disponível e o Claude Code logado com a sua
 assinatura.
 
@@ -97,7 +97,8 @@ turbid                                    # abre o painel (TUI)
 ```
 
 Para compilar do código-fonte, use `cargo install --path crates/turbid-cli` (Rust 1.97 ou mais
-novo). O `turbid update` leva uma instalação do npm para a versão mais recente.
+novo). O `turbid update` leva uma instalação do npm para a versão mais recente. No Windows, algumas
+teclas e caminhos mudam: veja [docs/windows.pt-BR.md](docs/windows.pt-BR.md).
 
 Use `turbid run` onde você digitaria `claude`. Ele abre o chat próprio do Turbid, uma interface
 de terminal que controla o Claude Code em modo headless com o seu login, plugins e ferramentas, e
@@ -123,8 +124,8 @@ saia verde: `scripts/ci-local.sh check` roda um job só, e o `CI_LOCAL_JOBS` def
 (padrão 4). O job `deny` precisa do `cargo-deny` instalado.
 
 Releases: um PR que põe no `Cargo.toml` uma versão sem sufixo (`0.2.0`, não `0.2.0-dev`) lança
-essa versão quando entra na main e o `ci` passa nesse commit. O `.github/workflows/release.yml` compila um binário estático
-linux-x64, publica o `@andreymudri/turbid` no npm por trusted publishing (com proveniência, sem
+essa versão quando entra na main e o `ci` passa nesse commit. O `.github/workflows/release.yml` compila binários estáticos
+para Linux e Windows (x64), publica o `@andreymudri/turbid` no npm por trusted publishing (com proveniência, sem
 token), e depois cria a tag `v<versão>` e o GitHub Release. Antes do primeiro release, uma vez só:
 
 1. num terminal de verdade (o 2FA por passkey do npm exige um), publique um placeholder `0.0.0`:

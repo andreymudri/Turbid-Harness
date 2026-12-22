@@ -2,6 +2,7 @@
 //! without job control. Run by the `chat-gates` CI job:
 //! `cargo test --release -p turbid-chat --test pty -- --ignored --test-threads=1`.
 
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

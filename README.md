@@ -80,7 +80,7 @@ Status: pre-release, under active development. Nothing is published yet.
 
 ## Quick start
 
-You need Linux x64 with Node.js (for npm), a local model server (Ollama, llama.cpp, vLLM, SGLang
+You need Linux or Windows (x64) with Node.js (for npm), a local model server (Ollama, llama.cpp, vLLM, SGLang
 or LM Studio) with a model available, and Claude Code logged in with your subscription.
 
 ```sh
@@ -92,7 +92,8 @@ turbid                                    # opens the dashboard (TUI)
 ```
 
 To build from source instead, use `cargo install --path crates/turbid-cli` (Rust 1.97 or newer).
-`turbid update` moves an npm install to the latest release.
+`turbid update` moves an npm install to the latest release. On Windows, a few keys and paths
+differ: see [docs/windows.md](docs/windows.md).
 
 Use `turbid run` wherever you would type `claude`. It opens Turbid's own chat, a terminal
 interface that drives Claude Code headless with your login, plugins and tools, and switches the
@@ -116,8 +117,8 @@ the bench and `cargo deny`) on your machine at low priority, so a push only goes
 The `deny` job needs `cargo-deny` installed.
 
 Releases: a PR that sets a version without a suffix (`0.2.0`, not `0.2.0-dev`) in `Cargo.toml`
-releases it when it merges and `ci` passes on that commit of main. `.github/workflows/release.yml` builds a static linux-x64 binary,
-publishes `@andreymudri/turbid` to npm through trusted publishing (with provenance, no token),
+releases it when it merges and `ci` passes on that commit of main. `.github/workflows/release.yml` builds static binaries
+for Linux and Windows (x64), publishes `@andreymudri/turbid` to npm through trusted publishing (with provenance, no token),
 then tags `v<version>` and creates the GitHub Release. Before the first release, once:
 
 1. from a real terminal (npm's passkey 2FA needs one), publish a placeholder `0.0.0`: a folder

@@ -6,6 +6,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -75,14 +77,14 @@ impl Env {
     }
     /// Writes an executable shell script into the private `bin` folder on PATH.
     fn script(&self, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = self.bin().join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p
+        common::script(&p, &format!("#!/bin/sh\n{body}\n"))
     }
     /// The private `bin` folder first, then the system folders (for `git`).
     fn path_var(&self) -> String {
+        if cfg!(windows) {
+            return common::path_with(&self.bin()).into_string().unwrap();
+        }
         format!("{}:/usr/bin:/bin", self.bin().display())
     }
     fn cmd(&self, args: &[&str]) -> Command {
@@ -91,6 +93,7 @@ impl Env {
             .current_dir(self.work())
             .env("TURBID_HOME", self.turbid_home())
             .env("HOME", self.home())
+            .env("USERPROFILE", self.home())
             .env("XDG_CONFIG_HOME", self.home().join(".config"))
             .env("TMPDIR", self.tmp())
             .env("PATH", self.path_var())
@@ -229,7 +232,7 @@ impl Drop for FakeDaemon {
 fn fake_daemon(env: &Env, handler: Handler) -> FakeDaemon {
     let socket = env.paths().control_socket();
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = turbid_core::ipc::Listener::bind(&socket).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen2 = seen.clone();
     let task = tokio::spawn(async move {
@@ -528,6 +531,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("HOME", dir)
+        .env("USERPROFILE", dir)
         .output()
         .unwrap();
     assert!(
@@ -569,7 +573,7 @@ fn fake_claude_saying(env: &Env, code: i32, line: &str) -> (PathBuf, PathBuf) {
     let script = env.script(
         "fake-claude",
         &format!(
-            "pwd > '{rec}.cwd'\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{rec}'\n\
+            "{{ pwd -W 2>/dev/null || pwd; }} > '{rec}.cwd'\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{rec}'\n\
              echo '{line}'\nexit {code}",
             rec = record.display()
         ),
@@ -687,12 +691,9 @@ fn improve_drafts_a_fix_in_a_new_worktree() {
     let branch = format!("improve/{}", incident.id);
     let worktree = worktree_in(&env, &out, &incident.id);
     // Its parent is private to this user.
-    use std::os::unix::fs::PermissionsExt as _;
-    let mode = std::fs::metadata(worktree.parent().unwrap())
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+    let mode =
+        turbid_core::fsutil::mode_of(&std::fs::metadata(worktree.parent().unwrap()).unwrap());
+    assert!(mode.is_none_or(|m| m == 0o700), "{mode:?}");
 
     // The worktree is on the new branch, made from main, and left for review.
     assert!(worktree.is_dir(), "{out}");
@@ -837,8 +838,15 @@ fn improve_takes_one_incident_unless_all() {
 /// The `python3` this test process sees, for the fake vault-mcp.
 fn python3() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let name = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python3"
+    };
+    // The Microsoft Store's stand-in for a missing Python starts nothing.
     std::env::split_paths(&path)
-        .map(|d| d.join("python3"))
+        .filter(|d| !d.ends_with("WindowsApps"))
+        .map(|d| d.join(name))
         .find(|p| p.is_file())
 }
 
@@ -1103,7 +1111,6 @@ const PLUGIN_FILES: [&str; 7] = [
 
 #[tokio::test]
 async fn run_writes_the_bundled_plugin_and_passes_its_dir() {
-    use std::os::unix::fs::PermissionsExt as _;
     let env = Env::new();
     env.write_user_config("[features]\nvault = false\ngpu_scheduler = false\n");
     let _daemon = env.daemon().await;
@@ -1120,7 +1127,10 @@ async fn run_writes_the_bundled_plugin_and_passes_its_dir() {
     // A dry run shows the flag but writes nothing.
     let out = run_async(env.cmd(&["run", "--dry-run"])).await.ok();
     assert!(
-        out.contains(&format!("' --plugin-dir {}\n", plugin_dir.display())),
+        out.contains(&format!(
+            "' --plugin-dir {}\n",
+            common::printed(&plugin_dir)
+        )),
         "{out}"
     );
     assert!(!plugin_dir.exists());
@@ -1133,8 +1143,8 @@ async fn run_writes_the_bundled_plugin_and_passes_its_dir() {
     assert_eq!(&lines[lines.len() - 2..], ["-p", "hi"]);
     for f in PLUGIN_FILES {
         let p = plugin_dir.join(f);
-        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644, "{f}");
+        let mode = turbid_core::fsutil::mode_of(&std::fs::metadata(&p).unwrap());
+        assert!(mode.is_none_or(|m| m == 0o644), "{f}");
     }
     let manifest: Value = serde_json::from_str(
         &std::fs::read_to_string(plugin_dir.join(".claude-plugin/plugin.json")).unwrap(),
@@ -1143,8 +1153,8 @@ async fn run_writes_the_bundled_plugin_and_passes_its_dir() {
     assert_eq!(manifest["name"], "turbid");
     assert_eq!(manifest["version"], "0.3.0");
     // The commands run this turbid by its absolute path, so they work with turbid off PATH.
-    let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_turbid")).unwrap();
-    let exe = exe.display().to_string();
+    let exe = turbid_core::fsutil::canonicalize(Path::new(env!("CARGO_BIN_EXE_turbid"))).unwrap();
+    let exe = common::sh_path(&exe);
     assert!(Path::new(&exe).is_absolute());
     for f in PLUGIN_FILES.iter().filter(|f| f.starts_with("commands/")) {
         let text = std::fs::read_to_string(plugin_dir.join(f)).unwrap();
@@ -1190,12 +1200,11 @@ fn run_api_key_mode_passes_the_plugin_dir_too() {
 
 #[test]
 fn doctor_checks_self_repair_plugins_otel_and_vault_learn() {
-    use std::os::unix::fs::PermissionsExt as _;
     let env = Env::new();
     let not_a_checkout = env.dir.path().join("nowhere");
     let plain = env.dir.path().join("plugin-not-executable");
     std::fs::write(&plain, "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+    turbid_core::fsutil::set_mode(&plain, 0o644).unwrap();
     let good = env.script("good-plugin", "exit 0");
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let otel = format!("http://{}/v1/traces", l.local_addr().unwrap());

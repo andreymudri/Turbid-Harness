@@ -350,10 +350,9 @@ mod tests {
     use super::*;
     use crate::protocol::ShadowSample;
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt as _;
 
-    fn mode(path: &std::path::Path) -> u32 {
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    fn mode(path: &std::path::Path) -> Option<u32> {
+        crate::fsutil::mode_of(&std::fs::metadata(path).unwrap())
     }
 
     #[test]
@@ -384,15 +383,15 @@ mod tests {
         assert!(store.get("../../etc/passwd").is_err());
 
         let class_dir = dir.path().join("captures").join("auxiliary");
-        assert_eq!(mode(&dir.path().join("captures")), 0o700);
-        assert_eq!(mode(&class_dir), 0o700);
+        assert!(mode(&dir.path().join("captures")).is_none_or(|m| m == 0o700));
+        assert!(mode(&class_dir).is_none_or(|m| m == 0o700));
         let files: Vec<_> = std::fs::read_dir(&class_dir)
             .unwrap()
             .map(|e| e.unwrap().path())
             .collect();
         assert_eq!(files.len(), 3);
         for f in files {
-            assert_eq!(mode(&f), 0o600, "{}", f.display());
+            assert!(mode(&f).is_none_or(|m| m == 0o600), "{}", f.display());
         }
     }
 
@@ -565,6 +564,6 @@ mod tests {
             "r2"
         );
         assert_eq!(store.latest(&t, RequestClass::Compaction).unwrap(), None);
-        assert_eq!(mode(&dir.path().join("shadow.json")), 0o600);
+        assert!(mode(&dir.path().join("shadow.json")).is_none_or(|m| m == 0o600));
     }
 }

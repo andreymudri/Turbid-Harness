@@ -10,7 +10,7 @@
 use crate::journal::Journal;
 use crate::protocol::{ControlIn, ControlOut, Inbound, InitInfo, PermissionAnswer, out};
 use crate::supervisor::{Backoff, with_resume_fork};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child as Proc, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
+use turbid_core::platform::DetachExt as _;
 
 /// The flags that make `claude` speak stream-json both ways and send permission prompts to the
 /// host. Verified with claude 2.1.346: without `--permission-prompt-tool stdio` a tool that
@@ -97,6 +98,10 @@ enum Cmd {
         req: ControlOut,
         reply: oneshot::Sender<Result<Value, String>>,
     },
+    Withdraw {
+        uuid: String,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
     Relaunch {
         spec: Box<LaunchSpec>,
         resume: Option<String>,
@@ -115,13 +120,32 @@ impl EngineHandle {
     /// Send a user message. Returns its uuid at once; it is journaled before it is written.
     pub fn send_user(&self, content: Vec<Value>, text: &str) -> String {
         let uuid = uuid::Uuid::new_v4().to_string();
-        let body = out::user(&uuid, content);
+        self.send_user_as(&uuid, content, text);
+        uuid
+    }
+
+    /// Send a user message under a new `uuid` of the host's, for a later [`Self::withdraw`].
+    pub fn send_user_as(&self, uuid: &str, content: Vec<Value>, text: &str) {
         let _ = self.tx.send(Cmd::User {
-            uuid: uuid.clone(),
-            body,
+            uuid: uuid.to_owned(),
+            body: out::user(uuid, content),
             text: text.to_owned(),
         });
-        uuid
+    }
+
+    /// Take back a message sent before. The answer's `cancelled` is true when Claude never got
+    /// it and never will, a restart included; false when Claude Code already took it.
+    pub fn withdraw(&self, uuid: &str) -> oneshot::Receiver<Result<Value, String>> {
+        let (reply, rx) = oneshot::channel();
+        if let Err(mpsc::error::SendError(Cmd::Withdraw { reply, .. })) =
+            self.tx.send(Cmd::Withdraw {
+                uuid: uuid.to_owned(),
+                reply,
+            })
+        {
+            let _ = reply.send(Err("engine stopped".to_owned()));
+        }
+        rx
     }
 
     pub fn answer_permission(&self, request_id: &str, answer: PermissionAnswer) {
@@ -203,6 +227,8 @@ struct Engine {
     events: mpsc::UnboundedSender<EngineEvent>,
     session: Option<String>,
     pending: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    /// The message each `cancel_async_message` sent is about, by request id.
+    withdrawing: HashMap<String, String>,
     backoff: Backoff,
     next_id: u64,
     /// Shutdown arrived while waiting to restart.
@@ -218,6 +244,7 @@ impl Engine {
             events,
             session: cfg.resume,
             pending: HashMap::new(),
+            withdrawing: HashMap::new(),
             backoff: Backoff::default(),
             next_id: 0,
             stopping: false,
@@ -248,6 +275,9 @@ impl Engine {
                     Some(Cmd::Request { reply, .. }) => {
                         let _ = reply.send(Err("Claude Code is not running".to_owned()));
                     }
+                    Some(Cmd::Withdraw { uuid, reply }) => {
+                        let _ = reply.send(self.withdraw_unsent(&uuid));
+                    }
                     Some(Cmd::User { uuid, body, text }) => {
                         // Keep it: the next relaunch of this chat sends it.
                         let _ = self.journal.append(&self.chat, &uuid, &body, &text);
@@ -274,6 +304,13 @@ impl Engine {
                     Some(Cmd::Request { req, reply }) => {
                         let id = self.request_id();
                         self.pending.insert(id.clone(), reply);
+                        write(c, &out::control_request(&id, &req)).await;
+                    }
+                    Some(Cmd::Withdraw { uuid, reply }) => {
+                        let id = self.request_id();
+                        self.pending.insert(id.clone(), reply);
+                        self.withdrawing.insert(id.clone(), uuid.clone());
+                        let req = ControlOut::CancelAsyncMessage { message_uuid: uuid };
                         write(c, &out::control_request(&id, &req)).await;
                     }
                     Some(Cmd::Relaunch { spec, resume, chat }) => {
@@ -321,7 +358,16 @@ impl Engine {
         self.backoff.progress();
     }
 
+    /// Take back a message while no child runs: only the journal has it.
+    fn withdraw_unsent(&self, uuid: &str) -> Result<Value, String> {
+        self.journal
+            .withdraw(uuid)
+            .map(|taken| json!({"cancelled": taken}))
+            .map_err(|e| e.to_string())
+    }
+
     fn fail_pending(&mut self, why: &str) {
+        self.withdrawing.clear();
         for (_, reply) in self.pending.drain() {
             let _ = reply.send(Err(why.to_owned()));
         }
@@ -361,6 +407,9 @@ impl Engine {
                         }
                         Some(Cmd::Request { reply, .. }) => {
                             let _ = reply.send(Err("Claude Code is restarting".to_owned()));
+                        }
+                        Some(Cmd::Withdraw { uuid, reply }) => {
+                            let _ = reply.send(self.withdraw_unsent(&uuid));
                         }
                         Some(Cmd::User { uuid, body, text }) => {
                             // Journaled: the restarted child gets it with the other unacked.
@@ -404,7 +453,7 @@ impl Engine {
             .kill_on_drop(true)
             // Its own process group: a Ctrl+C or Ctrl+Z typed while the chat lends the
             // terminal to an editor must not reach Claude Code.
-            .process_group(0);
+            .own_group();
         for k in &self.spec.env_remove {
             cmd.env_remove(k);
         }
@@ -504,7 +553,15 @@ impl Engine {
                         return;
                     }
                 } else if let Some(reply) = self.pending.remove(&body.request_id) {
-                    let _ = reply.send(body.result());
+                    let answer = body.result();
+                    if let Some(uuid) = self.withdrawing.remove(&body.request_id)
+                        && answer.as_ref().is_ok_and(|v| v["cancelled"] == true)
+                        && let Err(e) = self.journal.withdraw(&uuid)
+                    {
+                        // A crash before the end of this chat would send it again.
+                        tracing::warn!(error = %e, "could not mark a message as taken back in the journal");
+                    }
+                    let _ = reply.send(answer);
                     return;
                 }
             }

@@ -7,7 +7,6 @@ use crate::commands;
 use anyhow::Context as _;
 use clap::Args;
 use serde_json::json;
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -17,6 +16,8 @@ use turbid_core::config::{AuthMode, Config, Mode};
 use turbid_core::fsutil;
 use turbid_core::incident::{IncidentKind, IncidentLog, Versions};
 use turbid_core::paths::Paths;
+use turbid_core::platform::{self, DetachExt as _};
+use turbid_core::signal::{self, Kind, Signal};
 use turbid_core::types::{Target, TargetKind};
 
 /// The delegation skill, frontmatter included (installed by `turbid init --install-skill`).
@@ -69,7 +70,7 @@ pub fn plugin_dir(paths: &Paths) -> PathBuf {
 /// that absolute path (shell-quoted) and may only run it, so the slash commands work even when
 /// turbid is not on Claude Code's PATH.
 pub fn plugin_files(turbid: &Path) -> Vec<(&'static str, String)> {
-    let exe = shell_quote(&turbid.display().to_string());
+    let exe = shell_quote(&platform::slashed(turbid));
     let allowed = format!("Bash({exe}:*)");
     // A quoted path may hold YAML syntax (`: `, ` #`): then the value is a YAML (and JSON)
     // double-quoted string.
@@ -98,7 +99,6 @@ pub fn plugin_files(turbid: &Path) -> Vec<(&'static str, String)> {
 /// Writes the bundled plugin for the `turbid` executable at `turbid` (see [`plugin_files`])
 /// to `dir`, rewriting only files whose content or mode differs.
 pub fn write_plugin(dir: &Path, turbid: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     // The plugin lives in the data directory, which stays private to the user.
     if let Some(data_dir) = dir.parent() {
         fsutil::create_private_dir(data_dir)?;
@@ -107,7 +107,7 @@ pub fn write_plugin(dir: &Path, turbid: &Path) -> anyhow::Result<()> {
         let path = dir.join(rel);
         let same = std::fs::read(&path).is_ok_and(|b| b == content.as_bytes())
             && std::fs::metadata(&path)
-                .is_ok_and(|m| m.permissions().mode() & 0o777 == PLUGIN_FILE_MODE);
+                .is_ok_and(|m| fsutil::mode_of(&m).is_none_or(|mode| mode == PLUGIN_FILE_MODE));
         if same {
             continue;
         }
@@ -211,11 +211,36 @@ pub fn find_claude() -> anyhow::Result<PathBuf> {
         }
         return Ok(bin);
     }
-    which::which("claude").map_err(|_| {
+    let found = which::which("claude").map_err(|_| {
         anyhow::anyhow!(
             "could not find `claude` on PATH; install Claude Code or set TURBID_CLAUDE_BIN to its path"
         )
-    })
+    })?;
+    if cfg!(windows) {
+        return behind_shim(found);
+    }
+    Ok(found)
+}
+
+/// npm puts `claude.cmd` on `PATH` on Windows. Batch files take no argument with a line
+/// break, which the system prompt has, so the program the shim starts is run instead.
+fn behind_shim(found: PathBuf) -> anyhow::Result<PathBuf> {
+    if found
+        .extension()
+        .is_none_or(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return Ok(found);
+    }
+    let exe = found
+        .with_file_name("node_modules")
+        .join("@anthropic-ai/claude-code/bin/claude.exe");
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    anyhow::bail!(
+        "{} is a script turbid cannot pass its prompt through; update Claude Code (`npm i -g @anthropic-ai/claude-code@latest`, or `irm https://claude.ai/install.ps1 | iex` in PowerShell), or set TURBID_CLAUDE_BIN to a claude.exe",
+        found.display()
+    )
 }
 
 /// Set in claude's environment by a local-only run; `turbid statusline` reads it.
@@ -424,11 +449,9 @@ async fn haiku_model(config: &Config, key_env: &str) -> String {
 
 /// A fresh per-run proxy token: 32 random bytes from the kernel, as 64 hex digits.
 fn new_token() -> anyhow::Result<String> {
-    use std::io::Read as _;
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .context("could not read /dev/urandom for a proxy token; check that /dev is mounted")?;
+    getrandom::fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("the system gave no random bytes for a proxy token: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -527,7 +550,7 @@ impl Launch {
                 json!({"mcpServers": {"turbid": {"command": exe, "args": ["mcp"]}}})
             },
             settings_path,
-            settings: json!({"statusLine": {"type": "command", "command": format!("{exe} statusline")}}),
+            settings: json!({"statusLine": {"type": "command", "command": format!("{} statusline", shell_quote(&platform::slashed(Path::new(&exe))))}}),
             api_key: None,
             extra_env: Vec::new(),
             user_args_at,
@@ -573,12 +596,12 @@ impl Launch {
         gates: &turbid_core::config::GatesConfig,
         task: Option<&Path>,
     ) {
-        let exe = shell_quote(&exe.display().to_string());
+        let exe = shell_quote(&platform::slashed(exe));
         let hook = |event: &str, timeout: u64| json!({"type": "command", "command": format!("{exe} hook {event}"), "timeout": timeout});
         let long = gates.stop_timeout_s + 60;
         let matcher = "Edit|Write|MultiEdit|NotebookEdit";
         // Bash can edit too: its first call in a session takes the baselines.
-        let pre_matcher = "Edit|Write|MultiEdit|NotebookEdit|Bash";
+        let pre_matcher = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell";
         if let Some(obj) = self.settings.as_object_mut() {
             obj.insert(
                 "hooks".to_owned(),
@@ -1146,7 +1169,7 @@ pub async fn prepare(
     if args.gates || config.features.quality_gates {
         let task = match &args.task {
             Some(t) => Some(
-                std::fs::canonicalize(cwd.join(t))
+                fsutil::canonicalize(cwd.join(t))
                     .with_context(|| format!("could not find the task file {}", t.display()))?,
             ),
             None => None,
@@ -1359,13 +1382,13 @@ async fn run_here(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
         eprintln!("{line}");
     }
     // Ctrl-C and Ctrl-\ belong to claude while it runs; keep them from killing turbid.
-    let _int = ignore_signal(tokio::signal::unix::SignalKind::interrupt());
-    let _quit = ignore_signal(tokio::signal::unix::SignalKind::quit());
+    let _int = ignore_signal(Kind::Interrupt);
+    let _quit = ignore_signal(Kind::Quit);
 
     // Closing the terminal (SIGHUP) or `kill` (SIGTERM) must not end turbid before claude:
     // the signal is passed on, and the token is withdrawn once claude has exited.
-    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut hup = signal::listen(Kind::Hangup)?;
+    let mut term = signal::listen(Kind::Terminate)?;
 
     let Prepared { launch, guard, .. } = prepared;
     let status = match launch.command().spawn() {
@@ -1388,15 +1411,14 @@ async fn run_here(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
     Ok(exit_code(status?))
 }
 
-/// Sends `signal` (a name such as `HUP`) to `child`, if it still runs.
+/// Sends `signal` (a name such as `HUP`) to `child`, if it still runs. On Windows the console
+/// has told it already.
 fn pass_signal(child: &tokio::process::Child, signal: &str) {
+    if cfg!(windows) {
+        return;
+    }
     if let Some(pid) = child.id() {
-        let _ = std::process::Command::new("kill")
-            .args([format!("-{signal}"), pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        platform::signal_process(pid, signal);
     }
 }
 
@@ -1414,13 +1436,26 @@ async fn forget_token(socket: &Path, token: &str) {
 
 /// Registers a handler so the signal no longer terminates turbid; the stream is dropped
 /// unread with the returned guard.
-fn ignore_signal(kind: tokio::signal::unix::SignalKind) -> Option<tokio::signal::unix::Signal> {
-    tokio::signal::unix::signal(kind).ok()
+fn ignore_signal(kind: Kind) -> Option<Signal> {
+    signal::listen(kind).ok()
+}
+
+/// The signal that ended a process; `None` on Windows, which has none.
+fn ended_by(status: ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::ExitStatusExt::signal(&status)
+    }
+    #[cfg(windows)]
+    {
+        let _ = status;
+        None
+    }
 }
 
 /// claude's exit code, or 128 + the signal that ended it.
 fn exit_code(status: ExitStatus) -> ExitCode {
-    match (status.code(), status.signal()) {
+    match (status.code(), ended_by(status)) {
         (Some(code), _) => ExitCode::from(u8::try_from(code & 0xff).unwrap_or(1)),
         (None, Some(sig)) => ExitCode::from(u8::try_from(128 + sig).unwrap_or(1)),
         (None, None) => ExitCode::FAILURE,
@@ -1429,6 +1464,9 @@ fn exit_code(status: ExitStatus) -> ExitCode {
 
 /// True when `systemctl --user is-active turbid.socket` says the socket unit is active.
 pub async fn systemd_socket_active() -> bool {
+    if cfg!(windows) {
+        return false;
+    }
     let status = tokio::time::timeout(
         Duration::from_secs(2),
         tokio::process::Command::new("systemctl")
@@ -1563,7 +1601,7 @@ fn spawn_daemon(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log))
-        .process_group(0)
+        .own_group()
         .kill_on_drop(false);
     if verbose {
         cmd.env("RUST_LOG", "debug");
@@ -1609,7 +1647,7 @@ async fn supervise(
         let fixture = json!({
             "exit_status": status.to_string(),
             "code": status.code(),
-            "signal": status.signal(),
+            "signal": ended_by(status),
         });
         if let Err(e) = incidents.record(
             IncidentKind::Panic,
@@ -1714,8 +1752,7 @@ mod tests {
 
     #[test]
     fn launch_files_and_runtime_dir_are_private() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mode = |p: &Path| turbid_core::fsutil::mode_of(&std::fs::metadata(p).unwrap());
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path().to_path_buf());
         let launch = Launch::new(
@@ -1728,9 +1765,9 @@ mod tests {
             false,
         );
         launch.write_files(&paths.runtime_dir).unwrap();
-        assert_eq!(mode(&paths.runtime_dir), 0o700);
-        assert_eq!(mode(&launch.mcp_path), 0o600);
-        assert_eq!(mode(&launch.settings_path), 0o600);
+        assert!(mode(&paths.runtime_dir).is_none_or(|m| m == 0o700));
+        assert!(mode(&launch.mcp_path).is_none_or(|m| m == 0o600));
+        assert!(mode(&launch.settings_path).is_none_or(|m| m == 0o600));
     }
 
     #[tokio::test]
@@ -1840,6 +1877,7 @@ mod tests {
         assert_eq!(plain[0].1, CLAUDE_PLUGIN[0].1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_turbid_path_with_spaces_and_quotes_still_runs() {
         let dir = tempfile::tempdir().unwrap();
@@ -1848,8 +1886,7 @@ mod tests {
         let exe = bin.join("turbid");
         std::fs::write(&exe, "#!/bin/sh\nprintf 'ran:%s\\n' \"$*\"\n").unwrap();
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            turbid_core::fsutil::set_mode(&exe, 0o755).unwrap();
         }
         let files = plugin_files(&exe);
         let why = &files
@@ -1884,22 +1921,21 @@ mod tests {
 
     #[test]
     fn write_plugin_restores_changed_files_and_modes() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let plugin = dir.path().join("claude-plugin");
         let turbid = Path::new("/usr/bin/turbid");
         write_plugin(&plugin, turbid).unwrap();
         let status = plugin.join("commands/status.md");
         std::fs::write(&status, "changed").unwrap();
-        std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o600)).unwrap();
+        turbid_core::fsutil::set_mode(&status, 0o600).unwrap();
         write_plugin(&plugin, turbid).unwrap();
         assert_eq!(
             std::fs::read_to_string(&status).unwrap(),
             plugin_files(turbid)[1].1
         );
-        assert_eq!(
-            std::fs::metadata(&status).unwrap().permissions().mode() & 0o777,
-            0o644
+        assert!(
+            turbid_core::fsutil::mode_of(&std::fs::metadata(&status).unwrap())
+                .is_none_or(|m| m == 0o644)
         );
     }
 

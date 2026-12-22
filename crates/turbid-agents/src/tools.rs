@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use turbid_core::fsutil;
+use turbid_core::platform::slashed;
 use turbid_core::privacy::{self, FingerprintStore};
 
 /// Records fingerprints of `local_only` content the tools read (ADR-019). Built only while
@@ -89,7 +91,7 @@ impl PrivacyGuard {
         if !self.is_local_only(rel) {
             return Ok(false);
         }
-        self.store.record(&rel.to_string_lossy(), text)?;
+        self.store.record(&slashed(rel), text)?;
         Ok(true)
     }
 
@@ -264,7 +266,7 @@ pub struct Sandbox {
 impl Sandbox {
     /// `root` must exist; it is canonicalized once here.
     pub fn new(root: &Path) -> anyhow::Result<Self> {
-        let root = root.canonicalize().map_err(|e| {
+        let root = fsutil::canonicalize(root).map_err(|e| {
             anyhow::anyhow!(
                 "cannot open agent root {}: {e}; run from inside a repository",
                 root.display()
@@ -321,7 +323,7 @@ impl Sandbox {
             self.local_only_read
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(rel.to_string_lossy().into_owned());
+                .insert(slashed(rel));
         }
         Ok(())
     }
@@ -404,7 +406,17 @@ impl Sandbox {
                 "{path} is outside the repository root; use a path inside it"
             ));
         }
-        let canonical = match joined.canonicalize() {
+        // `notes.md::$DATA` is another name of `notes.md` on Windows, one no rule would match.
+        if cfg!(windows)
+            && lexical
+                .strip_prefix(&self.root)
+                .is_ok_and(|r| r.to_string_lossy().contains(':'))
+        {
+            return err(format!(
+                "{path} is not a file path; use a path without a colon"
+            ));
+        }
+        let canonical = match fsutil::canonicalize(&joined) {
             Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return err(format!("{path} does not exist; check it with list or glob"));
@@ -426,9 +438,7 @@ impl Sandbox {
     }
 
     fn rel_display(&self, abs: &Path) -> Option<String> {
-        abs.strip_prefix(&self.root)
-            .ok()
-            .map(|r| r.to_string_lossy().into_owned())
+        abs.strip_prefix(&self.root).ok().map(slashed)
     }
 
     /// Every regular, non-secret file under `start`, honouring `.gitignore`.
@@ -541,7 +551,7 @@ impl Sandbox {
                 "line {offset} of {path} is longer than 64 KB and cannot be shown"
             ));
         }
-        self.mark_shown(&rel.to_string_lossy(), offset..=last);
+        self.mark_shown(&slashed(&rel), offset..=last);
         if cut {
             out.push_str(&format!(
                 "[{path} is larger than 8 MB; only its first 8 MB were read]\n"
@@ -595,7 +605,7 @@ impl Sandbox {
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            let rel_str = rel.to_string_lossy().into_owned();
+            let rel_str = slashed(&rel);
             let already = self.shown_lines(&rel_str);
             let patterns = definition_patterns(&rel);
             let lines: Vec<&str> = text.lines().collect();
@@ -671,7 +681,7 @@ impl Sandbox {
         let mut paths: Vec<String> = self
             .walk(&self.root)
             .filter(|(_, rel)| matcher.is_match(rel))
-            .map(|(_, rel)| rel.to_string_lossy().into_owned())
+            .map(|(_, rel)| slashed(&rel))
             .collect();
         if paths.is_empty() {
             return Ok(format!("no paths match {pattern:?}"));
@@ -934,6 +944,7 @@ mod tests {
         (dir, sb)
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_refuses_a_fifo_and_grep_skips_it_without_blocking() {
         let (dir, sb) = repo();
@@ -1039,6 +1050,7 @@ mod tests {
         assert!(e.0.contains("outside"), "{e}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_refuses_symlink_out_of_root() {
         let (d, sb) = repo();
@@ -1541,6 +1553,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_local_only_file_read_by_another_path_is_recorded_by_its_canonical_path() {
         for spelling in ["dotdot", "absolute", "symlink", "grep-symlink"] {

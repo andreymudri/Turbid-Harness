@@ -32,6 +32,7 @@ use std::time::Duration;
 use turbid_backends::backend::{Backend, Health};
 use turbid_backends::gpu::GpuProbe;
 use turbid_core::incident::{IncidentKind, IncidentLog};
+use turbid_core::ipc;
 use turbid_core::paths::Paths;
 use turbid_core::protocol::Event;
 
@@ -42,7 +43,7 @@ pub struct DaemonOptions {
     /// Directory used to find the repo `.turbid.toml` (usually the cwd at start).
     pub start_dir: PathBuf,
     /// Pre-bound listener (systemd socket activation); `None` binds `paths.control_socket()`.
-    pub listener: Option<std::os::unix::net::UnixListener>,
+    pub listener: Option<ipc::Inherited>,
     /// `None` uses the nvidia-smi probe when `features.gpu_scheduler` is on.
     pub gpu: Option<Arc<dyn GpuProbe>>,
     /// Test hook: use these backends instead of building them from config.
@@ -135,7 +136,8 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
 }
 
 /// Take a listener passed by systemd (`LISTEN_FDS`), if any.
-pub fn listener_from_env() -> anyhow::Result<Option<std::os::unix::net::UnixListener>> {
+#[cfg(unix)]
+pub fn listener_from_env() -> anyhow::Result<Option<ipc::Inherited>> {
     let mut fds = listenfd::ListenFd::from_env();
     fds.take_unix_listener(0).map_err(|e| {
         anyhow::anyhow!(
@@ -143,37 +145,34 @@ pub fn listener_from_env() -> anyhow::Result<Option<std::os::unix::net::UnixList
         )
     })
 }
+#[cfg(windows)]
+pub fn listener_from_env() -> anyhow::Result<Option<ipc::Inherited>> {
+    Ok(None)
+}
 
 /// Deletes the control socket file when dropped, unless another daemon has replaced it
-/// since (compared by device and inode recorded at bind time).
+/// since.
 struct SocketFile {
     path: PathBuf,
-    dev: u64,
-    ino: u64,
+    id: ipc::SocketId,
 }
 
 impl SocketFile {
     fn bound(path: PathBuf) -> anyhow::Result<Self> {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+        let id = ipc::socket_id(&path).map_err(|e| {
             anyhow::anyhow!(
                 "could not read the socket {} just bound ({e}); check the runtime directory",
                 path.display()
             )
         })?;
-        Ok(Self {
-            path,
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
+        Ok(Self { path, id })
     }
 }
 
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        use std::os::unix::fs::MetadataExt as _;
-        match std::fs::symlink_metadata(&self.path) {
-            Ok(m) if m.dev() == self.dev && m.ino() == self.ino => {}
+        match ipc::socket_id(&self.path) {
+            Ok(id) if id == self.id => {}
             Ok(_) => {
                 tracing::info!(socket = %self.path.display(), "socket now belongs to another daemon; leaving it");
                 return;

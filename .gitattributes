@@ -1,0 +1,3 @@
+# LF everywhere, Windows checkouts included: the binary embeds the assets as they are on
+# disk, and snapshots, shell scripts and git hooks need LF too.
+* text=auto eol=lf

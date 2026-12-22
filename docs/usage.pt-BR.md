@@ -12,7 +12,7 @@ para um modelo local ou para o Claude com uma API key da Anthropic, veja
 
 ## O que você precisa
 
-- Linux x64 com Node.js para instalar o turbid pelo npm, ou um toolchain Rust (1.97 ou mais novo)
+- Linux ou Windows (x64; veja [windows.pt-BR.md](windows.pt-BR.md)) com Node.js para instalar o turbid pelo npm, ou um toolchain Rust (1.97 ou mais novo)
   para compilar do código-fonte.
 - Um servidor de modelos local: [Ollama](https://ollama.com) em `http://127.0.0.1:11434`, um
   servidor llama.cpp em `http://127.0.0.1:8080`, [vLLM](https://docs.vllm.ai) em `:8000`,
@@ -27,8 +27,8 @@ para um modelo local ou para o Claude com uma API key da Anthropic, veja
 npm i -g @andreymudri/turbid
 ```
 
-Isso instala um binário `turbid` já compilado e linkado estaticamente para Linux x64; o npm o põe
-no seu `PATH` e nenhum Node roda quando você o usa. Para compilar do código-fonte:
+Isso instala um binário `turbid` já compilado e linkado estaticamente para Linux ou Windows x64; o
+npm o põe no seu `PATH`. No Linux, nenhum Node roda quando você o usa. Para compilar do código-fonte:
 
 ```sh
 cargo install --path crates/turbid-cli
@@ -447,7 +447,8 @@ ativo, o `turbid daemon stop` derruba o daemon só até a próxima conexão; o
 | Socket de controle | `$XDG_RUNTIME_DIR/turbid/turbid.sock`, ou `~/.local/share/turbid/run/turbid.sock` quando `XDG_RUNTIME_DIR` não está definido |
 | Arquivo de pid do daemon (`pid` no `turbid daemon status --json`) | `turbid.pid` ao lado do socket de controle |
 
-Defina `TURBID_HOME` para colocar tudo isso dentro de uma pasta só.
+Defina `TURBID_HOME` para colocar tudo isso dentro de uma pasta só. No Windows, tudo fica em
+`%APPDATA%\turbid\`: veja [windows.pt-BR.md](windows.pt-BR.md#onde-ficam-os-arquivos).
 
 ## Resolvendo problemas
 

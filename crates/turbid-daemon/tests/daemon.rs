@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::task::JoinHandle;
 use turbid_backends::backend::{Backend, BackendError, Capabilities, Health, ModelInfo};
 use turbid_backends::gpu::{GpuProbe, GpuSnapshot};
 use turbid_core::incident::{IncidentKind, IncidentLog};
+use turbid_core::ipc;
+use turbid_core::ipc::{ReadHalf as OwnedReadHalf, WriteHalf as OwnedWriteHalf};
 use turbid_core::paths::Paths;
 use turbid_daemon::{DaemonOptions, run};
 
@@ -183,7 +183,7 @@ fn write_config(home: &Path, gpu_scheduler: bool) {
 async fn wait_for_socket(path: &Path) {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        if UnixStream::connect(path).await.is_ok() {
+        if ipc::connect(path).await.is_ok() {
             return;
         }
         assert!(
@@ -297,7 +297,7 @@ struct Conn {
 
 impl Conn {
     async fn open(path: &Path) -> Conn {
-        let s = UnixStream::connect(path).await.unwrap();
+        let s = ipc::connect(path).await.unwrap();
         let (r, w) = s.into_split();
         Conn {
             lines: BufReader::new(r).lines(),
@@ -682,7 +682,7 @@ async fn stale_socket_is_replaced() {
     let paths = Paths::under(home.path().to_path_buf());
     std::fs::create_dir_all(&paths.runtime_dir).unwrap();
     // Bind and drop: the file stays, nobody listens.
-    drop(std::os::unix::net::UnixListener::bind(paths.control_socket()).unwrap());
+    drop(turbid_core::ipc::Listener::bind(paths.control_socket()).unwrap());
     assert!(paths.control_socket().exists());
 
     let opts = options(home.path(), vec![fake(|| Ok(canned()))], None, None);
@@ -704,7 +704,7 @@ async fn live_socket_makes_run_fail() {
     write_config(home.path(), false);
     let paths = Paths::under(home.path().to_path_buf());
     std::fs::create_dir_all(&paths.runtime_dir).unwrap();
-    let _other = tokio::net::UnixListener::bind(paths.control_socket()).unwrap();
+    let _other = turbid_core::ipc::Listener::bind(paths.control_socket()).unwrap();
 
     let opts = options(home.path(), vec![fake(|| Ok(canned()))], None, None);
     let out = tokio::time::timeout(WAIT, run(opts)).await.unwrap();
@@ -810,11 +810,10 @@ async fn a_panic_is_recorded_as_an_incident() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn socket_is_private() {
-    use std::os::unix::fs::PermissionsExt;
     let d = start(vec![fake(|| Ok(canned()))]).await;
-    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&d.socket()), 0o600);
-    assert_eq!(mode(&d.paths.runtime_dir), 0o700);
+    let mode = |p: &Path| turbid_core::fsutil::mode_of(&std::fs::metadata(p).unwrap());
+    assert!(mode(&d.socket()).is_none_or(|m| m == 0o600));
+    assert!(mode(&d.paths.runtime_dir).is_none_or(|m| m == 0o700));
     d.stop().await;
 }
 
@@ -849,6 +848,7 @@ async fn backends_from_config_skip_disabled_ones() {
     d.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_passed_listener_is_used_and_its_file_kept() {
     let home = tempfile::tempdir().unwrap();
@@ -1156,6 +1156,7 @@ async fn one_server_named_twice_shares_one_scheduler() {
     d.stop().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exit_keeps_a_socket_another_daemon_bound() {
     use std::os::unix::fs::MetadataExt as _;
@@ -1200,6 +1201,7 @@ async fn exit_keeps_a_socket_another_daemon_bound() {
     drop(second);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn socket_dir_owned_by_another_user_is_refused() {
     let home = tempfile::tempdir().unwrap();

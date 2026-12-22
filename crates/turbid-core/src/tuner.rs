@@ -736,7 +736,6 @@ mod tests {
     use super::*;
     use crate::config::BackendConfig;
     use crate::probe::ProbeResult;
-    use std::os::unix::fs::PermissionsExt as _;
 
     const NOW: i64 = 1_000 * DAY_MS;
 
@@ -1302,12 +1301,10 @@ vault = false
             ProposalState::Rejected
         );
         assert!(store.set_state("p-9", ProposalState::Approved).is_err());
-        let mode = std::fs::metadata(dir.path().join("proposals").join("p-1.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        let mode = crate::fsutil::mode_of(
+            &std::fs::metadata(dir.path().join("proposals").join("p-1.json")).unwrap(),
+        );
+        assert!(mode.is_none_or(|m| m == 0o600));
     }
 
     #[test]

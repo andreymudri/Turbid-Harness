@@ -416,8 +416,23 @@ fn remember_label(s: &[Value]) -> String {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outgoing {
+    /// The uuid Claude Code gets it under, to take it back by.
+    pub id: String,
     pub content: Vec<Value>,
     pub text: String,
+}
+
+/// A message Claude has not started on yet, as it was in the input: ↑ on an empty input takes
+/// the latest one back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draft {
+    pub id: String,
+    /// Its block in the transcript.
+    block: usize,
+    text: String,
+    images: Vec<Value>,
+    /// Output of `!` commands that went with it.
+    shell: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -485,6 +500,12 @@ pub enum Msg {
     },
     /// The terminal gained (`true`) or lost focus.
     Focus(bool),
+    /// The answer to [`Effect::TakeBack`]: whether Claude never got the message, or why that
+    /// is not known.
+    TakenBack {
+        id: String,
+        taken: Result<bool, String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -502,6 +523,8 @@ pub const TRANSCRIPT_MIN: usize = 60;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     Send(Outgoing),
+    /// Take back a message Claude has not started on; answered with [`Msg::TakenBack`].
+    TakeBack(String),
     Permission {
         request_id: String,
         answer: PermissionAnswer,
@@ -589,6 +612,11 @@ pub struct ChatState {
     pub status: Status,
     pub prompts: VecDeque<Prompt>,
     pub queue: Vec<Outgoing>,
+    /// The messages Claude has not started on, oldest first: those in `queue`, and those Claude
+    /// Code holds behind the turn it is on.
+    pub drafts: Vec<Draft>,
+    /// The message asked back, until the answer comes.
+    taking_back: Option<String>,
     pub attached: bool,
     pub busy: bool,
     pub scroll: usize,
@@ -791,6 +819,8 @@ impl ChatState {
             },
             prompts: VecDeque::new(),
             queue: Vec::new(),
+            drafts: Vec::new(),
+            taking_back: None,
             attached: false,
             busy: false,
             scroll: 0,
@@ -916,7 +946,13 @@ impl ChatState {
             )
     }
 
-    fn send(&mut self, o: Outgoing, effects: &mut Vec<Effect>) {
+    /// `images` and `shell`: what was attached in the input, to put back if it is taken back.
+    fn send(
+        &mut self,
+        o: Outgoing,
+        attached: (Vec<Value>, Vec<String>),
+        effects: &mut Vec<Effect>,
+    ) {
         let images = o
             .content
             .iter()
@@ -928,12 +964,31 @@ impl ChatState {
         let nowhere = !self.attached && matches!(self.status.engine, EngineState::Dead(_));
         self.transcript
             .begin_turn(maybe_local(&route), route_label(&route), self.now_ms);
-        self.transcript.push(Kind::User {
+        // It waits when Claude is on another turn, or not up to take it.
+        let waiting = self.attached
+            && (self.busy
+                || !self.drafts.is_empty()
+                || matches!(
+                    self.status.engine,
+                    EngineState::Dead(_) | EngineState::Restarting { .. }
+                ));
+        let block = self.transcript.push(Kind::User {
             text: o.text.clone(),
             images,
             queued: !self.attached && !nowhere,
             dropped: nowhere,
+            waiting,
         });
+        if waiting || (!self.attached && !nowhere) {
+            let (images, shell) = attached;
+            self.drafts.push(Draft {
+                id: o.id.clone(),
+                block,
+                text: o.text.clone(),
+                images,
+                shell,
+            });
+        }
         if nowhere {
             self.scroll = 0;
             self.transcript.notice(
@@ -1005,21 +1060,93 @@ impl ChatState {
         // Output of `!` commands run since the last message goes first, as Claude Code does.
         // Kept for later when nothing runs to take the message (it is shown as not sent).
         let nowhere = !self.attached && matches!(self.status.engine, EngineState::Dead(_));
-        let sent_text = if self.shell_context.is_empty() || nowhere {
+        let shell = if nowhere {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.shell_context)
+        };
+        let sent_text = if shell.is_empty() {
             text.clone()
         } else {
-            let ctx = std::mem::take(&mut self.shell_context).join("\n\n");
-            format!("{ctx}\n\n{text}")
+            format!("{}\n\n{text}", shell.join("\n\n"))
         };
         let mut content = vec![out::text(&sent_text)];
         // Each `[image N]` still in the text sends the Nth attached image.
-        for (i, block) in std::mem::take(&mut self.images).into_iter().enumerate() {
+        let images = std::mem::take(&mut self.images);
+        for (i, block) in images.iter().enumerate() {
             if text.contains(&format!("[image {}]", i + 1)) {
-                content.push(block);
+                content.push(block.clone());
             }
         }
-        let o = Outgoing { content, text };
-        self.send(o, effects);
+        let o = Outgoing {
+            id: uuid::Uuid::new_v4().to_string(),
+            content,
+            text,
+        };
+        self.send(o, (images, shell), effects);
+    }
+
+    /// Claude has message `id`: it can no longer be taken back.
+    fn started(&mut self, id: &str) {
+        if let Some(i) = self.drafts.iter().position(|d| d.id == id) {
+            let d = self.drafts.remove(i);
+            self.transcript.set_waiting(d.block, false);
+        }
+    }
+
+    /// The messages not given to any Claude Code yet are thrown away. Returns how many.
+    fn drop_queue(&mut self) -> usize {
+        let dropped = std::mem::take(&mut self.queue);
+        self.drafts
+            .retain(|d| !dropped.iter().any(|o| o.id == d.id));
+        self.transcript.drop_queued();
+        dropped.len()
+    }
+
+    /// ↑ on an empty input: take the latest message Claude has not started on back to the input.
+    /// False when there is none.
+    fn edit_queued(&mut self, effects: &mut Vec<Effect>) -> bool {
+        let Some(id) = self.drafts.last().map(|d| d.id.clone()) else {
+            return false;
+        };
+        if self.taking_back.is_some() {
+            return true;
+        }
+        if let Some(i) = self.queue.iter().position(|o| o.id == id) {
+            self.queue.remove(i);
+            self.put_back(&id);
+        } else {
+            self.taking_back = Some(id.clone());
+            effects.push(Effect::TakeBack(id));
+        }
+        true
+    }
+
+    /// Message `id`, which Claude never got, goes back to the input with what was attached to it,
+    /// before anything typed since.
+    fn put_back(&mut self, id: &str) {
+        let Some(i) = self.drafts.iter().position(|d| d.id == id) else {
+            return;
+        };
+        let d = self.drafts.remove(i);
+        self.transcript.take_back(d.block);
+        let mut typed = self.input.text().to_owned();
+        // The images attached since come after the message's own, and their chips follow.
+        for n in (1..=self.images.len()).rev() {
+            typed = typed.replace(
+                &format!("[image {n}]"),
+                &format!("[image {}]", n + d.images.len()),
+            );
+        }
+        self.images.splice(0..0, d.images);
+        self.shell_context.splice(0..0, d.shell);
+        let text = if typed.is_empty() {
+            d.text
+        } else {
+            format!("{}\n{typed}", d.text)
+        };
+        self.input.set(&text);
+        self.scroll = 0;
     }
 }
 
@@ -1115,6 +1242,12 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             }
             for o in std::mem::take(&mut s.queue) {
                 s.transcript.sent();
+                // The first one starts at once, the others wait behind it.
+                match s.drafts.iter().position(|d| d.id == o.id) {
+                    Some(0) => s.started(&o.id),
+                    Some(i) => s.transcript.set_waiting(s.drafts[i].block, true),
+                    None => {}
+                }
                 if !s.busy {
                     s.turn_out_tokens = 0;
                 }
@@ -1129,8 +1262,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             if s.ever_attached {
                 // The switch failed; the earlier Claude Code is still running on its route.
                 // What was typed for the new route is not sent anywhere else.
-                let dropped = std::mem::take(&mut s.queue).len();
-                s.transcript.drop_queued();
+                let dropped = s.drop_queue();
                 if !s.images.is_empty() {
                     s.images.clear();
                     s.transcript.notice(
@@ -1179,8 +1311,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             } else {
                 s.status.engine = EngineState::Dead(e);
                 // Nothing will take what was typed while the route was being prepared.
-                let dropped = std::mem::take(&mut s.queue).len();
-                s.transcript.drop_queued();
+                let dropped = s.drop_queue();
                 s.images.clear();
                 if dropped > 0 {
                     s.transcript.notice(
@@ -1220,6 +1351,28 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         Msg::Rewound(Err(e)) => s
             .transcript
             .notice(format!("Rewind failed: {e}"), Level::Error),
+        Msg::TakenBack { id, taken } => {
+            // Only the answer to the last question: a new chat has forgotten the message.
+            if s.taking_back.as_deref() == Some(id.as_str()) {
+                s.taking_back = None;
+                match taken {
+                    Ok(true) => s.put_back(&id),
+                    Ok(false) => {
+                        s.started(&id);
+                        s.flash = Some((
+                            "Claude already has that message · Esc interrupts".into(),
+                            s.now_ms + 3_000,
+                        ));
+                    }
+                    Err(e) => {
+                        s.flash = Some((
+                            format!("could not take the message back: {e}"),
+                            s.now_ms + 3_000,
+                        ));
+                    }
+                }
+            }
+        }
         Msg::ShellDone {
             epoch,
             cmd,
@@ -1358,6 +1511,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                         images: 0,
                         queued: false,
                         dropped: false,
+                        waiting: false,
                     }),
                     HistoryItem::Assistant(text) => s.transcript.push(Kind::Assistant {
                         text,
@@ -1413,7 +1567,15 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         return;
     }
 
-    let action = s.keys.action(&k);
+    // Windows has no job control to suspend with; there Ctrl+Z means undo. And the terminals
+    // there that let Ctrl+V through mean what it does elsewhere.
+    let undo = cfg!(windows) && ctrl && !alt && k.code == KeyCode::Char('z');
+    let paste = cfg!(windows) && ctrl && !alt && k.code == KeyCode::Char('v');
+    let action = match s.keys.action(&k) {
+        _ if undo => Some("undo"),
+        None if paste => Some("image"),
+        a => a,
+    };
 
     // Keys that work everywhere.
     match action {
@@ -1451,7 +1613,7 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
             fx.push(Effect::Quit);
             return;
         }
-        KeyCode::Char('z') if ctrl => {
+        KeyCode::Char('z') if ctrl && !undo => {
             fx.push(Effect::Suspend);
             return;
         }
@@ -1656,6 +1818,7 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
             KeyCode::Right if ctrl || alt => s.input.word_right(),
             KeyCode::Left => s.input.left(),
             KeyCode::Right => s.input.right(),
+            KeyCode::Up if s.input.is_empty() && s.edit_queued(fx) => {}
             KeyCode::Up | KeyCode::Down => {
                 let before = s.input.text().to_owned();
                 if k.code == KeyCode::Up {
@@ -1706,7 +1869,7 @@ pub const NOTIFY_AFTER_MS: u64 = 30_000;
 
 const HELP: &str = "Keys: Enter send · Shift+Enter or Ctrl+J or \\ newline · Esc interrupt · \
 Ctrl+C clear, interrupt, then twice to quit · Ctrl+D quit · Shift+Tab permission mode · \
-PgUp/PgDn scroll · Ctrl+Z suspend · @ attach a file · !command runs it here and sends its \
+PgUp/PgDn scroll · Ctrl+Z suspend · ↑ edit the queued message, or an earlier one · @ attach a file · !command runs it here and sends its \
 output with the next message.\n\
 Commands: /model, /permissions, /resume, /route claude|local[:backend], /clear, /memory, \
 /add-dir, /copy, /fork, /rename, /review [ref], /recap, /btw, /handoff, /diff, /stats, /export, /status, /hooks, /rewind, /help, /exit or /quit; any other /command goes to Claude Code (built-ins, \
@@ -1719,6 +1882,12 @@ fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
     match name {
         "help" => {
             let (keys, rest) = HELP.split_once('\n').unwrap_or((HELP, ""));
+            // Windows has nothing to suspend to.
+            let keys = if cfg!(windows) {
+                keys.replace("Ctrl+Z suspend", "Ctrl+Z undo")
+            } else {
+                keys.to_owned()
+            };
             let text = format!(
                 "{keys}\nYour keys ([chat.keys]): {}\n{rest}",
                 s.keys.listing()
@@ -2546,9 +2715,11 @@ fn plan_on_local(s: &mut ChatState, route: &str, fx: &mut Vec<Effect>) {
     let text = "Go ahead with the plan.".to_owned();
     s.send(
         Outgoing {
+            id: uuid::Uuid::new_v4().to_string(),
             content: vec![out::text(&text)],
             text,
         },
+        (Vec::new(), Vec::new()),
         fx,
     );
 }

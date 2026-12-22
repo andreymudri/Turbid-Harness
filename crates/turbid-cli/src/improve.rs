@@ -13,6 +13,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use turbid_core::config::{Config, SelfRepair, SelfRepairConfig};
+use turbid_core::fsutil;
 use turbid_core::incident::{Incident, IncidentState};
 use turbid_core::paths::Paths;
 
@@ -66,8 +67,8 @@ pub struct ImproveArgs {
 
 /// `~/` at the start of `path` becomes `$HOME/`.
 pub fn expand_home(path: &Path) -> PathBuf {
-    match (path.strip_prefix("~"), std::env::var_os("HOME")) {
-        (Ok(rest), Some(home)) if !home.is_empty() => PathBuf::from(home).join(rest),
+    match (path.strip_prefix("~"), turbid_core::platform::home_dir()) {
+        (Ok(rest), Some(home)) => home.join(rest),
         _ => path.to_path_buf(),
     }
 }
@@ -213,13 +214,8 @@ impl Plan {
 /// `<data_dir>/improve`, the parent of every worktree: a real directory (not a symlink)
 /// that only this user can enter (0700), created when missing and tightened when wider.
 pub fn private_parent(data_dir: &Path) -> anyhow::Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     let parent = data_dir.join("improve");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&parent)
-        .with_context(|| format!("could not create {}", parent.display()))?;
+    fsutil::create_private_dir(&parent)?;
     let meta = std::fs::symlink_metadata(&parent)
         .with_context(|| format!("could not read {}", parent.display()))?;
     if !meta.file_type().is_dir() {
@@ -228,8 +224,8 @@ pub fn private_parent(data_dir: &Path) -> anyhow::Result<PathBuf> {
             parent.display()
         );
     }
-    if meta.permissions().mode() & 0o777 != 0o700 {
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+    if fsutil::mode_of(&meta).is_some_and(|m| m != fsutil::PRIVATE_DIR) {
+        fsutil::set_mode(&parent, fsutil::PRIVATE_DIR)
             .with_context(|| format!("could not make {} private", parent.display()))?;
     }
     Ok(parent)
@@ -549,7 +545,7 @@ mod tests {
             Path::new("/d/improve"),
         );
         assert_eq!(plan.branch, "improve/i-0123abcd");
-        let wt = plan.worktree.display().to_string();
+        let wt = turbid_core::platform::slashed(&plan.worktree);
         assert!(wt.starts_with("/d/improve/improve-i-0123abcd-"), "{wt}");
         assert_eq!(
             plan.fixture_path(),
@@ -565,7 +561,7 @@ mod tests {
                 "add",
                 "-b",
                 "improve/i-0123abcd",
-                wt.as_str(),
+                plan.worktree.to_str().unwrap(),
                 "dev"
             ]
         );
@@ -619,17 +615,16 @@ mod tests {
 
     #[test]
     fn worktrees_go_in_a_private_dir_under_unpredictable_names() {
-        use std::os::unix::fs::PermissionsExt as _;
         let data = tempfile::tempdir().unwrap();
         let parent = private_parent(data.path()).unwrap();
         assert_eq!(parent, data.path().join("improve"));
-        let mode = std::fs::metadata(&parent).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        let mode = turbid_core::fsutil::mode_of(&std::fs::metadata(&parent).unwrap());
+        assert!(mode.is_none_or(|m| m == 0o700), "{mode:?}");
         // A parent left with wider permissions is tightened.
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        turbid_core::fsutil::set_mode(&parent, 0o777).unwrap();
         private_parent(data.path()).unwrap();
-        let mode = std::fs::metadata(&parent).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        let mode = turbid_core::fsutil::mode_of(&std::fs::metadata(&parent).unwrap());
+        assert!(mode.is_none_or(|m| m == 0o700), "{mode:?}");
 
         let cfg = SelfRepairConfig::default();
         let a = Plan::new(incident(), Path::new("/src/th"), &cfg, &parent);
@@ -654,6 +649,7 @@ mod tests {
         assert!(ensure_free(&b.worktree).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_worktree_parent_is_refused() {
         let data = tempfile::tempdir().unwrap();

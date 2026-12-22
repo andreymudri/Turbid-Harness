@@ -14,6 +14,7 @@ use turbid_core::client::ControlClient;
 use turbid_core::config::{self, Layer, Resolved, Sources, TRUST_GATED_KEYS};
 use turbid_core::fsutil;
 use turbid_core::incident::{Incident, IncidentLog, IncidentState};
+use turbid_core::ipc;
 use turbid_core::paths::{Paths, REPO_CONFIG};
 use turbid_core::probe::Scorecard;
 use turbid_core::protocol::{ShadowRun, Signals, StatusReport, TraceRecord, Verdict};
@@ -153,9 +154,7 @@ pub fn read_document(path: &Path) -> anyhow::Result<toml_edit::DocumentMut> {
 /// Writes `contents` through a fresh temp file and a rename, creating the parent directory.
 /// An existing file keeps its mode; a new one gets 0644 (minus the umask).
 pub fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mode = std::fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o777);
-    write_with_mode(path, contents, mode)
+    write_with_mode(path, contents, fsutil::mode_to_keep(path))
 }
 
 /// Like [`write_atomic`], but the file is always 0600.
@@ -676,7 +675,7 @@ pub fn trust(path: Option<PathBuf>) -> anyhow::Result<ExitCode> {
     let paths = Paths::resolve()?;
     let file = repo_file_arg(path.as_deref(), true)?;
     TrustStore::new(&paths.trust_store()).trust(&file)?;
-    let file = std::fs::canonicalize(&file).unwrap_or(file);
+    let file = fsutil::canonicalize(&file).unwrap_or(file);
     let gated = gated_keys(&file);
     let what = if gated.is_empty() {
         String::new()
@@ -692,7 +691,7 @@ pub fn untrust(path: Option<PathBuf>) -> anyhow::Result<ExitCode> {
     let paths = Paths::resolve()?;
     let file = repo_file_arg(path.as_deref(), false)?;
     TrustStore::new(&paths.trust_store()).revoke(&file)?;
-    let file = std::fs::canonicalize(&file).unwrap_or(file);
+    let file = fsutil::canonicalize(&file).unwrap_or(file);
     style.line(
         Mark::Ok,
         &format!(
@@ -1093,6 +1092,17 @@ pub fn statusline_text(
 
 /// The local UTC offset from `date +%z`; 0 (UTC) when that fails or is slow.
 async fn utc_offset(timeout: Duration) -> i32 {
+    #[cfg(windows)]
+    {
+        let _ = timeout;
+        turbid_core::platform::utc_offset_s()
+    }
+    #[cfg(not(windows))]
+    utc_offset_from_date(timeout).await
+}
+
+#[cfg(not(windows))]
+async fn utc_offset_from_date(timeout: Duration) -> i32 {
     let out = tokio::time::timeout(
         timeout,
         tokio::process::Command::new("date")
@@ -2024,14 +2034,6 @@ fn print_shadow_run(run: &ShadowRun) {
     }
 }
 
-/// Device and inode of the socket file, if it exists.
-fn socket_id(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
-    std::fs::symlink_metadata(path)
-        .ok()
-        .map(|m| (m.dev(), m.ino()))
-}
-
 pub async fn daemon_stop() -> anyhow::Result<ExitCode> {
     let style = Style::detect();
     let paths = Paths::resolve()?;
@@ -2043,7 +2045,7 @@ pub async fn daemon_stop() -> anyhow::Result<ExitCode> {
         );
         return Ok(ExitCode::SUCCESS);
     };
-    let bound = socket_id(&socket);
+    let bound = ipc::socket_id(&socket).ok();
     client.shutdown().await?;
     if crate::run::systemd_socket_active().await {
         style.line(
@@ -2055,9 +2057,7 @@ pub async fn daemon_stop() -> anyhow::Result<ExitCode> {
     // The daemon stops listening at once but exits only after its in-flight work, removing
     // the socket file it bound as it goes. Wait for both.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while std::os::unix::net::UnixStream::connect(&socket).is_ok()
-        || (bound.is_some() && socket_id(&socket) == bound)
-    {
+    while ipc::answers(&socket) || (bound.is_some() && ipc::socket_id(&socket).ok() == bound) {
         if Instant::now() >= deadline {
             anyhow::bail!(
                 "the daemon accepted the stop request but is still finishing in-flight work; check `turbid daemon status` in a moment"
@@ -2139,6 +2139,7 @@ mod tests {
         assert!(parse_since("").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_atomic_never_follows_a_planted_temp_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -2179,14 +2180,13 @@ mod tests {
 
     #[test]
     fn write_atomic_keeps_the_mode_of_an_existing_file() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("config.toml");
         std::fs::write(&target, "a").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        turbid_core::fsutil::set_mode(&target, 0o640).unwrap();
         write_atomic(&target, "b").unwrap();
-        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o640);
+        let mode = turbid_core::fsutil::mode_of(&std::fs::metadata(&target).unwrap());
+        assert!(mode.is_none_or(|m| m == 0o640));
     }
 
     fn status(escalations: Vec<turbid_core::protocol::EscalationView>, open: u32) -> StatusReport {

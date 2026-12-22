@@ -574,7 +574,7 @@ fn screen_call(
         return None;
     }
     let command = input.get("command")?.as_str()?;
-    let a = crate::command_risk::assess(command, policy.workspace.as_deref());
+    let a = crate::command_risk::assess_tool(name, command, policy.workspace.as_deref());
     if a.level == RiskLevel::Safe {
         return None;
     }

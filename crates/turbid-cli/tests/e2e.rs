@@ -8,6 +8,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::transport::TokioChildProcess;
@@ -62,8 +64,9 @@ impl Env {
         c.current_dir(self.repo())
             .env("TURBID_HOME", self.dir.path().join("t"))
             .env("HOME", self.home())
+            .env("USERPROFILE", self.home())
             .env("XDG_CONFIG_HOME", self.home().join(".config"))
-            .env("PATH", self.bin())
+            .env("PATH", common::path_with(&self.bin()))
             .env("NO_COLOR", "1")
             .env_remove("RUST_LOG")
             .env_remove("TURBID_CLAUDE_BIN")
@@ -118,8 +121,9 @@ impl Env {
             .current_dir(dir)
             .env("TURBID_HOME", self.dir.path().join("t"))
             .env("HOME", self.home())
+            .env("USERPROFILE", self.home())
             .env("XDG_CONFIG_HOME", self.home().join(".config"))
-            .env("PATH", self.bin())
+            .env("PATH", common::path_with(&self.bin()))
             .env_remove("RUST_LOG");
         let (transport, _) = TokioChildProcess::builder(cmd)
             .stderr(Stdio::null())
@@ -571,14 +575,7 @@ async fn gates_stop(env: &Env, session: &str) -> Value {
 
 /// The repo as a git repo with one commit, and the programs the gates run on `PATH`.
 fn gates_repo(env: &Env) {
-    for tool in ["git", "sh", "nice", "kill"] {
-        let found = ["/usr/bin", "/bin"]
-            .iter()
-            .map(|d| std::path::Path::new(d).join(tool))
-            .find(|p| p.is_file())
-            .unwrap();
-        std::os::unix::fs::symlink(found, env.bin().join(tool)).unwrap();
-    }
+    common::link_tools(&env.bin(), &["git", "sh", "nice", "kill"]);
     for args in [
         &["init", "-q"][..],
         &["add", "-A"],
@@ -598,6 +595,7 @@ fn gates_repo(env: &Env) {
             .args(args)
             .current_dir(env.repo())
             .env("HOME", env.home())
+            .env("USERPROFILE", env.home())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .status()
             .unwrap()

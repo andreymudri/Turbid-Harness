@@ -36,7 +36,8 @@ pub const MIN_TOKEN_CHARS: usize = 12;
 /// Whether a repo-relative `path` matches one of the path globs in `labels`. `vault:` and
 /// `tag:` labels never match a file path.
 pub fn is_local_only(path: &Path, labels: &[String]) -> bool {
-    let p = path.to_string_lossy();
+    // Globs are written with `/`.
+    let p = crate::platform::slashed(path);
     let p = p.strip_prefix("./").unwrap_or(&p);
     let name = path
         .file_name()
@@ -45,7 +46,11 @@ pub fn is_local_only(path: &Path, labels: &[String]) -> bool {
     labels
         .iter()
         .filter(|l| !l.starts_with("vault:") && !l.starts_with("tag:"))
-        .any(|label| glob_matches(label, p) || (!label.contains('/') && glob_matches(label, &name)))
+        // On Windows a label may be written `secrets\**`; it means the same.
+        .map(|l| crate::platform::slashed(Path::new(l)))
+        .any(|label| {
+            glob_matches(&label, p) || (!label.contains('/') && glob_matches(&label, &name))
+        })
 }
 
 /// Whether a vault note (its path in the vault and its tags) matches a `vault:<glob>` or
@@ -68,7 +73,12 @@ pub fn label_matches_vault(note_path: &str, tags: &[String], labels: &[String]) 
 /// A glob that does not compile is compared as a literal path, so a typo in a label never
 /// silently matches nothing.
 fn glob_matches(glob: &str, path: &str) -> bool {
-    match GlobBuilder::new(glob).literal_separator(true).build() {
+    match GlobBuilder::new(glob)
+        .literal_separator(true)
+        // Windows opens `Secrets/x` for `secrets/x`.
+        .case_insensitive(cfg!(windows))
+        .build()
+    {
         Ok(g) => g.compile_matcher().is_match(path),
         Err(_) => glob == path,
     }
@@ -195,7 +205,7 @@ impl FingerprintStore {
             crate::fsutil::create_private_dir(parent)?;
         }
         {
-            use std::os::unix::fs::OpenOptionsExt as _;
+            use crate::fsutil::OpenOptionsExt as _;
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -334,7 +344,6 @@ impl FingerprintStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
 
     fn labels(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| (*s).to_owned()).collect()
@@ -491,8 +500,8 @@ mod tests {
             let text = String::from_utf8_lossy(&bytes);
             assert!(!text.contains("Thursday"), "{}", p.display());
             assert!(!text.to_lowercase().contains("thursday"), "{}", p.display());
-            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{}", p.display());
+            let mode = crate::fsutil::mode_of(&std::fs::metadata(&p).unwrap());
+            assert!(mode.is_none_or(|m| m == 0o600), "{}", p.display());
         }
     }
 

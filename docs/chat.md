@@ -112,6 +112,11 @@ turn separators or `/status`.
 The first frame is drawn before the route is ready. Type at once: what you send is queued and
 goes out when Claude Code is ready.
 
+**Editing a queued message.** A message sent while Claude works shows `(queued)` until Claude
+starts on it. ↑ on an empty input takes the latest queued one back, with its images and the
+output of `!` commands: edit it and press Enter to send it again, or Ctrl+C to drop it. If Claude
+already has it, the status bar says so and nothing changes.
+
 ## Keys
 
 | Key | What it does |
@@ -127,16 +132,17 @@ goes out when Claude Code is ready.
 | Alt+, / Alt+. | narrow / widen the right column |
 | Alt+P | hide or show the right column |
 | Shift+Tab | next permission mode |
+| ↑ (empty input) | edit the latest queued message; with none queued, the previous prompt |
 | Ctrl+T | next route (Claude, each local backend) |
 | PgUp / PgDn, mouse wheel | scroll |
 | Ctrl+R | search earlier prompts (all sessions) and put one back in the input |
 | Ctrl+F | find text in the conversation: Enter older, Shift+Enter newer, Esc close |
-| Ctrl+V | paste an image from the clipboard (needs `wl-paste` or `xclip`) |
+| Ctrl+V | paste an image from the clipboard (needs `wl-paste` or `xclip`; Alt+V on Windows) |
 | `@` | attach a file: a fuzzy list of the project's files (ignores what git ignores) |
 | `/` | commands: Turbid's, then Claude Code's (built-ins, yours, plugin skills) |
 | F2 | Turbid's management screens; q, F2 or Ctrl+C come back |
-| Ctrl+Z | suspend; `fg` resumes |
-| Ctrl+G | edit the input in `$VISUAL` or `$EDITOR` (else `vi`), run through `sh` like git does; Ctrl+C there is the editor's, Ctrl+Z stops the editor and the chat together |
+| Ctrl+Z | suspend; `fg` resumes (undo on Windows) |
+| Ctrl+G | edit the input in `$VISUAL` or `$EDITOR` (else `vi`, or Notepad on Windows), run through `sh` like git does; Ctrl+C there is the editor's, Ctrl+Z stops the editor and the chat together |
 | Ctrl+K / Ctrl+Y | cut from the cursor to the end of the line / paste what was cut (Ctrl+U and Ctrl+W cut too) |
 | Ctrl+_ (or Ctrl+/) | undo the last edit of the input |
 | Ctrl+S | set the draft aside and clear the input; Ctrl+S on an empty input brings back the latest (several drafts stack) |
@@ -218,6 +224,8 @@ are not passed to a Claude launch either (switch, `/clear` or `/resume`).
 
 ## Suspending
 
+Not on Windows, where Ctrl+Z undoes the last edit of the input ([windows.md](windows.md)).
+
 Ctrl+Z (or `kill -TSTP`) gives the terminal back and stops the chat; `fg` brings it back. When
 the terminal has no job control, such as `tmux new 'turbid run'`, nothing could resume a
 stopped chat, so it does not stop and says why.
@@ -230,7 +238,7 @@ Checked on every push by the `chat-gates` CI job, in a real pseudo-terminal on a
 | Target | Limit |
 |---|---|
 | First frame (p95 of 20 launches, route preparation slowed to 2 s) | < 50 ms |
-| Key to frame while Claude streams 5,000 tokens/s (p99) | < 16 ms |
+| Key to frame while Claude streams 5,000 tokens/s (p99) | < 16 ms (< 32 ms through a Windows pseudoconsole, which adds up to 16 ms) |
 | Scroll frame over 10,000 messages (p99) | < 16 ms |
 | Resident memory holding 10,000 messages | < 60 MB |
 | Terminal restored after SIGTERM, SIGHUP, a panic and Ctrl+Z | always |

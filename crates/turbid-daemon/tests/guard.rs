@@ -9,15 +9,14 @@
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::task::JoinHandle;
 use turbid_backends::backend::{Backend, BackendError, Capabilities, Health, ModelInfo};
+use turbid_core::ipc;
+use turbid_core::ipc::{ReadHalf as OwnedReadHalf, WriteHalf as OwnedWriteHalf};
 use turbid_core::paths::Paths;
 use turbid_core::protocol::{TraceRecord, Verdict};
 use turbid_core::trace::TraceStore;
@@ -260,11 +259,13 @@ async fn messages_received(server: &MockServer) -> Vec<Request> {
 // ---------------------------------------------------------------------------------------
 // Plugins
 
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 /// Whether python3 runs. Missing, the test skips with a printed reason, except under CI
 /// (the `CI` variable set), where a missing python3 fails the test instead of passing it
 /// without checking anything.
 fn have_python() -> bool {
-    let ok = std::process::Command::new("python3")
+    let ok = std::process::Command::new(PYTHON)
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
@@ -299,9 +300,16 @@ for line in sys.stdin:
         out = dir.join(format!("{name}.out")).to_string_lossy(),
         ready = ready.to_string_lossy(),
     );
+    if cfg!(windows) {
+        // No script starts by its first line there; a `.cmd` file runs it.
+        std::fs::write(dir.join(format!("{name}.py")), src).unwrap();
+        let path = dir.join(format!("{name}.cmd"));
+        std::fs::write(&path, format!("@{PYTHON} \"%~dp0{name}.py\"\r\n")).unwrap();
+        return path.to_string_lossy().into_owned();
+    }
     let path = dir.join(name);
     std::fs::write(&path, src).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    turbid_core::fsutil::set_mode(&path, 0o755).unwrap();
     path.to_string_lossy().into_owned()
 }
 
@@ -468,7 +476,7 @@ async fn start_with(toml: &str, backends: Option<BTreeMap<String, Arc<dyn Backen
         idle_exit: None,
     }));
     let deadline = Instant::now() + WAIT;
-    while UnixStream::connect(paths.control_socket()).await.is_err() {
+    while ipc::connect(&paths.control_socket()).await.is_err() {
         assert!(Instant::now() < deadline, "daemon socket never came up");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -596,7 +604,7 @@ struct Conn {
 
 impl Conn {
     async fn open(path: &Path) -> Conn {
-        let s = UnixStream::connect(path).await.unwrap();
+        let s = ipc::connect(path).await.unwrap();
         let (r, w) = s.into_split();
         Conn {
             lines: BufReader::new(r).lines(),
@@ -1273,7 +1281,7 @@ async fn route_plugins_reorder_and_veto_and_slow_ones_are_ignored() {
     let anthropic = anthropic_mock().await;
     let extra = |plugin: &str, budget: u32| {
         format!(
-            "[plugins]\nroute = [\"{plugin}\"]\nbudget_ms = {budget}\n\n{}",
+            "[plugins]\nroute = ['{plugin}']\nbudget_ms = {budget}\n\n{}",
             route(&["auxiliary"], &["claude:haiku", "local:qwen"])
         )
     };
@@ -1353,7 +1361,7 @@ async fn a_request_plugin_rewrite_reaches_the_local_backend() {
         &anthropic.uri(),
         "",
         &format!(
-            "[plugins]\nrequest = [\"{rewrite}\"]\nbudget_ms = 3000\n\n{}",
+            "[plugins]\nrequest = ['{rewrite}']\nbudget_ms = 3000\n\n{}",
             route(&["main"], MAIN_LOCAL_FIRST)
         ),
     ))
@@ -1385,7 +1393,7 @@ async fn a_stream_end_plugin_asking_to_escalate_starts_a_cooloff() {
         &anthropic.uri(),
         "",
         &format!(
-            "[plugins]\nstream_end = [\"{escalate}\"]\nbudget_ms = 3000\n\n{}",
+            "[plugins]\nstream_end = ['{escalate}']\nbudget_ms = 3000\n\n{}",
             route(&["main"], MAIN_LOCAL_FIRST)
         ),
     ))
@@ -1398,7 +1406,7 @@ async fn a_stream_end_plugin_asking_to_escalate_starts_a_cooloff() {
     let (_, body) = p.ask("main", Some("s9"), &request("go", true)).await;
     assert_eq!(streamed_text(&body), "from claude");
     let out = dir.path().join("escalate.out");
-    assert_eq!(std::fs::read_to_string(&out).unwrap(), "ok\n");
+    assert_eq!(std::fs::read_to_string(&out).unwrap().trim_end(), "ok");
     let s = p.status().await;
     assert_eq!(s["escalations"][0]["session"], "s9", "{s}");
     let t = &p.traces(2).await[0];
@@ -1435,7 +1443,7 @@ async fn the_answer_ends_before_a_slow_stream_end_plugin_returns() {
             &anthropic.uri(),
             "",
             &format!(
-                "[plugins]\nstream_end = [\"{slow}\"]\nbudget_ms = 8000\n\n{}",
+                "[plugins]\nstream_end = ['{slow}']\nbudget_ms = 8000\n\n{}",
                 route(&["main"], MAIN_LOCAL_FIRST)
             ),
         ))
@@ -1472,7 +1480,7 @@ async fn a_slow_escalation_still_covers_the_sessions_next_request() {
         &anthropic.uri(),
         "",
         &format!(
-            "[plugins]\nstream_end = [\"{slow}\"]\nbudget_ms = 8000\n\n{}",
+            "[plugins]\nstream_end = ['{slow}']\nbudget_ms = 8000\n\n{}",
             route(&["main"], MAIN_LOCAL_FIRST)
         ),
     ))
@@ -1511,7 +1519,7 @@ async fn event_plugins_receive_every_trace() {
         &anthropic.uri(),
         "",
         &format!(
-            "[plugins]\nevent = [\"{events}\"]\n\n{}",
+            "[plugins]\nevent = ['{events}']\n\n{}",
             route(&["auxiliary"], &["local:qwen"])
         ),
     ))
@@ -1604,8 +1612,8 @@ async fn claude_served_requests_are_captured_only_when_capture_is_on() {
         .unwrap()
         .unwrap()
         .path();
-    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    let mode = turbid_core::fsutil::mode_of(&std::fs::metadata(&file).unwrap());
+    assert!(mode.is_none_or(|m| m == 0o600));
     let capture: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(capture["class"], "main");
     assert_eq!(

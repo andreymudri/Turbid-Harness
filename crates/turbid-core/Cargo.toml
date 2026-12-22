@@ -13,6 +13,7 @@ uuid.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 directories.workspace = true
+dunce.workspace = true
 globset.workspace = true
 rusqlite.workspace = true
 schemars.workspace = true
@@ -24,6 +25,12 @@ tokio.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
 tracing.workspace = true
+which.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+time.workspace = true
+filedescriptor.workspace = true
+win32job.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

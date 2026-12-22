@@ -3,10 +3,17 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use serde_json::{Value, json};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Seconds a slow fake command takes, and a limit under it that a quick one keeps: Windows takes
+/// a second to start a few programs.
+const SLEEP_S: u32 = if cfg!(windows) { 10 } else { 3 };
+const SHORT_S: u32 = if cfg!(windows) { 5 } else { 1 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_turbid");
 
@@ -26,14 +33,7 @@ impl Env {
         for d in [env.home(), env.repo(), env.bin(), env.turbid_home()] {
             std::fs::create_dir_all(d).unwrap();
         }
-        for tool in ["git", "sh", "nice", "kill", "sleep", "cat"] {
-            let found = ["/usr/bin", "/bin"]
-                .iter()
-                .map(|d| Path::new(d).join(tool))
-                .find(|p| p.is_file())
-                .unwrap_or_else(|| panic!("{tool} not found"));
-            std::os::unix::fs::symlink(found, env.bin().join(tool)).unwrap();
-        }
+        common::link_tools(&env.bin(), &["git", "sh", "nice", "kill", "sleep", "cat"]);
         env.write_user_config("");
         env.file("pyproject.toml", "[project]\nname = \"x\"\n");
         env.file("app/a.py", "import os\n\ndef f():\n    return 1\n");
@@ -91,10 +91,8 @@ impl Env {
         std::fs::write(self.dir.path().join(name), "").unwrap();
     }
     fn script(&self, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let p = self.bin().join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::script(&p, &format!("#!/bin/sh\n{body}\n"));
     }
     fn git(&self, args: &[&str]) {
         let ok = Command::new("git")
@@ -109,6 +107,7 @@ impl Env {
             .args(args)
             .current_dir(self.repo())
             .env("HOME", self.home())
+            .env("USERPROFILE", self.home())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .status()
             .unwrap()
@@ -123,7 +122,8 @@ impl Env {
             .current_dir(self.repo())
             .env("TURBID_HOME", self.turbid_home())
             .env("HOME", self.home())
-            .env("PATH", self.bin())
+            .env("USERPROFILE", self.home())
+            .env("PATH", common::path_with(&self.bin()))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("TURBID_TASK")
             .env_remove("RUST_LOG")
@@ -415,7 +415,11 @@ fn a_slow_lint_only_warns() {
 #[test]
 fn a_missing_tool_is_named_once_per_session() {
     let env = Env::new();
-    std::fs::remove_file(env.bin().join("ruff")).unwrap();
+    std::fs::remove_file(
+        env.bin()
+            .join(format!("ruff{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .unwrap();
     let out = env.tool(
         "post-tool",
         "s1",
@@ -467,7 +471,8 @@ impl Env {
             .current_dir(self.repo())
             .env("TURBID_HOME", self.turbid_home())
             .env("HOME", self.home())
-            .env("PATH", self.bin())
+            .env("USERPROFILE", self.home())
+            .env("PATH", common::path_with(&self.bin()))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("TURBID_TASK")
             .env_remove("TURBID_GATES")
@@ -478,7 +483,7 @@ impl Env {
             String::from_utf8(out.stdout).unwrap(),
         )
     }
-    /// A fake test command counting its runs in `test_runs`: it sleeps 3 s while `test_sleep`
+    /// A fake test command counting its runs in `test_runs`: it sleeps while `test_sleep`
     /// exists; while `test_out` exists it prints it and fails, else it fails while `test_fail`
     /// exists.
     fn fake_tests(&self, extra: &str) {
@@ -487,7 +492,7 @@ impl Env {
             "faketest",
             &format!(
                 "echo run >> {d}/test_runs\n\
-                 if [ -f {d}/test_sleep ]; then sleep 3; fi\n\
+                 if [ -f {d}/test_sleep ]; then sleep {SLEEP_S}; fi\n\
                  if [ -f {d}/test_out ]; then cat {d}/test_out; exit 1; fi\n\
                  if [ -f {d}/test_fail ]; then echo 'FAILED tests/test_a.py::test_f'; exit 1; fi\n\
                  echo '1 passed'"
@@ -696,10 +701,14 @@ fn stop_names_skipped_tools_once() {
 fn a_held_lock_releases_with_a_warning() {
     let env = Env::new();
     env.fake_tests("stop_timeout_s = 1");
-    let repo = std::fs::canonicalize(env.repo()).unwrap();
+    let repo = turbid_core::fsutil::canonicalize(env.repo()).unwrap();
     let key = turbid_core::gates::repo_key(&repo.display().to_string());
     std::fs::create_dir_all(env.data().join("gates")).unwrap();
-    std::fs::write(env.data().join(format!("gates/{key}.lock")), "1").unwrap();
+    std::fs::write(
+        env.data().join(format!("gates/{key}.lock")),
+        std::process::id().to_string(),
+    )
+    .unwrap();
     env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
     env.flag("test_fail");
     let out = env.stop("s1");
@@ -765,8 +774,9 @@ impl Env {
             .current_dir(self.repo())
             .env("TURBID_HOME", self.turbid_home())
             .env("HOME", self.home())
+            .env("USERPROFILE", self.home())
             .env("XDG_CONFIG_HOME", self.home().join(".config"))
-            .env("PATH", self.bin())
+            .env("PATH", common::path_with(&self.bin()))
             .env("NO_COLOR", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("TURBID_GATES")
@@ -917,10 +927,10 @@ fn a_stop_with_no_changes_runs_no_tests() {
 #[test]
 fn a_lock_left_by_a_dead_hook_is_taken() {
     let env = Env::new();
-    env.fake_tests("stop_timeout_s = 1");
-    let repo = std::fs::canonicalize(env.repo()).unwrap();
+    env.fake_tests(&format!("stop_timeout_s = {SHORT_S}"));
+    let repo = turbid_core::fsutil::canonicalize(env.repo()).unwrap();
     let key = turbid_core::gates::repo_key(&repo.display().to_string());
-    let mut gone = Command::new("true").spawn().unwrap();
+    let mut gone = Command::new("git").arg("version").spawn().unwrap();
     gone.wait().unwrap();
     std::fs::create_dir_all(env.data().join("gates")).unwrap();
     std::fs::write(
@@ -1108,7 +1118,7 @@ fn a_bash_call_after_the_baseline_runs_nothing() {
 #[test]
 fn a_timed_out_baseline_command_blocks_and_a_later_session_retries_it() {
     let env = Env::new();
-    env.fake_tests("stop_timeout_s = 1");
+    env.fake_tests(&format!("stop_timeout_s = {SHORT_S}"));
     env.test_out("FAILED tests/test_a.py::test_old - assert 1\n");
     env.flag("test_sleep");
     let out = env.bash("s1", "ls");
@@ -1301,6 +1311,7 @@ fn the_already_failing_note_counts_only_old_lines() {
     assert!(message(&out).contains("test_b.py::test_leap"), "{out}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_bash_call_that_changes_nothing_leaves_the_state_alone() {
     let env = Env::new();
@@ -1354,8 +1365,8 @@ fn unknown_failures_keep_the_suite_running_at_every_stop() {
 #[test]
 fn a_baseline_does_not_wait_for_another_hooks_stop_lock() {
     let env = Env::new();
-    env.fake_tests("stop_timeout_s = 2");
-    let repo = std::fs::canonicalize(env.repo()).unwrap();
+    env.fake_tests(&format!("stop_timeout_s = {}", 2 * SHORT_S));
+    let repo = turbid_core::fsutil::canonicalize(env.repo()).unwrap();
     let key = turbid_core::gates::repo_key(&repo.display().to_string());
     // A live process holds the repo's Stop lock (another session's Stop, or `gates check`).
     let mut holder = Command::new("sleep").arg("30").spawn().unwrap();

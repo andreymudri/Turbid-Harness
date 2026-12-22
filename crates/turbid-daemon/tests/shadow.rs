@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::task::JoinHandle;
 use turbid_backends::gpu::{GpuProbe, GpuSnapshot};
+use turbid_core::ipc;
+use turbid_core::ipc::{ReadHalf as OwnedReadHalf, WriteHalf as OwnedWriteHalf};
 use turbid_core::paths::Paths;
 use turbid_core::probe::{Scorecard, ScorecardStore};
 use turbid_core::protocol::{TraceRecord, Verdict};
@@ -269,7 +269,7 @@ async fn start(setup: Setup, prep: impl FnOnce(&Paths)) -> Daemon {
         idle_exit: None,
     }));
     let deadline = Instant::now() + WAIT;
-    while UnixStream::connect(paths.control_socket()).await.is_err() {
+    while ipc::connect(&paths.control_socket()).await.is_err() {
         assert!(Instant::now() < deadline, "daemon socket never came up");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -307,7 +307,7 @@ struct Conn {
 
 impl Conn {
     async fn open(path: &Path) -> Conn {
-        let s = UnixStream::connect(path).await.unwrap();
+        let s = ipc::connect(path).await.unwrap();
         let (r, w) = s.into_split();
         Conn {
             lines: BufReader::new(r).lines(),

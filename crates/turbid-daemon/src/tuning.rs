@@ -216,7 +216,6 @@ pub(crate) async fn decide(
 /// Writes a config file atomically: the user file 0600 (creating its folder), a repo file
 /// keeping its mode (0644 when new).
 fn write_config(file: &Path, text: &str, target: ProposalTarget) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     match target {
         ProposalTarget::User => {
             if let Some(parent) = file.parent() {
@@ -229,7 +228,7 @@ fn write_config(file: &Path, text: &str, target: ProposalTarget) -> anyhow::Resu
             )
         }
         ProposalTarget::Repo => {
-            let mode = std::fs::metadata(file).map_or(0o644, |m| m.permissions().mode() & 0o777);
+            let mode = turbid_core::fsutil::mode_to_keep(file);
             turbid_core::fsutil::write_atomic(file, text.as_bytes(), mode)?;
             turbid_core::fsutil::set_mode(file, mode)
         }

@@ -13,9 +13,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::task::JoinHandle;
+use turbid_core::ipc;
+use turbid_core::ipc::{ReadHalf as OwnedReadHalf, WriteHalf as OwnedWriteHalf};
 use turbid_core::paths::Paths;
 use turbid_core::privacy::FingerprintStore;
 use turbid_core::probe::{Scorecard, ScorecardStore};
@@ -347,7 +347,7 @@ async fn start(setup: &Setup, prep: impl FnOnce(&Paths)) -> Proxy {
         idle_exit: None,
     }));
     let deadline = Instant::now() + WAIT;
-    while UnixStream::connect(paths.control_socket()).await.is_err() {
+    while ipc::connect(&paths.control_socket()).await.is_err() {
         assert!(Instant::now() < deadline, "daemon socket never came up");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -446,7 +446,7 @@ struct Conn {
 
 impl Conn {
     async fn open(path: &Path) -> Conn {
-        let s = UnixStream::connect(path).await.unwrap();
+        let s = ipc::connect(path).await.unwrap();
         let (r, w) = s.into_split();
         Conn {
             lines: BufReader::new(r).lines(),
@@ -1406,7 +1406,7 @@ async fn the_proxy_refuses_a_non_loopback_address() {
         idle_exit: None,
     }));
     let deadline = Instant::now() + WAIT;
-    while UnixStream::connect(paths.control_socket()).await.is_err() {
+    while ipc::connect(&paths.control_socket()).await.is_err() {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -2110,9 +2110,11 @@ async fn pins_are_saved_for_a_daemon_restart() {
     assert!(r.get("error").is_none(), "{r}");
     let file = p.paths.data_dir.join("pins.json");
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "pins.json names sessions: it must be private");
+        let mode = turbid_core::fsutil::mode_of(&std::fs::metadata(&file).unwrap());
+        assert!(
+            mode.is_none_or(|m| m == 0o600),
+            "pins.json names sessions: it must be private"
+        );
     }
     let saved = std::fs::read_to_string(&file).unwrap();
     assert!(
