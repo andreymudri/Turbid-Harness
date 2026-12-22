@@ -53,7 +53,12 @@ pub enum Kind {
         queued: bool,
         /// It was queued for a route that never came: it was not sent anywhere.
         dropped: bool,
+        /// Claude Code has it, behind the turn it is on.
+        waiting: bool,
     },
+    /// A message (or its separator) taken back to edit: not drawn. Its place stays, so the
+    /// indexes of the blocks after it hold.
+    TakenBack,
     Assistant {
         text: String,
         streaming: bool,
@@ -364,9 +369,15 @@ impl Transcript {
             if !open {
                 continue;
             }
+            // One waiting behind the cut turn is sent again to the next child.
             let queued = (i + 1..n)
                 .take_while(|&j| !matches!(self.blocks[j].kind, Kind::Turn(_)))
-                .any(|j| matches!(self.blocks[j].kind, Kind::User { queued: true, .. }));
+                .any(|j| {
+                    matches!(
+                        self.blocks[j].kind,
+                        Kind::User { queued: true, .. } | Kind::User { waiting: true, .. }
+                    )
+                });
             if queued_too || !queued {
                 if let Kind::Turn(t) = &mut self.blocks[i].kind {
                     t.abandoned = true;
@@ -695,6 +706,48 @@ impl Transcript {
         }
     }
 
+    /// Whether user block `i` waits behind the turn Claude is on.
+    pub fn set_waiting(&mut self, i: usize, on: bool) {
+        if let Some(b) = self.blocks.get_mut(i)
+            && let Kind::User { waiting, .. } = &mut b.kind
+            && *waiting != on
+        {
+            *waiting = on;
+            b.touch();
+        }
+    }
+
+    /// User block `i` was taken back before Claude got it: it and its separator go away, and
+    /// what came after belongs to the turn before.
+    pub fn take_back(&mut self, i: usize) {
+        let Some(b) = self.blocks.get_mut(i) else {
+            return;
+        };
+        if !matches!(b.kind, Kind::User { .. }) {
+            return;
+        }
+        let turn = b.turn;
+        b.kind = Kind::TakenBack;
+        b.touch();
+        if let Some(sep) = i.checked_sub(1).and_then(|p| self.blocks.get_mut(p))
+            && let Kind::Turn(t) = &mut sep.kind
+        {
+            // Why the turn began here (a route switch) is said by the next one.
+            let note = t.note.take();
+            self.note = self.note.take().or(note);
+            sep.kind = Kind::TakenBack;
+            sep.touch();
+        }
+        for b in &mut self.blocks {
+            if b.turn == turn {
+                b.turn = turn.saturating_sub(1);
+            }
+        }
+        if self.turns == turn {
+            self.turns = turn.saturating_sub(1);
+        }
+    }
+
     /// How the blocks are drawn right now: folds, tool groups and single blocks, in order.
     pub fn units(&self) -> Vec<Unit> {
         let n = self.blocks.len();
@@ -726,7 +779,7 @@ impl Transcript {
                     while j < n && self.blocks[j].turn == b.turn {
                         match self.blocks[j].kind {
                             Kind::Tool(_) => last = j,
-                            Kind::Thinking { .. } => {}
+                            Kind::Thinking { .. } | Kind::TakenBack => {}
                             _ => break,
                         }
                         j += 1;
@@ -743,6 +796,7 @@ impl Transcript {
                 }
                 // Thinking lives in the right column unless every detail is shown.
                 Kind::Thinking { .. } if !self.detail => i += 1,
+                Kind::TakenBack => i += 1,
                 _ => {
                     out.push(Unit::Block(i));
                     i += 1;
@@ -1026,7 +1080,7 @@ fn rail(kind: &Kind, local: bool, theme: &ChatTheme) -> Option<(&'static str, St
         Kind::Tool(t) if t.status == ToolStatus::Asking => Some(("◆ ", theme.base.warn)),
         Kind::Tool(t) if matches!(t.name.as_str(), "Task" | "Agent") => Some(("◇ ", side)),
         Kind::Tool(_) => Some(("┃ ", side)),
-        Kind::Turn(_) | Kind::Notice { .. } | Kind::Unsupported { .. } => None,
+        Kind::Turn(_) | Kind::Notice { .. } | Kind::Unsupported { .. } | Kind::TakenBack => None,
     }
 }
 
@@ -1085,7 +1139,11 @@ fn group_line(
         let mut label = tool_label(&t.name);
         if let Some(c) = &t.change {
             let file = tool_arg(&t.name, &t.input);
-            let file = file.rsplit('/').next().unwrap_or_default().to_owned();
+            let file = file
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
             let (a, d) = c.stats();
             label = format!("{label} {file} +{a} −{d}");
         }
@@ -1250,11 +1308,18 @@ fn block_lines<'b>(
     }
 }
 
+/// A tool that runs commands: Claude Code has `PowerShell` too on Windows.
+pub fn is_shell(tool: &str) -> bool {
+    matches!(tool, "Bash" | "PowerShell")
+}
+
 /// One-line summary of a tool's input: the command, path, pattern or description.
 pub fn tool_arg(name: &str, input: &Value) -> String {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
     let arg = match name {
-        "Bash" => s("command").map(|c| c.lines().next().unwrap_or_default().to_owned()),
+        "Bash" | "PowerShell" => {
+            s("command").map(|c| c.lines().next().unwrap_or_default().to_owned())
+        }
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
             s("file_path").or(s("notebook_path")).map(str::to_owned)
         }
@@ -1419,12 +1484,13 @@ fn draw(
             images,
             queued,
             dropped,
+            waiting,
         } => {
             let mut pieces = vec![Piece::new(text.clone(), theme.user)];
             for i in 0..*images {
                 pieces.push(Piece::new(format!(" [image {}]", i + 1), base.dim));
             }
-            if *queued {
+            if *queued || *waiting {
                 pieces.push(Piece::new("  (queued)", base.dim));
             }
             if *dropped {
@@ -1459,6 +1525,7 @@ fn draw(
             lines
         }
         Kind::Turn(t) => vec![turn_line(t, width, theme)],
+        Kind::TakenBack => Vec::new(),
         Kind::Thinking { text } => {
             if detail {
                 wrap(
@@ -1525,7 +1592,7 @@ fn draw_tool(
         .get("description")
         .and_then(Value::as_str)
         .filter(|d| !d.trim().is_empty());
-    let cmd = (t.name == "Bash")
+    let cmd = is_shell(&t.name)
         .then(|| t.input.get("command").and_then(Value::as_str))
         .flatten();
     let mut out = Vec::new();
@@ -1779,6 +1846,7 @@ mod tests {
             images: 0,
             queued: false,
             dropped: false,
+            waiting: false,
         });
         t.on_stream(
             None,
@@ -1847,6 +1915,7 @@ mod tests {
             images: 0,
             queued: false,
             dropped: false,
+            waiting: false,
         });
         t.push(Kind::Assistant {
             text: "a".into(),

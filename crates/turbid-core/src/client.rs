@@ -5,6 +5,7 @@
 //! connection open and forwards events until the daemon hangs up.
 
 use crate::incident::{Incident, IncidentState};
+use crate::ipc::{ReadHalf, WriteHalf};
 use crate::probe::Scorecard;
 use crate::protocol::{
     Event, Hello, InferRequest, InferResponse, Inference, Method, PROTOCOL_VERSION, RpcErrorCode,
@@ -18,8 +19,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub struct ControlClient {
     pub socket: PathBuf,
@@ -36,8 +35,24 @@ pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the daemon may take to answer a quick request such as `status`.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Refuses a socket that another user owns. On Windows [`crate::ipc::connect`] itself checks who
+/// answers.
+#[cfg(unix)]
+pub fn verify_socket(socket: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    match std::fs::metadata(socket) {
+        Ok(meta) => check_socket_owner(socket, meta.uid(), own_uid()),
+        Err(_) => Ok(()),
+    }
+}
+#[cfg(windows)]
+pub fn verify_socket(_socket: &std::path::Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
 /// The uid this client runs as: the owner of its data directory, else of `$HOME`. `None`
 /// when neither exists.
+#[cfg(unix)]
 fn own_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt as _;
     let data = crate::paths::Paths::resolve().ok().map(|p| p.data_dir);
@@ -50,6 +65,7 @@ fn own_uid() -> Option<u32> {
 }
 
 /// Refuses a socket that another user owns: talking to it would hand them every request.
+#[cfg(unix)]
 fn check_socket_owner(socket: &std::path::Path, owner: u32, me: Option<u32>) -> anyhow::Result<()> {
     match me {
         Some(me) if me != owner => anyhow::bail!(
@@ -72,8 +88,8 @@ pub fn token_hash(token: &str) -> String {
 
 /// One open, greeted connection to the daemon.
 struct Conn {
-    lines: Lines<BufReader<OwnedReadHalf>>,
-    writer: OwnedWriteHalf,
+    lines: Lines<BufReader<ReadHalf>>,
+    writer: WriteHalf,
 }
 
 impl ControlClient {
@@ -295,11 +311,8 @@ impl ControlClient {
     }
 
     async fn open_inner(&self) -> anyhow::Result<Conn> {
-        if let Ok(meta) = std::fs::metadata(&self.socket) {
-            use std::os::unix::fs::MetadataExt as _;
-            check_socket_owner(&self.socket, meta.uid(), own_uid())?;
-        }
-        let stream = UnixStream::connect(&self.socket).await.map_err(|_| {
+        verify_socket(&self.socket)?;
+        let stream = crate::ipc::connect(&self.socket).await.map_err(|_| {
             anyhow::anyhow!(
                 "no turbid daemon on {}; start one with `turbid daemon` or `turbid run`",
                 self.socket.display()
@@ -450,6 +463,7 @@ impl std::error::Error for RpcFailure {}
 mod tests {
     use super::*;
     use crate::config::{AuthMode, Features, Mode};
+    use crate::ipc::Listener as UnixListener;
     use crate::protocol::{
         EventEnvelope, Hello, Method, PROTOCOL_VERSION, RpcError, RpcRequest, RpcResponse,
         ServerMessage, Verdict,
@@ -457,7 +471,6 @@ mod tests {
     use crate::types::{Priority, RequestClass};
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixListener;
 
     /// What the fake daemon does with one request: the messages it writes back, and whether
     /// it then hangs up.
@@ -625,6 +638,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn socket_owned_by_another_user_is_refused() {
         let f = fake(PROTOCOL_VERSION, Arc::new(|_| (vec![], false)));
@@ -642,6 +656,7 @@ mod tests {
         assert!(f.seen.lock().unwrap().is_empty(), "the client talked to it");
     }
 
+    #[cfg(unix)]
     #[test]
     fn owner_check_compares_uids() {
         let p = std::path::Path::new("/run/turbid.sock");
@@ -981,7 +996,7 @@ mod tests {
                 },
                 Method::SetLive {
                     key: format!("proxy.tokens.{hash}"),
-                    value: serde_json::json!("/work/repo")
+                    value: serde_json::json!(std::path::absolute("/work/repo").unwrap())
                 },
                 Method::SetLive {
                     key: format!("proxy.tokens.{hash}"),

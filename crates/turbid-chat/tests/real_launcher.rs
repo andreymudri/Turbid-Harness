@@ -15,7 +15,7 @@ use std::time::Duration;
 const LIMIT: Duration = Duration::from_secs(20);
 
 fn turbid() -> PathBuf {
-    let p = common::harness().with_file_name("turbid");
+    let p = common::harness().with_file_name(format!("turbid{}", std::env::consts::EXE_SUFFIX));
     assert!(
         p.exists(),
         "{} is missing: build it with `cargo build [--release] -p turbid-cli`",
@@ -99,13 +99,21 @@ fn turbid_run_never_sends_a_local_conversation_to_claude() {
     let vars = vec![
         ("TURBID_HOME", env(&t)),
         ("HOME", env(&home.path().join("home"))),
+        ("USERPROFILE", env(&home.path().join("home"))),
         ("XDG_CONFIG_HOME", env(&home.path().join("home/.config"))),
         ("TURBID_CLAUDE_BIN", env(&common::fake_claude())),
         ("FAKE_CLAUDE_SCENARIO", env(&scenario)),
         ("FAKE_CLAUDE_LOG", env(&log)),
         ("FAKE_CLAUDE_STATE", env(home.path())),
         ("NO_COLOR", "1".to_owned()),
-        ("PATH", "/usr/bin:/bin".to_owned()),
+        (
+            "PATH",
+            if cfg!(windows) {
+                std::env::var("PATH").unwrap()
+            } else {
+                "/usr/bin:/bin".to_owned()
+            },
+        ),
     ];
     let program = turbid().display().to_string();
     let mut p = Pty::spawn(Opts {
@@ -128,7 +136,7 @@ fn turbid_run_never_sends_a_local_conversation_to_claude() {
     p.drain(Duration::from_millis(800));
     p.send(b"hello claude\r");
     p.drain(Duration::from_millis(800));
-    p.signal("TERM");
+    p.end();
     p.wait_exit(LIMIT);
 
     let mut stop = std::process::Command::new(turbid());

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -26,7 +26,12 @@ ignore = "0.4.35"
 listenfd = "1.0.2"
 regex = "1.13.2"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
+getrandom = "0.4"
 which = "8.0.7"
+dunce = "1.0.5"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+filedescriptor = "0.8.3"
+win32job = "2"
 base64 = "0.22"
 nucleo-matcher = "0.3"
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -60,6 +65,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 insta = "1.49.0"
 proptest = "1"
 portable-pty = "0.9"
+vt100 = "0.16"
 tempfile = "3"
 wiremock = "0.6.5"
 

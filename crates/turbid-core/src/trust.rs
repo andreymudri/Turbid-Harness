@@ -20,7 +20,7 @@ impl TrustStore {
     }
     /// True when `repo_file`'s current content hash matches the recorded one.
     pub fn is_trusted(&self, repo_file: &Path) -> anyhow::Result<bool> {
-        let Ok(canon) = std::fs::canonicalize(repo_file) else {
+        let Ok(canon) = crate::fsutil::canonicalize(repo_file) else {
             return Ok(false);
         };
         let map = self.load()?;
@@ -34,7 +34,7 @@ impl TrustStore {
     }
     /// Record the file's current [`fingerprint`].
     pub fn trust(&self, repo_file: &Path) -> anyhow::Result<()> {
-        let canon = std::fs::canonicalize(repo_file).with_context(|| {
+        let canon = crate::fsutil::canonicalize(repo_file).with_context(|| {
             format!(
                 "could not find {}; check the path of the repo config to trust",
                 repo_file.display()
@@ -46,7 +46,8 @@ impl TrustStore {
         self.save(&map)
     }
     pub fn revoke(&self, repo_file: &Path) -> anyhow::Result<()> {
-        let path = std::fs::canonicalize(repo_file).unwrap_or_else(|_| repo_file.to_path_buf());
+        let path =
+            crate::fsutil::canonicalize(repo_file).unwrap_or_else(|_| repo_file.to_path_buf());
         let mut map = self.load()?;
         if map.remove(&key(&path)).is_some() {
             self.save(&map)?;
@@ -125,7 +126,7 @@ fn repo_manifests(repo_dir: &Path, repo_bytes: &[u8]) -> BTreeMap<PathBuf, Vec<u
         return out;
     };
     let repo_dir = normalize(repo_dir);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::platform::home_dir();
     for entry in entries.iter().filter_map(toml::Value::as_str) {
         let path = match (entry.strip_prefix("~/"), &home) {
             (Some(rest), Some(home)) => home.join(rest),
@@ -233,7 +234,7 @@ mod tests {
 
         let map: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&std::fs::read_to_string(&store.file).unwrap()).unwrap();
-        let canon = std::fs::canonicalize(&file).unwrap();
+        let canon = crate::fsutil::canonicalize(&file).unwrap();
         assert_eq!(
             map.get(canon.to_str().unwrap()),
             Some(&hash_file(&file).unwrap())
@@ -255,15 +256,14 @@ mod tests {
 
     #[test]
     fn trust_store_is_private() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mode = |p: &Path| crate::fsutil::mode_of(&std::fs::metadata(p).unwrap());
         let dir = tempfile::tempdir().unwrap();
         let store = TrustStore::new(&dir.path().join("data/trust.json"));
         let file = dir.path().join(".turbid.toml");
         std::fs::write(&file, "x").unwrap();
         store.trust(&file).unwrap();
-        assert_eq!(mode(&store.file), 0o600);
-        assert_eq!(mode(&dir.path().join("data")), 0o700);
+        assert!(mode(&store.file).is_none_or(|m| m == 0o600));
+        assert!(mode(&dir.path().join("data")).is_none_or(|m| m == 0o700));
     }
 
     #[test]

@@ -93,9 +93,7 @@ pub async fn launch(
 ) -> anyhow::Result<Launched> {
     let p = prepared(ctx, args, req, false).await?;
     let mut spec = p.launch_spec(&ctx.cwd);
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(std::path::PathBuf::from);
+    let home = turbid_core::platform::home_dir();
     let (args, skipped) = add_dir_args(&ctx.cwd, home.as_deref(), &req.add_dirs);
     spec.args.extend(args);
     let Prepared {
@@ -153,7 +151,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
     let resume = resume_arg(&args.claude_args);
     let routes = routes(&ctx, &args);
     let local_only = args.local.is_some();
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    let home = turbid_core::platform::home_dir();
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
     // With neither, there is no knowing where Claude Code keeps sessions: list none rather
     // than a relative `.claude` in the project.
@@ -161,7 +159,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         (None, None) => std::path::PathBuf::new(),
         _ => turbid_chat::sessions::project_dir(
             &turbid_chat::sessions::claude_dir(
-                std::path::Path::new(home.as_deref().unwrap_or_default()),
+                home.as_deref().unwrap_or(std::path::Path::new("")),
                 config_dir.as_deref(),
             ),
             &ctx.cwd,

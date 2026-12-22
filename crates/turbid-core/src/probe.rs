@@ -501,7 +501,6 @@ pub(crate) fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
 
     fn text(t: &str) -> Value {
         json!({"type": "message", "role": "assistant", "content": [{"type": "text", "text": t}]})
@@ -705,8 +704,8 @@ mod tests {
                 .passes(RequestClass::Auxiliary)
         );
 
-        let mode = std::fs::metadata(&store.path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let mode = crate::fsutil::mode_of(&std::fs::metadata(&store.path).unwrap());
+        assert!(mode.is_none_or(|m| m == 0o600));
     }
 
     #[test]

@@ -323,6 +323,7 @@ async fn summarizing_a_local_only_file_withholds_the_summary_by_default() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn summarizing_a_local_only_file_by_another_path_is_withheld_too() {
     let f = fixture();

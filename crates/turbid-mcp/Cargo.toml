@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 toml.workspace = true
 turbid-core.workspace = true
+which.workspace = true
 turbid-agents.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

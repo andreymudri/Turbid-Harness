@@ -105,7 +105,7 @@ complete plugin in Python 3 for the `route` and `event` hooks:
 - `event`: writes one line per trace to stderr, which ends up in the daemon log.
 - Any other call gets a JSON-RPC `-32601` error, which the daemon ignores.
 
-To use it:
+To use it (on Windows, through a `.cmd` file: see [windows.md](windows.md#not-on-windows)):
 
 ```sh
 mkdir -p ~/.config/turbid/plugins

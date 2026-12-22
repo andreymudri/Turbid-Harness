@@ -32,7 +32,7 @@ fn text_of(k: &Kind) -> Option<String> {
             t.output.as_ref().map(|o| o.0.as_str()).unwrap_or_default()
         )),
         Kind::Unsupported { kind } => Some(kind.clone()),
-        Kind::Turn(_) => None,
+        Kind::Turn(_) | Kind::TakenBack => None,
     }
 }
 

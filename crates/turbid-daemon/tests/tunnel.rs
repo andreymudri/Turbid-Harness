@@ -4,7 +4,9 @@
 // Test helpers outside `#[test]` fns fail loudly on setup errors, as the tests themselves do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::os::unix::fs::PermissionsExt as _;
+#[path = "../../turbid-cli/tests/common/mod.rs"]
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -37,9 +39,7 @@ esac
 "#,
         log = log.display()
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    script
+    common::script(&script, &body)
 }
 
 async fn wait_for(mut pred: impl FnMut() -> bool, what: &str) {
@@ -53,6 +53,7 @@ async fn wait_for(mut pred: impl FnMut() -> bool, what: &str) {
     }
 }
 
+#[cfg(unix)]
 fn pids(pidfile: &Path) -> Vec<u32> {
     std::fs::read_to_string(pidfile)
         .unwrap_or_default()
@@ -61,6 +62,7 @@ fn pids(pidfile: &Path) -> Vec<u32> {
         .collect()
 }
 
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
     // A killed child stays a zombie until reaped; count that as gone.
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -132,6 +134,8 @@ async fn a_failing_ssh_reports_its_error_and_restarts() {
     );
 }
 
+// Its ssh listens with python3, and is found in /proc.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_listening_forward_is_up_and_drop_stops_ssh() {
     let dir = tempfile::tempdir().unwrap();
@@ -201,13 +205,10 @@ fn kill_stale_kills_only_listed_ssh_forwards() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("argv.log");
     // Not exec'd, so the shell's command line still names the ssh script.
-    let ssh = dir.path().join("ssh");
-    std::fs::write(
-        &ssh,
-        format!("#!/bin/sh\necho \"$@\" >> {}\nsleep 60\n", log.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ssh = common::script(
+        &dir.path().join("ssh"),
+        &format!("#!/bin/sh\necho \"$@\" >> {}\nsleep 60\n", log.display()),
+    );
     let mut ours = std::process::Command::new(&ssh)
         .args(["-N", "-L", "127.0.0.1:1:127.0.0.1:2", "dgx"])
         .stdout(std::process::Stdio::null())
@@ -228,9 +229,7 @@ fn kill_stale_kills_only_listed_ssh_forwards() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let lookalike = dir.path().join("sleeper");
-    std::fs::write(&lookalike, "#!/bin/sh\nsleep 60\n").unwrap();
-    std::fs::set_permissions(&lookalike, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let lookalike = common::script(&dir.path().join("sleeper"), "#!/bin/sh\nsleep 60\n");
     let not_ssh = std::process::Command::new(&lookalike)
         .args(["-L", "127.0.0.1:1:127.0.0.1:2"])
         .stdout(std::process::Stdio::null())

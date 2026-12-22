@@ -140,6 +140,7 @@ fn a_recorded_turn_builds_the_transcript_and_asks_for_permission() {
             Kind::Tool(t) => format!("tool:{}:{:?}", t.name, t.status),
             Kind::Notice { text, .. } => format!("notice:{text}"),
             Kind::Thinking { .. } => "thinking".into(),
+            Kind::TakenBack => "taken back".into(),
             Kind::Unsupported { kind } => format!("unsupported:{kind}"),
             Kind::Turn(t) => format!("turn:{}:{}:{}", t.n, t.label, t.duration_ms.is_some()),
         })

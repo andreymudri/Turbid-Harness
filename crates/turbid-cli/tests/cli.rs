@@ -5,6 +5,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+use common::system_tool;
+
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -16,6 +19,12 @@ use turbid_core::types::RequestClass;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+/// Ends a process by its pid; Git's `kill` knows only its own programs.
+const KILL: &str = if cfg!(windows) {
+    "taskkill //F //PID"
+} else {
+    "kill -9"
+};
 const BIN: &str = env!("CARGO_BIN_EXE_turbid");
 
 struct Env {
@@ -61,11 +70,8 @@ impl Env {
     }
     /// Writes an executable shell script into the private `bin` folder on PATH.
     fn script(&self, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = self.bin().join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p
+        common::script(&p, &format!("#!/bin/sh\n{body}\n"))
     }
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(BIN);
@@ -73,8 +79,9 @@ impl Env {
             .current_dir(self.work())
             .env("TURBID_HOME", self.turbid_home())
             .env("HOME", self.home())
+            .env("USERPROFILE", self.home())
             .env("XDG_CONFIG_HOME", self.home().join(".config"))
-            .env("PATH", self.bin())
+            .env("PATH", common::path_with(&self.bin()))
             .env("NO_COLOR", "1")
             .env_remove("RUST_LOG")
             .env_remove("TURBID_CLAUDE_BIN")
@@ -661,12 +668,12 @@ fn run_dry_run_prints_argv_and_files() {
     let first = out.lines().next().unwrap();
     // Each launch has its own files: `mcp-<id>.json` and `settings-<id>.json`.
     let words: Vec<&str> = first.split(' ').collect();
-    assert_eq!(words[0], claude.display().to_string(), "{out}");
+    assert_eq!(words[0], common::printed(&claude), "{out}");
     assert_eq!(words[1], "--mcp-config", "{out}");
     assert_eq!(words[3], "--settings", "{out}");
     assert_eq!(words[5], "--append-system-prompt", "{out}");
-    let mcp = std::path::PathBuf::from(words[2]);
-    let settings = std::path::PathBuf::from(words[4]);
+    let mcp = std::path::PathBuf::from(words[2].trim_matches('\''));
+    let settings = std::path::PathBuf::from(words[4].trim_matches('\''));
     for (p, prefix) in [(&mcp, "mcp-"), (&settings, "settings-")] {
         assert_eq!(p.parent(), Some(runtime.as_path()), "{out}");
         let name = p.file_name().unwrap().to_string_lossy();
@@ -685,7 +692,7 @@ fn run_dry_run_prints_argv_and_files() {
     assert!(
         out.contains(&format!(
             "' --plugin-dir {} --version\n",
-            plugin_dir.display()
+            common::printed(&plugin_dir)
         )),
         "{out}"
     );
@@ -709,7 +716,7 @@ fn run_claude_ui_dry_run_matches_run() {
         .ok();
     // The launch files carry a fresh id each time.
     let ids = |s: &str| {
-        let mut out = s.to_owned();
+        let mut out = s.replace('\\', "/");
         for prefix in ["/mcp-", "/settings-"] {
             let mut from = 0;
             while let Some(at) = out[from..].find(prefix) {
@@ -759,7 +766,7 @@ fn run_honours_turbid_claude_bin_and_reports_a_missing_claude() {
         .env("TURBID_CLAUDE_BIN", &other)
         .output()
         .unwrap());
-    assert!(out.ok().starts_with(&other.display().to_string()));
+    assert!(out.ok().starts_with(&common::printed(&other)));
 
     let out = Out(env
         .cmd(&["run", "--dry-run"])
@@ -814,7 +821,7 @@ async fn run_uses_a_running_daemon_and_propagates_the_exit_code() {
         serde_json::from_str(&std::fs::read_to_string(copies.join("settings")).unwrap()).unwrap();
     assert_eq!(
         settings,
-        json!({"statusLine": {"type": "command", "command": format!("{BIN} statusline")}})
+        json!({"statusLine": {"type": "command", "command": format!("{} statusline", common::sh_path(Path::new(BIN)))}})
     );
     assert_eq!(lines[4], "--append-system-prompt");
     assert_eq!(&lines[lines.len() - 2..], ["--resume", "abc"]);
@@ -849,17 +856,7 @@ async fn run_starts_a_daemon_when_none_answers() {
     );
 }
 
-/// Absolute path of a system tool for fake scripts, whose `PATH` is only the temp `bin`.
-fn system_tool(name: &str) -> String {
-    for dir in ["/usr/bin", "/bin"] {
-        let p = std::path::Path::new(dir).join(name);
-        if p.is_file() {
-            return p.display().to_string();
-        }
-    }
-    panic!("{name} not found in /usr/bin or /bin");
-}
-
+#[cfg(unix)]
 #[tokio::test]
 async fn run_never_runs_systemctl_with_socket_activation_off() {
     for (activation, expect_probe) in [(false, false), (true, true)] {
@@ -936,9 +933,8 @@ async fn daemon_status_json_reports_the_pid() {
     let v: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(v["pid"], json!(daemon.child.id()), "{json}");
     let pidfile = env.paths().runtime_dir.join("turbid.pid");
-    use std::os::unix::fs::PermissionsExt as _;
-    let mode = std::fs::metadata(&pidfile).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    let mode = turbid_core::fsutil::mode_of(&std::fs::metadata(&pidfile).unwrap());
+    assert!(mode.is_none_or(|m| m == 0o600));
     drop(daemon);
 }
 
@@ -976,7 +972,7 @@ async fn run_restarts_its_daemon_when_it_dies() {
             "pid_of() {{ '{BIN}' daemon status --json | {sed} -n 's/^  \"pid\": \\([0-9]*\\).*/\\1/p'; }}\n\
              old=$(pid_of)\n\
              [ -n \"$old\" ] || exit 90\n\
-             kill -9 \"$old\"\n\
+             {KILL} \"$old\"\n\
              i=0\n\
              while [ $i -lt 100 ]; do\n\
                new=$(pid_of)\n\
@@ -1060,7 +1056,7 @@ fn mcp_with_vault_off_never_starts_the_vault_command() {
         let script = env.script("fake-vault", &format!(": > '{}'", marker.display()));
         env.write_user_config(&format!(
             "[features]\nvault = {vault}\ngpu_scheduler = false\n\n\
-             [vault]\ncommand = [\"{}\"]\n",
+             [vault]\ncommand = ['{}']\n",
             script.display()
         ));
         let out = mcp_session(&env);
@@ -1187,6 +1183,7 @@ async fn init_extras_write_repo_file_skill_and_units() {
         &server.uri(),
         "--repo",
         "--install-skill",
+        #[cfg(unix)]
         "--systemd",
     ]))
     .await
@@ -1199,17 +1196,22 @@ async fn init_extras_write_repo_file_skill_and_units() {
     let skill = env.home().join(".claude/skills/turbid-delegate/SKILL.md");
     let skill = std::fs::read_to_string(skill).unwrap();
     assert!(skill.starts_with("---\nname: turbid-delegate"));
-    let units = env.home().join(".config/systemd/user");
-    let service = std::fs::read_to_string(units.join("turbid.service")).unwrap();
-    assert!(
-        service.contains(&format!("ExecStart={BIN} daemon")),
-        "{service}"
-    );
-    assert!(units.join("turbid.socket").is_file());
-    assert!(
-        out.contains("systemctl --user enable --now turbid.socket"),
-        "{out}"
-    );
+    #[cfg(unix)]
+    {
+        let units = env.home().join(".config/systemd/user");
+        let service = std::fs::read_to_string(units.join("turbid.service")).unwrap();
+        assert!(
+            service.contains(&format!("ExecStart={BIN} daemon")),
+            "{service}"
+        );
+        assert!(units.join("turbid.socket").is_file());
+        assert!(
+            out.contains("systemctl --user enable --now turbid.socket"),
+            "{out}"
+        );
+    }
+    #[cfg(windows)]
+    assert!(!out.contains("systemctl"), "{out}");
     // The repo routes resolve against the new user config.
     run_async(env.cmd(&["config", "check"])).await.ok();
 }
@@ -2109,7 +2111,7 @@ async fn run_api_key_reopens_the_proxy_when_its_daemon_restarts() {
              pid_of() {{ '{BIN}' daemon status --json | {sed} -n 's/^  \"pid\": \\([0-9]*\\).*/\\1/p'; }}\n\
              old=$(pid_of)\n\
              [ -n \"$old\" ] || exit 90\n\
-             kill -9 \"$old\"\n\
+             {KILL} \"$old\"\n\
              i=0\n\
              while [ $i -lt 100 ]; do\n\
                new=$(pid_of)\n\
@@ -2517,20 +2519,19 @@ fn run_loads_claude_plugins_per_route() {
     let out = Out(env.cmd(&["run", "--local", "--dry-run"]).output().unwrap());
     let text = out.ok();
     let err = out.stderr();
-    let seo = claude
-        .join("plugins/synced/bucket/seo")
-        .display()
-        .to_string();
-    let legal = claude
-        .join("plugins/synced/bucket/legal")
-        .display()
-        .to_string();
+    let seo = common::native(&claude.join("plugins/synced/bucket/seo"));
+    let legal = common::native(&claude.join("plugins/synced/bucket/legal"));
     assert!(!text.contains(&seo) && !text.contains(&legal), "{text}");
     assert!(text.contains("\"plugin_fleet_srv\""), "{text}");
     assert!(
         text.contains(&format!(
             "{}/srv",
-            claude.join("plugins/cache/mk/fleet/1.0.0").display()
+            // As JSON writes it.
+            claude
+                .join("plugins/cache/mk/fleet/1.0.0")
+                .display()
+                .to_string()
+                .replace('\\', r"\\")
         )),
         "{text}"
     );
@@ -2557,7 +2558,13 @@ fn run_loads_claude_plugins_per_route() {
         .output()
         .unwrap();
     let text = Out(out).ok();
-    assert!(text.contains(&format!("--plugin-dir {seo}")), "{text}");
+    assert!(
+        text.contains(&format!(
+            "--plugin-dir {}",
+            common::printed(Path::new(&seo))
+        )),
+        "{text}"
+    );
     assert!(!text.contains(&legal), "{text}");
     assert!(text.contains("\"fleet@mk\": false"), "{text}");
     assert!(!text.contains("plugin_fleet_srv"), "{text}");
@@ -2615,10 +2622,7 @@ fn run_plugin_dirs_order_direct_runs_and_listing_caps() {
     ));
     env.script("claude", "exit 0");
     let claude = claude_plugins_home(&env);
-    let seo = claude
-        .join("plugins/synced/bucket/seo")
-        .display()
-        .to_string();
+    let seo = common::native(&claude.join("plugins/synced/bucket/seo"));
 
     // The plugin directories go before the user's own arguments.
     let out = env
@@ -2627,7 +2631,12 @@ fn run_plugin_dirs_order_direct_runs_and_listing_caps() {
         .output()
         .unwrap();
     let text = Out(out).ok();
-    let dir_at = text.find(&format!("--plugin-dir {seo}")).expect(&text);
+    let dir_at = text
+        .find(&format!(
+            "--plugin-dir {}",
+            common::printed(Path::new(&seo))
+        ))
+        .expect(&text);
     let foo_at = text.find("--foo bar\n").expect(&text);
     assert!(dir_at < foo_at, "{text}");
 
@@ -2758,16 +2767,13 @@ fn doctor_reports_claude_plugins() {
 /// A fake npm install of turbid: an executable under `node_modules/@andreymudri/turbid`
 /// that reports `version`.
 fn npm_install(env: &Env, version: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let dir = env
         .dir
         .path()
         .join("prefix/lib/node_modules/@andreymudri/turbid/bin");
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("turbid");
-    std::fs::write(&exe, format!("#!/bin/sh\necho turbid {version}\n")).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    exe
+    common::script(&exe, &format!("#!/bin/sh\necho turbid {version}\n"))
 }
 
 /// A fake `npm` whose registry has `latest`; `install` logs its arguments and, when
@@ -2775,9 +2781,19 @@ fn npm_install(env: &Env, version: &str) -> PathBuf {
 fn fake_npm(env: &Env, latest: &str, exe: &Path, install_ok: bool) -> PathBuf {
     let log = env.dir.path().join("npm.log");
     let install = if install_ok {
+        // On Windows the program is a copy of any shim, and its script is beside it.
+        let (script, copy) = if cfg!(windows) {
+            let npm = env.bin().join("npm.exe");
+            (
+                exe.with_extension("sh"),
+                format!("cp '{}' '{}'; ", npm.display(), exe.display()),
+            )
+        } else {
+            (exe.to_path_buf(), String::new())
+        };
         format!(
-            "printf '#!/bin/sh\\necho turbid {latest}\\n' > '{}'; exit 0",
-            exe.display()
+            "{copy}printf '#!/bin/sh\\necho turbid {latest}\\n' > '{}'; exit 0",
+            script.display()
         )
     } else {
         "echo 'npm error code EACCES' >&2; exit 243".to_owned()
@@ -2929,7 +2945,7 @@ fn dry_run_settings(out: &str) -> Value {
         .unwrap_or_else(|| panic!("{out}"));
     let words: Vec<&str> = argv.split(' ').collect();
     let at = words.iter().position(|w| *w == "--settings").unwrap();
-    let marker = format!("{}:\n", words[at + 1]);
+    let marker = format!("{}:\n", words[at + 1].trim_matches('\''));
     let start = out.find(&marker).unwrap() + marker.len();
     let rest = &out[start..];
     let end = rest.find("\n\n").unwrap_or(rest.len());
@@ -2969,7 +2985,7 @@ fn run_gates_adds_hooks_env_and_coding_rules() {
         (
             "PreToolUse",
             "pre-tool",
-            "Edit|Write|MultiEdit|NotebookEdit|Bash",
+            "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
         ),
         (
             "PostToolUse",
@@ -3005,7 +3021,10 @@ fn run_gates_adds_hooks_env_and_coding_rules() {
     let task = env.work().join("plan.md");
     assert_eq!(
         settings["env"]["TURBID_TASK"],
-        std::fs::canonicalize(task).unwrap().display().to_string(),
+        turbid_core::fsutil::canonicalize(&task)
+            .unwrap()
+            .display()
+            .to_string(),
         "{settings}"
     );
     assert!(out.contains("<coding_rules>"), "{out}");

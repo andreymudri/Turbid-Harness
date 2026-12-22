@@ -436,7 +436,7 @@ impl Shared {
                 let fp = trust::fingerprint(f).ok();
                 let trusted = fp.is_some() && is_trusted(&self.paths, f);
                 (
-                    Some(std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())),
+                    Some(turbid_core::fsutil::canonicalize(f).unwrap_or_else(|_| f.clone())),
                     fp,
                     trusted,
                 )
@@ -786,10 +786,10 @@ mod tests {
         assert!(local.paused().is_none());
     }
 
+    #[cfg(unix)]
     /// A fake `ssh` that forwards the `-L` port to `target_port` on this machine, whatever
     /// host the arguments name, so a request can only arrive through it.
     fn forwarding_ssh(dir: &Path, target_port: u16) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let script = dir.join("ssh");
         let body = format!(
             r#"#!/bin/sh
@@ -824,12 +824,13 @@ while True:
 "#
         );
         std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        turbid_core::fsutil::set_mode(&script, 0o755).unwrap();
         script
     }
 
     /// A backend with `ssh` is served through the tunnel (its url is not reachable here),
     /// its status shows the tunnel, and a reload without it stops ssh.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ssh_backend_goes_through_its_tunnel_and_a_reload_stops_it() {
         use wiremock::matchers::{method, path};

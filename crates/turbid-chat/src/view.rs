@@ -573,6 +573,17 @@ fn is_link(t: &str) -> bool {
         return t.len() > 10;
     }
     // A path: has a slash, a file name with an extension, maybe `:line`.
+    let slashed;
+    let t = if cfg!(windows) {
+        slashed = t.replace('\\', "/");
+        // The colon of a drive is not the one before a line.
+        slashed
+            .get(2..)
+            .filter(|_| slashed.get(1..3) == Some(":/"))
+            .unwrap_or(&slashed)
+    } else {
+        t
+    };
     let path = t.split(':').next().unwrap_or_default();
     let name = path.rsplit('/').next().unwrap_or_default();
     path.contains('/')
@@ -1423,6 +1434,9 @@ fn below_inner(s: &ChatState, w: usize, max: usize) -> (Vec<Line<'static>>, Vec<
 }
 
 fn placeholder(s: &ChatState) -> String {
+    if !s.drafts.is_empty() {
+        return "Type the next message · ↑ to edit the queued one".to_owned();
+    }
     match &s.status.engine {
         EngineState::Preparing | EngineState::Booting if !s.attached || s.queue.is_empty() => {
             "Type now; it is sent as soon as Claude Code is ready".to_owned()
@@ -1467,7 +1481,7 @@ fn prompt_lines(
             "Ready to code?"
         } else if change.is_some() {
             "Edit file"
-        } else if p.ask.tool_name == "Bash" {
+        } else if crate::transcript::is_shell(&p.ask.tool_name) {
             "Run a command"
         } else {
             "Permission"
@@ -1477,7 +1491,7 @@ fn prompt_lines(
         Span::styled(title.clone(), t.base.warn),
         Span::styled("─".repeat(w.saturating_sub(width(&title))), t.base.warn),
     ])];
-    let bash = p.ask.tool_name == "Bash";
+    let bash = crate::transcript::is_shell(&p.ask.tool_name);
     let cmd = p
         .ask
         .input
@@ -1508,7 +1522,8 @@ fn prompt_lines(
                 t.base.bright,
             ),
         ];
-        let risk = turbid_core::command_risk::assess(
+        let risk = turbid_core::command_risk::assess_tool(
+            &p.ask.tool_name,
             &cmd,
             (!s.status.cwd.is_empty()).then(|| std::path::Path::new(&s.status.cwd)),
         );

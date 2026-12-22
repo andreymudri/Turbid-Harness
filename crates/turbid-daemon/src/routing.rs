@@ -716,20 +716,23 @@ mod tests {
         assert!(r.set_token("abc", &Value::Bool(true)).is_err());
         assert!(r.set_token(&hash, &Value::from(1)).is_err());
         assert!(r.set_token(&hash, &Value::from("relative/dir")).is_err());
-        r.set_token(&hash, &Value::from("/work/repo")).unwrap();
-        assert_eq!(
-            r.token_run("secret-token").unwrap().repo_dir,
-            Some("/work/repo".into())
-        );
-        r.set_token(&hash, &serde_json::json!({"repo_dir": "/work/other"}))
+        // `C:\work` on Windows, where `/work` is not absolute.
+        let abs = |p: &str| std::path::absolute(p).unwrap().display().to_string();
+        r.set_token(&hash, &serde_json::json!(abs("/work/repo")))
             .unwrap();
         assert_eq!(
             r.token_run("secret-token").unwrap().repo_dir,
-            Some("/work/other".into())
+            Some(abs("/work/repo"))
+        );
+        r.set_token(&hash, &serde_json::json!({"repo_dir": abs("/work/other")}))
+            .unwrap();
+        assert_eq!(
+            r.token_run("secret-token").unwrap().repo_dir,
+            Some(abs("/work/other"))
         );
         r.set_token(
             &hash,
-            &serde_json::json!({"repo_dir": "/work/other", "local_only": "local:qwen"}),
+            &serde_json::json!({"repo_dir": abs("/work/other"), "local_only": "local:qwen"}),
         )
         .unwrap();
         let run = r.token_run("secret-token").unwrap();

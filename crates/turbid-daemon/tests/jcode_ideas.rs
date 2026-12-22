@@ -11,10 +11,10 @@ use sha2::{Digest as _, Sha256};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::task::JoinHandle;
 use turbid_core::incident::{IncidentKind, IncidentLog};
+use turbid_core::ipc;
+use turbid_core::ipc::{ReadHalf as OwnedReadHalf, WriteHalf as OwnedWriteHalf};
 use turbid_core::paths::Paths;
 use turbid_core::probe::{Scorecard, ScorecardStore};
 use turbid_core::types::RequestClass;
@@ -259,7 +259,7 @@ async fn start_with(config: String, prep: impl FnOnce(&Paths)) -> Proxy {
         idle_exit: None,
     }));
     let deadline = Instant::now() + WAIT;
-    while UnixStream::connect(paths.control_socket()).await.is_err() {
+    while ipc::connect(&paths.control_socket()).await.is_err() {
         assert!(Instant::now() < deadline, "daemon socket never came up");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -402,7 +402,7 @@ struct Conn {
 
 impl Conn {
     async fn open(path: &Path) -> Conn {
-        let s = UnixStream::connect(path).await.unwrap();
+        let s = ipc::connect(path).await.unwrap();
         let (r, w) = s.into_split();
         Conn {
             lines: BufReader::new(r).lines(),
@@ -866,9 +866,8 @@ async fn a_rejected_schema_keyword_is_retried_once_then_dropped_up_front() {
 
     let file = p.paths.data_dir.join("schema-quirks.json");
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let mode = turbid_core::fsutil::mode_of(&std::fs::metadata(&file).unwrap());
+        assert!(mode.is_none_or(|m| m == 0o600));
     }
     assert!(
         std::fs::read_to_string(&file)

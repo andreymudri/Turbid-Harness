@@ -43,6 +43,7 @@ fn project_dir_matches_claude_codes_slug() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn lists_titles_last_messages_and_routes() {
     let tmp = tempfile::tempdir().unwrap();

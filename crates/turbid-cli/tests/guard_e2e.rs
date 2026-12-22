@@ -14,9 +14,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+use common::system_tool;
+
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -74,8 +77,9 @@ impl Env {
             .current_dir(self.repo())
             .env("TURBID_HOME", self.dir.path().join("t"))
             .env("HOME", self.home())
+            .env("USERPROFILE", self.home())
             .env("XDG_CONFIG_HOME", self.home().join(".config"))
-            .env("PATH", self.bin())
+            .env("PATH", common::path_with(&self.bin()))
             .env("NO_COLOR", "1")
             .env(KEY_ENV, KEY)
             .env_remove("ANTHROPIC_API_KEY")
@@ -126,7 +130,6 @@ impl Env {
     /// A fake `claude` that writes the proxy address and token `turbid run` gives it to
     /// `<dir>/launched`, then waits (up to 120 s) for `<dir>/go` before exiting 0.
     fn fake_claude(&self) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let out = self.dir.path().join("launched");
         let go = self.dir.path().join("go");
         let script = format!(
@@ -143,8 +146,7 @@ impl Env {
             sleep = system_tool("sleep"),
         );
         let p = self.bin().join("claude");
-        std::fs::write(&p, script).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::script(&p, &script);
         (out, go)
     }
     /// Starts `turbid run --api-key` with the fake claude and waits until claude got its
@@ -241,16 +243,6 @@ impl Drop for Artifacts<'_> {
             let _ = std::fs::write(dir.join("guard-traces.json"), &out.stdout);
         }
     }
-}
-
-fn system_tool(name: &str) -> String {
-    for dir in ["/usr/bin", "/bin"] {
-        let p = Path::new(dir).join(name);
-        if p.is_file() {
-            return p.display().to_string();
-        }
-    }
-    panic!("{name} not found in /usr/bin or /bin");
 }
 
 // ---------------------------------------------------------------------------------------

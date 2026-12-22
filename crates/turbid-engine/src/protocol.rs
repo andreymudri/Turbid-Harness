@@ -539,6 +539,12 @@ pub enum ControlOut {
     RewindFiles {
         user_message_id: String,
     },
+    /// Take back a user message Claude Code has not started on; answered with
+    /// `{"cancelled": bool}`. Host code uses `EngineHandle::withdraw`, which also keeps the
+    /// journal right.
+    CancelAsyncMessage {
+        message_uuid: String,
+    },
     /// What fills the context, the data of Claude Code's `/context`. `detail`: `summary`
     /// answers from the last response's usage without extra token-count calls.
     GetContextUsage {

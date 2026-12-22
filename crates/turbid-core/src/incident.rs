@@ -470,9 +470,8 @@ mod tests {
         assert_eq!(names, [".lock".to_owned(), format!("{id}.json")]);
     }
 
-    fn mode(p: &Path) -> u32 {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    fn mode(p: &Path) -> Option<u32> {
+        crate::fsutil::mode_of(&std::fs::metadata(p).unwrap())
     }
 
     #[test]
@@ -483,10 +482,11 @@ mod tests {
         let i = log
             .record(IncidentKind::Panic, "p", "t", v("0.1"), None)
             .unwrap();
-        assert_eq!(mode(&incidents), 0o700);
-        assert_eq!(mode(&incidents.join(format!("{}.json", i.id))), 0o600);
+        assert!(mode(&incidents).is_none_or(|m| m == 0o700));
+        assert!(mode(&incidents.join(format!("{}.json", i.id))).is_none_or(|m| m == 0o600));
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_atomic_never_follows_a_planted_temp_path() {
         let dir = tempfile::tempdir().unwrap();

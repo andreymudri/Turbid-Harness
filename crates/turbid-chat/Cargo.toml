@@ -36,5 +36,8 @@ proptest.workspace = true
 portable-pty.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+vt100.workspace = true
+
 [lints]
 workspace = true

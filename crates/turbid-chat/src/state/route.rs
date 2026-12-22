@@ -84,8 +84,12 @@ pub(super) fn relaunch(
                 Level::Info,
             );
         }
-        let dropped = std::mem::take(&mut s.queue).len();
-        s.transcript.drop_queued();
+        let dropped = s.drop_queue();
+        // What the old Claude Code still held can no longer be asked back.
+        for d in std::mem::take(&mut s.drafts) {
+            s.transcript.set_waiting(d.block, false);
+        }
+        s.taking_back = None;
         if dropped > 0 {
             s.transcript.notice(
                 format!("{dropped} unsent message(s) of the old conversation dropped"),

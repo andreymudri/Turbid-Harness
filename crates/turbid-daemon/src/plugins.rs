@@ -116,7 +116,7 @@ impl PluginHost {
             }
             return Self::empty(budget);
         }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = turbid_core::platform::home_dir();
         let mut by_name: HashMap<String, Arc<Plugin>> = HashMap::new();
         let mut all = Vec::new();
         let mut tasks = Vec::new();
@@ -471,7 +471,8 @@ async fn supervise(
 
 /// Starts the plugin. An executable just written may still be open for writing in another
 /// process (a fork racing the write inherits the descriptor) and fail with ETXTBSY; that is
-/// tried once more after `ETXTBSY_RETRY`.
+/// tried once more after `ETXTBSY_RETRY`. Windows says the file is in use, also while a virus
+/// scanner reads it.
 async fn spawn(path: &Path) -> std::io::Result<Child> {
     let start = || {
         Command::new(path)
@@ -482,7 +483,10 @@ async fn spawn(path: &Path) -> std::io::Result<Child> {
             .spawn()
     };
     match start() {
-        Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                || (cfg!(windows) && e.raw_os_error() == Some(32)) =>
+        {
             tokio::time::sleep(ETXTBSY_RETRY).await;
             start()
         }
@@ -585,10 +589,11 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_freshly_written_executable_still_busy_is_tried_again() {
         use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use turbid_core::fsutil::OpenOptionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plugin");
         let mut f = std::fs::OpenOptions::new()

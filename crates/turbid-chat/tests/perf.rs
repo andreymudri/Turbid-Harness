@@ -18,6 +18,10 @@ use std::time::Duration;
 
 const LIMIT: Duration = Duration::from_secs(30);
 
+/// From a key to its frame. A Windows pseudoconsole passes output on once per 60 Hz tick (plain
+/// `cmd.exe` echo takes 16.6 ms at p99 there), so what is measured through one has a tick more.
+const KEY_TO_FRAME_MS: f64 = if cfg!(windows) { 32.0 } else { 16.0 };
+
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
@@ -117,7 +121,12 @@ fn typing_stays_fast_while_claude_streams() {
         p.send(b"\x7f");
         p.drain(Duration::from_millis(15));
     }
-    report("key to frame while streaming", &mut times, 99.0, 16.0);
+    report(
+        "key to frame while streaming",
+        &mut times,
+        99.0,
+        KEY_TO_FRAME_MS,
+    );
 }
 
 /// A long answer shaped like Claude's: paragraphs, headings, lists, code fences (one with a
@@ -181,7 +190,7 @@ fn typing_stays_fast_deep_into_a_long_answer_on_a_wide_terminal() {
         "key to frame deep into a long answer, 320x90",
         &mut times,
         99.0,
-        16.0,
+        KEY_TO_FRAME_MS,
     );
 }
 

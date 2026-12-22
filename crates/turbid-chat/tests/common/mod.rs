@@ -21,7 +21,7 @@ pub fn harness() -> PathBuf {
 }
 
 pub fn fake_claude() -> PathBuf {
-    let p = harness().with_file_name("fake-claude");
+    let p = harness().with_file_name(format!("fake-claude{}", std::env::consts::EXE_SUFFIX));
     assert!(
         p.exists(),
         "{} is missing: build it with `cargo build [--release] -p turbid-engine --bin fake-claude`",
@@ -45,6 +45,10 @@ pub struct Pty {
     slave: Box<dyn SlavePty + Send>,
     writer: Box<dyn std::io::Write + Send>,
     rx: mpsc::Receiver<(Instant, Vec<u8>)>,
+    /// The screen as it is now. The Windows console sends the cells that changed, so a word
+    /// drawn over another one is on the screen but not in the output.
+    #[cfg(windows)]
+    screen: vt100::Parser,
     /// Everything read so far.
     pub out: Vec<u8>,
     pub started: Instant,
@@ -101,7 +105,11 @@ impl Pty {
         let started = Instant::now();
         let child = pair.slave.spawn_command(cmd).unwrap();
         let mut reader = pair.master.try_clone_reader().unwrap();
-        let writer = pair.master.take_writer().unwrap();
+        #[cfg_attr(unix, allow(unused_mut))]
+        let mut writer = pair.master.take_writer().unwrap();
+        // The Windows console asks where the cursor is, and waits for the answer.
+        #[cfg(windows)]
+        writer.write_all(b"\x1b[1;1R").unwrap();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = [0u8; 65536];
@@ -123,6 +131,8 @@ impl Pty {
             slave: pair.slave,
             writer,
             rx,
+            #[cfg(windows)]
+            screen: vt100::Parser::new(o.size.1, o.size.0, 0),
             out: Vec::new(),
             started,
         }
@@ -132,7 +142,22 @@ impl Pty {
         self.child.process_id().unwrap()
     }
 
+    /// Types `bytes`. On Windows a last Enter comes on its own, as a person presses it: in one
+    /// burst with the text it would be part of a paste.
     pub fn send(&mut self, bytes: &[u8]) -> Instant {
+        if cfg!(windows)
+            && let [text @ .., b'\r'] = bytes
+            && !text.is_empty()
+        {
+            self.burst(text);
+            std::thread::sleep(Duration::from_millis(100));
+            return self.burst(b"\r");
+        }
+        self.burst(bytes)
+    }
+
+    /// Sends `bytes` at once, as a paste arrives.
+    pub fn burst(&mut self, bytes: &[u8]) -> Instant {
         let at = Instant::now();
         self.writer.write_all(bytes).unwrap();
         self.writer.flush().unwrap();
@@ -156,7 +181,7 @@ impl Pty {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
                 Ok((at, chunk)) => {
-                    self.out.extend_from_slice(&chunk);
+                    self.read(&chunk);
                     if done(&self.out, from) {
                         return at;
                     }
@@ -171,6 +196,14 @@ impl Pty {
 
     /// Wait until `needle` shows up in output that arrives from now on.
     pub fn wait_new(&mut self, needle: &[u8], limit: Duration) -> Instant {
+        #[cfg(windows)]
+        return self.wait_screen(needle, limit);
+        #[cfg(not(windows))]
+        self.wait_new_output(needle, limit)
+    }
+
+    #[cfg(not(windows))]
+    fn wait_new_output(&mut self, needle: &[u8], limit: Duration) -> Instant {
         let what = String::from_utf8_lossy(needle).into_owned();
         self.until(limit, &what, |out, from| {
             find(&out[from..], needle).is_some()
@@ -179,6 +212,14 @@ impl Pty {
 
     /// Wait until `needle` is anywhere in the output.
     pub fn wait(&mut self, needle: &[u8], limit: Duration) -> Instant {
+        #[cfg(windows)]
+        return self.wait_screen(needle, limit);
+        #[cfg(not(windows))]
+        self.wait_output(needle, limit)
+    }
+
+    #[cfg(not(windows))]
+    fn wait_output(&mut self, needle: &[u8], limit: Duration) -> Instant {
         let what = String::from_utf8_lossy(needle).into_owned();
         self.until(limit, &what, |out, _| find(out, needle).is_some())
     }
@@ -190,8 +231,37 @@ impl Pty {
             .rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
-            self.out.extend_from_slice(&chunk);
+            self.read(&chunk);
         }
+    }
+
+    fn read(&mut self, chunk: &[u8]) {
+        self.out.extend_from_slice(chunk);
+        #[cfg(windows)]
+        self.screen.process(chunk);
+    }
+
+    #[cfg(windows)]
+    pub fn shows(&self, needle: &[u8]) -> bool {
+        find(self.screen.screen().contents().as_bytes(), needle).is_some()
+    }
+
+    /// [`Self::wait_new`] and [`Self::wait`] on Windows: until `needle` is on the screen.
+    #[cfg(windows)]
+    fn wait_screen(&mut self, needle: &[u8], limit: Duration) -> Instant {
+        let deadline = Instant::now() + limit;
+        while !self.shows(needle) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}; the screen:\n{}",
+                String::from_utf8_lossy(needle),
+                self.screen.screen().contents()
+            );
+            if let Ok((_, chunk)) = self.rx.recv_timeout(Duration::from_millis(50)) {
+                self.read(&chunk);
+            }
+        }
+        Instant::now()
     }
 
     /// Wait for the process to exit, reading its last output.
@@ -207,6 +277,7 @@ impl Pty {
         }
     }
 
+    #[cfg(unix)]
     /// The terminal's line discipline as `stty -a` on the same terminal reports it.
     pub fn stty(&self) -> String {
         let out = std::process::Command::new("stty")
@@ -215,6 +286,17 @@ impl Pty {
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Ends the chat: SIGTERM, or the keys that quit where there are no signals.
+    pub fn end(&mut self) {
+        if cfg!(windows) {
+            self.send(b"\x03");
+            self.drain(Duration::from_millis(300));
+            self.send(b"\x04");
+        } else {
+            self.signal("TERM");
+        }
     }
 
     pub fn signal(&self, sig: &str) {
@@ -265,6 +347,18 @@ pub fn percentile(xs: &mut [Duration], p: f64) -> Duration {
 }
 
 /// Resident memory of `pid`, in bytes.
+#[cfg(windows)]
+pub fn rss(pid: u32) -> u64 {
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command"])
+        .arg(format!("(Get-Process -Id {pid}).WorkingSet64"))
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}
+
+/// Resident memory of `pid`, in bytes.
+#[cfg(not(windows))]
 pub fn rss(pid: u32) -> u64 {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let kb: u64 = s

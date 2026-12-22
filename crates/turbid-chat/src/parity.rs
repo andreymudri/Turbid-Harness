@@ -57,18 +57,30 @@ pub const NOT_IN_TURBID: &[(&str, &str)] = &[
 
 /// The editor to run: `$VISUAL`, then `$EDITOR`, then `vi`, through `sh` as git does, so the
 /// variable's own quoting and arguments work (`code --wait`, a path with spaces in quotes). The
-/// file goes last, as `$1`.
+/// file goes last, as `$1`. On Windows the default is Notepad, `sh` is Git Bash, and a variable
+/// that is just the path of a program is run as it is.
 pub fn editor(visual: Option<&str>, editor: Option<&str>) -> Vec<String> {
     let pick = [visual, editor]
         .into_iter()
         .flatten()
         .map(str::trim)
-        .find(|v| !v.is_empty())
-        .unwrap_or("vi");
+        .find(|v| !v.is_empty());
+    let sh = match (pick, turbid_core::platform::shell()) {
+        (None, _) if cfg!(windows) => return vec!["notepad.exe".to_owned()],
+        (Some(p), _) if cfg!(windows) && Path::new(p).is_file() => return vec![p.to_owned()],
+        (_, turbid_core::platform::Shell::Posix(sh)) => sh.display().to_string(),
+        (p, turbid_core::platform::Shell::Cmd) => {
+            return p
+                .unwrap_or("notepad.exe")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+        }
+    };
     vec![
-        "sh".to_owned(),
+        sh,
         "-c".to_owned(),
-        format!("{pick} \"$1\""),
+        format!("{} \"$1\"", pick.unwrap_or("vi")),
         "sh".to_owned(),
     ]
 }
@@ -78,7 +90,9 @@ pub fn editor(visual: Option<&str>, editor: Option<&str>) -> Vec<String> {
 pub fn resolve_path(cwd: &Path, home: Option<&Path>, typed: &str) -> PathBuf {
     match (typed, home) {
         ("~", Some(h)) => h.to_path_buf(),
-        (t, Some(h)) if t.starts_with("~/") => h.join(&t[2..]),
+        (t, Some(h)) if t.starts_with("~/") || (cfg!(windows) && t.starts_with("~\\")) => {
+            h.join(&t[2..])
+        }
         (t, _) => cwd.join(t),
     }
 }
@@ -87,7 +101,7 @@ pub fn resolve_path(cwd: &Path, home: Option<&Path>, typed: &str) -> PathBuf {
 /// alone (`AlreadyExists`): a transcript can hold secrets, and must not replace anything.
 pub fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use turbid_core::fsutil::OpenOptionsExt as _;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -188,7 +202,7 @@ fn block(out: &mut String, b: &Block, depth: usize) {
             out.push('\n');
             push(out, &format!("_{}_", text.replace('\n', " ")));
         }
-        Kind::Thinking { .. } | Kind::Unsupported { .. } => {}
+        Kind::Thinking { .. } | Kind::Unsupported { .. } | Kind::TakenBack => {}
     }
 }
 
@@ -241,6 +255,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(windows)]
+    #[test]
+    fn the_editor_on_windows() {
+        assert_eq!(editor(None, Some(" ")), ["notepad.exe"]);
+        // The path of a program, with its spaces and backslashes, is not for the shell.
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        assert_eq!(editor(Some(&exe), None), [exe]);
+        assert_eq!(
+            editor(Some("code --wait"), None)[1..3],
+            ["-c", "code --wait \"$1\""]
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_editor_follows_visual_then_editor_then_vi() {
         assert_eq!(
@@ -262,7 +290,7 @@ mod tests {
             .status()
             .unwrap();
         let file = dir.path().join("f.md");
-        let ed = format!("'{}' 'two words'", bin.display());
+        let ed = format!("'{}' 'two words'", turbid_core::platform::slashed(&bin));
         let argv = editor(Some(&ed), None);
         let ok = std::process::Command::new(&argv[0])
             .args(&argv[1..])
@@ -283,14 +311,14 @@ mod tests {
         assert_eq!(resolve_path(cwd, None, "~/n"), Path::new("/p/~/n"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_export_is_private_and_never_replaces_a_file() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("e.md");
         write_new_private(&p, b"secret").unwrap();
-        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let mode = turbid_core::fsutil::mode_of(&std::fs::metadata(&p).unwrap());
+        assert!(mode.is_none_or(|m| m == 0o600));
         let err = write_new_private(&p, b"again").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         // A link planted where the export goes: its target is not written.

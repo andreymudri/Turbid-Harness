@@ -396,6 +396,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(unix)]
     #[test]
     fn only_small_regular_files_are_read() {
         let dir = tempfile::tempdir().unwrap();
