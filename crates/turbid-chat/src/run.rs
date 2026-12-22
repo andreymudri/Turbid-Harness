@@ -943,6 +943,10 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
         state.branch = git_branch(&dir);
     }
     update(&mut state, Msg::Resize(size.width, size.height));
+    term.frame(&mut state)?;
+    let mut last_draw = Instant::now();
+    // After the first frame, which does not show it: opening the database waits for the disk.
+    // Before the first key is read, so ↑ always has it.
     if let Ok(j) = Journal::open(&opts.journal)
         && let Ok(prompts) = j.prompts(500)
     {
@@ -950,8 +954,6 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
             .input
             .set_history(prompts.into_iter().rev().map(|p| p.text).collect());
     }
-    term.frame(&mut state)?;
-    let mut last_draw = Instant::now();
 
     // A prepared launch: generation, chat id, session to resume, result.
     type Prep = (u64, String, Option<String>, Result<Launched, String>);
