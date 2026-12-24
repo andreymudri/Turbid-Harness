@@ -1,0 +1,15 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Tool shop</title>
+<nav><a href="/shop.html">Home</a> <a href="/form.html">Contact</a> <a href="/live.html">Live</a></nav>
+<main><h1>Tool shop</h1>
+<form role="search" onsubmit="event.preventDefault(); show(q.value)"><input type="search" name="q" aria-label="Search products"><button>Search</button></form>
+<p id="count"></p><ul id="list"></ul></main>
+<script>
+const items = Array.from({length: 60}, (_, i) => ({ name: ['Hammer','Saw','Drill','Wrench','Clamp','Level'][i % 6] + ' ' + (i + 1), price: 5 + (i * 37) % 90 }));
+function show(q) {
+  const found = items.filter(i => i.name.toLowerCase().includes((q || '').toLowerCase()));
+  count.textContent = found.length + ' products';
+  list.innerHTML = found.map(i => `<li><a href="/item.html?name=${encodeURIComponent(i.name)}&price=${i.price}">${i.name}</a> $${i.price} <button onclick="add(this,'${i.name}')">Add ${i.name}</button></li>`).join('');
+}
+function add(b, n) { b.disabled = true; document.querySelector('[role=status]')?.remove(); document.querySelector('main').insertAdjacentHTML('beforeend', `<div role="status">${n} added</div>`); window.cart = (window.cart || []).concat(n); }
+show('');
+</script></html>

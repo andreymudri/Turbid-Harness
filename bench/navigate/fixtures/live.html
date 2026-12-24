@@ -1,0 +1,6 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Live</title>
+<main><h1>Scores</h1><button onclick="late()">Load report</button><ul id="feed"></ul></main>
+<script>
+let n = 0; setInterval(() => { feed.innerHTML = Array.from({length: 5}, (_, i) => `<li><a href="#${i}">Match ${i}: ${++n}</a></li>`).join(''); }, 300);
+function late() { setTimeout(() => document.querySelector('main').insertAdjacentHTML('beforeend', '<h2>Report ready</h2>'), 1200); }
+</script></html>

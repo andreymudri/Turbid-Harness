@@ -12,6 +12,7 @@
 //! not; vault notes matching a `vault:` or `tag:` label are withheld, and search hits on them
 //! list only the path; `local_ask` is not grounded on them unless summaries are allowed.
 
+use crate::browse::{self, Browser};
 use crate::manifest::{Manifest, load_all};
 use crate::vault::{READ_TOOLS, Vault, note_tags, parse_hits};
 use rmcp::model::{
@@ -72,6 +73,10 @@ pub struct TurbidMcp {
     file_tools: bool,
     /// Used only while `features.privacy_routing` is on.
     privacy: Option<Arc<PrivacyGuard>>,
+    /// Used only while `features.navigate` is on.
+    browser: Option<Arc<dyn Browser>>,
+    /// This server's name to the browser: its own current tab and page differences.
+    client: String,
 }
 
 /// What Claude gets instead of an answer that used local-only content.
@@ -123,7 +128,59 @@ impl TurbidMcp {
             incidents: Incidents(None),
             file_tools: true,
             privacy: None,
+            browser: None,
+            client: format!(
+                "mcp-{}-{}",
+                std::process::id(),
+                std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
+            ),
         }
+    }
+
+    /// Offer `browse` through `browser` while `features.navigate` is on.
+    pub fn with_browser(mut self, browser: Arc<dyn Browser>) -> Self {
+        self.browser = Some(browser);
+        self
+    }
+
+    fn browser(&self) -> Option<&Arc<dyn Browser>> {
+        if self.resolved.config.features.navigate {
+            self.browser.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Refuses to send `text` to a website when it holds local-only content.
+    fn check_outgoing(&self, text: &str) -> anyhow::Result<()> {
+        let Some(guard) = self.privacy() else {
+            return Ok(());
+        };
+        if let Some(source) = guard.store().contains(text)? {
+            anyhow::bail!(
+                "these steps hold local-only content ({source}), which may not leave this machine; nothing ran"
+            );
+        }
+        Ok(())
+    }
+
+    async fn browse(&self, args: &Map<String, Value>) -> anyhow::Result<Vec<ContentBlock>> {
+        let Some(browser) = self.browser() else {
+            anyhow::bail!(
+                "browse is off; the user can turn it on with `turbid feature navigate on`"
+            );
+        };
+        let req = browse::request(&self.client, args)?;
+        self.check_outgoing(&req.steps.join("\n"))?;
+        let reply = browser.browse(req).await?;
+        let mut out = vec![ContentBlock::text(self.screen(reply.text)?)];
+        out.extend(
+            reply
+                .images
+                .into_iter()
+                .map(|data| ContentBlock::image(data, "image/jpeg")),
+        );
+        Ok(out)
     }
 
     /// Fingerprint local-only content the tools read and keep it from Claude, while
@@ -210,6 +267,9 @@ impl TurbidMcp {
 
     async fn tools(&self) -> Vec<Tool> {
         let mut tools = vec![ask_tool(), summarize_tool()];
+        if self.browser().is_some() {
+            tools.push(browse::tool());
+        }
         if !self.agents_on() {
             return tools;
         }
@@ -729,6 +789,13 @@ impl ServerHandler for TurbidMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let args = request.arguments.unwrap_or_default();
+        if request.name == "browse" {
+            let result = match self.browse(&args).await {
+                Ok(content) => CallToolResult::success(content),
+                Err(e) => CallToolResult::error(vec![ContentBlock::text(error_text(&e))]),
+            };
+            return Ok(result.into());
+        }
         let output = match self.dispatch(request.name.as_ref(), args).await {
             Ok(text) => self.screen(text),
             Err(e) => Err(e),

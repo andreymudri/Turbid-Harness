@@ -7,6 +7,7 @@ mod doctor;
 mod gates;
 mod improve;
 mod init;
+mod navigate;
 mod plugins;
 mod run;
 mod update;
@@ -115,6 +116,11 @@ enum Command {
         #[command(subcommand)]
         action: GatesCmd,
     },
+    /// Set up the browser extension that lets Claude use your Chrome
+    Navigate {
+        #[command(subcommand)]
+        action: navigate::NavigateCmd,
+    },
     /// Update an npm install of turbid to the latest version
     Update {
         /// Only report whether a newer version exists
@@ -209,6 +215,18 @@ fn main() -> ExitCode {
 
 #[tokio::main]
 async fn start() -> ExitCode {
+    if navigate::is_host_call() {
+        init_tracing(false, "warn");
+        let code = match navigate::host().await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                1
+            }
+        };
+        // The blocked read of stdin would hold a normal exit.
+        std::process::exit(code);
+    }
     let cli = Cli::parse();
     let default_level = match &cli.command {
         // The TUI owns the terminal; log lines would tear it.
@@ -299,6 +317,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Gates {
             action: GatesCmd::Report { days },
         }) => gates::report(days),
+        Some(Command::Navigate { action }) => navigate::run(action).await,
         Some(Command::Update { check }) => update::run(check).await,
         Some(Command::Mcp) => {
             let paths = Paths::resolve()?;

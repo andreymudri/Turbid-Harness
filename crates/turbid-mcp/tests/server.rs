@@ -963,3 +963,53 @@ fn sandbox_root_is_the_repo_root_found_upwards() {
         (Path::new("/").to_path_buf(), false)
     );
 }
+
+/// Records requests and answers each with one screenshot.
+#[derive(Default)]
+struct FakeBrowser(Mutex<Vec<turbid_core::protocol::BrowseRequest>>);
+
+#[async_trait::async_trait]
+impl turbid_mcp::browse::Browser for FakeBrowser {
+    async fn browse(
+        &self,
+        req: turbid_core::protocol::BrowseRequest,
+    ) -> anyhow::Result<turbid_core::protocol::BrowseReply> {
+        self.0.lock().unwrap().push(req);
+        Ok(turbid_core::protocol::BrowseReply {
+            text: "done".into(),
+            images: vec!["AAAA".into()],
+        })
+    }
+}
+
+#[tokio::test]
+async fn browse_is_offered_only_with_navigate_on() {
+    for on in [false, true] {
+        let dir = repo();
+        let mut r = resolved();
+        r.config.features.navigate = on;
+        let browser = Arc::new(FakeBrowser::default());
+        let server = TurbidMcp::new(Fake::new(vec![]), r, None, dir.path().to_path_buf(), None)
+            .with_browser(browser.clone());
+        let (a, b) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move { server.serve(a).await.unwrap().waiting().await });
+        let client = ().serve(b).await.unwrap();
+        let tools = client.list_all_tools().await.unwrap();
+        assert_eq!(tools.iter().any(|t| t.name == "browse"), on);
+        let Value::Object(args) = json!({"steps": ["open a.test", "shot"], "tab": 3}) else {
+            unreachable!()
+        };
+        let out = client
+            .call_tool(CallToolRequestParams::new("browse").with_arguments(args))
+            .await
+            .unwrap();
+        assert_eq!(out.is_error, Some(!on));
+        let seen = browser.0.lock().unwrap().clone();
+        assert_eq!(seen.len(), usize::from(on));
+        if on {
+            assert_eq!(out.content.len(), 2, "{out:?}");
+            assert_eq!(seen[0].tab, Some(3));
+            assert_eq!(seen[0].steps, ["open a.test", "shot"]);
+        }
+    }
+}

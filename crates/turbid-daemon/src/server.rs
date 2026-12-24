@@ -46,6 +46,8 @@ const KNOWN_METHODS: &[&str] = &[
     "set_incident_state",
     "shadow",
     "shadow_runs",
+    "browse",
+    "browser_attach",
 ];
 
 /// Wraps a listener handed over by systemd.
@@ -300,7 +302,7 @@ fn parse(shared: &Shared, line: &str) -> Result<RpcRequest, Box<ServerMessage>> 
 
 /// Serves one connection until it closes or turns into an event stream.
 async fn handle(shared: Arc<Shared>, stream: Stream) {
-    let _client = ClientGuard::new(&shared);
+    let client_guard = ClientGuard::new(&shared);
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     let mut client: Option<String> = None;
@@ -450,6 +452,31 @@ async fn handle(shared: Arc<Shared>, stream: Stream) {
                 reply(id, crate::shadow::start(&shared, target, class, n))
             }
             Method::ShadowRuns => reply(id, crate::shadow::runs(&shared)),
+            Method::Browse(_) | Method::BrowserAttach if !shared.config().features.navigate => err(
+                id,
+                RpcErrorCode::BadRequest,
+                "Turbid Navigate is off; the user can turn it on with `turbid feature navigate on`",
+            ),
+            Method::Browse(req) => {
+                let _guard = InflightGuard::new(&shared);
+                match shared.browser.browse(req).await {
+                    Ok(out) => to_value(id, &out),
+                    Err(e) => err(id, RpcErrorCode::BadRequest, e),
+                }
+            }
+            Method::BrowserAttach if shared.browser.attached() => err(
+                id,
+                RpcErrorCode::BadRequest,
+                "another browser is connected already",
+            ),
+            Method::BrowserAttach => {
+                if send(&mut w, &ok(id, Value::Null)).await.is_ok() {
+                    // An open browser is no reason to keep an idle daemon running.
+                    drop(client_guard);
+                    shared.browser.attach(lines, w).await;
+                }
+                return;
+            }
             Method::Shutdown => {
                 let sent = send(&mut w, &ok(id, Value::Null)).await;
                 shared.request_stop();

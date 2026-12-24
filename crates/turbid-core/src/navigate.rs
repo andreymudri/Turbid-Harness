@@ -11,6 +11,8 @@ use std::fmt::Write as _;
 pub const OUTLINE_BUDGET: usize = 4000;
 pub const DIFF_BUDGET: usize = 2000;
 pub const READ_BUDGET: usize = 6000;
+/// Bytes of all steps together: with JSON escapes they still fit Chrome's 1 MB per message.
+const MAX_BYTES: usize = 100_000;
 /// The most steps one `browse` call may hold.
 pub const MAX_STEPS: usize = 30;
 
@@ -119,6 +121,9 @@ pub fn parse_steps(steps: &[String]) -> Result<Vec<Step>, String> {
     }
     if steps.len() > MAX_STEPS {
         return Err(format!("at most {MAX_STEPS} steps per call"));
+    }
+    if steps.iter().map(String::len).sum::<usize>() > MAX_BYTES {
+        return Err(format!("the steps are over {MAX_BYTES} bytes; split them"));
     }
     steps
         .iter()
