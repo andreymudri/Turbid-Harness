@@ -27,5 +27,22 @@ answered at once by the script, and one model is measured at a time.
 
 ## Results
 
-None yet: the Claude in Chrome side has not been run. Until it has, the goal is not shown to be
-met.
+2026-12-24, model alias `sonnet`, 5 runs per task and side, `results-2026-12-24.json`. Both sides did 30 of 30
+tasks. Turbid used 339,562 tokens and Claude in Chrome 2,130,424: **15.9%**, so
+the goal is met on these tasks.
+
+| Task | Turbid, median (range) | Claude in Chrome, median (range) | Ratio of medians |
+| --- | --- | --- | --- |
+| article | 8,514 (8,514–8,514) | 64,939 (64,489–66,229) | 13% |
+| shop | 18,393 (18,118–18,409) | 62,237 (62,108–74,137) | 30% |
+| form | 10,603 (10,544–10,630) | 81,265 (51,328–84,685) | 13% |
+| table | 9,165 (9,165–9,168) | 67,617 (67,470–69,201) | 14% |
+| dialog | 10,417 (10,416–10,424) | 80,418 (77,553–80,568) | 13% |
+| live | 10,272 (10,120–13,441) | 73,362 (73,135–82,116) | 14% |
+
+Claude in Chrome often spent turns closing its tab, which Turbid does not do. Leaving out every
+turn that loaded or called the closing tool, even when it did other work too, the ratio is
+21.3%.
+
+In that run 11 of the 30 Claude in Chrome sessions left their tab open. The script now asks each
+session to close its tabs after the measured answer, outside the count.

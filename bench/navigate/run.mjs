@@ -43,26 +43,44 @@ const mcp = join(chain.work, 'mcp.json');
 writeFileSync(mcp, JSON.stringify({ mcpServers: { turbid: { command: chain.turbid, args: ['mcp'], env: { TURBID_HOME: chain.env.TURBID_HOME } } } }));
 
 function claude(side, prompt) {
-  const args = ['-p', '--model', model, '--output-format', 'stream-json', '--verbose', '--no-session-persistence',
+  const args = ['-p', '--model', model, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence',
     '--strict-mcp-config', '--setting-sources', '', '--max-budget-usd', '2', '--tools', 'ToolSearch',
     '--system-prompt', 'You complete browser tasks with the browser tools you have. Finish with a one-line answer.',
     ...(side === 'turbid' ? ['--no-chrome', '--mcp-config', mcp, '--allowedTools', 'mcp__turbid__browse,ToolSearch']
       : ['--chrome', '--allowedTools', 'mcp__claude-in-chrome,ToolSearch'])];
   return new Promise((ok) => {
     const c = spawn('claude', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-    let text = ''; let err = '';
+    let text = ''; let err = ''; let results = 0; let rest = '';
+    const say = (t) => c.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: t } })}\n`);
     const timer = setTimeout(() => c.kill(), 240_000);
-    c.stdout.setEncoding('utf8').on('data', (d) => { text += d; });
+    c.stdout.setEncoding('utf8').on('data', (d) => {
+      text += d;
+      const lines = (rest + d).split('\n');
+      rest = lines.pop();
+      for (const l of lines) {
+        if (!l.includes('"type":"result"')) continue;
+        let m; try { m = JSON.parse(l); } catch { continue; }
+        if (m.type !== 'result') continue;
+        // Only the first answer is measured. Claude in Chrome's tabs are the user's to look at, and
+        // only this session can close them, so it is asked to afterwards.
+        if (++results === 1 && side === 'chrome') say('Now close every tab in your tab group, if any is still open.');
+        else c.stdin.end();
+      }
+    });
     c.stderr.setEncoding('utf8').on('data', (d) => { err += d; });
     c.on('error', (e) => { err += e.message; });
     c.on('close', () => {
       clearTimeout(timer);
-      const msgs = text.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } });
-      const r = msgs.find((m) => m.type === 'result');
+      const all = text.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } });
+      const end = all.findIndex((m) => m.type === 'result');
+      const r = all[end];
+      const msgs = end < 0 ? all : all.slice(0, end + 1);
+      const closed = side !== 'chrome' || /Group is now empty|No tab group|no tabs? /i.test(JSON.stringify(all.filter((m) => m.type === 'user')));
       const calls = msgs.filter((m) => m.type === 'assistant').flatMap((m) => m.message.content).filter((b) => b.type === 'tool_use');
-      ok({ r, calls, msgs, err });
+      ok({ r, calls, msgs, err, closed, after: all.slice(end + 1) });
     });
-    c.stdin.end(prompt);
+    c.stdin.on('error', () => {});
+    say(prompt);
   });
 }
 
@@ -73,7 +91,7 @@ async function worker() {
   for (let j; (j = jobs.shift());) {
     const t = TASKS[j.task];
     const run = `${j.side}-${j.task}-${j.i}`;
-    const { r, calls, msgs, err } = await claude(j.side, `Open ${chain.base}/${t.page}?run=${run} and do this: ${t.ask}`);
+    const { r, calls, msgs, err, closed, after } = await claude(j.side, `Open ${chain.base}/${t.page}?run=${run} and do this: ${t.ask}`);
     const u = r?.usage ?? {};
     const row = { ...j, input: u.input_tokens ?? 0, write: u.cache_creation_input_tokens ?? 0, read: u.cache_read_input_tokens ?? 0,
       output: u.output_tokens ?? 0, turns: r?.num_turns ?? 0, cost: r?.total_cost_usd ?? 0, calls: calls.map((c) => c.name.split('__').at(-1)),
@@ -81,7 +99,8 @@ async function worker() {
     row.total = row.input + row.write + row.read + row.output;
     row.ok = Boolean(r && !r.is_error && t.ok(row.answer, chain.events.filter((e) => e.run === run)));
     if (!row.ok) row.why = r ? row.answer.slice(0, 300) : `no result: ${err.slice(0, 300)}`;
-    if (process.env.BENCH_DEBUG) writeFileSync(join(cwd, `${run}.json`), JSON.stringify(msgs, null, 1));
+    if (process.env.BENCH_DEBUG) writeFileSync(join(cwd, `${run}.json`), JSON.stringify([...msgs, ...after], null, 1));
+    if (!closed) console.log(`     ${run} may have left a tab open`);
     done.push(row);
     console.log(`${row.ok ? 'ok  ' : 'FAIL'} ${run.padEnd(20)} total ${row.total} (new ${row.input + row.write}, cached ${row.read}, out ${row.output}) turns ${row.turns} ${row.calls.join(',')}${row.why ? `\n     ${row.why}` : ''}`);
   }
