@@ -119,6 +119,9 @@ pub struct BrowseRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrowseReply {
     pub text: String,
+    /// The page the client's tab ended on, when the steps looked at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// Screenshots: base64 JPEG.
     #[serde(default)]
     pub images: Vec<String>,

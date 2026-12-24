@@ -243,6 +243,7 @@ O `turbid run` registra o `turbid mcp` como servidor MCP no Claude Code. Ele ofe
 | `local_ask` | `prompt`, `backend` opcional | Uma pergunta autocontida para o modelo local. Com o vault ligado, a resposta se apoia em notas do vault, citadas. |
 | `local_summarize` | `text` ou `path`, `focus` opcional | Resume um texto ou um arquivo do repositório. |
 | `local_explore` | `question` | Um agente local vasculha o repositório com ferramentas só de leitura e responde citando `path:line`. |
+| `browse`, `local_browse` | `steps`; `task` | Usam o seu Chrome, só com `features.navigate` ligado: veja [navigate.pt-BR.md](navigate.pt-BR.md). |
 | `local_review` | `diff` ou `paths`, `checklist` opcional | Um agente local faz uma primeira revisão, um apontamento por linha. |
 
 O `local_explore` e o `local_review` terminam a resposta com uma linha como

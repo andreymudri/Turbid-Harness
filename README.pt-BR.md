@@ -77,6 +77,11 @@ O que o M3 traz:
   antes de deixar a sessão parar e só bloqueiam achados de lint que ela acrescentou; o
   `turbid gates check` roda os mesmos checks na CI ([docs/gates.pt-BR.md](docs/gates.pt-BR.md)).
 
+- **Turbid Navigate** (opcional): o Claude ou um modelo local usa o seu próprio Chrome pela
+  extensão do Turbid, respondendo com resumos curtos e diferenças para poupar tokens, e
+  perguntando antes de sites novos e ações sensíveis
+  ([docs/navigate.pt-BR.md](docs/navigate.pt-BR.md)).
+
 Os guias são [docs/reliability.pt-BR.md](docs/reliability.pt-BR.md) e
 [docs/plugins.pt-BR.md](docs/plugins.pt-BR.md).
 

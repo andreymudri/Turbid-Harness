@@ -74,6 +74,10 @@ What M3 adds:
   block only lint findings it added; `turbid gates check` runs the same checks in CI
   ([docs/gates.md](docs/gates.md)).
 
+- **Turbid Navigate** (opt-in): Claude or a local model uses your own Chrome through Turbid's
+  extension, answering with short outlines and differences to save tokens, and asking before new
+  sites and sensitive actions ([docs/navigate.md](docs/navigate.md)).
+
 The guides are [docs/reliability.md](docs/reliability.md) and [docs/plugins.md](docs/plugins.md).
 
 Status: pre-release, under active development. Nothing is published yet.

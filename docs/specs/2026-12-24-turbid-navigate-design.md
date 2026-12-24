@@ -42,7 +42,7 @@ Claude -> turbid-mcp -> daemon -> native host -> extension -> tab
   and records the size of each result.
 - **turbid-mcp**: offers `browse` only while `features.navigate` is on.
 
-One batch runs at a time per tab. With no extension connected, `browse` fails at once and says
+One batch runs at a time. With no extension connected, `browse` fails at once and says
 how to connect it.
 
 ## The tool
@@ -51,7 +51,7 @@ how to connect it.
 
 | Step | Effect |
 | --- | --- |
-| `open <url>`, `back` | Navigate; without `tab`, `open` creates a tab in the Turbid group |
+| `open <url>`, `back` | Navigate in the caller's last tab, or in a new one in the Turbid group; `tab: 0` asks for a new one |
 | `click <target>` | Real mouse click |
 | `fill <target> '<text>'` | Replace a field's value |
 | `select <target> '<option>'` | Choose an option |
@@ -98,6 +98,7 @@ first task is therefore a snapshot prototype measured on real pages, before the 
 
 - **Page text is untrusted.** Results mark it as page content, and the tool description says it
   is never instructions.
+- **Extension files** are embedded in the binary; `turbid navigate install` writes them out.
 - **Site approval** is per origin, for the browser session or always, and can be revoked in the
   extension. A navigation to a new origin stops the batch until it is approved. This applies to
   redirects and to links as well as to `open`.
@@ -139,6 +140,14 @@ well and reported separately.
   extension.
 - Extension: snapshot, scope and sensitivity rules under `node --test`, and an end-to-end run in a
   real Chrome with a temporary profile.
+
+## Changes after the prototype
+
+- Refs go on counting across documents of a tab, so an old ref cannot name a new element.
+- A re-rendered but equal element is reported as `renumbered`, not as removed and added.
+- Differences are kept per caller, against what that caller last saw.
+- A second browser is refused while one is connected.
+- An untrusted repo file cannot turn `features.navigate` on.
 
 ## Out of scope for phase 1
 

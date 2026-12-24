@@ -58,6 +58,13 @@ test('open shadow roots and same-origin frames are read; zones are told apart', 
     ['nav', 'main', 'main', 'dialog', 'footer']);
 });
 
+test('a label that wraps its control names it with its own words only', async () => {
+  const page = await open(`<label>Topic <select><option>Sales<option>Support</select></label>
+    <label>Note <textarea>draft</textarea></label>`);
+  const snap = await page.collect();
+  assert.deepEqual(snap.nodes.map((n) => [n.n, n.v]), [['Topic', 'Sales'], ['Note', 'draft']]);
+});
+
 test('states and alerts are reported', async () => {
   const page = await open(`<input type=checkbox checked aria-label=Agree><button disabled>Save</button>
     <div role=alert>Name is required</div><select aria-label=Size><option>S<option selected>M</select>`);

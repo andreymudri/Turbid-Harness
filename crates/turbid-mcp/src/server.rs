@@ -151,19 +151,6 @@ impl TurbidMcp {
         }
     }
 
-    /// Refuses to send `text` to a website when it holds local-only content.
-    fn check_outgoing(&self, text: &str) -> anyhow::Result<()> {
-        let Some(guard) = self.privacy() else {
-            return Ok(());
-        };
-        if let Some(source) = guard.store().contains(text)? {
-            anyhow::bail!(
-                "these steps hold local-only content ({source}), which may not leave this machine; nothing ran"
-            );
-        }
-        Ok(())
-    }
-
     async fn browse(&self, args: &Map<String, Value>) -> anyhow::Result<Vec<ContentBlock>> {
         let Some(browser) = self.browser() else {
             anyhow::bail!(
@@ -171,7 +158,7 @@ impl TurbidMcp {
             );
         };
         let req = browse::request(&self.client, args)?;
-        self.check_outgoing(&req.steps.join("\n"))?;
+        browse::check_outgoing(self.privacy(), &req.steps.join("\n"))?;
         let reply = browser.browse(req).await?;
         let mut out = vec![ContentBlock::text(self.screen(reply.text)?)];
         out.extend(
@@ -275,6 +262,9 @@ impl TurbidMcp {
         }
         tools.push(explore_tool());
         tools.push(review_tool());
+        if self.browser().is_some() {
+            tools.push(browse::local_tool());
+        }
         for m in &self.manifests {
             tools.push(
                 Tool::new(m.name.clone(), m.description.clone(), m.input_schema())
@@ -681,6 +671,63 @@ impl TurbidMcp {
         }
     }
 
+    /// A local model does `task` in the browser; only its answer comes back.
+    async fn local_browse(&self, args: &Map<String, Value>) -> anyhow::Result<String> {
+        let task = required_str(args, "local_browse", "task")?;
+        let Some(browser) = self.browser() else {
+            anyhow::bail!(
+                "local_browse is off; the user can turn it on with `turbid feature navigate on`"
+            );
+        };
+        browse::check_outgoing(self.privacy(), &task)?;
+        let config = &self.resolved.config;
+        let backend = self.backend_for("browse", None)?;
+        let remote = self.remote_reason(&backend);
+        if let Some(reason) = remote
+            && !config.navigate.allow_remote_backend
+        {
+            anyhow::bail!(
+                "local_browse would send the pages it reads to {reason} ({backend}); use browse, or the user can allow it with navigate.allow_remote_backend"
+            );
+        }
+        let agent_cfg = config.agents.get("browse");
+        let spec = AgentSpec {
+            name: "browse".to_owned(),
+            backend: backend.clone(),
+            system: browse::LOCAL_SYSTEM.to_owned(),
+            // No file tools: nothing on this machine can end up on a website.
+            tools: vec!["browse".to_owned()],
+            max_steps: agent_cfg.map_or(DEFAULT_MAX_STEPS, |a| a.max_steps),
+            root: self.root.clone(),
+            max_bad_tool_calls: config.escalation.max_bad_tool_calls,
+            session: self.session.clone(),
+            privacy: self.privacy().cloned(),
+            remote_backend: remote.map(str::to_owned),
+            context: self.context_limit(&backend).await,
+        };
+        let pages: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let started = Instant::now();
+        let tool: Arc<dyn ExternalTool> = Arc::new(browse::LocalBrowse {
+            browser: browser.clone(),
+            // A tab of its own, away from the caller's.
+            client: format!("{}-local-{}", self.client, stamp()),
+            privacy: self.privacy().cloned(),
+            pages: pages.clone(),
+        });
+        let outcome = turbid_agents::run(self.inference.as_ref(), &spec, &task, &[tool]).await?;
+        let pages = pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .join(" ");
+        Ok(format!(
+            "{}\n\npages: {}\n— local:{backend}, {} steps, {} ms",
+            outcome.text,
+            if pages.is_empty() { "none" } else { &pages },
+            outcome.steps,
+            started.elapsed().as_millis()
+        ))
+    }
+
     async fn vault_tool(&self, name: &str, args: Map<String, Value>) -> anyhow::Result<String> {
         let Some(vault) = self.vault() else {
             anyhow::bail!("the vault is off; turn on features.vault to use {name}");
@@ -743,7 +790,7 @@ impl TurbidMcp {
             "local_summarize" => return self.local_summarize(&args).await,
             _ => {}
         }
-        let known = matches!(name, "local_explore" | "local_review")
+        let known = matches!(name, "local_explore" | "local_review" | "local_browse")
             || self.manifests.iter().any(|m| m.name == name)
             || (READ_TOOLS.contains(&name) && self.vault().is_some());
         if !known {
@@ -757,6 +804,7 @@ impl TurbidMcp {
         match name {
             "local_explore" => self.local_explore(&args).await,
             "local_review" => self.local_review(&args).await,
+            "local_browse" => self.local_browse(&args).await,
             _ => {
                 if let Some(m) = self.manifests.iter().find(|m| m.name == name) {
                     self.manifest_tool(m, &args).await
@@ -852,6 +900,11 @@ pub fn manifests_for(resolved: &Resolved, config_dir: &Path) -> (Vec<Manifest>, 
         }
     }
     load_all(&paths)
+}
+
+/// A number no other call of this process gets, for naming browser clients.
+fn stamp() -> u128 {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
 }
 
 fn builtin(name: &str) -> anyhow::Result<(&'static str, Vec<String>)> {

@@ -237,6 +237,7 @@ impl Hub {
         {
             b.page = a.snap;
         }
+        let url = b.page.as_ref().map(|p| p.url.clone());
         let text = self.render(&req.client, known, &steps, &mut b, failed);
         let kinds: Vec<&str> = steps.iter().map(Step::kind).collect();
         tracing::info!(
@@ -247,6 +248,7 @@ impl Hub {
         );
         Ok(BrowseReply {
             text,
+            url,
             images: b.images,
         })
     }

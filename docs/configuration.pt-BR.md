@@ -101,8 +101,9 @@ Toda capacidade é um toggle (ADR-015). Uma feature desligada não custa nada em
 | `schema_dialects` | `true` | Reescreve os schemas das ferramentas com as palavras-chave de JSON Schema que cada tipo de backend local aceita, e aprende as que um backend rejeita |
 | `prefix_monitor` | `true` | Estima quanto de cada prompt local o cache de prefixo do servidor consegue reaproveitar e diz a causa quando não consegue |
 | `quality_gates` | `false` | Dá a todo `turbid run` os hooks dos gates de qualidade e as regras de código ([gates.pt-BR.md](gates.pt-BR.md)); `turbid run --gates` faz isso num run |
+| `navigate` | `false` | Oferece `browse` e `local_browse`, que usam o seu Chrome pela extensão do Turbid ([navigate.pt-BR.md](navigate.pt-BR.md)). Um arquivo de repositório só consegue ligar depois de confiado |
 
-As quatro últimas estão descritas em [reliability.pt-BR.md](reliability.pt-BR.md#contexto-servido-e-truncamento).
+`served_context`, `command_risk`, `schema_dialects` e `prefix_monitor` estão descritas em [reliability.pt-BR.md](reliability.pt-BR.md#contexto-servido-e-truncamento).
 
 ### `[backends.<nome>]`
 
@@ -516,6 +517,14 @@ describe_dropped = true       # keep a dropped constraint as a hint in the descr
 route = ["~/.config/turbid/plugins/office-hours"]
 ```
 
+### `[navigate]`
+
+Ignorada num arquivo de repositório até o `turbid trust`.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `allow_remote_backend` | `false` | Deixa o `local_browse` rodar num backend fora desta máquina, que recebe o texto das páginas visitadas |
+
 ## Comandos
 
 | Comando | O que faz |
@@ -524,6 +533,7 @@ route = ["~/.config/turbid/plugins/office-hours"]
 | `turbid config explain` | Mostra o valor efetivo de cada chave e a camada de onde ele veio |
 | `turbid config schema` | Imprime o JSON Schema, para autocompletar no editor (por exemplo com o taplo) |
 | `turbid gates check [--base <ref>] [--task <arquivo>]` | Roda os checks do Stop dos gates de qualidade na árvore de trabalho; sai com 1 num bloqueio |
+| `turbid navigate install\|uninstall\|status` | Configura, remove ou verifica a extensão do navegador |
 | `turbid gates report [--days N]` | Resume o que os gates de qualidade fizeram |
 
 Para ter autocompletar no `.turbid.toml`, salve o schema e aponte o taplo para ele:

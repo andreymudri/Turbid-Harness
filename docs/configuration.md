@@ -96,8 +96,9 @@ Every capability is a toggle (ADR-015). A feature that is off costs nothing at r
 | `schema_dialects` | `true` | Rewrite tool schemas to the JSON Schema keywords each local backend kind accepts, and learn the ones a backend rejects |
 | `prefix_monitor` | `true` | Estimate how much of each local prompt the server's prefix cache could reuse, and name the cause of a miss |
 | `quality_gates` | `false` | Give every `turbid run` the quality-gate hooks and coding rules ([gates.md](gates.md)); `turbid run --gates` does it for one run |
+| `navigate` | `false` | Offer `browse` and `local_browse`, which use your Chrome through Turbid's extension ([navigate.md](navigate.md)). A repo file can turn it on only once trusted |
 
-The last four are described in [reliability.md](reliability.md#served-context-and-truncation).
+`served_context`, `command_risk`, `schema_dialects` and `prefix_monitor` are described in [reliability.md](reliability.md#served-context-and-truncation).
 
 ### `[backends.<name>]`
 
@@ -508,6 +509,14 @@ describe_dropped = true       # keep a dropped constraint as a hint in the descr
 route = ["~/.config/turbid/plugins/office-hours"]
 ```
 
+### `[navigate]`
+
+Ignored in a repo file until `turbid trust`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `allow_remote_backend` | `false` | Let `local_browse` run on a backend off this machine, which sends it the text of the pages it visits |
+
 ## Commands
 
 | Command | What it does |
@@ -516,6 +525,7 @@ route = ["~/.config/turbid/plugins/office-hours"]
 | `turbid config explain` | Prints the effective value of each key and the layer it came from |
 | `turbid config schema` | Prints the JSON Schema, for editor completion (for example with taplo) |
 | `turbid gates check [--base <ref>] [--task <file>]` | Runs the quality gates' Stop checks on the working tree; exits 1 on a block |
+| `turbid navigate install\|uninstall\|status` | Sets up, removes or checks the browser extension |
 | `turbid gates report [--days N]` | Sums up what the quality gates did |
 
 To get completion in `.turbid.toml`, save the schema and point taplo at it:

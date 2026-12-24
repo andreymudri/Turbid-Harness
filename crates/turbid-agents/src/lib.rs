@@ -90,6 +90,9 @@ const TEMPERATURE: f64 = 0.2;
 /// Sent once when the model answers before using any tool.
 const NUDGE: &str = "You have not looked at the repository yet. Use the tools to check before you answer, then answer with path:line citations.";
 
+/// [`NUDGE`] for an agent without repository tools.
+const NUDGE_TOOLS: &str = "You have not used your tools yet. Use them to do the task, then answer.";
+
 /// Run the tool loop until the model answers without tool calls or a budget runs out.
 pub async fn run(
     inference: &dyn Inference,
@@ -101,7 +104,7 @@ pub async fn run(
         .with_privacy(spec.privacy.clone())
         .with_remote_backend(spec.remote_backend.as_deref());
 
-    let mut definitions = Vec::new();
+    let mut definitions: Vec<Value> = Vec::new();
     for name in tools::BUILTIN_TOOLS {
         if spec.tools.iter().any(|t| t == name)
             && let Some(def) = tools::definition(name)
@@ -109,6 +112,11 @@ pub async fn run(
             definitions.push(def);
         }
     }
+    let nudge = if definitions.is_empty() {
+        NUDGE_TOOLS
+    } else {
+        NUDGE
+    };
     let externals: Vec<&std::sync::Arc<dyn ExternalTool>> = external
         .iter()
         .filter(|t| spec.tools.iter().any(|n| n == t.name()))
@@ -247,7 +255,7 @@ pub async fn run(
                 if !content.is_empty() {
                     messages.push(json!({"role": "assistant", "content": content}));
                 }
-                messages.push(json!({"role": "user", "content": NUDGE}));
+                messages.push(json!({"role": "user", "content": nudge}));
                 continue;
             }
             let mut text = text;

@@ -167,12 +167,15 @@ async function page(tabId, fn, ...args) {
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId },
     func: async (name, a) => {
-      try { return { value: await globalThis.__turbidPage[name](...a) }; }
-      catch (e) { return { error: e.message }; }
+      const origin = location.origin;
+      try { return { origin, value: await globalThis.__turbidPage[name](...a) }; }
+      catch (e) { return { origin, error: e.message }; }
     },
     args: [fn, args],
   });
   if (!result) throw new Error('the page went away');
+  // The tab may have moved to another site since it was checked. `quiet` tells nothing of the page.
+  if (fn !== 'quiet') await allowSite(result.origin);
   if (result.error) throw new Error(result.error);
   return result.value;
 }
@@ -340,6 +343,8 @@ async function shot(tabId, ref) {
     const area = clip ?? { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight };
     const scale = Math.min(1, SHOT_WIDTH / Math.max(area.width, area.height, 1));
     const { data } = await debug(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 60, clip: { ...area, scale } });
+    // Not handed on if the tab moved to another site meanwhile.
+    await ready(tabId);
     return data;
   } finally {
     await page(tabId, 'maskSecrets', false).catch(() => {});

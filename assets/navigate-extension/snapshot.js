@@ -72,6 +72,17 @@ globalThis.__turbidNavigate ??= (() => {
     }
   };
 
+  // A label's own words, without the options or text of a control inside it.
+  const labelText = (label) => {
+    const walk = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+    let out = '';
+    while (walk.nextNode()) {
+      const parent = walk.currentNode.parentElement;
+      if (!parent.closest('select,textarea,button,script,style') && visible(parent)) out += `${walk.currentNode.data} `;
+    }
+    return out;
+  };
+
   const nameOf = (el) => {
     const by = el.getAttribute('aria-labelledby');
     if (by) {
@@ -83,7 +94,7 @@ globalThis.__turbidNavigate ??= (() => {
     const button = field && ['button', 'submit', 'reset'].includes(el.type);
     const candidates = [
       el.getAttribute('aria-label'),
-      field && el.labels?.length ? [...el.labels].map((l) => l.innerText).join(' ') : '',
+      field && el.labels?.length ? [...el.labels].map(labelText).join(' ') : '',
       button ? el.value || el.type : '',
       field || el.isContentEditable ? '' : el.innerText,
       el.getAttribute('alt') ?? el.querySelector?.('img[alt]:not([alt=""])')?.alt,
