@@ -262,7 +262,8 @@ impl TurbidMcp {
         }
         tools.push(explore_tool());
         tools.push(review_tool());
-        if self.browser().is_some() {
+        // Offered only when it can run: a call that must fail costs a turn.
+        if self.browser().is_some() && self.browse_backend().is_ok() {
             tools.push(browse::local_tool());
         }
         for m in &self.manifests {
@@ -671,6 +672,21 @@ impl TurbidMcp {
         }
     }
 
+    /// The backend `local_browse` runs on, and where that is when off this machine. An error
+    /// when there is none or the pages may not be sent to it.
+    fn browse_backend(&self) -> anyhow::Result<(String, Option<&'static str>)> {
+        let backend = self.backend_for("browse", None)?;
+        let remote = self.remote_reason(&backend);
+        if let Some(reason) = remote
+            && !self.resolved.config.navigate.allow_remote_backend
+        {
+            anyhow::bail!(
+                "local_browse would send the pages it reads to {reason} ({backend}); use browse, or the user can allow it with navigate.allow_remote_backend"
+            );
+        }
+        Ok((backend, remote))
+    }
+
     /// A local model does `task` in the browser; only its answer comes back.
     async fn local_browse(&self, args: &Map<String, Value>) -> anyhow::Result<String> {
         let task = required_str(args, "local_browse", "task")?;
@@ -681,15 +697,7 @@ impl TurbidMcp {
         };
         browse::check_outgoing(self.privacy(), &task)?;
         let config = &self.resolved.config;
-        let backend = self.backend_for("browse", None)?;
-        let remote = self.remote_reason(&backend);
-        if let Some(reason) = remote
-            && !config.navigate.allow_remote_backend
-        {
-            anyhow::bail!(
-                "local_browse would send the pages it reads to {reason} ({backend}); use browse, or the user can allow it with navigate.allow_remote_backend"
-            );
-        }
+        let (backend, remote) = self.browse_backend()?;
         let agent_cfg = config.agents.get("browse");
         let spec = AgentSpec {
             name: "browse".to_owned(),

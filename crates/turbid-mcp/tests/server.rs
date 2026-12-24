@@ -1038,6 +1038,8 @@ async fn local_browse_returns_the_answer_and_its_pages_and_stays_on_this_machine
         let (a, b) = tokio::io::duplex(1 << 16);
         tokio::spawn(async move { server.serve(a).await.unwrap().waiting().await });
         let client = ().serve(b).await.unwrap();
+        let tools = client.list_all_tools().await.unwrap();
+        assert_eq!(tools.iter().any(|t| t.name == "local_browse"), runs);
         let Value::Object(args) = json!({"task": "find the price"}) else {
             unreachable!()
         };
