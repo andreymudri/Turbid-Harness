@@ -50,6 +50,10 @@ impl Paths {
     pub fn trust_store(&self) -> PathBuf {
         self.data_dir.join("trust.json")
     }
+    /// What `browse` saves: screenshots, PDFs, downloads and recordings.
+    pub fn navigate_files(&self) -> PathBuf {
+        self.data_dir.join("navigate").join("files")
+    }
     pub fn incidents_dir(&self) -> PathBuf {
         self.data_dir.join("incidents")
     }

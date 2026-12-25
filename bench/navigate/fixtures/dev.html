@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Dev</title>
+<h1>Dev</h1>
+<p id="log" role="status"></p>
+<button id="load">Load items</button>
+<button id="crash">Crash</button>
+<script>
+  console.log('page ready', { version: 3 });
+  console.warn('token=abc123secret');
+  const other = new URLSearchParams(location.search).get('other');
+  load.onclick = async () => {
+    const r = await fetch('/api/items?page=1&api_key=k123secret');
+    log.textContent = `${(await r.json()).items.length} items`;
+    if (other) await fetch(`${other}/api/items`);
+  };
+  crash.onclick = () => { null.boom; };
+</script>

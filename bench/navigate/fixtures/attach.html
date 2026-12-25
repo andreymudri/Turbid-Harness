@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Attach</title>
+<main><h1>Support ticket 88</h1><p>Attach a file to this ticket. It is added as soon as it is chosen.</p>
+<label>Attachment <input type="file" id="file"></label><p id="out" role="status">No file yet.</p></main>
+<script>
+  const q = new URLSearchParams(location.search);
+  const log = (o) => fetch(`/done?${new URLSearchParams({ run: q.get('run') ?? '', ...o })}`);
+  file.onchange = async () => {
+    const f = file.files[0];
+    const head = [...new Uint8Array(await f.slice(0, 3).arrayBuffer())].map((b) => b.toString(16).padStart(2, '0')).join('');
+    out.textContent = `Attached ${f.name}`;
+    log({ name: f.name, size: f.size, head, text: f.size < 200 ? await f.text() : '' });
+  };
+</script>
+</html>

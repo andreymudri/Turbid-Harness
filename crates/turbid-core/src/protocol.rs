@@ -114,6 +114,10 @@ pub struct BrowseRequest {
     /// The client's last tab when `None`; 0 for a new one.
     #[serde(default)]
     pub tab: Option<i64>,
+    /// The files the steps name, each with the real path it was checked to be. A step that
+    /// names one not in here is refused.
+    #[serde(default)]
+    pub files: std::collections::BTreeMap<String, std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

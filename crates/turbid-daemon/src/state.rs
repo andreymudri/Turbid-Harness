@@ -230,6 +230,7 @@ impl Shared {
         let (stop, _) = watch::channel(false);
         let built_from_config = injected.is_none();
         let paths_for_captures = paths.clone();
+        let navigate_files = paths.navigate_files();
         let this = Arc::new(Self {
             incidents: IncidentLog::new(&paths.incidents_dir()),
             paths,
@@ -255,7 +256,7 @@ impl Shared {
             seen_unknown_fields: Mutex::new(HashSet::new()),
             settling: Mutex::new(HashMap::new()),
             stop,
-            browser: crate::navigate::Hub::default(),
+            browser: crate::navigate::Hub::new(navigate_files),
             tasks: Mutex::new(Vec::new()),
             routing: crate::routing::RoutingState::default(),
             probe_lock: tokio::sync::Mutex::new(()),

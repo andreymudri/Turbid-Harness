@@ -28,6 +28,9 @@ const serve = () => new Promise((ok) => {
   const s = createServer((q, r) => {
     const url = new URL(q.url, 'http://x');
     const name = url.pathname.slice(1);
+    if (name === 'api/teams/42/settings') { r.statusCode = 422; r.end('{}'); return; }
+    if (name === 'api/items') { r.setHeader('content-type', 'application/json'); r.setHeader('access-control-allow-origin', '*'); r.end('{"items":["Drill","Saw"]}'); return; }
+    if (name === 'report.csv') { r.setHeader('content-disposition', 'attachment; filename="../month.csv"'); r.end('a,b\n1,2\n'); return; }
     if (name === 'done') { events.push(Object.fromEntries(url.searchParams)); r.end(); return; }
     try {
       r.setHeader('content-type', 'text/html; charset=utf-8');
@@ -46,7 +49,7 @@ const limit = setTimeout(() => { console.error('timed out'); children.forEach((c
 
 // ---- Chrome over its debugging pipe
 const chrome = start(chromePath(), ['--headless=new', '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
-  `--user-data-dir=${join(work, 'profile')}`, '--no-first-run', '--window-size=1280,900', 'about:blank'],
+  `--user-data-dir=${join(work, 'profile')}`, '--no-first-run', '--window-size=1280,900', ...(process.env.CHROME_ARGS?.split(' ') ?? []), 'about:blank'],
 { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
 let buf = ''; let id = 0; const waiting = new Map(); let onEvent = () => {};
 chrome.stdio[4].setEncoding('utf8').on('data', (d) => {

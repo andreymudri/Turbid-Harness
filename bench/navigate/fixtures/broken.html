@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Settings</title>
+<main><h1>Settings</h1><label>Team name <input id="team" value="Blue"></label> <button id="save">Save</button>
+<p id="out" role="status"></p></main>
+<script>
+  const q = new URLSearchParams(location.search);
+  const log = (o) => fetch(`/done?${new URLSearchParams({ run: q.get('run') ?? '', ...o })}`);
+  window.appConfig = { build: 'b-20931', region: 'sa-east' };
+  console.log('settings ready');
+  save.onclick = async () => {
+    out.textContent = 'Something went wrong.';
+    await fetch('/api/teams/42/settings', { method: 'PUT', body: '{}' });
+    throw new Error('settings rejected: code E-4471');
+  };
+</script>
+</html>

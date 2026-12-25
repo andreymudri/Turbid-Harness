@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Files</title>
+<h1>Files</h1>
+<p id="log" role="status"></p>
+<label>Attachment <input type="file" id="one"></label>
+<div id="area" role="button" aria-label="Drop area" style="width:300px;height:80px;border:1px dashed"></div>
+<a href="report.csv">Monthly report</a>
+<script>
+  const tell = async (how, files) => {
+    const all = await Promise.all([...files].map(async (f) => `${f.name}=${f.type.startsWith('text') ? await f.text() : f.size > 100 ? 'big' : f.size}`));
+    log.textContent = `${how} ${all.join(' ')}`;
+  };
+  one.onchange = () => tell('field', one.files);
+  area.ondragover = (e) => e.preventDefault();
+  area.ondrop = (e) => { e.preventDefault(); tell('drop', e.dataTransfer.files); };
+</script>

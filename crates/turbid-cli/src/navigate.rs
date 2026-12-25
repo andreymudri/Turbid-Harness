@@ -32,6 +32,8 @@ const FILES: &[(&str, &str)] = extension_files![
     "manifest.json",
     "background.js",
     "policy.js",
+    "devtools.js",
+    "gif.js",
     "snapshot.js",
     "page.js",
     "popup.html",
@@ -214,12 +216,15 @@ async fn status(paths: &Paths) -> anyhow::Result<ExitCode> {
     };
     let probe = BrowseRequest {
         client: "turbid-cli".to_owned(),
-        steps: vec!["tabs".to_owned()],
+        steps: vec!["browsers".to_owned()],
         tab: None,
+        files: std::collections::BTreeMap::new(),
     };
     match client.browse(probe).await {
-        Ok(_) => {
-            println!("browser: connected");
+        Ok(r) => {
+            for name in r.text.lines() {
+                println!("{name}: connected");
+            }
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {

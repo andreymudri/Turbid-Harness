@@ -4,7 +4,7 @@ pub mod prompts;
 pub mod repair;
 pub mod tools;
 
-pub use tools::PrivacyGuard;
+pub use tools::{PrivacyGuard, is_secret};
 
 use serde_json::{Value, json};
 use std::path::PathBuf;
