@@ -844,6 +844,10 @@ async fn run(
         }
         Step::Console { .. } | Step::Network(_) | Step::Response(_) | Step::Js(_) => {
             b.out.push(cut(&a.text.unwrap_or_default(), READ_BUDGET));
+            if matches!(step, Step::Js(_)) {
+                // The script may have changed it.
+                b.page = None;
+            }
         }
         Step::Pdf(_) | Step::Record(_) => {}
         Step::Read(_) => b.out.push(cut(&a.text.unwrap_or_default(), READ_BUDGET)),

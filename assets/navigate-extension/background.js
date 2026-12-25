@@ -1,5 +1,6 @@
 // The extension's side of Turbid Navigate. It alone decides which tabs are in reach and what
 // the user must approve: neither the daemon nor a model can widen either.
+import { Log } from './devtools.js';
 import { clickReason, fileName, keyReason, pointReason, sameTarget, typesText, webOrigin } from './policy.js';
 
 const HOST = 'com.turbid.navigate';
@@ -8,6 +9,9 @@ const APPROVAL_MS = 60_000;
 const SETTLE_MS = 8_000;
 const WAIT_MS = 10_000;
 const DETACH_MS = 20_000;
+/** Longer while a tab's console and network are recorded: detaching ends that. */
+const LOG_MS = 600_000;
+const JS_MS = 10_000;
 const SHOT_WIDTH = 800;
 const ZOOM = 3;
 
@@ -19,7 +23,7 @@ class Refused extends Error {}
 
 // ---- state kept for the browser session
 
-const defaults = { group: null, handed: [], sites: [], next: {}, stopped: false };
+const defaults = { group: null, handed: [], sites: [], dev: [], next: {}, stopped: false };
 let session = null;
 const state = async () => (session ??= { ...defaults, ...(await chrome.storage.session.get(defaults)) });
 const save = () => chrome.storage.session.set(session);
@@ -119,6 +123,7 @@ chrome.tabs.onRemoved.addListener(async (id) => {
   s.handed = s.handed.filter((t) => t !== id);
   delete s.next[id];
   shots.delete(id);
+  logs.delete(id);
   await save();
 });
 chrome.tabGroups.onRemoved.addListener(async (g) => {
@@ -160,6 +165,16 @@ async function allowSite(url) {
   if (answer === 'session') { s.sites.push(origin); await save(); }
   else if (answer === 'always') await chrome.storage.local.set({ sites: [...(await alwaysSites()), origin] });
   else throw new Refused(`the user did not allow ${origin}; do not retry unless they ask`);
+}
+
+/** Scripts in `origin`'s pages and the bodies it answers with. Until Chrome closes, at most. */
+async function allowDeveloper(origin) {
+  const s = await state();
+  if (s.dev.includes(origin)) return;
+  const answer = await ask({ kind: 'developer', origin });
+  if (answer !== 'session') throw new Refused(`the user did not allow scripts and responses of ${origin}; do not retry unless they ask`);
+  s.dev.push(origin);
+  await save();
 }
 
 async function allowAction(origin, what, reason) {
@@ -248,13 +263,15 @@ async function debug(tabId, method, params = {}) {
   clearTimeout(attached.get(tabId));
   attached.set(tabId, setTimeout(() => {
     attached.delete(tabId);
+    logs.delete(tabId);
     chrome.debugger.detach({ tabId }).catch(() => {});
-  }, DETACH_MS));
+  }, logs.has(tabId) ? LOG_MS : DETACH_MS));
   return chrome.debugger.sendCommand({ tabId }, method, params);
 }
 chrome.debugger.onDetach.addListener(async ({ tabId }, reason) => {
   clearTimeout(attached.get(tabId));
   attached.delete(tabId);
+  logs.delete(tabId);
   if (reason === 'canceled_by_user') {
     const s = await state();
     s.stopped = true;
@@ -263,6 +280,10 @@ chrome.debugger.onDetach.addListener(async ({ tabId }, reason) => {
 });
 chrome.debugger.onEvent.addListener(async ({ tabId }, method, p) => {
   if (method === 'Input.dragIntercepted') dragged = p.data;
+  const log = logs.get(tabId);
+  if (log && method === 'Page.frameNavigated' && !p.frame.parentId) log.moved(webOrigin(p.frame.url), p.frame.loaderId);
+  else if (log && method === 'Runtime.consoleAPICalled') log.event(method, { ...p, args: await Promise.all(p.args.map((a) => filled(tabId, a))) });
+  else log?.event(method, p);
   if (method !== 'Page.javascriptDialogOpening') return;
   const text = `${p.type} dialog: "${p.message.slice(0, 200)}"`;
   let accept = p.type === 'alert';
@@ -345,7 +366,7 @@ async function aim(tabId, target, verb, reasonFor) {
 }
 
 const actReason = (facts, at) => (at ? pointReason(facts) : clickReason(facts));
-/** Tabs whose console and network are recorded. */
+/** The console and network of the tabs where a step asked for them. */
 const logs = new Map();
 const mouse = (tabId, type, at, more = {}) => debug(tabId, 'Input.dispatchMouseEvent', { type, ...at, ...more });
 
@@ -417,26 +438,127 @@ async function type(tabId, text) {
   await effect(() => debug(tabId, 'Input.insertText', { text }));
 }
 
-/** Runs `code` in our own world of the page, where page.js is, and gives a handle to the result. */
-async function handle(tabId, code) {
-  await inject(tabId);
+/** The id of the page's own script world or, with `ours`, of the one page.js is in. */
+async function world(tabId, ours) {
+  const { frameTree } = await debug(tabId, 'Page.getFrameTree');
   const mine = chrome.runtime.getURL('').slice(0, -1);
-  let context = null;
+  let found = null;
   const see = (source, method, p) => {
     if (source.tabId !== tabId || method !== 'Runtime.executionContextCreated') return;
-    if (p.context.origin === mine && p.context.auxData?.type === 'isolated') context ??= p.context.id;
+    const { origin, auxData: a, uniqueId } = p.context;
+    if (a?.frameId === frameTree.frame.id && (ours ? origin === mine : a.isDefault)) found = { origin, id: uniqueId };
   };
   chrome.debugger.onEvent.addListener(see);
   try {
+    // Turning it on tells of every world there is.
     await debug(tabId, 'Runtime.disable');
     await debug(tabId, 'Runtime.enable');
-    for (let i = 0; i < 20 && context === null; i++) await sleep(25);
-    if (context === null) throw new Error('the page could not be reached');
-    const { result, exceptionDetails } = await debug(tabId, 'Runtime.evaluate', { expression: code, contextId: context });
+    for (let i = 0; i < 20 && !found; i++) await sleep(25);
+  } finally {
+    chrome.debugger.onEvent.removeListener(see);
+  }
+  if (!found) throw new Error('the page could not be reached');
+  return found;
+}
+
+/** Runs `code` where page.js is, and gives a handle to the result. */
+async function handle(tabId, code) {
+  await inject(tabId);
+  try {
+    const { id } = await world(tabId, true);
+    const { result, exceptionDetails } = await debug(tabId, 'Runtime.evaluate', { expression: code, uniqueContextId: id });
     if (exceptionDetails || !result.objectId) throw new Error('the target could not be reached');
     return result.objectId;
   } finally {
-    chrome.debugger.onEvent.removeListener(see);
+    if (!logs.has(tabId)) await debug(tabId, 'Runtime.disable').catch(() => {});
+  }
+}
+
+/** A console argument with its first properties: those told again come without them. */
+async function filled(tabId, a) {
+  if (a.type !== 'object' || a.preview || !a.objectId || a.subtype === 'error' || a.subtype === 'node') return a;
+  try {
+    const { result } = await chrome.debugger.sendCommand({ tabId }, 'Runtime.getProperties', { objectId: a.objectId, ownProperties: true });
+    const own = result.filter((p) => p.enumerable && p.value);
+    const properties = own.slice(0, 5).map(({ name, value: v }) => ({ name, value: v.type === 'object' ? v.description : String(v.value ?? v.description ?? v.type) }));
+    return { ...a, preview: { subtype: a.subtype, properties, overflow: own.length > 5 } };
+  } catch {
+    return a;
+  }
+}
+
+/** The tab's log; the first call starts it. */
+async function logOf(tab) {
+  if (!logs.has(tab.id)) {
+    await debug(tab.id, 'Page.enable');
+    logs.set(tab.id, new Log(webOrigin(tab.url)));
+    try {
+      await debug(tab.id, 'Runtime.enable');
+      await debug(tab.id, 'Network.enable');
+    } catch (e) {
+      logs.delete(tab.id);
+      throw e;
+    }
+    // What the page's console said before is told now.
+    await sleep(150);
+  }
+  await debug(tab.id, 'Page.enable');
+  return logs.get(tab.id);
+}
+
+/** The lists as text, if they are of a site the user approved. */
+async function listed(tab, show) {
+  const log = await logOf(tab);
+  if (!log?.origin) throw new Error('the page went away');
+  await allowSite(log.origin);
+  return { tab: tab.id, text: show(log) };
+}
+
+async function response(tab, n) {
+  const log = logs.get(tab.id);
+  if (!log) throw new Error('nothing is recorded in this tab yet; use network, reload or act, then network again');
+  await allowSite(log.origin);
+  const entry = log.request(n);
+  // A page may load what it cannot read itself, so the site that answered counts too.
+  for (const origin of new Set([log.origin, webOrigin(entry.url) ?? log.origin])) await allowDeveloper(origin);
+  const { body, base64Encoded } = await debug(tab.id, 'Network.getResponseBody', { requestId: entry.id })
+    .catch(() => { throw new Error(`the browser no longer has the body of request ${n}`); });
+  return { tab: tab.id, text: base64Encoded ? `${entry.mime}, ${sizeOf(Math.floor(body.length * 0.75))}, not text` : body || '(empty)' };
+}
+
+/** What a script's value looks like. Runs in the page. */
+function describe() {
+  if (this instanceof Node) return this.outerHTML ?? this.textContent;
+  if (this instanceof Error) return String(this);
+  if (typeof this === 'function') return String(this);
+  if (this instanceof NodeList || this instanceof HTMLCollection) return [...this].map((n) => n.outerHTML ?? n.textContent).join('\n');
+  const plain = this instanceof Map ? Object.fromEntries(this) : this instanceof Set ? [...this] : this;
+  try { return JSON.stringify(plain) ?? String(this); } catch { return String(this); }
+}
+
+async function js(tabId, code) {
+  try {
+    const { origin, id } = await world(tabId, false);
+    // The question may have taken a minute; the page it was about must still be there.
+    await allowSite(origin);
+    await allowDeveloper(origin);
+    return await effect(async () => {
+      const late = sleep(JS_MS).then(() => { throw new Error(`the script did not end within ${JS_MS / 1000} s`); });
+      const value = (async () => {
+        let r = await debug(tabId, 'Runtime.evaluate', {
+          expression: code, uniqueContextId: id, replMode: true, awaitPromise: true, userGesture: true, timeout: JS_MS,
+        });
+        if (r.result?.subtype === 'promise') r = await debug(tabId, 'Runtime.awaitPromise', { promiseObjectId: r.result.objectId });
+        const e = r.exceptionDetails;
+        if (e) throw new Error(`the script failed: ${(e.exception?.description ?? String(e.exception?.value ?? e.text)).split('\n').slice(0, 3).join(' ')}`);
+        const v = r.result;
+        if (!v.objectId) return v.type === 'undefined' ? 'undefined' : v.unserializableValue ?? String(v.value ?? v.description ?? v.subtype);
+        const said = await debug(tabId, 'Runtime.callFunctionOn', { objectId: v.objectId, functionDeclaration: String(describe), returnByValue: true });
+        return String(said.result.value ?? v.description);
+      })();
+      return Promise.race([value, late]);
+    });
+  } finally {
     if (!logs.has(tabId)) await debug(tabId, 'Runtime.disable').catch(() => {});
   }
 }
@@ -597,6 +719,9 @@ async function run(m) {
       await chrome.windows.update(tab.windowId, { width: m.width, height: m.height });
       await settle(tabId);
       return finish(tabId);
+    case 'console': return listed(tab, (log) => log.showConsole(m.text, m.errors));
+    case 'network': return listed(tab, (log) => log.showNetwork(m.text));
+    case 'response': return response(tab, m.n);
     case 'text': return { tab: tabId, text: await page(tabId, 'text', m.ref ? (await locate(tabId, m.ref)).ref : null) };
     case 'find': return { tab: tabId, found: await page(tabId, 'findText', m.text), snap: await snapshot(tabId) };
     case 'wait': {
@@ -615,6 +740,11 @@ async function run(m) {
   acting = tabId;
   try {
     switch (m.op) {
+      case 'js': {
+        const text = await js(tabId, m.code);
+        await settle(tabId);
+        return { tab: tabId, text, notes, opened };
+      }
       case 'pdf': return { tab: tabId, ...(await pdf(tabId)) };
       case 'download': return { tab: tabId, ...(await download(tabId, m.ref)) };
       case 'upload': await upload(tabId, m.ref, m.files, m.drop); break;
@@ -669,6 +799,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     if (m.type === 'stop') s.stopped = true;
     if (m.type === 'revoke') {
       s.sites = s.sites.filter((o) => o !== m.origin);
+      s.dev = s.dev.filter((o) => o !== m.origin);
       await chrome.storage.local.set({ sites: (await alwaysSites()).filter((o) => o !== m.origin) });
     }
     await save();
@@ -679,7 +810,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     }
     if (m.type === 'status') connect();
     const { me } = await chrome.storage.local.get('me');
-    return { name: me?.name ?? 'Chrome', bridge, stopped: s.stopped, handed: s.handed, group: s.group, session: s.sites, always: await alwaysSites() };
+    return { name: me?.name ?? 'Chrome', bridge, stopped: s.stopped, handed: s.handed, group: s.group, session: s.sites, dev: s.dev, always: await alwaysSites() };
   })().then(reply);
   return true;
 });

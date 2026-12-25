@@ -30,7 +30,10 @@ try {
   for (let i = 0; i < 40; i++) { if (!(await browse(['tabs'])).error) break; await sleep(250); }
   sizes = [{ steps: '(tool schema)', chars: JSON.stringify(tool).length, ms: 0 }];
 
+  // `--only <regex>` runs the matching checks; some build on the ones before them.
+  const only = process.argv.includes('--only') && new RegExp(process.argv.at(-1));
   const check = async (name, fn) => {
+    if (only && !only.test(name)) return;
     const from = asked.length;
     // A check that failed half-way must not answer for the next one.
     control.policy = () => 'yes';
@@ -190,6 +193,45 @@ try {
     assert.match(q().at(-1), /download "Monthly report"/);
     assert.equal(readFileSync(at(await browse(["pdf 'My page'"]))).subarray(0, 4).toString(), '%PDF');
     assert.equal(readFileSync(at(await browse(['shot', 'save shot']))).subarray(0, 2).toString('hex'), 'ffd8');
+  });
+  await check('console and network: recorded, filtered, without credentials', async (q) => {
+    const first = await browse([`open ${base}/dev.html?other=${encodeURIComponent(elsewhere)}`, 'console', 'network'], 0);
+    assert.match(first.text, /page ready \{version: 3\}/); assert.match(first.text, /recording from now on/);
+    const r = await browse(["click 'Load items'", "click 'Crash'", 'console errors', 'network']);
+    assert.match(r.text, /\[error\] uncaught TypeError/); assert.match(r.text, /GET 200 fetch \/api\/items\?page=1&api_key=\[hidden\]/);
+    assert.doesNotMatch(first.text + r.text, /123secret/);
+    assert.equal(q().filter((t) => /scripts/.test(t)).length, 0);
+  });
+  await check('response and js need developer access, per site, once', async (q) => {
+    const list = (await browse(["network 'api/items'"])).text;
+    const [own, far] = [...list.matchAll(/^(\d+) GET/gm)].map((m) => m[1]);
+    control.policy = () => 'no';
+    assert.match((await browse([`response ${own}`])).text, /did not allow scripts/);
+    assert.match((await browse(['js document.title'])).text, /did not allow scripts/);
+    control.policy = () => 'yes';
+    const before = q().length;
+    assert.match((await browse([`response ${own}`])).text, /"items":\["Drill","Saw"\]/);
+    assert.equal(q().length, before + 1); assert.match(q().at(-1), /run scripts on this site/);
+    // What another site answered is that site's.
+    assert.match((await browse([`response ${far}`])).text, /"Drill"/);
+    assert.equal(q().length, before + 2); assert.ok(q().at(-1).includes(elsewhere));
+    const js = async (code) => (await browse([`js ${code}`])).text;
+    assert.match(await js('document.title'), /Dev/);
+    assert.match(await js("const r = await fetch('/api/items'); (await r.json()).items"), /\["Drill","Saw"\]/);
+    assert.match(await js("fetch('/api/items').then((r) => r.status)"), /200/);
+    assert.match(await js("document.querySelector('#load')"), /<button id="load">/);
+    assert.match(await js('null.x'), /the script failed: TypeError/);
+    assert.match(await js("load.textContent = 'Renamed'; 1"), /1/);
+    const renamed = (await browse(["click 'Renamed'"])).text;
+    assert.match(renamed, /button "Renamed"/); assert.doesNotMatch(renamed, /failed|matches/);
+    assert.equal(q().length, before + 2);
+  });
+  await check('a script that never ends is stopped, and one that leaves is told so', async () => {
+    const t0 = Date.now();
+    assert.match((await browse(['js while (true);'])).text, /failed.*\n?/);
+    assert.ok(Date.now() - t0 < 20000);
+    const r = await browse(["js location.href = '/shop.html'; 1", 'see']);
+    assert.match(r.text, /Tool shop/);
   });
   await check('a browser has the name the user gives it', async () => {
     assert.match((await browse(['browsers'])).text, /browser "Chrome"/);

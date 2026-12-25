@@ -43,7 +43,7 @@ const HELP: [(&str, &str); 5] = [
     ),
     (
         "dev",
-        "console ['text'] [errors] | network ['text'] | response <n> (the body of request n of the network list) | js <code>\n\
+        "console ['text'] [errors] | network ['text'] ('a|b' for either) | response <n> (the body of request n of the network list) | js <code>\n\
          Console and network are recorded from the first time you use them on a tab: use them, then reload or act.\n\
          js runs in the page, `await` works, and the last expression is the answer. The user allows js and response per site.",
     ),
@@ -853,7 +853,7 @@ pub fn cut(text: &str, budget: usize) -> String {
     }
     let head: String = text.chars().take(budget).collect();
     format!(
-        "{head}\n… {} more characters; read a narrower target or use find",
+        "{head}\n… {} more characters; ask for something narrower",
         total - budget
     )
 }

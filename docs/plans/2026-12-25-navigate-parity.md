@@ -33,10 +33,10 @@ A task that Claude in Chrome's tools can do can be done with `browse`, for at mo
 
 **Depends:** T1
 
-- [ ] **Step 1:** parse every new step and the point target, with an error that names the topic to ask `help` for.
-- [ ] **Step 2:** `help <topic>` answers without a browser.
-- [ ] **Step 3:** one more line in the tool's description, and its size in a test.
-- [ ] **Step 4:** `find` falls back to the controls that share most words.
+- [x] **Step 1:** parse every new step and the point target, with an error that names the topic to ask `help` for.
+- [x] **Step 2:** `help <topic>` answers without a browser.
+- [x] **Step 3:** one more line in the tool's description, and its size in a test.
+- [x] **Step 4:** `find` falls back to the controls that share most words.
 
 ### Task 3: mouse, page, tabs and window
 
@@ -50,10 +50,10 @@ A task that Claude in Chrome's tools can do can be done with `browse`, for at mo
 
 **Depends:** T2
 
-- [ ] **Step 1:** hover, the other clicks, modifiers and drag, all through `click`'s checks.
-- [ ] **Step 2:** points in the pixels of the last shot, and regions.
-- [ ] **Step 3:** type, repeated keys, sideways scrolling, scroll to, forward, timed waits.
-- [ ] **Step 4:** close, window size.
+- [x] **Step 1:** hover, the other clicks, modifiers and drag, all through `click`'s checks.
+- [x] **Step 2:** points in the pixels of the last shot, and regions.
+- [x] **Step 3:** type, repeated keys, sideways scrolling, scroll to, forward, timed waits.
+- [x] **Step 4:** close, window size.
 
 ### Task 4: several browsers
 
@@ -66,8 +66,8 @@ A task that Claude in Chrome's tools can do can be done with `browse`, for at mo
 
 **Depends:** T3
 
-- [ ] **Step 1:** more than one attached, each with a name the user sets in the popup.
-- [ ] **Step 2:** `browsers` and `use`, kept per client; none chosen among several is an error that lists them.
+- [x] **Step 1:** more than one attached, each with a name the user sets in the popup.
+- [x] **Step 2:** `browsers` and `use`, kept per client; none chosen among several is an error that lists them.
 
 ### Task 5: files
 
@@ -82,9 +82,9 @@ A task that Claude in Chrome's tools can do can be done with `browse`, for at mo
 
 **Depends:** T4
 
-- [ ] **Step 1:** path checks in turbid-mcp, failing tests first.
-- [ ] **Step 2:** upload, drop and upload of the last shot, each asked.
-- [ ] **Step 3:** save shot, pdf and download, in pieces, into the files folder.
+- [x] **Step 1:** path checks in turbid-mcp, failing tests first.
+- [x] **Step 2:** upload, drop and upload of the last shot, each asked.
+- [x] **Step 3:** save shot, pdf and download, in pieces, into the files folder.
 
 ### Task 6: development
 
@@ -98,8 +98,8 @@ A task that Claude in Chrome's tools can do can be done with `browse`, for at mo
 
 **Depends:** T5
 
-- [ ] **Step 1:** record console and network, redacted, with filters and limits.
-- [ ] **Step 2:** developer access, `js` and `response`.
+- [x] **Step 1:** record console and network, redacted, with filters and limits.
+- [x] **Step 2:** developer access, `js` and `response`.
 
 ### Task 7: recording
 
