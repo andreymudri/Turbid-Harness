@@ -1,6 +1,6 @@
 // The extension's side of Turbid Navigate. It alone decides which tabs are in reach and what
 // the user must approve: neither the daemon nor a model can widen either.
-import { clickReason, keyReason, pointReason, sameTarget, typesText, webOrigin } from './policy.js';
+import { clickReason, fileName, keyReason, pointReason, sameTarget, typesText, webOrigin } from './policy.js';
 
 const HOST = 'com.turbid.navigate';
 const GROUP = 'Turbid';
@@ -14,6 +14,8 @@ const ZOOM = 3;
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 /** An error raised once the action may have had an effect. */
 class MayHaveRun extends Error {}
+/** The user said no: asking the same again helps nobody. */
+class Refused extends Error {}
 
 // ---- state kept for the browser session
 
@@ -64,7 +66,7 @@ function serve(m) {
     try {
       reply = { id: m.id, ok: true, ...(await run(m)) };
     } catch (e) {
-      reply = { id: m.id, ok: false, error: e.message, may_have_run: e instanceof MayHaveRun };
+      reply = { id: m.id, ok: false, error: e.message, may_have_run: e instanceof MayHaveRun, refused: e instanceof Refused || e.refused === true };
     }
     try { from.postMessage(reply); } catch { /* the bridge closed; the daemon reports it */ }
   });
@@ -157,12 +159,12 @@ async function allowSite(url) {
   const answer = await ask({ kind: 'site', origin });
   if (answer === 'session') { s.sites.push(origin); await save(); }
   else if (answer === 'always') await chrome.storage.local.set({ sites: [...(await alwaysSites()), origin] });
-  else throw new Error(`the user did not allow ${origin}; do not retry unless they ask`);
+  else throw new Refused(`the user did not allow ${origin}; do not retry unless they ask`);
 }
 
 async function allowAction(origin, what, reason) {
   if ((await ask({ kind: 'action', origin, what, reason })) !== 'once') {
-    throw new Error(`the user did not allow this: ${what}; do not retry unless they ask`);
+    throw new Refused(`the user did not allow this: ${what}; do not retry unless they ask`);
   }
 }
 
@@ -304,7 +306,7 @@ async function sendKey(tabId, combo) {
 
 /** Runs `act`; from here on a failure may come after an effect. */
 async function effect(act) {
-  try { return await act(); } catch (e) { throw new MayHaveRun(e.message); }
+  try { return await act(); } catch (e) { throw Object.assign(new MayHaveRun(e.message), { refused: e instanceof Refused }); }
 }
 
 /** The last shot of each tab: points and regions are in its pixels. */
@@ -343,6 +345,8 @@ async function aim(tabId, target, verb, reasonFor) {
 }
 
 const actReason = (facts, at) => (at ? pointReason(facts) : clickReason(facts));
+/** Tabs whose console and network are recorded. */
+const logs = new Map();
 const mouse = (tabId, type, at, more = {}) => debug(tabId, 'Input.dispatchMouseEvent', { type, ...at, ...more });
 
 async function click(tabId, target, { right = false, count = 1, with: held = '' } = {}) {
@@ -411,6 +415,92 @@ async function type(tabId, text) {
   await page(tabId, 'checkFocus');
   await debug(tabId, 'Page.enable');
   await effect(() => debug(tabId, 'Input.insertText', { text }));
+}
+
+/** Runs `code` in our own world of the page, where page.js is, and gives a handle to the result. */
+async function handle(tabId, code) {
+  await inject(tabId);
+  const mine = chrome.runtime.getURL('').slice(0, -1);
+  let context = null;
+  const see = (source, method, p) => {
+    if (source.tabId !== tabId || method !== 'Runtime.executionContextCreated') return;
+    if (p.context.origin === mine && p.context.auxData?.type === 'isolated') context ??= p.context.id;
+  };
+  chrome.debugger.onEvent.addListener(see);
+  try {
+    await debug(tabId, 'Runtime.disable');
+    await debug(tabId, 'Runtime.enable');
+    for (let i = 0; i < 20 && context === null; i++) await sleep(25);
+    if (context === null) throw new Error('the page could not be reached');
+    const { result, exceptionDetails } = await debug(tabId, 'Runtime.evaluate', { expression: code, contextId: context });
+    if (exceptionDetails || !result.objectId) throw new Error('the target could not be reached');
+    return result.objectId;
+  } finally {
+    chrome.debugger.onEvent.removeListener(see);
+    if (!logs.has(tabId)) await debug(tabId, 'Runtime.disable').catch(() => {});
+  }
+}
+
+const sizeOf = (n) => (n < 1024 ? `${n} bytes` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1 << 20)).toFixed(1)} MB`);
+
+async function upload(tabId, target, files, drop) {
+  if (!(await chrome.extension.isAllowedFileSchemeAccess())) {
+    throw new Error('the extension may not read files; ask the user to turn on "Allow access to file URLs" for Turbid Navigate in chrome://extensions');
+  }
+  const { ref } = await locate(tabId, target);
+  const facts = await page(tabId, 'facts', ref);
+  if (facts.disabled) throw new Error(`e${ref} is disabled`);
+  if (!drop) await page(tabId, 'checkFiles', ref, files.length);
+  const list = files.map((f) => `${f.name} (${sizeOf(f.size)})`).join(', ');
+  await allowAction(facts.origin, `send ${list}`, 'sends files from this computer');
+  await scopedTab(tabId);
+  if (!sameTarget(facts, await page(tabId, 'facts', ref))) throw new Error(`e${ref} changed before the files were sent; look again`);
+  const field = await handle(tabId, drop ? '__turbidPage.dropField()' : `__turbidNavigate.resolve(${Number(ref)})`);
+  await effect(async () => {
+    await debug(tabId, 'DOM.setFileInputFiles', { objectId: field, files: files.map((f) => f.path) });
+    // Between the question and here a file may have been replaced.
+    await page(tabId, 'sentFiles', drop ? null : ref, files.map((f) => f.size));
+    if (drop) await page(tabId, 'drop', ref);
+  });
+}
+
+const MAX_FILE = 40 << 20;
+
+async function toBase64(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+/** The file a link leads to, fetched with the user's session. */
+async function download(tabId, target) {
+  const { ref } = await locate(tabId, target);
+  const facts = await page(tabId, 'facts', ref);
+  const origin = webOrigin(facts.href);
+  if (!origin) throw new Error(`e${ref} is not a link to a file; click it instead`);
+  await allowSite(facts.href);
+  await allowAction(origin, `download "${facts.name}" from ${facts.href.slice(0, 200)}`, 'saves a file on this computer');
+  const r = await fetch(facts.href, { credentials: 'include', signal: AbortSignal.timeout(60_000) });
+  // A redirect may have led to another site.
+  if (webOrigin(r.url) !== origin) await allowSite(r.url);
+  if (!r.ok) throw new Error(`the site answered ${r.status}`);
+  if (Number(r.headers.get('content-length')) > MAX_FILE) throw new Error(`the file is over ${sizeOf(MAX_FILE)}`);
+  const blob = await r.blob();
+  if (blob.size > MAX_FILE) throw new Error(`the file is over ${sizeOf(MAX_FILE)}`);
+  return { file: await toBase64(blob), name: fileName(r.headers.get('content-disposition'), r.url) };
+}
+
+async function pdf(tabId) {
+  await page(tabId, 'maskSecrets', true);
+  try {
+    const { data } = await debug(tabId, 'Page.printToPDF', { printBackground: true });
+    await ready(tabId);
+    if (data.length > MAX_FILE * 1.4) throw new Error(`the PDF is over ${sizeOf(MAX_FILE)}`);
+    return { file: data, name: '' };
+  } finally {
+    await page(tabId, 'maskSecrets', false).catch(() => {});
+  }
 }
 
 /** Closes a tab; one the user handed over is theirs, so that asks. */
@@ -525,6 +615,9 @@ async function run(m) {
   acting = tabId;
   try {
     switch (m.op) {
+      case 'pdf': return { tab: tabId, ...(await pdf(tabId)) };
+      case 'download': return { tab: tabId, ...(await download(tabId, m.ref)) };
+      case 'upload': await upload(tabId, m.ref, m.files, m.drop); break;
       case 'shot': return { tab: tabId, image: await shot(tabId, m.ref ?? null, m.region ?? null) };
       case 'back': await effect(() => chrome.tabs.goBack(tabId)); break;
       case 'forward': await effect(() => chrome.tabs.goForward(tabId)); break;

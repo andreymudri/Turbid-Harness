@@ -66,3 +66,12 @@ export const typesText = (key) => key.length === 1 || key === 'Space';
 /** What must not change between the approval and the action. */
 export const sameTarget = (a, b) =>
   ['role', 'name', 'href', 'action', 'submits', 'origin'].every((k) => a[k] === b[k]);
+
+/** The name of a downloaded file: what the site says, else the end of its address. */
+export function fileName(disposition, url) {
+  const long = /filename\*\s*=\s*[\w-]+'[^']*'([^;]+)/i.exec(disposition ?? '');
+  const short = /filename\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(disposition ?? '');
+  try { if (long) return decodeURIComponent(long[1].trim()); } catch { /* fall back */ }
+  if (short) return (short[1] ?? short[2]).trim();
+  try { return decodeURIComponent(new URL(url).pathname.split('/').at(-1)); } catch { return ''; }
+}

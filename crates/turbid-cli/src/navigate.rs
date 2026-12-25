@@ -216,6 +216,7 @@ async fn status(paths: &Paths) -> anyhow::Result<ExitCode> {
         client: "turbid-cli".to_owned(),
         steps: vec!["browsers".to_owned()],
         tab: None,
+        files: std::collections::BTreeMap::new(),
     };
     match client.browse(probe).await {
         Ok(r) => {

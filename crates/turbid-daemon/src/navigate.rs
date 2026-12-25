@@ -5,12 +5,14 @@
 //! `browser_attach` and then exchanges one JSON object per line. What the user must approve and
 //! which tabs are in reach is decided in the extension, not here.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt as _, BufReader, Lines};
@@ -41,6 +43,8 @@ pub(crate) struct Hub {
     /// The extension works on one request at a time, and so do batches.
     batch: tokio::sync::Mutex<()>,
     clients: Mutex<Clients>,
+    /// Where files made in the browser are saved.
+    files: PathBuf,
 }
 
 #[derive(Default)]
@@ -49,6 +53,8 @@ struct Clients {
     seen: HashMap<(String, u64, i64), Snapshot>,
     /// The tab each client used last in each browser.
     tab: HashMap<(String, u64), i64>,
+    /// The last screenshot each client got: base64 JPEG.
+    shot: HashMap<String, String>,
     /// The browser each client asked for with `use`, by [`Attached::who`].
     chosen: HashMap<String, String>,
 }
@@ -96,12 +102,19 @@ struct Answer {
     error: String,
     #[serde(default)]
     may_have_run: bool,
+    /// The user said no.
+    #[serde(default)]
+    refused: bool,
     tab: Option<i64>,
     snap: Option<Snapshot>,
     text: Option<String>,
     found: Option<Found>,
     image: Option<String>,
     tabs: Option<Vec<Tab>>,
+    /// A file made in the browser: base64, and the name it goes by there.
+    file: Option<String>,
+    #[serde(default)]
+    name: String,
     #[serde(default)]
     notes: Vec<String>,
     #[serde(default)]
@@ -124,6 +137,7 @@ struct Tab {
 struct Failure {
     message: String,
     may_have_run: bool,
+    refused: bool,
 }
 
 impl From<String> for Failure {
@@ -131,6 +145,7 @@ impl From<String> for Failure {
         Self {
             message,
             may_have_run: false,
+            refused: false,
         }
     }
 }
@@ -150,6 +165,7 @@ impl Link {
         let lost = |what: &str| Failure {
             message: what.to_owned(),
             may_have_run: acts,
+            refused: false,
         };
         let answer = match tokio::time::timeout(REPLY_LIMIT, rx).await {
             Ok(Ok(a)) => a,
@@ -165,6 +181,7 @@ impl Link {
             Err(Failure {
                 message: answer.error,
                 may_have_run: answer.may_have_run,
+                refused: answer.refused,
             })
         }
     }
@@ -182,12 +199,21 @@ struct Batch {
     out: Vec<String>,
     notes: Vec<String>,
     images: Vec<String>,
+    /// The files the steps may send, by the path they are named with.
+    files: BTreeMap<String, PathBuf>,
     /// Turbid's own words, so outside the page's tags.
     help: Vec<String>,
     closed: Option<i64>,
 }
 
 impl Hub {
+    pub fn new(files: PathBuf) -> Self {
+        Self {
+            files,
+            ..Self::default()
+        }
+    }
+
     /// Serves the native host on this connection until it closes.
     pub async fn attach(&self, mut lines: Lines<BufReader<ReadHalf>>, mut w: WriteHalf) {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
@@ -311,6 +337,89 @@ impl Hub {
         Ok(found)
     }
 
+    /// One step in the browser, with what it takes from or leaves on this machine.
+    async fn step(
+        &self,
+        link: &Link,
+        b: &mut Batch,
+        step: &Step,
+        client: &str,
+    ) -> Result<(), Failure> {
+        let mut send = Vec::new();
+        if let Step::Upload { files, .. } = step {
+            match files {
+                Files::Paths(paths) => {
+                    for p in paths {
+                        let real = b.files.get(p).cloned();
+                        send.push(
+                            real.ok_or_else(|| format!("{p} was not checked; nothing sent"))?,
+                        );
+                    }
+                }
+                Files::LastShot => {
+                    let shot = self.last_shot(client)?;
+                    send.push(self.save(&shot, None, "shot", "jpg")?);
+                }
+            }
+        }
+        let images = b.images.len();
+        let made = run(link, b, step, &send).await?;
+        if b.images.len() > images
+            && let Some(shot) = b.images.last()
+        {
+            lock(&self.clients)
+                .shot
+                .insert(client.to_owned(), shot.clone());
+        }
+        if let Some((data, named)) = made {
+            let (name, stem, ext) = match step {
+                Step::Pdf(n) => (n.as_deref(), "page", "pdf"),
+                Step::Record(Record::Save(n)) => (n.as_deref(), "recording", "gif"),
+                _ => (Some(named.as_str()), "download", ""),
+            };
+            // The site was already read: only saving can fail here, so nothing is done twice.
+            let path = self.save(&data, name, stem, ext)?;
+            b.help.push(format!("saved {}", path.display()));
+        }
+        Ok(())
+    }
+
+    fn last_shot(&self, client: &str) -> Result<String, String> {
+        lock(&self.clients)
+            .shot
+            .get(client)
+            .cloned()
+            .ok_or_else(|| "there is no screenshot yet; use shot first".to_owned())
+    }
+
+    /// Writes base64 `data` as a new file: `name` (cleaned) or `stem`, never over another one.
+    fn save(
+        &self,
+        data: &str,
+        name: Option<&str>,
+        stem: &str,
+        ext: &str,
+    ) -> Result<PathBuf, String> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|_| "the browser sent an unreadable file".to_owned())?;
+        let fail = |e: &dyn std::fmt::Display| format!("the file could not be saved: {e}");
+        turbid_core::fsutil::create_private_dir(&self.files).map_err(|e| fail(&e))?;
+        let name = clean_name(name.unwrap_or_default(), stem, ext);
+        for n in 1..1000 {
+            let path = self.files.join(numbered(&name, n));
+            match std::fs::File::create_new(&path) {
+                Ok(mut f) => {
+                    std::io::Write::write_all(&mut f, &bytes).map_err(|e| fail(&e))?;
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(fail(&e)),
+            }
+        }
+        Err(format!("too many files are called {name}"))
+    }
+
     fn known(&self, client: &str, key: u64) -> Option<i64> {
         lock(&self.clients)
             .tab
@@ -351,6 +460,7 @@ impl Hub {
         let mut b = Batch {
             // 0 asks for a new tab.
             tab: req.tab.or(known).filter(|t| *t != 0),
+            files: req.files,
             ..Batch::default()
         };
         let mut failed = None;
@@ -360,6 +470,11 @@ impl Hub {
                     b.help.push(names(&lock(&self.links)));
                     Ok(())
                 }
+                Step::SaveShot(name) => self
+                    .last_shot(&req.client)
+                    .and_then(|shot| self.save(&shot, name.as_deref(), "shot", "jpg"))
+                    .map(|p| b.help.push(format!("saved {}", p.display())))
+                    .map_err(Failure::from),
                 Step::Use(name) => self
                     .choose(&req.client, name)
                     .map_err(Failure::from)
@@ -371,7 +486,7 @@ impl Hub {
                         at = a;
                     }),
                 _ => match self.browser(&req.client) {
-                    Ok(_) => run(&at.link, &mut b, step).await,
+                    Ok(_) => self.step(&at.link, &mut b, step, &req.client).await,
                     Err(e) => Err(e.into()),
                 },
             };
@@ -381,8 +496,11 @@ impl Hub {
                 break;
             }
         }
-        // What the page looks like after an action nobody heard back from.
-        if failed.as_ref().is_some_and(|(_, f)| f.may_have_run)
+        // What the page looks like after an action nobody heard back from. Not when the user
+        // refused the page: looking would ask them again.
+        if failed
+            .as_ref()
+            .is_some_and(|(_, f)| f.may_have_run && !f.refused)
             && let Some(tab) = b.tab
             && let Ok(a) = at.link.call(json!({"op": "see", "tab": tab}), false).await
         {
@@ -484,6 +602,52 @@ impl Hub {
     }
 }
 
+/// A file name a website or a caller gave, safe on every system, ending in `ext` when it is set.
+fn clean_name(name: &str, stem: &str, ext: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let kept: String = last
+        .chars()
+        .map(|c| match c {
+            c if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')') => c,
+            _ => '_',
+        })
+        .take(100)
+        .collect();
+    // No hidden file, and none Windows would rename or take for a device.
+    let kept = kept.trim_matches(['.', ' ']);
+    let device = kept.split('.').next().is_some_and(|s| {
+        let s = s.trim().to_ascii_uppercase();
+        matches!(s.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (s.len() == 4
+                && (s.starts_with("COM") || s.starts_with("LPT"))
+                && s.ends_with(|c: char| c.is_ascii_digit()))
+    });
+    let base = match kept {
+        "" => stem.to_owned(),
+        k if device => format!("{stem}-{k}"),
+        k => k.to_owned(),
+    };
+    let has = Path::new(&base)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    if ext.is_empty() || has {
+        base
+    } else {
+        format!("{base}.{ext}")
+    }
+}
+
+/// `a.txt`, then `a-2.txt`, `a-3.txt`…
+fn numbered(name: &str, n: u32) -> String {
+    if n == 1 {
+        return name.to_owned();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem}-{n}.{ext}"),
+        _ => format!("{name}-{n}"),
+    }
+}
+
 /// `name`, or with a number when another browser has it.
 fn free_name(links: &[Attached], name: &str) -> String {
     let taken = |n: &str| links.iter().any(|a| a.name.eq_ignore_ascii_case(n));
@@ -539,7 +703,13 @@ impl Drop for Detach<'_> {
     }
 }
 
-async fn run(link: &Link, b: &mut Batch, step: &Step) -> Result<(), Failure> {
+/// Runs `step`, sending the files `send`; a file the browser made comes back, with its name.
+async fn run(
+    link: &Link,
+    b: &mut Batch,
+    step: &Step,
+    send: &[PathBuf],
+) -> Result<Option<(String, String)>, Failure> {
     let tab = b.tab;
     let need_tab = || {
         tab.ok_or_else(|| {
@@ -551,7 +721,7 @@ async fn run(link: &Link, b: &mut Batch, step: &Step) -> Result<(), Failure> {
     let mut op = match step {
         Step::Help(t) => {
             b.help.push(help(t.as_deref()));
-            return Ok(());
+            return Ok(None);
         }
         Step::Open(url) => json!({"op": "open", "url": url}),
         Step::Tabs => json!({"op": "tabs"}),
@@ -577,10 +747,16 @@ async fn run(link: &Link, b: &mut Batch, step: &Step) -> Result<(), Failure> {
         Step::Shot(_) => json!({"op": "shot"}),
         Step::Close => json!({"op": "close"}),
         Step::Window(w, h) => json!({"op": "window", "width": w, "height": h}),
-        Step::Upload { files, drop, .. } => match files {
-            Files::Paths(p) => json!({"op": "upload", "files": p, "drop": drop}),
-            Files::LastShot => json!({"op": "upload", "shot": true, "drop": drop}),
-        },
+        Step::Upload { drop, .. } => {
+            let files: Vec<Value> = send
+                .iter()
+                .map(|p| {
+                    let size = std::fs::metadata(p).map_or(0, |m| m.len());
+                    json!({"path": p, "name": p.file_name().map(|n| n.to_string_lossy()), "size": size})
+                })
+                .collect();
+            json!({"op": "upload", "files": files, "drop": drop})
+        }
         Step::Download(_) => json!({"op": "download"}),
         Step::Console { text, errors } => {
             json!({"op": "console", "text": text, "errors": errors})
@@ -592,8 +768,9 @@ async fn run(link: &Link, b: &mut Batch, step: &Step) -> Result<(), Failure> {
         Step::Record(Record::Start) => json!({"op": "record", "on": true}),
         Step::Record(Record::Stop) => json!({"op": "record", "on": false}),
         // The hub's own.
-        Step::Browsers | Step::Use(_) => return Ok(()),
-        Step::SaveShot(_) | Step::Pdf(_) | Step::Record(Record::Save(_)) => {
+        Step::Browsers | Step::Use(_) | Step::SaveShot(_) => return Ok(None),
+        Step::Pdf(_) => json!({"op": "pdf"}),
+        Step::Record(Record::Save(_)) => {
             return Err(format!("`{}` is not available yet", step.kind()).into());
         }
     };
@@ -668,6 +845,7 @@ async fn run(link: &Link, b: &mut Batch, step: &Step) -> Result<(), Failure> {
         Step::Console { .. } | Step::Network(_) | Step::Response(_) | Step::Js(_) => {
             b.out.push(cut(&a.text.unwrap_or_default(), READ_BUDGET));
         }
+        Step::Pdf(_) | Step::Record(_) => {}
         Step::Read(_) => b.out.push(cut(&a.text.unwrap_or_default(), READ_BUDGET)),
         Step::Shot(_) => b.images.extend(a.image),
         Step::Find(text) => {
@@ -688,7 +866,7 @@ async fn run(link: &Link, b: &mut Batch, step: &Step) -> Result<(), Failure> {
         }
         _ => b.show = true,
     }
-    Ok(())
+    Ok(a.file.map(|data| (data, a.name)))
 }
 
 fn found(query: &str, lines: &[String], text: Option<&Found>) -> String {
@@ -706,4 +884,40 @@ fn found(query: &str, lines: &[String], text: Option<&Found>) -> String {
         out.push(format!("\"{query}\" is not on the page"));
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_names_stay_in_the_folder_and_off_windows_devices() {
+        for (name, want) in [
+            ("report.csv", "report.csv"),
+            ("../../etc/passwd", "passwd"),
+            (r"C:\Users\x\a.txt", "a.txt"),
+            (".bashrc", "bashrc"),
+            ("a:b?.txt", "a_b_.txt"),
+            ("NUL.txt", "download-NUL.txt"),
+            ("com1", "download-com1"),
+            ("...", "download"),
+            ("", "download"),
+        ] {
+            assert_eq!(clean_name(name, "download", ""), want, "{name}");
+        }
+        assert_eq!(clean_name("a b", "page", "pdf"), "a b.pdf");
+        assert_eq!(clean_name("a.PDF", "page", "pdf"), "a.PDF");
+        assert_eq!(numbered("a.tar.gz", 2), "a.tar-2.gz");
+    }
+
+    #[test]
+    fn a_saved_file_never_replaces_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(dir.path().join("files"));
+        let one = hub.save("YQ==", Some("x"), "shot", "jpg").unwrap();
+        let two = hub.save("Yg==", Some("x"), "shot", "jpg").unwrap();
+        assert!(one.ends_with("x.jpg") && two.ends_with("x-2.jpg"));
+        assert_eq!(std::fs::read(one).unwrap(), b"a");
+        assert_eq!(std::fs::read(two).unwrap(), b"b");
+    }
 }

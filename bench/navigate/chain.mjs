@@ -28,6 +28,7 @@ const serve = () => new Promise((ok) => {
   const s = createServer((q, r) => {
     const url = new URL(q.url, 'http://x');
     const name = url.pathname.slice(1);
+    if (name === 'report.csv') { r.setHeader('content-disposition', 'attachment; filename="../month.csv"'); r.end('a,b\n1,2\n'); return; }
     if (name === 'done') { events.push(Object.fromEntries(url.searchParams)); r.end(); return; }
     try {
       r.setHeader('content-type', 'text/html; charset=utf-8');

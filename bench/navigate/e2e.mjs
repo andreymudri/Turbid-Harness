@@ -1,6 +1,8 @@
 // The whole chain in a real Chrome with a throwaway profile (see chain.mjs):
 //   node bench/navigate/e2e.mjs     (after `cargo build -p turbid-cli`)
 import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startChain } from './chain.mjs';
@@ -30,6 +32,8 @@ try {
 
   const check = async (name, fn) => {
     const from = asked.length;
+    // A check that failed half-way must not answer for the next one.
+    control.policy = () => 'yes';
     try { await fn(() => asked.slice(from)); results.push([name, null]); console.log('ok   ', name); }
     catch (e) { results.push([name, e]); console.log('FAIL ', name, '\n', e.message); }
   };
@@ -92,7 +96,9 @@ try {
       const r = await browse([out, step]);
       assert.match(r.text, /did not allow/, step);
       assert.doesNotMatch(r.text, /Tool shop/, step);
-      assert.equal(q().length, before + (step.includes('Next') ? 2 : 1), step);
+      assert.equal(q().length, before + 1, step);
+      // The script had left the page before anyone could be asked.
+      assert.equal(/may have run/.test(r.text), step.includes('Next'), step);
       assert.ok(q().at(-1).includes(elsewhere), step);
     }
     // The script did move the tab there; it still cannot be read.
@@ -158,6 +164,32 @@ try {
     const mine = await currentTab();
     assert.match((await browse(['close'])).text, new RegExp(`closed tab ${mine}`));
     assert.doesNotMatch(await all(), new RegExp(`tab ${mine}\\b`));
+  });
+  await check('files: upload, drop, the last shot, and each refusal', async (q) => {
+    writeFileSync(join(work, 'note.txt'), 'hello');
+    writeFileSync(join(work, '.env'), 'KEY=1');
+    const page = `open ${base}/files.html`;
+    assert.match((await browse([page, "upload 'Attachment' 'note.txt'"], 0)).text, /"field note\.txt=hello"/);
+    assert.match(q().at(-1), /send note\.txt \(5 bytes\)/);
+    assert.match((await browse(["drop 'Drop area' 'note.txt'"])).text, /"drop note\.txt=hello"/);
+    assert.match((await browse(['shot', "upload 'Attachment' shot"])).text, /"field shot[\w-]*\.jpg=big"/);
+    const asked = q().length;
+    assert.match((await browse(["upload 'Attachment' '.env'"])).text, /never sent/);
+    assert.match((await browse(["upload 'Attachment' '../../x'"])).text, /no file|outside/);
+    assert.match((await browse(["click 'Attachment'"])).text, /use upload/);
+    assert.equal(q().length, asked);
+    control.policy = () => 'no';
+    const no = await browse([page, "upload 'Attachment' 'note.txt'", 'see']);
+    assert.match(no.text, /did not allow/); assert.doesNotMatch(no.text, /may have run|hello/);
+    control.policy = () => 'yes';
+  });
+  await check('files: download, pdf and a saved shot land in the files folder', async (q) => {
+    const at = (r) => /saved (.+)$/m.exec(r.text)?.[1];
+    const csv = at(await browse(["download 'Monthly report'"]));
+    assert.match(csv, /files[\\/]month\.csv$/); assert.equal(readFileSync(csv, 'utf8'), 'a,b\n1,2\n');
+    assert.match(q().at(-1), /download "Monthly report"/);
+    assert.equal(readFileSync(at(await browse(["pdf 'My page'"]))).subarray(0, 4).toString(), '%PDF');
+    assert.equal(readFileSync(at(await browse(['shot', 'save shot']))).subarray(0, 2).toString('hex'), 'ffd8');
   });
   await check('a browser has the name the user gives it', async () => {
     assert.match((await browse(['browsers'])).text, /browser "Chrome"/);

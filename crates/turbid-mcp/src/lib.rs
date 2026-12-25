@@ -2,6 +2,7 @@
 //! `vault` is plan task T8; `manifest` and `server` are plan task T9.
 
 pub mod browse;
+pub mod browse_files;
 pub mod draft_pr;
 pub mod manifest;
 pub mod server;
@@ -145,7 +146,8 @@ pub async fn serve_stdio(opts: McpOptions) -> anyhow::Result<()> {
         .with_privacy(privacy)
         .with_manifests(manifests)
         .with_incidents(incidents)
-        .with_draft_pr(draft_pr::DraftPr::from_env()?);
+        .with_draft_pr(draft_pr::DraftPr::from_env()?)
+        .with_saved_files(opts.paths.navigate_files());
     if let Some(client) = daemon {
         server = server.with_browser(client);
     }

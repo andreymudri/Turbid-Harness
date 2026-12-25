@@ -123,6 +123,41 @@ globalThis.__turbidPage ??= (() => {
     if (el.disabled || el.readOnly) throw new Error(`e${id} cannot be edited`);
   };
 
+  const checkFiles = (id, count) => {
+    const el = need(id);
+    if (el.tagName !== 'INPUT' || el.type !== 'file') throw new Error(`e${id} is not a file field; find it, or use drop for a drop area`);
+    if (count > 1 && !el.multiple) throw new Error(`e${id} takes one file`);
+  };
+  // A field nobody sees, to turn paths into files the page can be given.
+  let hidden = null;
+  const dropField = () => {
+    hidden = document.createElement('input');
+    hidden.type = 'file';
+    hidden.multiple = true;
+    return hidden;
+  };
+  const sentFiles = (id, sizes) => {
+    const el = id === null ? hidden : need(id);
+    const got = [...el.files].map((f) => f.size);
+    // Some pages take the files and clear the field at once.
+    if (id !== null && !got.length) return;
+    if (got.join() !== sizes.join()) {
+      el.value = '';
+      throw new Error('a file changed after it was approved');
+    }
+  };
+  const drop = (id) => {
+    const el = need(id);
+    const data = new DataTransfer();
+    for (const f of hidden.files) data.items.add(f);
+    hidden = null;
+    const r = el.getBoundingClientRect();
+    const at = { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    for (const type of ['dragenter', 'dragover', 'drop']) {
+      el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, dataTransfer: data, ...at }));
+    }
+  };
+
   const checkFocus = () => {
     const el = deepActive();
     if (!el || nav.blocked(el)) throw new Error('a password or card field has the focus; ask the user to fill it in');
@@ -240,6 +275,7 @@ globalThis.__turbidPage ??= (() => {
     shows: (t) => bodyText().toLowerCase().includes(t.toLowerCase()),
     scrollTo: (id) => need(id).scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }),
     doc: () => nav.doc,
+    checkFiles, dropField, sentFiles, drop,
     at, spot, checkFocus, scroll, point, box, prepareFill, select, text, findText, quiet, maskSecrets,
   };
 })();

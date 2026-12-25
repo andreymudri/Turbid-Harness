@@ -163,5 +163,6 @@ pub fn request(client: &str, args: &Map<String, Value>) -> anyhow::Result<Browse
         client: client.to_owned(),
         steps,
         tab,
+        files: std::collections::BTreeMap::new(),
     })
 }

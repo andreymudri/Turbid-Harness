@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { clickReason, pointReason, keyReason, sameTarget, typesText, webOrigin } from '../policy.js';
+import { clickReason, fileName, pointReason, keyReason, sameTarget, typesText, webOrigin } from '../policy.js';
 
 const button = (name, more = {}) => ({ role: 'button', name, ...more });
 
@@ -50,4 +50,11 @@ test('a point on something undescribed asks; on the bare page or plain text it d
   assert.equal(at({ role: 'body', blank: true }), null);
   assert.equal(at({ name: 'Some words' }), null);
   assert.match(at({ role: 'button', name: 'Pay now', control: true }), /may buy/);
+});
+
+test('a download is named by its header, else by its address', () => {
+  assert.equal(fileName("attachment; filename=x.txt; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf", 'https://a.test/z'), 'résumé.pdf');
+  assert.equal(fileName('attachment; filename="a b.csv"', 'https://a.test/z'), 'a b.csv');
+  assert.equal(fileName(null, 'https://a.test/d/report%20one.csv?x=1'), 'report one.csv');
+  assert.equal(fileName(null, 'https://a.test/'), '');
 });

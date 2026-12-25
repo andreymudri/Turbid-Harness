@@ -65,6 +65,7 @@ impl Daemon {
                 client: who.into(),
                 steps: steps.iter().map(|s| (*s).to_owned()).collect(),
                 tab,
+                files: BTreeMap::new(),
             })
             .await
     }
@@ -284,6 +285,29 @@ async fn named(d: &Daemon, id: &str, name: &str) -> tokio::task::JoinHandle<()> 
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("{name} was never listed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_checked_files_are_sent_and_the_last_shot_can_be() {
+    let d = daemon(true).await;
+    let (seen, _t) = extension(&d, shop).await;
+    let out = d.text("a", &["open a.test", "upload e1 'x.txt'"]).await;
+    assert!(out.contains("was not checked"), "{out}");
+    let out = d.text("a", &["upload e1 shot"]).await;
+    assert!(out.contains("no screenshot yet"), "{out}");
+    assert_eq!(seen.lock().unwrap().len(), 1, "nothing reached the page");
+    let out = d
+        .text("a", &["shot", "save shot 'mine'", "upload e1 shot"])
+        .await;
+    assert!(out.contains("mine.jpg"), "{out}");
+    let sent = seen.lock().unwrap().last().unwrap().clone();
+    let path = PathBuf::from(sent["files"][0]["path"].as_str().unwrap());
+    assert!(path.is_file());
+    assert_eq!(sent["files"][0]["size"], 3);
+    // Another client has its own last shot.
+    let out = d.browse("b", &["save shot"], Some(7)).await.unwrap().text;
+    assert!(out.contains("no screenshot yet"), "{out}");
+    d.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

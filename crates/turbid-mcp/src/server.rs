@@ -13,6 +13,7 @@
 //! list only the path; `local_ask` is not grounded on them unless summaries are allowed.
 
 use crate::browse::{self, Browser};
+use crate::browse_files::{Uploads, session_temp};
 use crate::draft_pr::DraftPr;
 use crate::manifest::{Manifest, load_all};
 use crate::vault::{READ_TOOLS, Vault, note_tags, parse_hits};
@@ -78,6 +79,8 @@ pub struct TurbidMcp {
     browser: Option<Arc<dyn Browser>>,
     /// This server's name to the browser: its own current tab and page differences.
     client: String,
+    /// Where `browse` saves files, which it may also send.
+    saved_files: Option<std::path::PathBuf>,
     /// Set in an auto mode run, the only place `open_draft_pr` exists.
     draft_pr: Option<Arc<DraftPr>>,
 }
@@ -137,6 +140,7 @@ impl TurbidMcp {
                 std::process::id(),
                 std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
             ),
+            saved_files: None,
             draft_pr: None,
         }
     }
@@ -144,6 +148,11 @@ impl TurbidMcp {
     /// Offer `browse` through `browser` while `features.navigate` is on.
     pub fn with_browser(mut self, browser: Arc<dyn Browser>) -> Self {
         self.browser = Some(browser);
+        self
+    }
+
+    pub fn with_saved_files(mut self, dir: std::path::PathBuf) -> Self {
+        self.saved_files = Some(dir);
         self
     }
 
@@ -161,8 +170,20 @@ impl TurbidMcp {
                 "browse is off; the user can turn it on with `turbid feature navigate on`"
             );
         };
-        let req = browse::request(&self.client, args)?;
+        let mut req = browse::request(&self.client, args)?;
         browse::check_outgoing(self.privacy(), &req.steps.join("\n"))?;
+        // A step that does not parse is the daemon's to report.
+        if let Ok(steps) = turbid_core::navigate::parse_steps(&req.steps) {
+            let mut also = session_temp(&std::env::temp_dir());
+            also.extend(self.saved_files.clone());
+            req.files = Uploads {
+                root: &self.root,
+                also,
+                local_only: &self.resolved.config.privacy.local_only,
+                guard: self.privacy().map(|g| &**g),
+            }
+            .check(&steps)?;
+        }
         let reply = browser.browse(req).await?;
         let mut out = vec![ContentBlock::text(self.screen(reply.text)?)];
         out.extend(
