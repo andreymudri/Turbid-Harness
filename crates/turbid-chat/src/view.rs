@@ -2206,6 +2206,7 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
     let (mode, mode_style) = match s.status.permission_mode.as_str() {
         "acceptEdits" => ("⏵⏵ accept edits", t.seg_mode.patch(t.base.warn)),
         "plan" => ("⏸ plan", t.seg_mode.patch(t.base.local)),
+        "auto" => ("⏵⏵ auto", t.seg_mode.patch(t.base.warn)),
         "bypassPermissions" => ("⏵⏵ bypass", t.seg_mode.patch(t.base.fail)),
         _ => ("default", t.seg_mode),
     };

@@ -3,8 +3,8 @@
 //! way they were written (`C:\Users\me`, `C:/Users/me`, `/c/Users/me`).
 
 use super::{
-    Assessment, Cmd, Ctx, Cwd, MAX_DEPTH, Place, Redir, Word, assess_at, basename, cd_target,
-    delete_rating, place, rate_cmd, rate_redirs, write_rating,
+    Assessment, Cmd, Ctx, Cwd, MAX_DEPTH, Place, Redir, Word, alone, assess_at, basename,
+    cd_target, delete_rating, place, rate_cmd, rate_redirs, write_rating,
 };
 use super::{RiskLevel, RiskLevel::Caution, RiskLevel::Destructive};
 use std::borrow::Cow;
@@ -74,7 +74,7 @@ fn assess(src: &str, lang: Lang, outer: &Ctx, depth: u32) -> Assessment {
     }
     let mut ctx = outer.clone();
     let Some(mut cmds) = split(src, lang) else {
-        return Assessment::new(Caution, "could not parse");
+        return alone::settle(Assessment::new(Caution, "could not parse"), &ctx);
     };
     let mut worst = Assessment::safe();
     for i in 0..cmds.len() {
@@ -102,8 +102,8 @@ fn assess(src: &str, lang: Lang, outer: &Ctx, depth: u32) -> Assessment {
             }
             *w = substitute(w, &ctx);
         }
-        worst.raise(rate_redirs(cmd, &ctx));
-        worst.raise(rate(cmd, prior, lang, &ctx, depth));
+        worst.raise(alone::settle(rate_redirs(cmd, &ctx), &ctx));
+        worst.raise(alone::settle(rate(cmd, prior, lang, &ctx, depth), &ctx));
         let name = cmd.words.first().map(|w| program_name(&w.text));
         if matches!(
             name.as_deref(),
@@ -382,7 +382,7 @@ fn finish(mut w: Word, lang: Lang) -> Word {
 }
 
 /// The program or cmdlet a word names, as the tables below write it.
-fn program_name(t: &str) -> String {
+pub(super) fn program_name(t: &str) -> String {
     let name = basename(t).to_lowercase();
     [".exe", ".cmd", ".bat", ".com"]
         .iter()
@@ -434,6 +434,9 @@ fn rate(cmd: &Cmd, prior: &[Cmd], lang: Lang, ctx: &Ctx, depth: u32) -> Assessme
         };
     }
     let name = program_name(&first.text);
+    if let Some(a) = alone::rate(&name, args, false, ctx) {
+        return a;
+    }
     let ps = lang == Lang::PowerShell;
     let dest = |append: bool| {
         operands(args)

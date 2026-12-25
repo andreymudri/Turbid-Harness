@@ -12,13 +12,15 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use turbid_engine::EngineEvent;
 use turbid_engine::protocol::{
-    CanUseTool, ContentBlock, ControlIn, ControlOut, Inbound, InitInfo, PERMISSION_MODES,
-    PermissionAnswer, out,
+    AssistantMsg, CanUseTool, ContentBlock, ControlIn, ControlOut, Inbound, InitInfo,
+    PERMISSION_MODES, PermissionAnswer, SystemMsg, out,
 };
 use turbid_tui::theme::ChatTheme;
 
+mod auto;
 mod engine;
 mod route;
+pub use auto::{AUTO, Auto, AutoOptions};
 
 pub use engine::until;
 use engine::*;
@@ -543,6 +545,11 @@ pub enum Effect {
     Copy(String),
     /// Write `.turbid/task.toml` (this TOML) for the quality gates.
     WriteTask(String),
+    /// Write the report of an auto mode run, with the commits it made.
+    AutoReport {
+        options: AutoOptions,
+        markdown: String,
+    },
     /// `/diff`: gather the changes against `HEAD` (answered with [`Msg::Diff`]).
     LoadDiff,
     /// `/stats`: gather 14 days of use (answered with [`Msg::Stats`]).
@@ -647,6 +654,7 @@ pub struct ChatState {
     pub local_context: Option<u32>,
     /// The quality gates are on: a plan approved to run on local writes its task file.
     pub gates: bool,
+    pub auto: Auto,
     /// The sessions last listed for `/resume`.
     sessions: Vec<SessionInfo>,
     /// Claude's task list: as its last `TodoWrite` left it, or built from `TaskCreate`,
@@ -839,6 +847,7 @@ impl ChatState {
             local_budget: crate::local::MAX_DIFF,
             local_context: None,
             gates: false,
+            auto: Auto::new(Err("Auto mode is not available here".to_owned())),
             sessions: Vec::new(),
             todos: Vec::new(),
             task_creates: Vec::new(),
@@ -958,6 +967,7 @@ impl ChatState {
             .iter()
             .filter(|c| c.get("type").and_then(Value::as_str) == Some("image"))
             .count();
+        auto::before_send(self, effects);
         let route = self.target_route().to_owned();
         // No Claude Code started yet and none is coming (the first launch failed): a queued
         // message would wait forever, so it is shown as not sent.
@@ -1167,6 +1177,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         Msg::Tick(now) => {
             s.now_ms = now;
             s.transcript.tick(now);
+            auto::tick(s, &mut fx);
             if let Some(at) = s.quit_armed
                 && now.saturating_sub(at) > QUIT_WINDOW_MS
             {
@@ -1227,6 +1238,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             }
             s.attached = true;
             s.ever_attached = true;
+            auto::attached(s);
             s.pending_route = None;
             s.transcript.local = maybe_local(&route);
             s.transcript.session_started();
@@ -1258,6 +1270,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
         }
         Msg::AttachFailed(e) => {
             let wanted = s.pending_route.take();
+            auto::attach_failed(s);
             s.transcript.notice(e.clone(), Level::Error);
             if s.ever_attached {
                 // The switch failed; the earlier Claude Code is still running on its route.
@@ -2257,6 +2270,7 @@ fn mode_label(m: &str) -> &'static str {
     match m {
         "acceptEdits" => "Accept edits",
         "plan" => "Plan mode",
+        "auto" => "Auto: nobody present (only in a worktree)",
         "bypassPermissions" => "Bypass permissions",
         _ => "Ask before tools (default)",
     }
@@ -2283,6 +2297,14 @@ fn set_mode(s: &mut ChatState, mode: &str, fx: &mut Vec<Effect>) {
         );
         return;
     }
+    if mode == AUTO {
+        match auto::refusal(s) {
+            Some(why) => s.transcript.notice(why, Level::Warn),
+            None => auto::choose(s, fx),
+        }
+        return;
+    }
+    auto::leave(s, "you chose another permission mode", fx);
     s.status.permission_mode = mode.to_owned();
     fx.push(Effect::Control(ControlOut::SetPermissionMode {
         mode: mode.to_owned(),
@@ -2570,22 +2592,23 @@ fn interrupt(s: &mut ChatState, fx: &mut Vec<Effect>) {
     s.transcript.notice("Interrupted by you", Level::Info);
 }
 
-/// Shift+Tab: default → acceptEdits → plan → default (bypass only when already on).
+/// Shift+Tab: default → acceptEdits → plan → auto (where it can be chosen) → default (bypass
+/// only when already on).
 fn cycle_mode(s: &mut ChatState, fx: &mut Vec<Effect>) {
     let cycle: Vec<&str> = PERMISSION_MODES
         .iter()
         .copied()
-        .filter(|m| *m != "bypassPermissions" || s.status.permission_mode == "bypassPermissions")
+        .filter(|m| match *m {
+            "bypassPermissions" => s.status.permission_mode == *m,
+            AUTO => s.status.permission_mode == AUTO || auto::refusal(s).is_none(),
+            _ => true,
+        })
         .collect();
     let i = cycle
         .iter()
         .position(|m| *m == s.status.permission_mode)
         .unwrap_or(0);
-    let next = cycle[(i + 1) % cycle.len()];
-    s.status.permission_mode = next.to_owned();
-    fx.push(Effect::Control(ControlOut::SetPermissionMode {
-        mode: next.to_owned(),
-    }));
+    set_mode(s, cycle[(i + 1) % cycle.len()], fx);
 }
 
 fn prompt_key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {

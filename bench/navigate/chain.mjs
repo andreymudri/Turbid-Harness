@@ -1,8 +1,10 @@
 // A real Chrome with a throwaway profile, joined to a real daemon by the real native host.
 // Chrome finds native hosts through the registry, which this must not touch, so the extension's
-// port is replaced by one that is piped to the host process. All else is the real thing.
+// port is replaced by one that is piped to the host process. The extension loaded is a copy that
+// asks for a host nobody registered: with Turbid Navigate installed here, it would reach that one.
+// All else is the real thing.
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -101,7 +103,13 @@ try {
   await sleep(700);
   const host = start(turbid, [EXT], { env, stdio: ['pipe', 'pipe', 'inherit'] });
 
-  await cdp('Extensions.loadUnpacked', { path: join(root, 'assets/navigate-extension') });
+  const ext = join(work, 'extension');
+  cpSync(join(root, 'assets/navigate-extension'), ext, { recursive: true });
+  const code = readFileSync(join(ext, 'background.js'), 'utf8');
+  const renamed = code.replace("'com.turbid.navigate'", "'com.turbid.navigate.test'");
+  if (renamed === code) throw new Error('background.js no longer names its host as expected');
+  writeFileSync(join(ext, 'background.js'), renamed);
+  await cdp('Extensions.loadUnpacked', { path: ext });
   let worker;
   for (let i = 0; i < 50 && !worker; i++) { worker = (await targets()).find((t) => t.type === 'service_worker' && t.url.startsWith(EXT)); await sleep(100); }
   const sw = await attach(worker.targetId);

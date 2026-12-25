@@ -122,6 +122,13 @@ impl SystemMsg {
         })
     }
 
+    /// The permission mode a `system/status` reports when it changed.
+    pub fn mode(&self) -> Option<&str> {
+        (self.subtype == "status")
+            .then(|| self.rest.get("permissionMode").and_then(Value::as_str))
+            .flatten()
+    }
+
     /// A human-readable message some subtypes carry (`permission_denied`, `informational`).
     pub fn message(&self) -> Option<&str> {
         self.rest.get("message").and_then(Value::as_str)
@@ -521,7 +528,13 @@ pub struct ModelInfo {
 }
 
 /// Permission modes Claude Code accepts in `set_permission_mode`, in Shift+Tab order.
-pub const PERMISSION_MODES: [&str; 4] = ["default", "acceptEdits", "plan", "bypassPermissions"];
+pub const PERMISSION_MODES: [&str; 5] = [
+    "default",
+    "acceptEdits",
+    "plan",
+    "auto",
+    "bypassPermissions",
+];
 
 /// Control requests the host sends.
 #[derive(Debug, Clone, PartialEq, Serialize)]

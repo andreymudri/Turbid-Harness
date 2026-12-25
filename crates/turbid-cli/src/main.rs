@@ -1,6 +1,7 @@
 //! `turbid`: the CLI and TUI of Turbid, a harness that lets Claude Code delegate work to
 //! local models (plan task T11).
 
+mod auto;
 mod chat;
 mod commands;
 mod doctor;
@@ -139,6 +140,10 @@ enum GatesCmd {
         /// A task file (`.toml`) or plan (`.md`); default `.turbid/task.toml`
         #[arg(long)]
         task: Option<PathBuf>,
+        /// Also fail when a check could not run: no check or test command for a language the
+        /// diff touches, or one that is not installed
+        #[arg(long)]
+        strict: bool,
     },
     /// Sum up what the gates did: tasks, first-try passes, diff size, commonest blocks
     Report {
@@ -312,8 +317,8 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Shadow(args)) => commands::shadow(args).await,
         Some(Command::Hook { event }) => Ok(gates::hook(event)),
         Some(Command::Gates {
-            action: GatesCmd::Check { base, task },
-        }) => gates::check(&base, task),
+            action: GatesCmd::Check { base, task, strict },
+        }) => gates::check(&base, task, strict),
         Some(Command::Gates {
             action: GatesCmd::Report { days },
         }) => gates::report(days),

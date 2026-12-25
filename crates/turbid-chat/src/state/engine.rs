@@ -105,6 +105,7 @@ pub(super) fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
                 format!("Claude Code could not be kept running{detail}\nUse /route to start it again, or `turbid run --claude-ui`."),
                 Level::Error,
             );
+            auto::finish(s, "Claude Code could not be kept running", fx);
         }
         EngineEvent::Exited => s.status.engine = EngineState::Stopped,
         EngineEvent::Switched => {
@@ -308,10 +309,14 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
                 set_status_model(s, init.model);
                 s.status.cwd = init.cwd;
                 if !init.permission_mode.is_empty() {
+                    auto::mode_seen(s, &init.permission_mode, fx);
                     s.status.permission_mode = init.permission_mode;
                 }
                 s.status.session = m.session_id.clone();
                 return;
+            }
+            if let Some(mode) = m.mode() {
+                auto::mode_seen(s, mode, fx);
             }
             if let Some(st) = m.status() {
                 s.status.activity = st.map(|a| match a.as_str() {
@@ -322,6 +327,9 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
             }
             match m.subtype.as_str() {
                 "permission_denied" | "informational" => {
+                    if m.subtype == "permission_denied" {
+                        auto::denied_event(s, &m, fx);
+                    }
                     if let Some(text) = m.message() {
                         s.transcript.notice(text.to_owned(), Level::Info);
                     }
@@ -346,6 +354,7 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
             .transcript
             .on_stream(ev.parent_tool_use_id.as_deref(), &ev.event),
         Inbound::Assistant(a) => {
+            auto::said(s, &a);
             if a.parent_tool_use_id.is_none() {
                 for b in &a.message.content {
                     if let ContentBlock::ToolUse { id, name, input } = b {
@@ -400,6 +409,17 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
                         }
                     }
                 }
+                for b in &u.message.content {
+                    if let ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } = b
+                    {
+                        let text = crate::transcript::result_text(content);
+                        auto::tool_result(s, tool_use_id, &text, *is_error, fx);
+                    }
+                }
                 s.transcript.on_user(&u);
             } else if u.parent_tool_use_id.is_none()
                 && let Some(id) = &u.uuid
@@ -449,6 +469,7 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
             if s.focused == Some(false) || (s.focused.is_none() && long) {
                 fx.push(Effect::Notify("Claude finished".to_owned()));
             }
+            auto::turn_ended(s, r.is_error, fx);
             if r.is_error
                 && let Some(text) = &r.result
             {
@@ -457,6 +478,9 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
         }
         Inbound::ControlRequest(req) => {
             if let ControlIn::CanUseTool(ask) = req.request {
+                if auto::answer_prompt(s, &req.request_id, &ask, fx) {
+                    return;
+                }
                 if let Some(id) = &ask.tool_use_id
                     && let Some(t) = s.transcript.tool_mut(id)
                 {

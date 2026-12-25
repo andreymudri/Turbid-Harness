@@ -9,6 +9,7 @@ All of these need Chrome (`CHROME_PATH` overrides where) and, except the first t
 | `node bench/navigate/probe.mjs [url...]` | Outline size and self-made changes on public pages |
 | `node bench/navigate/e2e.mjs` | Every rule through the whole chain, in a throwaway Chrome |
 | `node bench/navigate/run.mjs` | Tokens against Claude in Chrome; spends real usage |
+| `node bench/navigate/run.mjs --sides turbid,auto` | The same tasks with auto mode off and on; spends real usage |
 
 ## The benchmark
 

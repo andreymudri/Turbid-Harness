@@ -76,6 +76,9 @@ O que o M3 traz:
   configs de lint, bloqueiam testes pulados e supressões sem motivo, rodam seus checks e testes
   antes de deixar a sessão parar e só bloqueiam achados de lint que ela acrescentou; o
   `turbid gates check` roda os mesmos checks na CI ([docs/gates.pt-BR.md](docs/gates.pt-BR.md)).
+- **Modo automático** (`turbid run --auto`): o Claude trabalha sozinho numa worktree git, o que é
+  duvidoso é negado em vez de perguntado, e o run termina num pull request em rascunho que passou
+  nos gates, ou num relatório ([docs/auto-mode.pt-BR.md](docs/auto-mode.pt-BR.md)).
 
 - **Turbid Navigate** (opcional): o Claude ou um modelo local usa o seu próprio Chrome pela
   extensão do Turbid, respondendo com resumos curtos e diferenças para poupar tokens, e

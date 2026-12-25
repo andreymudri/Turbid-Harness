@@ -13,6 +13,7 @@
 //! list only the path; `local_ask` is not grounded on them unless summaries are allowed.
 
 use crate::browse::{self, Browser};
+use crate::draft_pr::DraftPr;
 use crate::manifest::{Manifest, load_all};
 use crate::vault::{READ_TOOLS, Vault, note_tags, parse_hits};
 use rmcp::model::{
@@ -77,6 +78,8 @@ pub struct TurbidMcp {
     browser: Option<Arc<dyn Browser>>,
     /// This server's name to the browser: its own current tab and page differences.
     client: String,
+    /// Set in an auto mode run, the only place `open_draft_pr` exists.
+    draft_pr: Option<Arc<DraftPr>>,
 }
 
 /// What Claude gets instead of an answer that used local-only content.
@@ -134,6 +137,7 @@ impl TurbidMcp {
                 std::process::id(),
                 std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
             ),
+            draft_pr: None,
         }
     }
 
@@ -168,6 +172,12 @@ impl TurbidMcp {
                 .map(|data| ContentBlock::image(data, "image/jpeg")),
         );
         Ok(out)
+    }
+
+    /// Offer `open_draft_pr` for this auto mode run.
+    pub fn with_draft_pr(mut self, run: Option<DraftPr>) -> Self {
+        self.draft_pr = run.map(Arc::new);
+        self
     }
 
     /// Fingerprint local-only content the tools read and keep it from Claude, while
@@ -256,6 +266,9 @@ impl TurbidMcp {
         let mut tools = vec![ask_tool(), summarize_tool()];
         if self.browser().is_some() {
             tools.push(browse::tool());
+        }
+        if self.draft_pr.is_some() {
+            tools.push(draft_pr_tool());
         }
         if !self.agents_on() {
             return tools;
@@ -792,10 +805,33 @@ impl TurbidMcp {
         }
     }
 
+    async fn open_draft_pr(
+        &self,
+        run: &DraftPr,
+        args: &Map<String, Value>,
+    ) -> anyhow::Result<String> {
+        let title = required_str(args, "open_draft_pr", "title")?;
+        let body = required_str(args, "open_draft_pr", "body")?;
+        // What Claude may not read may not go into a PR either.
+        for text in [&title, &body] {
+            anyhow::ensure!(
+                self.screen(text.clone())? == *text,
+                "the title or the body quotes a file that privacy.local_only keeps on this machine; rewrite it without that"
+            );
+        }
+        let labels = &self.resolved.config.privacy.local_only;
+        run.open(&title, &body, labels).await
+    }
+
     async fn dispatch(&self, name: &str, args: Map<String, Value>) -> anyhow::Result<String> {
         match name {
             "local_ask" => return self.local_ask(&args).await,
             "local_summarize" => return self.local_summarize(&args).await,
+            "open_draft_pr" => {
+                if let Some(run) = &self.draft_pr {
+                    return self.open_draft_pr(run, &args).await;
+                }
+            }
             _ => {}
         }
         let known = matches!(name, "local_explore" | "local_review" | "local_browse")
@@ -1008,6 +1044,23 @@ fn review_tool() -> Tool {
         })),
     )
     .annotate(read_only())
+}
+
+fn draft_pr_tool() -> Tool {
+    Tool::new(
+        "open_draft_pr",
+        "Finish an auto mode run: check the commits, run the quality gates, push the run's own \
+         branch and open a draft pull request. Commit everything first. It is the only way to \
+         push here; when it refuses, it says what to fix.",
+        schema(json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "One line."},
+                "body": {"type": "string", "description": "Markdown: what changed and why, how it was checked, and each assumption made because nobody was there to ask. No credit to an AI."}
+            },
+            "required": ["title", "body"]
+        })),
+    )
 }
 
 /// Records failed vault calls as incidents (metadata and redacted arguments only).

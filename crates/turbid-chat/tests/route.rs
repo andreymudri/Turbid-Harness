@@ -93,6 +93,7 @@ fn local_to_claude_starts_fresh_and_carries_nothing() {
             resume: None,
             add_dirs: Vec::new(),
             fork: false,
+            auto: false,
         }
     );
     assert!(new_chat, "the old chat's pending messages must be dropped");
@@ -133,6 +134,7 @@ fn claude_to_local_continues_the_session() {
             resume: Some("claude-session".into()),
             add_dirs: Vec::new(),
             fork: false,
+            auto: false,
         }
     );
     assert!(!new_chat);

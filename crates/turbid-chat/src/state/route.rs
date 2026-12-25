@@ -65,6 +65,20 @@ pub(super) fn relaunch(
     new_chat: bool,
     fx: &mut Vec<Effect>,
 ) {
+    // Like bypass, auto mode is not carried over.
+    auto::leave(s, "Claude Code was restarted on your request", fx);
+    relaunch_as(s, route, resume, new_chat, false, fx);
+}
+
+/// [`relaunch`], in auto mode or not.
+pub(super) fn relaunch_as(
+    s: &mut ChatState,
+    route: &str,
+    resume: Option<String>,
+    new_chat: bool,
+    auto: bool,
+    fx: &mut Vec<Effect>,
+) {
     drop_prompts(s);
     s.clipboard_pending = false;
     if new_chat {
@@ -126,6 +140,7 @@ pub(super) fn relaunch(
             resume,
             add_dirs: s.add_dirs.clone(),
             fork: false,
+            auto,
         },
         new_chat,
     });

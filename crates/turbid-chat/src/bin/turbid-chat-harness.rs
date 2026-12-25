@@ -79,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
             resume: None,
             add_dirs: Vec::new(),
             fork: false,
+            auto: false,
         },
         routes: var("HARNESS_ROUTES").map_or_else(
             || vec!["claude".into()],
@@ -96,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
             .collect(),
         keys: std::collections::BTreeMap::new(),
         gates: var("HARNESS_GATES").as_deref() == Some("1"),
+        auto: Err("not in the harness".into()),
     };
     if let Some(after) = ms("HARNESS_PANIC_MS") {
         // A panic on another thread while the chat holds the terminal: only the panic hook can

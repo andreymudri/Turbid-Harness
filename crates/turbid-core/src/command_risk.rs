@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
+pub mod alone;
 mod windows;
 
 /// How much damage a command could do.
@@ -102,6 +103,7 @@ fn context(workspace: Option<&Path>) -> Ctx {
         cwd: Cwd::Ws,
         stack: Vec::new(),
         vars: HashMap::new(),
+        alone: None,
     }
 }
 
@@ -152,6 +154,8 @@ struct Ctx {
     stack: Vec<Cwd>,
     /// Shell variables assigned earlier in the command; `None` when the value is unknown.
     vars: HashMap<String, Option<String>>,
+    /// Set while judging for auto mode ([`alone`]).
+    alone: Option<std::rc::Rc<alone::Alone>>,
 }
 
 fn assess_at(src: &str, outer: &Ctx, depth: u32) -> Assessment {
@@ -163,7 +167,10 @@ fn assess_at(src: &str, outer: &Ctx, depth: u32) -> Assessment {
         worst.raise(Assessment::new(Destructive, "fork bomb"));
     }
     let Ok(tokens) = lex(src) else {
-        worst.raise(Assessment::new(Caution, "could not parse"));
+        worst.raise(alone::settle(
+            Assessment::new(Caution, "could not parse"),
+            outer,
+        ));
         return worst;
     };
     let cmds = parse(tokens);
@@ -175,8 +182,8 @@ fn assess_at(src: &str, outer: &Ctx, depth: u32) -> Assessment {
                 worst.raise(assess_at(sub, &ctx, depth + 1));
             }
         }
-        worst.raise(rate_redirs(cmd, &ctx));
-        worst.raise(rate_cmd(cmd, &cmds[..i], &ctx, depth));
+        worst.raise(alone::settle(rate_redirs(cmd, &ctx), &ctx));
+        worst.raise(alone::settle(rate_cmd(cmd, &cmds[..i], &ctx, depth), &ctx));
         track(&mut ctx, cmd);
     }
     worst
@@ -1195,6 +1202,9 @@ fn rate_invocation(
     depth: u32,
 ) -> Assessment {
     let name = inv.name;
+    if let Some(a) = alone::rate(name, inv.args, inv.stdin_args, ctx) {
+        return a;
+    }
     match name {
         "rm" | "rmdir" | "unlink" | "srm" => rate_delete(inv, cmd, prior, ctx, &[]),
         "shred" => rate_delete(
@@ -2756,6 +2766,9 @@ fn rate_git_sub(sub: &Word, rest: &[&str]) -> Assessment {
 /// startup file in the home directory (persistence), `C` when it appends outside the
 /// workspace or overwrites a path it cannot resolve.
 fn write_rating(w: &Word, ctx: &Ctx, append: bool) -> Assessment {
+    if let Some(a) = alone::guards(w, ctx) {
+        return a;
+    }
     if is_shell_rc(w, ctx) {
         return Assessment::new(Destructive, "changes a shell startup file");
     }

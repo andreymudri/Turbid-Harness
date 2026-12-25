@@ -173,6 +173,13 @@ pub struct RunArgs {
         require_equals = false
     )]
     pub worktree: Option<String>,
+    /// Work with nobody present (auto mode): in a new worktree with the gates on, everything
+    /// doubtful is denied instead of asked, and the run ends in a draft PR or a report
+    #[arg(long, conflicts_with_all = ["local", "api_key", "claude_ui"])]
+    pub auto: bool,
+    /// Hours an auto mode run may take after your last message (`auto.max_hours`, 8)
+    #[arg(long, value_name = "HOURS", requires = "auto")]
+    pub max_hours: Option<std::num::NonZeroU32>,
     /// Turn on the quality gates for this run: hooks that check scope, tests, lint and the
     /// diff around Claude Code's writes, and coding rules in its system prompt (docs/gates.md)
     #[arg(long)]
@@ -640,6 +647,64 @@ impl Launch {
         }
     }
 
+    /// Auto mode: its hook in front of every tool, the plain forms of its rules as deny rules in
+    /// case the hook fails, the draft PR tool, and no credit to Claude in commits. Call it after
+    /// [`Launch::apply_gates`].
+    fn apply_auto(&mut self, exe: &Path, place: &crate::auto::Place) {
+        let command = format!(
+            "{} hook auto-pre-tool",
+            shell_quote(&platform::slashed(exe))
+        );
+        let hook = json!({"matcher": "*", "hooks": [{
+            "type": "command",
+            "command": command,
+            "timeout": crate::auto::HOOK_TIMEOUT_S,
+        }]});
+        if let Some(list) = self
+            .settings
+            .pointer_mut("/hooks/PreToolUse")
+            .and_then(|v| v.as_array_mut())
+        {
+            list.push(hook);
+        }
+        if let Some(obj) = self.settings.as_object_mut() {
+            obj.insert(
+                "permissions".to_owned(),
+                json!({
+                    "allow": ["mcp__turbid__open_draft_pr"],
+                    "deny": crate::auto::deny_rules(),
+                }),
+            );
+            obj.insert("attribution".to_owned(), json!({"commit": "", "pr": ""}));
+        }
+        let vars = place.vars();
+        // The MCP server's own, so it does not depend on what claude hands down.
+        if let Some(server) = self
+            .mcp
+            .pointer_mut("/mcpServers/turbid")
+            .and_then(|v| v.as_object_mut())
+        {
+            let env: serde_json::Map<_, _> = vars
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), json!(v)))
+                .collect();
+            server.insert("env".to_owned(), serde_json::Value::Object(env));
+        }
+        self.extra_env
+            .extend(vars.into_iter().map(|(k, v)| (k.to_owned(), v)));
+        let at = self.user_args_at;
+        if let Some(i) = self.argv[..at]
+            .iter()
+            .position(|a| a == "--append-system-prompt")
+        {
+            let prompt = &mut self.argv[i + 1];
+            *prompt = format!("{prompt}\n\n{}", crate::auto::RULES.trim());
+        }
+        // After the user's own arguments, so an earlier `--permission-mode` does not win.
+        self.argv
+            .extend(["--permission-mode".to_owned(), "auto".to_owned()]);
+    }
+
     /// The variables this launch sets, and the ones it removes from the inherited
     /// environment.
     fn env(&self) -> (Vec<(String, String)>, Vec<String>) {
@@ -977,6 +1042,8 @@ pub struct RunContext {
     pub verbose: bool,
     /// The claude binary, when not looked up ([`find_claude`]); tests set it.
     pub claude_bin: Option<PathBuf>,
+    /// The worktree this run made, which auto mode needs.
+    pub worktree: Option<crate::auto::Place>,
 }
 
 impl RunContext {
@@ -993,6 +1060,7 @@ impl RunContext {
             exe,
             verbose,
             claude_bin: None,
+            worktree: None,
         })
     }
 }
@@ -1114,6 +1182,17 @@ pub async fn prepare(
     route: &Route,
     dry_run: bool,
 ) -> anyhow::Result<Prepared> {
+    prepare_as(ctx, args, route, false, dry_run).await
+}
+
+/// [`prepare`], for auto mode or not.
+pub async fn prepare_as(
+    ctx: &RunContext,
+    args: &RunArgs,
+    route: &Route,
+    auto: bool,
+    dry_run: bool,
+) -> anyhow::Result<Prepared> {
     let paths = &ctx.paths;
     let cwd = &ctx.cwd;
     let resolved = &ctx.resolved;
@@ -1166,7 +1245,7 @@ pub async fn prepare(
         &args.claude_args,
         local.is_some(),
     );
-    if args.gates || config.features.quality_gates {
+    if auto || args.gates || config.features.quality_gates {
         let task = match &args.task {
             Some(t) => Some(
                 fsutil::canonicalize(cwd.join(t))
@@ -1175,6 +1254,18 @@ pub async fn prepare(
             None => None,
         };
         launch.apply_gates(exe, &config.gates, task.as_deref());
+    }
+    if auto {
+        anyhow::ensure!(
+            !api_key,
+            "auto mode works only with your Claude subscription for now, not with a local model or an API key"
+        );
+        let place = ctx.worktree.as_ref().context(crate::auto::NEEDS_WORKTREE)?;
+        launch.apply_auto(exe, place);
+        if !dry_run {
+            crate::auto::self_check(exe, place)?;
+            notes.extend(place.warnings());
+        }
     }
     let kind = if local.is_some() {
         claude_plugins::RunKind::LocalOnly
@@ -1329,28 +1420,52 @@ fn print_dry_run(p: &Prepared, chat: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
+pub async fn run(mut args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
+    use std::io::IsTerminal as _;
+    if args.auto {
+        args.worktree.get_or_insert_default();
+        let chat = wants_chat(
+            &args,
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        );
+        // Before a worktree is made for nothing.
+        anyhow::ensure!(
+            chat || args.dry_run,
+            "auto mode runs in Turbid's chat, so it needs a terminal and no --print"
+        );
+        if let Err(why) = crate::auto::support(&RunContext::load(verbose)?.resolved.config, &args) {
+            anyhow::bail!(why);
+        }
+    }
     let Some(given) = args.worktree.clone() else {
-        return run_here(args, verbose).await;
+        return run_here(args, None, verbose).await;
     };
     let cwd = std::env::current_dir().context("could not read the current folder")?;
     let name = crate::worktree::pick_name(&given)?;
     if args.dry_run {
-        let (_, path, branch) = crate::worktree::plan(&cwd, &name)?;
+        let (top, path, branch) = crate::worktree::plan(&cwd, &name)?;
         println!(
             "Would create the worktree {} on branch {branch} from HEAD, and run there.",
             path.display()
         );
-        return run_here(args, verbose).await;
+        let wt = crate::worktree::Worktree {
+            top,
+            path,
+            branch,
+            base: "<HEAD>".to_owned(),
+        };
+        return run_here(args, Some(crate::auto::Place::of(&wt, &cwd)), verbose).await;
     }
     let wt = crate::worktree::create(&cwd, &name)?;
+    let place = crate::auto::Place::of(&wt, &cwd);
     eprintln!(
         "turbid: working in the worktree {} on branch {}",
         wt.path.display(),
         wt.branch
     );
     let result = match std::env::set_current_dir(wt.work_dir(&cwd)) {
-        Ok(()) => run_here(args, verbose).await,
+        Ok(()) => run_here(args, Some(place), verbose).await,
         Err(e) => Err(anyhow::anyhow!(
             "could not enter {}: {e}",
             wt.path.display()
@@ -1361,16 +1476,21 @@ pub async fn run(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
 }
 
 /// `turbid run` in the current folder.
-async fn run_here(args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
+async fn run_here(
+    args: RunArgs,
+    worktree: Option<crate::auto::Place>,
+    verbose: bool,
+) -> anyhow::Result<ExitCode> {
     use std::io::IsTerminal as _;
-    let ctx = RunContext::load(verbose)?;
+    let mut ctx = RunContext::load(verbose)?;
+    ctx.worktree = worktree;
     let chat = wants_chat(
         &args,
         std::io::stdin().is_terminal(),
         std::io::stdout().is_terminal(),
     );
     if args.dry_run {
-        let prepared = prepare(&ctx, &args, &Route::Default, true).await?;
+        let prepared = prepare_as(&ctx, &args, &Route::Default, args.auto, true).await?;
         print_dry_run(&prepared, chat)?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -2191,6 +2311,7 @@ mod chat_launch_tests {
             exe: dir.join("turbid"),
             verbose: false,
             claude_bin: Some(dir.join("claude")),
+            worktree: None,
         }
     }
 
@@ -2202,6 +2323,8 @@ mod chat_launch_tests {
             no_plugin: true,
             claude_ui: false,
             worktree: None,
+            auto: false,
+            max_hours: None,
             gates: false,
             task: None,
             claude_args: vec!["--model".into(), "opus".into()],
@@ -2309,6 +2432,69 @@ mod chat_launch_tests {
     }
 
     #[tokio::test]
+    async fn an_auto_mode_launch_has_its_hook_rules_and_tool() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut c = ctx(dir.path(), |_| {});
+        let a = args(None, false);
+        let err = prepare_as(&c, &a, &Route::Default, true, true).await;
+        assert!(
+            err.err()
+                .expect("no worktree")
+                .to_string()
+                .contains("--auto")
+        );
+        let wt = crate::worktree::Worktree {
+            top: dir.path().to_path_buf(),
+            path: dir.path().join("wt"),
+            branch: "turbid/x".into(),
+            base: "abc".into(),
+        };
+        c.worktree = Some(crate::auto::Place::of(&wt, dir.path()));
+
+        let p = prepare_as(&c, &a, &Route::Default, true, true)
+            .await
+            .expect("auto");
+        let settings = &p.launch.settings;
+        let pre = settings["hooks"]["PreToolUse"].as_array().expect("hooks");
+        assert_eq!(pre.len(), 2, "the gates' hook and auto mode's");
+        assert_eq!(pre[1]["matcher"], "*");
+        let command = pre[1]["hooks"][0]["command"].as_str().expect("command");
+        assert!(command.ends_with(" hook auto-pre-tool"), "{command}");
+        let deny = settings["permissions"]["deny"].as_array().expect("deny");
+        assert!(deny.contains(&json!("Bash(git push:*)")));
+        assert!(deny.contains(&json!("EnterPlanMode")));
+        assert_eq!(settings["attribution"], json!({"commit": "", "pr": ""}));
+        let env = &p.launch.mcp["mcpServers"]["turbid"]["env"];
+        assert_eq!(env["TURBID_AUTO_BRANCH"], "turbid/x");
+        assert_eq!(env["TURBID_AUTO_BASE"], "abc");
+        assert!(
+            p.launch
+                .argv
+                .ends_with(&["--permission-mode".into(), "auto".into()])
+        );
+        assert!(p.launch.argv.iter().any(|a| a.contains("# Auto mode")));
+
+        // Any other launch has none of it.
+        let p = prepare(&c, &a, &Route::Default, true).await.expect("plain");
+        assert!(p.launch.settings.get("permissions").is_none());
+        assert!(p.launch.settings.get("attribution").is_none());
+        assert!(
+            !p.launch
+                .argv
+                .iter()
+                .any(|a| a.contains("uto mode") || a == "auto")
+        );
+        assert!(p.launch.mcp["mcpServers"]["turbid"].get("env").is_none());
+
+        let mut key = args(None, true);
+        key.claude_args.clear();
+        assert!(crate::auto::support(&c.resolved.config, &key).is_err());
+        assert!(crate::auto::options(&c, &a).is_ok());
+        c.worktree = None;
+        assert!(crate::auto::options(&c, &a).is_err());
+    }
+
+    #[tokio::test]
     async fn route_claude_overrides_a_local_pin_and_local_needs_a_backend() {
         let dir = tempfile::tempdir().expect("tempdir");
         let c = ctx(dir.path(), |c| {
@@ -2382,6 +2568,7 @@ mod chat_launch_tests {
                 resume: None,
                 add_dirs: Vec::new(),
                 fork: false,
+                auto: false,
             };
             let p = crate::chat::prepared(&c, &a, &req, true)
                 .await
@@ -2393,6 +2580,7 @@ mod chat_launch_tests {
             resume: None,
             add_dirs: Vec::new(),
             fork: false,
+            auto: false,
         };
         assert!(crate::chat::prepared(&c, &a, &req, true).await.is_err());
     }
@@ -2423,6 +2611,7 @@ mod chat_launch_tests {
             resume: None,
             add_dirs: Vec::new(),
             fork: false,
+            auto: false,
         };
         let err = crate::chat::prepared(&c, &a, &req, true)
             .await

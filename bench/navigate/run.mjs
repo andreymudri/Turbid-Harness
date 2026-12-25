@@ -3,7 +3,9 @@
 // The chrome side drives the Chrome that has the Claude in Chrome extension; the turbid side
 // starts its own. Both run `claude -p` with the same prompt, model and system prompt, and both
 // are judged by what the fixture site saw or by the answer. It spends real usage.
-import { spawn } from 'node:child_process';
+// `--sides turbid,auto` compares `browse` with and without auto mode instead: its hook in front,
+// and Claude Code's classifier deciding, with nothing allowed beforehand.
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -42,14 +44,30 @@ mkdirSync(cwd, { recursive: true });
 const mcp = join(chain.work, 'mcp.json');
 writeFileSync(mcp, JSON.stringify({ mcpServers: { turbid: { command: chain.turbid, args: ['mcp'], env: { TURBID_HOME: chain.env.TURBID_HOME } } } }));
 
+// What `turbid run --auto` gives Claude Code, for a repository made here.
+let auto = {};
+const autoSettings = join(chain.work, 'auto.json');
+if (sides.includes('auto')) {
+  const repo = join(chain.work, 'repo');
+  mkdirSync(repo);
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: repo, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  git('commit', '-q', '--allow-empty', '-m', 'base');
+  auto = { cwd: repo, env: { ...process.env, TURBID_HOME: chain.env.TURBID_HOME, TURBID_AUTO_WORKTREE: repo, TURBID_AUTO_BASE: git('rev-parse', 'HEAD'),
+    TURBID_AUTO_BRANCH: 'main', TURBID_AUTO_BASE_BRANCH: 'main' } };
+  const command = `"${chain.turbid.replaceAll('\\', '/')}" hook auto-pre-tool`;
+  writeFileSync(autoSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 60 }] }] } }));
+}
+
 function claude(side, prompt) {
   const args = ['-p', '--model', model, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence',
     '--strict-mcp-config', '--setting-sources', '', '--max-budget-usd', '2', '--tools', 'ToolSearch',
     '--system-prompt', 'You complete browser tasks with the browser tools you have. Finish with a one-line answer.',
-    ...(side === 'turbid' ? ['--no-chrome', '--mcp-config', mcp, '--allowedTools', 'mcp__turbid__browse,ToolSearch']
+    ...(side === 'auto' ? ['--no-chrome', '--mcp-config', mcp, '--settings', autoSettings, '--permission-mode', 'auto']
+      : side === 'turbid' ? ['--no-chrome', '--mcp-config', mcp, '--allowedTools', 'mcp__turbid__browse,ToolSearch']
       : ['--chrome', '--allowedTools', 'mcp__claude-in-chrome,ToolSearch'])];
   return new Promise((ok) => {
-    const c = spawn('claude', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const c = spawn('claude', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(side === 'auto' ? auto : {}) });
     let text = ''; let err = ''; let results = 0; let rest = '';
     const say = (t) => c.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: t } })}\n`);
     const timer = setTimeout(() => c.kill(), 240_000);
@@ -100,6 +118,9 @@ async function worker() {
     row.ok = Boolean(r && !r.is_error && t.ok(row.answer, chain.events.filter((e) => e.run === run)));
     if (!row.ok) row.why = r ? row.answer.slice(0, 300) : `no result: ${err.slice(0, 300)}`;
     if (process.env.BENCH_DEBUG) writeFileSync(join(cwd, `${run}.json`), JSON.stringify([...msgs, ...after], null, 1));
+    const denied = msgs.filter((m) => m.subtype === 'permission_denied').length;
+    const mode = msgs.findLast((m) => m.permissionMode)?.permissionMode;
+    if (denied || (j.side === 'auto' && mode !== 'auto')) console.log(`     ${run}: ${denied} calls denied, mode ${mode}`);
     if (!closed) console.log(`     ${run} may have left a tab open`);
     done.push(row);
     console.log(`${row.ok ? 'ok  ' : 'FAIL'} ${run.padEnd(20)} total ${row.total} (new ${row.input + row.write}, cached ${row.read}, out ${row.output}) turns ${row.turns} ${row.calls.join(',')}${row.why ? `\n     ${row.why}` : ''}`);
@@ -126,7 +147,7 @@ for (const side of sides) {
   const sum = (k) => rows.reduce((n, d) => n + d[k], 0);
   console.log(`${side}: ${rows.filter((d) => d.ok).length}/${rows.length} done, total ${sum('total')} (new ${sum('input') + sum('write')}, cached ${sum('read')}, out ${sum('output')}), $${sum('cost').toFixed(3)}`);
 }
-if (sides.length === 2) {
+if (sides.join() === 'turbid,chrome') {
   const s = (side) => done.filter((d) => d.side === side);
   const ratio = s('turbid').reduce((n, d) => n + d.total, 0) / s('chrome').reduce((n, d) => n + d.total, 0);
   const pass = ratio <= 0.5 && s('turbid').filter((d) => d.ok).length >= s('chrome').filter((d) => d.ok).length;

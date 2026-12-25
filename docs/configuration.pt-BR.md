@@ -331,6 +331,17 @@ Os gates de qualidade, usados quando `features.quality_gates` está ligado ou co
 | `duplication_command` | nenhum | Um comando de duplicação (`{files}`) no lugar do jscpd pelo `npx`; precisa de `turbid trust` num arquivo de repo |
 | `rust`, `ts`, `python`, `go` | detectado | Tabelas de comandos `fmt`, `lint`, `check`, `test` e `dead_code` (`{file}`, `{files}`), cada um substituindo o padrão detectado; precisam de `turbid trust` num arquivo de repo |
 
+### `[auto]`
+
+Quando o Turbid para um run no modo automático. Veja [auto-mode.pt-BR.md](auto-mode.pt-BR.md). Um
+arquivo de repo pode baixar esses limites; para aumentar é preciso `turbid trust`.
+
+| Chave | Padrão | Significado |
+| --- | --- | --- |
+| `max_hours` | `8` | Horas desde a sua última mensagem; `turbid run --auto --max-hours N` define para um run |
+| `max_denials_in_a_row` | `3` | Chamadas negadas sem nenhuma permitida no meio |
+| `max_denials` | `20` | Chamadas negadas no run inteiro |
+
 ### `[self_repair]`
 
 Como o `turbid improve` prepara uma correção (M3, ADR-013).
@@ -532,7 +543,7 @@ Ignorada num arquivo de repositório até o `turbid trust`.
 | `turbid config check` | Carrega todas as camadas e mostra cada problema; sai com 1 quando há algum |
 | `turbid config explain` | Mostra o valor efetivo de cada chave e a camada de onde ele veio |
 | `turbid config schema` | Imprime o JSON Schema, para autocompletar no editor (por exemplo com o taplo) |
-| `turbid gates check [--base <ref>] [--task <arquivo>]` | Roda os checks do Stop dos gates de qualidade na árvore de trabalho; sai com 1 num bloqueio |
+| `turbid gates check [--base <ref>] [--task <arquivo>] [--strict]` | Roda os checks do Stop dos gates de qualidade na árvore de trabalho; sai com 1 num bloqueio |
 | `turbid navigate install\|uninstall\|status` | Configura, remove ou verifica a extensão do navegador |
 | `turbid gates report [--days N]` | Resume o que os gates de qualidade fizeram |
 

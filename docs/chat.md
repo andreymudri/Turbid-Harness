@@ -17,6 +17,8 @@ ones included) and no new commits is
 removed with its branch; any other is kept, and Turbid prints its path, its branch and how to
 remove it.
 
+`turbid run --auto` works in such a worktree with nobody present ([auto-mode.md](auto-mode.md)).
+
 ## The screen
 
 From the top: a header (project, branch, session, tokens, time, cost), the conversation, a
@@ -131,7 +133,7 @@ already has it, the status bar says so and nothing changes.
 | Enter (empty input, something selected) | open or close it |
 | Alt+, / Alt+. | narrow / widen the right column |
 | Alt+P | hide or show the right column |
-| Shift+Tab | next permission mode |
+| Shift+Tab | next permission mode (`auto` only in a worktree session: [auto-mode.md](auto-mode.md)) |
 | ↑ (empty input) | edit the latest queued message; with none queued, the previous prompt |
 | Ctrl+T | next route (Claude, each local backend) |
 | PgUp / PgDn, mouse wheel | scroll |

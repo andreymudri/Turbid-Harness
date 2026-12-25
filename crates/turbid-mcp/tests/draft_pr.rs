@@ -1,0 +1,247 @@
+//! `open_draft_pr` against a local bare remote, a fake `gh` and fake gates.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use turbid_core::platform::{Shell, shell, slashed};
+use turbid_mcp::draft_pr::{DraftPr, Program};
+
+const BRANCH: &str = "turbid/x";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+struct Env {
+    dir: tempfile::TempDir,
+    run: DraftPr,
+}
+
+impl Env {
+    /// A clone of a bare remote, on the run's branch with one commit.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git(d, &["init", "-q", "-b", "main", "wt"]);
+        let wt = d.join("wt");
+        let remote = slashed(&d.join("remote.git"));
+        git(&wt, &["remote", "add", "origin", &remote]);
+        std::fs::write(wt.join("a.txt"), "a\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-qm", "base"]);
+        git(&wt, &["push", "-q", "origin", "main"]);
+        let base = git(&wt, &["rev-parse", "HEAD"]);
+        git(&wt, &["switch", "-qc", BRANCH]);
+        let log = slashed(&d.join("log"));
+        let here = slashed(d);
+        let gates = Self::program(
+            d,
+            "turbid.sh",
+            &format!(
+                "echo \"turbid $*\" >> '{log}'; [ -f '{here}/red' ] && echo 'a test failed' && exit 1; [ -f '{here}/late' ] && sh '{here}/late'; echo 'gates: all checks pass'"
+            ),
+        );
+        let gh = Self::program(
+            d,
+            "gh.sh",
+            &format!(
+                "echo \"gh $*\" >> '{log}'; [ -f '{here}/logged-out' ] && echo 'not logged in' >&2 && exit 4\nif [ \"$2\" = list ]; then cat '{here}/open' 2>/dev/null || echo '[]'; else cat > '{here}/body'; echo https://h.example/pull/1; fi"
+            ),
+        );
+        let env = Self {
+            run: DraftPr {
+                worktree: wt,
+                base,
+                branch: BRANCH.into(),
+                base_branch: Some("main".into()),
+                remote: Some(remote),
+                turbid: gates,
+                gh,
+                busy: Default::default(),
+            },
+            dir,
+        };
+        env.commit("b.txt", "Add b");
+        env
+    }
+
+    fn program(dir: &Path, name: &str, body: &str) -> Program {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        let Shell::Posix(sh) = shell() else {
+            panic!("needs sh");
+        };
+        Program {
+            exe: sh.clone(),
+            args: vec![slashed(&path)],
+        }
+    }
+
+    fn wt(&self) -> &Path {
+        &self.run.worktree
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+    fn write(&self, file: &str) {
+        let p = self.wt().join(file);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x\n").unwrap();
+    }
+    fn commit(&self, file: &str, message: &str) {
+        self.write(file);
+        git(self.wt(), &["add", "-f", "."]);
+        git(self.wt(), &["commit", "-qm", message]);
+    }
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.path("log")).unwrap_or_default()
+    }
+    /// The branch on the remote, if any.
+    fn pushed(&self) -> Option<String> {
+        let refs = git(
+            &self.path("remote.git"),
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        );
+        refs.lines()
+            .find_map(|l| l.strip_prefix("refs/heads/turbid/x "))
+            .map(str::to_owned)
+    }
+    async fn open(&self) -> Result<String, String> {
+        self.open_with("Add b", "It adds b.").await
+    }
+    async fn open_with(&self, title: &str, body: &str) -> Result<String, String> {
+        self.run
+            .open(title, body, &["secret/**".into()])
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+    /// It refuses, says why, and nothing left the machine.
+    async fn refuses(&self, why: &str) {
+        let e = self.open().await.unwrap_err();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(self.pushed(), None, "{why}");
+        assert!(!self.log().contains("pr create"), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn pushes_the_branch_and_opens_a_draft() {
+    let env = Env::new();
+    let out = env.open().await.unwrap();
+    assert!(out.contains("https://h.example/pull/1"), "{out}");
+    assert_eq!(env.pushed(), Some(git(env.wt(), &["rev-parse", "HEAD"])));
+    let log = env.log();
+    assert!(
+        log.contains(&format!("gates check --strict --base {}", env.run.base)),
+        "{log}"
+    );
+    assert!(log.contains("pr create --draft"), "{log}");
+    assert!(
+        log.contains("--head turbid/x") && log.contains("--base main"),
+        "{log}"
+    );
+    let body = std::fs::read_to_string(env.path("body")).unwrap();
+    assert_eq!(body, "It adds b.");
+
+    // More work goes to the same PR.
+    std::fs::write(env.path("open"), r#"[{"url":"https://h.example/pull/1"}]"#).unwrap();
+    env.commit("c.txt", "Add c");
+    assert!(env.open().await.unwrap().contains("already open"));
+    assert_eq!(env.log().matches("pr create").count(), 1);
+    assert_eq!(env.pushed(), Some(git(env.wt(), &["rev-parse", "HEAD"])));
+
+    // Rewritten history would need force, which it never uses.
+    let before = env.pushed();
+    git(env.wt(), &["commit", "-q", "--amend", "-m", "Other"]);
+    assert!(env.open().await.unwrap_err().contains("git push failed"));
+    assert_eq!(env.pushed(), before);
+}
+
+#[tokio::test]
+async fn refuses_what_may_not_leave() {
+    let env = Env::new();
+    env.write("loose.txt");
+    env.refuses("uncommitted").await;
+    std::fs::remove_file(env.wt().join("loose.txt")).unwrap();
+
+    std::fs::write(env.path("red"), "").unwrap();
+    env.refuses("a test failed").await;
+    std::fs::remove_file(env.path("red")).unwrap();
+
+    std::fs::write(env.path("logged-out"), "").unwrap();
+    env.refuses("not logged in").await;
+    std::fs::remove_file(env.path("logged-out")).unwrap();
+
+    let e = env.open_with("Add b", "Generated with Claude Code").await;
+    assert!(e.unwrap_err().contains("the body credits Claude"));
+    let e = env.open_with("a\nb", "x").await;
+    assert!(e.unwrap_err().contains("one line"));
+    assert_eq!(env.pushed(), None);
+
+    git(env.wt(), &["switch", "-qc", "other"]);
+    env.refuses("not on the run's own branch").await;
+}
+
+#[tokio::test]
+async fn refuses_commits_that_may_not_leave() {
+    let env = Env::new();
+    env.commit(
+        "d.txt",
+        "Add d\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+    );
+    env.refuses("a commit credits Claude").await;
+
+    // Deleted again, it is still in the history that would be pushed.
+    let env = Env::new();
+    env.commit("secret/k.txt", "Add k");
+    git(env.wt(), &["rm", "-q", "secret/k.txt"]);
+    git(env.wt(), &["commit", "-qm", "Remove k"]);
+    env.refuses("privacy.local_only").await;
+
+    let env = Env::new();
+    env.commit(".turbid.toml", "Settings");
+    env.refuses("auto mode may not change").await;
+
+    let env = Env::new();
+    git(env.wt(), &["reset", "-q", "--hard", &env.run.base]);
+    env.refuses("no commits").await;
+}
+
+#[tokio::test]
+async fn refuses_another_remote_and_unpublished_history() {
+    let mut env = Env::new();
+    git(
+        env.wt(),
+        &["remote", "set-url", "origin", "https://elsewhere.example/r"],
+    );
+    env.refuses("does not point where it did").await;
+    env.run.remote = None;
+    env.refuses("no `origin` remote").await;
+
+    // Started from a commit the user never pushed.
+    let mut env = Env::new();
+    env.run.base = git(env.wt(), &["rev-parse", "HEAD"]);
+    env.commit("c.txt", "Add c");
+    env.refuses("not on `origin` yet").await;
+}
+
+#[tokio::test]
+async fn refuses_a_branch_that_moved_while_the_gates_ran() {
+    let env = Env::new();
+    std::fs::write(
+        env.path("late"),
+        "git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m late\n",
+    )
+    .unwrap();
+    env.refuses("changed while the gates ran").await;
+}
