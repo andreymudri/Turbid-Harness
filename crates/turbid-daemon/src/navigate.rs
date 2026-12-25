@@ -770,9 +770,7 @@ async fn run(
         // The hub's own.
         Step::Browsers | Step::Use(_) | Step::SaveShot(_) => return Ok(None),
         Step::Pdf(_) => json!({"op": "pdf"}),
-        Step::Record(Record::Save(_)) => {
-            return Err(format!("`{}` is not available yet", step.kind()).into());
-        }
+        Step::Record(Record::Save(_)) => json!({"op": "record", "save": true}),
     };
     if !matches!(step, Step::Open(_) | Step::Tabs) {
         need_tab()?;

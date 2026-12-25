@@ -233,6 +233,19 @@ try {
     const r = await browse(["js location.href = '/shop.html'; 1", 'see']);
     assert.match(r.text, /Tool shop/);
   });
+  await check('record: a GIF of the actions, and none without a start', async () => {
+    assert.match((await browse([`open ${base}/mouse.html`, 'record save'], 0)).text, /nothing was recorded/);
+    const t0 = Date.now();
+    const r = await browse(['record start', `open ${base}/shop.html`, "fill 'Search products' 'Drill 3'", 'press Enter', "click 'Add Drill 3'", 'record stop', "record save 'demo'"]);
+    const path = /saved (.+demo.*\.gif)$/m.exec(r.text)?.[1];
+    assert.ok(path, r.text);
+    const gif = readFileSync(path);
+    assert.equal(gif.subarray(0, 6).toString(), 'GIF89a');
+    const frames = gif.toString('latin1').split('\x21\xf9\x04').length - 1;
+    console.log(`      ${gif.length} bytes, ${frames} frames, ${Date.now() - t0} ms`);
+    if (process.env.KEEP_GIF) writeFileSync(process.env.KEEP_GIF, gif);
+    assert.ok(frames >= 4 && gif.length < 3e6);
+  });
   await check('a browser has the name the user gives it', async () => {
     assert.match((await browse(['browsers'])).text, /browser "Chrome"/);
     await popup('chrome.runtime.sendMessage({type:"name",name:"Work"})');

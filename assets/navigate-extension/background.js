@@ -1,6 +1,7 @@
 // The extension's side of Turbid Navigate. It alone decides which tabs are in reach and what
 // the user must approve: neither the daemon nor a model can widen either.
 import { Log } from './devtools.js';
+import { Gif } from './gif.js';
 import { clickReason, fileName, keyReason, pointReason, sameTarget, typesText, webOrigin } from './policy.js';
 
 const HOST = 'com.turbid.navigate';
@@ -14,6 +15,7 @@ const LOG_MS = 600_000;
 const JS_MS = 10_000;
 const SHOT_WIDTH = 800;
 const ZOOM = 3;
+const MAX_FRAMES = 50;
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 /** An error raised once the action may have had an effect. */
@@ -124,6 +126,7 @@ chrome.tabs.onRemoved.addListener(async (id) => {
   delete s.next[id];
   shots.delete(id);
   logs.delete(id);
+  films.delete(id);
   await save();
 });
 chrome.tabGroups.onRemoved.addListener(async (g) => {
@@ -383,6 +386,7 @@ async function click(tabId, target, { right = false, count = 1, with: held = '' 
   const modifiers = held.split('+').reduce((m, k) => m | (MODIFIERS[k] ?? 0), 0);
   const button = right ? 'right' : 'left';
   await mouse(tabId, 'mouseMoved', at, { modifiers });
+  const seen = await film(tabId);
   // Leaving a menu that opens on hover, or entering one, may move the page under the mouse.
   for (let i = 0; !first.at && i < 3; i++) {
     const now = await page(tabId, 'point', first.ref);
@@ -390,6 +394,7 @@ async function click(tabId, target, { right = false, count = 1, with: held = '' 
     at = now;
     await mouse(tabId, 'mouseMoved', at, { modifiers });
   }
+  if (seen) seen.marks = [at];
   await effect(async () => {
     for (let clickCount = 1; clickCount <= count; clickCount++) {
       await mouse(tabId, 'mousePressed', at, { modifiers, button, clickCount });
@@ -410,6 +415,8 @@ async function drag(tabId, from, onto) {
   if (!s.seen || !e.seen) throw new Error('both ends must fit in the window at once; make it larger with window, or scroll');
   const [a, z] = [{ x: s.x, y: s.y }, { x: e.x, y: e.y }];
   const held = { button: 'left', buttons: 1 };
+  const seen = await film(tabId);
+  if (seen) seen.marks = [a, z];
   dragged = null;
   await debug(tabId, 'Input.setInterceptDrags', { enabled: true });
   try {
@@ -665,20 +672,84 @@ async function shot(tabId, target, region) {
   } else if (target) {
     throw new Error('shot takes a ref, a name or a region x,y,width,height');
   }
+  const { data, area, scale, doc } = await capture(tabId, clip, region ? ZOOM : 1);
+  shots.set(tabId, { doc, area, scale });
+  return data;
+}
+
+/** A JPEG of `clip` or of the window, with secrets hidden. */
+async function capture(tabId, clip, zoom) {
   await page(tabId, 'maskSecrets', true);
   try {
     const { cssVisualViewport: v } = await debug(tabId, 'Page.getLayoutMetrics');
     const area = clip ?? { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight };
-    const scale = Math.min(region ? ZOOM : 1, SHOT_WIDTH / Math.max(area.width, area.height, 1));
+    const scale = Math.min(zoom, SHOT_WIDTH / Math.max(area.width, area.height, 1));
     const doc = await page(tabId, 'doc');
     const { data } = await debug(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 60, clip: { ...area, scale } });
     // Not handed on if the tab moved to another site meanwhile.
     await ready(tabId);
-    shots.set(tabId, { doc, area, scale });
-    return data;
+    return { data, area, scale, doc };
   } finally {
     await page(tabId, 'maskSecrets', false).catch(() => {});
   }
+}
+
+// ---- recording
+
+const films = new Map();
+
+/** Adds what the tab shows now, while it is recorded. A picture that fails stops nothing. */
+async function film(tabId) {
+  const f = films.get(tabId);
+  if (!f?.on) return null;
+  try {
+    const { data, scale } = await capture(tabId, null, 1);
+    const frame = { data, scale, marks: [] };
+    f.frames.push(frame);
+    if (f.frames.length > MAX_FRAMES) { f.frames.shift(); f.lost++; }
+    return frame;
+  } catch {
+    return null;
+  }
+}
+
+async function record(tabId, m) {
+  if (m.on) {
+    films.set(tabId, { on: true, frames: [], lost: 0 });
+    if (!(await film(tabId))) { films.delete(tabId); throw new Error('the tab could not be recorded'); }
+    return { tab: tabId };
+  }
+  const f = films.get(tabId);
+  if (!f) throw new Error('nothing was recorded in this tab; use record start');
+  f.on = false;
+  if (!m.save) return { tab: tabId };
+  const images = [];
+  for (const { data } of f.frames) {
+    images.push(await createImageBitmap(await (await fetch(`data:image/jpeg;base64,${data}`)).blob()));
+  }
+  const width = Math.max(...images.map((i) => i.width));
+  const height = Math.max(...images.map((i) => i.height));
+  const ctx = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+  const gif = new Gif(width, height);
+  images.forEach((image, i) => {
+    const { marks, scale } = f.frames[i];
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(image, 0, 0);
+    marks.forEach((p, k) => {
+      const [x, y] = [p.x * scale, p.y * scale];
+      ctx.strokeStyle = ctx.fillStyle = '#f60';
+      ctx.lineWidth = 3;
+      if (k) { ctx.beginPath(); ctx.moveTo(marks[0].x * scale, marks[0].y * scale); ctx.lineTo(x, y); ctx.stroke(); }
+      ctx.beginPath(); ctx.arc(x, y, 12, 0, 7); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, 3, 0, 7); ctx.fill();
+    });
+    gif.add(ctx.getImageData(0, 0, width, height).data, i === images.length - 1 ? 2500 : marks.length ? 700 : 1200);
+    image.close();
+  });
+  const file = gif.end();
+  if (file.length > MAX_FILE) throw new Error(`the recording is over ${sizeOf(MAX_FILE)}`);
+  return { tab: tabId, file: await toBase64(new Blob([file])), name: '', notes: f.lost ? [`only the last ${MAX_FRAMES} frames were kept`] : [] };
 }
 
 // ---- requests from the daemon
@@ -706,7 +777,9 @@ async function run(m) {
     if (tabId === undefined || tabId === null) tabId = await newTab(m.url);
     else await effect(() => chrome.tabs.update(tabId, { url: m.url }));
     await settle(tabId);
-    return finish(tabId);
+    const out = await finish(tabId);
+    await film(tabId);
+    return out;
   }
 
   const tab = await ready(tabId);
@@ -740,9 +813,11 @@ async function run(m) {
   acting = tabId;
   try {
     switch (m.op) {
+      case 'record': return await record(tabId, m);
       case 'js': {
         const text = await js(tabId, m.code);
         await settle(tabId);
+        await film(tabId);
         return { tab: tabId, text, notes, opened };
       }
       case 'pdf': return { tab: tabId, ...(await pdf(tabId)) };
@@ -772,7 +847,11 @@ async function run(m) {
   } finally {
     acting = null;
   }
-  return effect(() => finish(tabId));
+  return effect(async () => {
+    const out = await finish(tabId);
+    await film(tabId);
+    return out;
+  });
 }
 
 async function finish(tabId) {

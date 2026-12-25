@@ -50,7 +50,7 @@ const HELP: [(&str, &str); 5] = [
     (
         "record",
         "record start | record stop | record save ['name']\n\
-         One frame per action, at most 50, saved as a GIF with the clicks marked.",
+         A frame before each click and after each action, the last 50 of this tab, saved as a GIF with the clicks marked.",
     ),
     (
         "device",

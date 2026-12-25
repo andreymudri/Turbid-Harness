@@ -33,6 +33,7 @@ const FILES: &[(&str, &str)] = extension_files![
     "background.js",
     "policy.js",
     "devtools.js",
+    "gif.js",
     "snapshot.js",
     "page.js",
     "popup.html",

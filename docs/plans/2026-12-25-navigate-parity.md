@@ -111,8 +111,8 @@ A task that Claude in Chrome's tools can do can be done with `browse`, for at mo
 
 **Depends:** T6
 
-- [ ] **Step 1:** a GIF encoder checked against a decoder in its test.
-- [ ] **Step 2:** record start, stop and save, with the clicks marked and secrets masked.
+- [x] **Step 1:** a GIF encoder checked against a decoder in its test.
+- [x] **Step 2:** record start, stop and save, with the clicks marked and secrets masked.
 
 ### Task 8: frames of other sites and phone
 
