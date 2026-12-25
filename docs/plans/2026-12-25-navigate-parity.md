@@ -125,8 +125,8 @@ A task that Claude in Chrome's tools can do can be done with `browse`, for at mo
 
 **Depends:** T7
 
-- [ ] **Step 1:** one outline from all approved frames; refs remember their frame.
-- [ ] **Step 2:** phone size, touch and user agent, and back.
+- [x] **Step 1:** one outline from all approved frames; refs remember their frame.
+- [x] **Step 2:** phone size, touch and user agent, and back.
 
 ### Task 9: benchmark, docs and version
 

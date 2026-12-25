@@ -137,6 +137,19 @@ globalThis.__turbidNavigate ??= (() => {
     return zone;
   };
 
+  // Where a frame is under this window, by position: [2, 0] is the first frame of the third.
+  const framePath = (el) => {
+    const path = [];
+    for (let w = el.contentWindow; w && w !== window; w = w.parent) {
+      const { parent } = w;
+      let i = 0;
+      while (i < parent.length && parent[i] !== w) i++;
+      if (i === parent.length || parent === w) return null;
+      path.unshift(i);
+    }
+    return path.length ? path : null;
+  };
+
   const collect = () => {
     const nodes = [];
     let frames = 0;
@@ -149,7 +162,12 @@ globalThis.__turbidNavigate ??= (() => {
       if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
         const body = (() => { try { return el.contentDocument?.body; } catch { return null; } })();
         if (body) walk(body, zone);
-        else if (visible(el) && el.clientWidth > 50 && el.clientHeight > 50) frames++;
+        else if (visible(el) && el.clientWidth > 50 && el.clientHeight > 50) {
+          // The extension fills in what is inside, when the user allows that site.
+          const path = framePath(el);
+          if (path) nodes.push({ r: refOf(el), k: 'frame', n: '', z: zone, path });
+          else frames++;
+        }
         return;
       }
       if (el.matches(CONTROLS) && el.type !== 'hidden') {
@@ -178,5 +196,5 @@ globalThis.__turbidNavigate ??= (() => {
     return { doc, next, url: location.href, title: squash(document.title, 120), nodes, frames };
   };
 
-  return { CONTROLS, doc, startAt, collect, refOf, resolve, blocked, roleOf, nameOf, visible, squash };
+  return { CONTROLS, doc, startAt, last: () => next, framePath, collect, refOf, resolve, blocked, roleOf, nameOf, visible, squash };
 })();

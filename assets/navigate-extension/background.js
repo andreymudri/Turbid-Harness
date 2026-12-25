@@ -127,6 +127,8 @@ chrome.tabs.onRemoved.addListener(async (id) => {
   shots.delete(id);
   logs.delete(id);
   films.delete(id);
+  owners.delete(id);
+  phones.delete(id);
   await save();
 });
 chrome.tabGroups.onRemoved.addListener(async (g) => {
@@ -159,11 +161,13 @@ chrome.windows.onRemoved.addListener((id) => {
   for (const a of asks.values()) if (a.window === id) a.finish('no');
 });
 
+const allowed = async (origin) => (await state()).sites.includes(origin) || (await alwaysSites()).includes(origin);
+
 async function allowSite(url) {
   const origin = webOrigin(url);
   if (!origin) throw new Error('only http and https pages can be used');
+  if (await allowed(origin)) return;
   const s = await state();
-  if (s.sites.includes(origin) || (await alwaysSites()).includes(origin)) return;
   const answer = await ask({ kind: 'site', origin });
   if (answer === 'session') { s.sites.push(origin); await save(); }
   else if (answer === 'always') await chrome.storage.local.set({ sites: [...(await alwaysSites()), origin] });
@@ -188,15 +192,26 @@ async function allowAction(origin, what, reason) {
 
 // ---- page access
 
-async function inject(tabId) {
-  await chrome.scripting.executeScript({ target: { tabId }, files: ['snapshot.js', 'page.js'] });
+const FILES = ['snapshot.js', 'page.js'];
+const FRAME_MS = 4_000;
+
+/** What a script gives in the tab's page, or in the document `doc` of one of its frames. */
+async function execute(tabId, doc, script) {
+  const target = doc ? { tabId, documentIds: [doc] } : { tabId };
+  if (!doc) return (await chrome.scripting.executeScript({ target, ...script }))[0]?.result;
+  // A frame that never finishes loading must not hold up the page.
+  const late = sleep(FRAME_MS).then(() => { throw new Error('a frame does not answer'); });
+  return Promise.race([late, chrome.scripting.executeScript({ target, injectImmediately: true, ...script }).then((r) => r[0]?.result)]);
 }
 
-/** Calls `fn` of page.js in the tab, with its error as ours. */
-async function page(tabId, fn, ...args) {
-  await inject(tabId);
-  const [{ result }] = await chrome.scripting.executeScript({
-    target: { tabId },
+const inject = (tabId, doc) => execute(tabId, doc, { files: FILES });
+
+/** Calls `fn` of page.js in frame `f` (null: the page itself), with its error as ours. */
+async function inFrame(tabId, f, fn, ...args) {
+  const doc = f?.path.length ? f.id : null;
+  if (doc) await allowSite(f.origin);
+  await inject(tabId, doc);
+  const result = await execute(tabId, doc, {
     func: async (name, a) => {
       const origin = location.origin;
       try { return { origin, value: await globalThis.__turbidPage[name](...a) }; }
@@ -206,9 +221,137 @@ async function page(tabId, fn, ...args) {
   });
   if (!result) throw new Error('the page went away');
   // The tab may have moved to another site since it was checked. `quiet` tells nothing of the page.
-  if (fn !== 'quiet') await allowSite(result.origin);
+  if (fn !== 'quiet') await allowSite(doc ? f.origin : result.origin);
   if (result.error) throw new Error(result.error);
   return result.value;
+}
+
+/** The functions of page.js whose first argument is a ref: they run where that element is. */
+const OF_REF = new Set(['facts', 'spot', 'box', 'checkFiles', 'sentFiles', 'drop', 'prepareFill', 'select', 'text', 'scrollTo', 'foreign']);
+
+async function page(tabId, fn, ...args) {
+  return inFrame(tabId, OF_REF.has(fn) ? await ownerOf(tabId, args[0]) : null, fn, ...args);
+}
+
+// ---- frames of other sites
+
+/** The document each ref is in, for those not in the page itself. */
+const owners = new Map();
+
+function own(tabId, ref, f) {
+  if (!f?.path.length) return;
+  if (!owners.has(tabId)) owners.set(tabId, new Map());
+  owners.get(tabId).set(ref, f.id);
+}
+
+/** The page and every frame whose site is not that of the page around it, by position. */
+async function roots(tabId) {
+  const found = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    injectImmediately: true,
+    func: () => {
+      if (window !== top && window.frameElement) return null;
+      const path = [];
+      for (let w = window; w !== top; w = w.parent) {
+        let i = 0;
+        while (i < w.parent.length && w.parent[i] !== w) i++;
+        if (i === w.parent.length) return null;
+        path.unshift(i);
+      }
+      return { path, url: location.href };
+    },
+  });
+  const all = new Map();
+  for (const { documentId: id, result: r } of found) {
+    if (r && (webOrigin(r.url) || !r.path.length)) all.set(r.path.join(), { id, path: r.path, origin: webOrigin(r.url) });
+  }
+  for (const f of all.values()) {
+    for (let n = f.path.length - 1; n >= 0 && !f.parent; n--) f.parent = all.get(f.path.slice(0, n).join());
+  }
+  return all;
+}
+
+async function ownerOf(tabId, ref) {
+  const id = owners.get(tabId)?.get(ref);
+  if (!id) return null;
+  // Looked up each time: its place changes when other frames come and go.
+  const f = [...(await roots(tabId)).values()].find((r) => r.id === id);
+  if (!f) throw new Error(`e${ref} is no longer on the page`);
+  return f;
+}
+
+/** The frame at `path` under `f`, if there is one that can be read. */
+const under = (all, f, path) => all.get([...(f?.path ?? []), ...path].join());
+
+/** Point `p` of frame `f` in the window. `scroll` also makes it the one a click would hit. */
+async function outward(tabId, f, p, scroll) {
+  let out = { seen: true, ...p };
+  for (let at = f; at?.path.length; at = at.parent) {
+    const next = await inFrame(tabId, at.parent, 'place', at.path.slice(at.parent.path.length), out, scroll);
+    out = { ...next, seen: out.seen && next.seen };
+  }
+  return out;
+}
+
+/** Where to click `ref`, scrolled into view. */
+async function pointOf(tabId, ref) {
+  const f = await ownerOf(tabId, ref);
+  const p = await inFrame(tabId, f, 'point', ref);
+  if (!f) return p;
+  // The pages around a frame scroll a little later than it does.
+  await sleep(60);
+  return outward(tabId, f, await inFrame(tabId, f, 'point', ref), true);
+}
+
+async function spotOf(tabId, ref) {
+  return outward(tabId, await ownerOf(tabId, ref), await page(tabId, 'spot', ref), false);
+}
+
+/** The frame with the keyboard's focus, null for the page itself. */
+async function focused(tabId) {
+  let f = null;
+  let all = null;
+  for (;;) {
+    const path = await inFrame(tabId, f, 'focusPath');
+    if (!path) return f;
+    all ??= await roots(tabId);
+    const next = under(all, f, path);
+    if (!next) throw new Error('the focus is in a frame that cannot be read');
+    await allowSite(next.origin);
+    f = next;
+  }
+}
+
+/** `fn` in the page and in each frame the user allowed, without those that fail. */
+async function everywhere(tabId, fn, ...args) {
+  const out = [await inFrame(tabId, null, fn, ...args)];
+  for (const f of (await roots(tabId)).values()) {
+    if (!f.path.length || !(await allowed(f.origin))) continue;
+    try { out.push(await inFrame(tabId, f, fn, ...args)); } catch { /* gone or still loading */ }
+  }
+  return out;
+}
+
+/** Hides secrets in every frame, read or not: a picture shows them all. */
+async function mask(tabId, on) {
+  const target = { tabId, allFrames: true };
+  await chrome.scripting.executeScript({ target, files: FILES, injectImmediately: true });
+  await chrome.scripting.executeScript({ target, func: (v) => globalThis.__turbidPage?.maskSecrets(v), args: [on], injectImmediately: true });
+}
+
+async function scroll(tabId, to, times) {
+  const first = await inFrame(tabId, null, 'scroll', to, times, true);
+  if (first.path) {
+    const all = await roots(tabId);
+    for (let [f, path] = [null, first.path]; path; ) {
+      f = under(all, f, path);
+      if (!f || !(await allowed(f.origin))) break;
+      const r = await inFrame(tabId, f, 'scroll', to, times, true);
+      if (!r.path && !r.stuck) return;
+      path = r.path;
+    }
+  }
+  if (first.path || first.stuck) await inFrame(tabId, null, 'scroll', to, times, false);
 }
 
 /** The tab, once it is in scope and its site is approved. */
@@ -218,19 +361,41 @@ async function ready(tabId) {
   return tab;
 }
 
-async function snapshot(tabId) {
-  const tab = await ready(tabId);
-  await inject(tabId);
+/** The outline of `f` (null: the page) and of the frames in it whose sites the user allowed. */
+async function gather(tabId, f, all) {
   const s = await state();
-  const [{ result }] = await chrome.scripting.executeScript({
-    target: { tabId },
+  const doc = f ? f.id : null;
+  await inject(tabId, doc);
+  const got = await execute(tabId, doc, {
     func: (n) => { globalThis.__turbidNavigate.startAt(n); return globalThis.__turbidNavigate.collect(); },
     args: [s.next[tabId] ?? 1],
   });
-  if (!result) throw new Error('the page could not be read');
+  if (!got) throw new Error('the page could not be read');
+  s.next[tabId] = Math.max(got.next, s.next[tabId] ?? 1);
+  const nodes = [];
+  for (const { path, ...node } of got.nodes) {
+    own(tabId, node.r, f);
+    if (!path) { nodes.push(node); continue; }
+    all.found ??= await roots(tabId);
+    const inner = under(all.found, f, path);
+    if (!inner) { got.frames++; continue; }
+    node.n = inner.origin;
+    nodes.push(node);
+    const read = (await allowed(inner.origin)) && (await gather(tabId, inner, all).catch(() => null));
+    if (!read) { node.s = ['not read']; continue; }
+    got.frames += read.frames;
+    for (const n of read.nodes) nodes.push(node.z === 'main' ? n : { ...n, z: node.z });
+  }
+  return { ...got, nodes };
+}
+
+async function snapshot(tabId) {
+  const tab = await ready(tabId);
+  const result = await gather(tabId, null, {});
   // The page may have moved on after the check above.
   if (webOrigin(result.url) !== webOrigin(tab.url)) return snapshot(tabId);
-  s.next[tabId] = result.next;
+  const s = await state();
+  result.next = s.next[tabId];
   await save();
   return result;
 }
@@ -262,13 +427,14 @@ async function debug(tabId, method, params = {}) {
     attached.set(tabId, null);
     await chrome.debugger.sendCommand({ tabId }, 'Page.enable');
     await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+    if (phones.has(tabId)) await emulate(tabId, phones.get(tabId));
   }
   clearTimeout(attached.get(tabId));
   attached.set(tabId, setTimeout(() => {
     attached.delete(tabId);
     logs.delete(tabId);
     chrome.debugger.detach({ tabId }).catch(() => {});
-  }, logs.has(tabId) ? LOG_MS : DETACH_MS));
+  }, logs.has(tabId) || phones.has(tabId) ? LOG_MS : DETACH_MS));
   return chrome.debugger.sendCommand({ tabId }, method, params);
 }
 chrome.debugger.onDetach.addListener(async ({ tabId }, reason) => {
@@ -276,6 +442,7 @@ chrome.debugger.onDetach.addListener(async ({ tabId }, reason) => {
   attached.delete(tabId);
   logs.delete(tabId);
   if (reason === 'canceled_by_user') {
+    phones.delete(tabId);
     const s = await state();
     s.stopped = true;
     await save();
@@ -297,6 +464,35 @@ chrome.debugger.onEvent.addListener(async ({ tabId }, method, p) => {
   notes.push(`${text} ${accept ? 'accepted' : 'dismissed'}`);
   await chrome.debugger.sendCommand({ tabId }, 'Page.handleJavaScriptDialog', { accept }).catch(() => {});
 });
+
+// ---- a phone's screen
+
+const phones = new Map();
+
+async function emulate(tabId, size) {
+  const send = (method, params) => chrome.debugger.sendCommand({ tabId }, method, params);
+  if (!size) {
+    await send('Emulation.clearDeviceMetricsOverride');
+    await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await send('Emulation.setUserAgentOverride', { userAgent: '' });
+    return;
+  }
+  const [width, height] = size;
+  const version = /Chrome\/(\d+)/.exec(navigator.userAgent)[1];
+  await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: true });
+  await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+  await send('Emulation.setUserAgentOverride', {
+    userAgent: `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version}.0.0.0 Mobile Safari/537.36`,
+    userAgentMetadata: { platform: 'Android', platformVersion: '10', architecture: '', model: 'K', mobile: true, brands: navigator.userAgentData.brands },
+  });
+}
+
+async function phone(tabId, size) {
+  if (size) phones.set(tabId, size);
+  else phones.delete(tabId);
+  await debug(tabId, 'Page.enable');
+  await emulate(tabId, size);
+}
 
 const KEYS = {
   Enter: ['Enter', 13, '\r'], Tab: ['Tab', 9], Escape: ['Escape', 27], Backspace: ['Backspace', 8],
@@ -346,8 +542,22 @@ function lastShot(tabId) {
 async function locate(tabId, target) {
   if (typeof target === 'number') return { ref: target, at: null };
   const s = lastShot(tabId);
-  const { ref, x, y } = await page(tabId, 'at', s.area.x + target.x / s.scale, s.area.y + target.y / s.scale, s.doc);
-  return { ref, at: { x, y } };
+  const k = await state();
+  const first = await page(tabId, 'at', s.area.x + target.x / s.scale, s.area.y + target.y / s.scale, s.doc, k.next[tabId] ?? 1);
+  let [hit, f, all] = [first, null, null];
+  for (;;) {
+    k.next[tabId] = Math.max(hit.next, k.next[tabId] ?? 1);
+    if (!hit.path) break;
+    all ??= await roots(tabId);
+    const next = under(all, f, hit.path);
+    // One the user did not allow stays a frame, and clicking it asks.
+    if (!next || !(await allowed(next.origin))) break;
+    f = next;
+    hit = await inFrame(tabId, f, 'hit', hit.inner.x, hit.inner.y, k.next[tabId]);
+    own(tabId, hit.ref, f);
+  }
+  await save();
+  return { ref: hit.ref, at: { x: first.x, y: first.y } };
 }
 
 /** Where to put the mouse for `target`, after the user's approval when `reasonFor` gives a reason. */
@@ -360,7 +570,7 @@ async function aim(tabId, target, verb, reasonFor) {
   await debug(tabId, 'Page.enable');
   await scopedTab(tabId);
   const again = await locate(tabId, target);
-  const spot = again.at ?? await page(tabId, 'point', ref);
+  const spot = again.at ?? await pointOf(tabId, ref);
   // The page had time to change while the user was reading.
   if (again.ref !== ref || !sameTarget(facts, await page(tabId, 'facts', ref))) {
     throw new Error(`${at ? 'what is at that point' : `e${ref}`} changed before the ${verb}; look again`);
@@ -371,7 +581,7 @@ async function aim(tabId, target, verb, reasonFor) {
 const actReason = (facts, at) => (at ? pointReason(facts) : clickReason(facts));
 /** The console and network of the tabs where a step asked for them. */
 const logs = new Map();
-const mouse = (tabId, type, at, more = {}) => debug(tabId, 'Input.dispatchMouseEvent', { type, ...at, ...more });
+const mouse = (tabId, type, { x, y }, more = {}) => debug(tabId, 'Input.dispatchMouseEvent', { type, x, y, ...more });
 
 async function click(tabId, target, { right = false, count = 1, with: held = '' } = {}) {
   const first = await locate(tabId, target);
@@ -389,7 +599,7 @@ async function click(tabId, target, { right = false, count = 1, with: held = '' 
   const seen = await film(tabId);
   // Leaving a menu that opens on hover, or entering one, may move the page under the mouse.
   for (let i = 0; !first.at && i < 3; i++) {
-    const now = await page(tabId, 'point', first.ref);
+    const now = await pointOf(tabId, first.ref);
     if (Math.abs(now.x - at.x) < 1 && Math.abs(now.y - at.y) < 1) break;
     at = now;
     await mouse(tabId, 'mouseMoved', at, { modifiers });
@@ -410,8 +620,8 @@ async function drag(tabId, from, onto) {
   const start = await aim(tabId, from, 'drag', (f) => (f.blocked ? 'holds a secret' : null));
   // Asking may move the page, so the end is found last and the start again after it.
   await aim(tabId, onto, 'drop on', actReason);
-  const s = typeof from === 'number' ? await page(tabId, 'spot', from) : { ...start, seen: true };
-  const e = typeof onto === 'number' ? await page(tabId, 'spot', onto) : { ...(await locate(tabId, onto)).at, seen: true };
+  const s = typeof from === 'number' ? await spotOf(tabId, from) : { ...start, seen: true };
+  const e = typeof onto === 'number' ? await spotOf(tabId, onto) : { ...(await locate(tabId, onto)).at, seen: true };
   if (!s.seen || !e.seen) throw new Error('both ends must fit in the window at once; make it larger with window, or scroll');
   const [a, z] = [{ x: s.x, y: s.y }, { x: e.x, y: e.y }];
   const held = { button: 'left', buttons: 1 };
@@ -440,20 +650,19 @@ async function drag(tabId, from, onto) {
 }
 
 async function type(tabId, text) {
-  await page(tabId, 'checkFocus');
+  await inFrame(tabId, await focused(tabId), 'checkFocus');
   await debug(tabId, 'Page.enable');
   await effect(() => debug(tabId, 'Input.insertText', { text }));
 }
 
-/** The id of the page's own script world or, with `ours`, of the one page.js is in. */
-async function world(tabId, ours) {
+/** The page's own script world. */
+async function world(tabId) {
   const { frameTree } = await debug(tabId, 'Page.getFrameTree');
-  const mine = chrome.runtime.getURL('').slice(0, -1);
   let found = null;
   const see = (source, method, p) => {
     if (source.tabId !== tabId || method !== 'Runtime.executionContextCreated') return;
     const { origin, auxData: a, uniqueId } = p.context;
-    if (a?.frameId === frameTree.frame.id && (ours ? origin === mine : a.isDefault)) found = { origin, id: uniqueId };
+    if (a?.frameId === frameTree.frame.id && a.isDefault) found = { origin, id: uniqueId };
   };
   chrome.debugger.onEvent.addListener(see);
   try {
@@ -468,15 +677,38 @@ async function world(tabId, ours) {
   return found;
 }
 
-/** Runs `code` where page.js is, and gives a handle to the result. */
-async function handle(tabId, code) {
-  await inject(tabId);
+/** Runs `code` where page.js is in frame `f`, and calls `use` with a handle to the result. */
+async function withHandle(tabId, f, code, use) {
+  const doc = await inFrame(tabId, f, 'doc');
+  const mine = chrome.runtime.getURL('').slice(0, -1);
+  const worlds = [];
+  // Frames of other sites may run in processes of their own, each with its own session.
+  const sessions = [undefined];
+  const see = (source, method, p) => {
+    if (source.tabId !== tabId) return;
+    if (method === 'Target.attachedToTarget') sessions.push(p.sessionId);
+    if (method === 'Runtime.executionContextCreated' && p.context.origin === mine) worlds.push([source.sessionId, p.context.uniqueId]);
+  };
+  const send = (sessionId, method, params) => chrome.debugger.sendCommand(sessionId ? { tabId, sessionId } : { tabId }, method, params);
+  chrome.debugger.onEvent.addListener(see);
   try {
-    const { id } = await world(tabId, true);
-    const { result, exceptionDetails } = await debug(tabId, 'Runtime.evaluate', { expression: code, uniqueContextId: id });
-    if (exceptionDetails || !result.objectId) throw new Error('the target could not be reached');
-    return result.objectId;
+    await debug(tabId, 'Runtime.disable');
+    if (f) {
+      await debug(tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+      await sleep(100);
+    }
+    for (const id of sessions) await send(id, 'Runtime.enable').catch(() => {});
+    await sleep(100);
+    for (const [session, uniqueContextId] of worlds) {
+      const run = (expression) => send(session, 'Runtime.evaluate', { expression, uniqueContextId }).catch(() => null);
+      if ((await run('globalThis.__turbidNavigate?.doc'))?.result?.value !== doc) continue;
+      const objectId = (await run(code))?.result?.objectId;
+      if (objectId) return await use(objectId, (method, params) => send(session, method, params));
+    }
+    throw new Error('the target could not be reached');
   } finally {
+    chrome.debugger.onEvent.removeListener(see);
+    if (f) await debug(tabId, 'Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }).catch(() => {});
     if (!logs.has(tabId)) await debug(tabId, 'Runtime.disable').catch(() => {});
   }
 }
@@ -545,7 +777,7 @@ function describe() {
 
 async function js(tabId, code) {
   try {
-    const { origin, id } = await world(tabId, false);
+    const { origin, id } = await world(tabId);
     // The question may have taken a minute; the page it was about must still be there.
     await allowSite(origin);
     await allowDeveloper(origin);
@@ -584,13 +816,14 @@ async function upload(tabId, target, files, drop) {
   await allowAction(facts.origin, `send ${list}`, 'sends files from this computer');
   await scopedTab(tabId);
   if (!sameTarget(facts, await page(tabId, 'facts', ref))) throw new Error(`e${ref} changed before the files were sent; look again`);
-  const field = await handle(tabId, drop ? '__turbidPage.dropField()' : `__turbidNavigate.resolve(${Number(ref)})`);
-  await effect(async () => {
-    await debug(tabId, 'DOM.setFileInputFiles', { objectId: field, files: files.map((f) => f.path) });
-    // Between the question and here a file may have been replaced.
-    await page(tabId, 'sentFiles', drop ? null : ref, files.map((f) => f.size));
-    if (drop) await page(tabId, 'drop', ref);
-  });
+  const f = await ownerOf(tabId, ref);
+  await withHandle(tabId, f, drop ? '__turbidPage.dropField()' : `__turbidNavigate.resolve(${Number(ref)})`, (objectId, send) =>
+    effect(async () => {
+      await send('DOM.setFileInputFiles', { objectId, files: files.map((x) => x.path) });
+      // Between the question and here a file may have been replaced.
+      await inFrame(tabId, f, 'sentFiles', drop ? null : ref, files.map((x) => x.size));
+      if (drop) await inFrame(tabId, f, 'drop', ref);
+    }));
 }
 
 const MAX_FILE = 40 << 20;
@@ -621,15 +854,32 @@ async function download(tabId, target) {
 }
 
 async function pdf(tabId) {
-  await page(tabId, 'maskSecrets', true);
+  await mask(tabId, true);
   try {
     const { data } = await debug(tabId, 'Page.printToPDF', { printBackground: true });
     await ready(tabId);
     if (data.length > MAX_FILE * 1.4) throw new Error(`the PDF is over ${sizeOf(MAX_FILE)}`);
     return { file: data, name: '' };
   } finally {
-    await page(tabId, 'maskSecrets', false).catch(() => {});
+    await mask(tabId, false).catch(() => {});
   }
+}
+
+async function read(tabId, target) {
+  if (!target) return page(tabId, 'text', null);
+  const { ref } = await locate(tabId, target);
+  const path = await page(tabId, 'foreign', ref);
+  if (!path) return page(tabId, 'text', ref);
+  // Reading a frame is how one asks for its site.
+  const f = under(await roots(tabId), await ownerOf(tabId, ref), path);
+  if (!f) throw new Error(`e${ref} is a frame that cannot be read`);
+  await allowSite(f.origin);
+  return inFrame(tabId, f, 'text', null);
+}
+
+async function find(tabId, text) {
+  const all = await everywhere(tabId, 'findText', text);
+  return { total: all.reduce((n, r) => n + r.total, 0), hits: all.flatMap((r) => r.hits).slice(0, 5) };
 }
 
 /** Closes a tab; one the user handed over is theirs, so that asks. */
@@ -642,13 +892,14 @@ async function close(tab) {
 
 async function press(tabId, combo) {
   keyEvent(combo);
-  const facts = await page(tabId, 'activeFacts');
+  const active = async () => inFrame(tabId, await focused(tabId), 'activeFacts');
+  const facts = await active();
   if (facts.blocked && typesText(combo)) throw new Error('a password or card field has the focus; ask the user to fill it in');
   const reason = keyReason(combo, facts);
   if (reason) {
     await allowAction(facts.origin, `press ${combo} in ${facts.role} "${facts.name}"`, reason);
     await scopedTab(tabId);
-    if (!sameTarget(facts, await page(tabId, 'activeFacts'))) throw new Error('the focus moved before the key; look again');
+    if (!sameTarget(facts, await active())) throw new Error('the focus moved before the key; look again');
   }
   await effect(() => sendKey(tabId, combo));
 }
@@ -668,7 +919,11 @@ async function shot(tabId, target, region) {
     const [x, y, width, height] = region.map((n) => n / s.scale);
     clip = { x: s.area.x + x, y: s.area.y + y, width, height };
   } else if (typeof target === 'number') {
-    clip = await page(tabId, 'box', target);
+    const b = await page(tabId, 'box', target);
+    await sleep(60);
+    const { x, y } = await outward(tabId, await ownerOf(tabId, target), b, false);
+    const { cssLayoutViewport: v } = await debug(tabId, 'Page.getLayoutMetrics');
+    clip = { x: x + v.pageX, y: y + v.pageY, width: b.width, height: b.height };
   } else if (target) {
     throw new Error('shot takes a ref, a name or a region x,y,width,height');
   }
@@ -677,20 +932,40 @@ async function shot(tabId, target, region) {
   return data;
 }
 
+/** The width in a JPEG's header. */
+function jpegWidth(data) {
+  const b = Uint8Array.from(atob(data.slice(0, 65536 - (65536 % 4))), (c) => c.charCodeAt(0));
+  for (let i = 2; i + 8 < b.length; i += 2 + b[i + 2] * 256 + b[i + 3]) {
+    if (b[i + 1] >= 0xc0 && b[i + 1] <= 0xc2) return b[i + 7] * 256 + b[i + 8];
+  }
+  return null;
+}
+
+/** Image pixels per pixel asked for: more than one on a dense screen. */
+let density = 1;
+
 /** A JPEG of `clip` or of the window, with secrets hidden. */
 async function capture(tabId, clip, zoom) {
-  await page(tabId, 'maskSecrets', true);
+  await mask(tabId, true);
   try {
     const { cssVisualViewport: v } = await debug(tabId, 'Page.getLayoutMetrics');
     const area = clip ?? { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight };
-    const scale = Math.min(zoom, SHOT_WIDTH / Math.max(area.width, area.height, 1));
+    const want = Math.min(zoom, SHOT_WIDTH / Math.max(area.width, area.height, 1));
     const doc = await page(tabId, 'doc');
-    const { data } = await debug(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 60, clip: { ...area, scale } });
+    let data;
+    let scale;
+    for (let i = 0; i < 2; i++) {
+      ({ data } = await debug(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 60, clip: { ...area, scale: want / density } }));
+      scale = (jpegWidth(data) ?? area.width * want) / area.width;
+      // Pixels cost tokens, and points are told in them.
+      if (Math.abs(scale / want - 1) < 0.05 || area.width * want < 20) break;
+      density *= scale / want;
+    }
     // Not handed on if the tab moved to another site meanwhile.
     await ready(tabId);
     return { data, area, scale, doc };
   } finally {
-    await page(tabId, 'maskSecrets', false).catch(() => {});
+    await mask(tabId, false).catch(() => {});
   }
 }
 
@@ -783,25 +1058,29 @@ async function run(m) {
   }
 
   const tab = await ready(tabId);
+  // Left alone for long, the debugger lets go of the tab and its phone's screen with it.
+  if (phones.has(tabId)) await debug(tabId, 'Page.enable');
   switch (m.op) {
     case 'see': return finish(tabId);
     case 'close': await close(tab); return {};
     case 'pause': await sleep(Math.min(m.seconds, 10) * 1000); return finish(tabId);
     case 'window':
       await chrome.windows.update(tab.windowId, { state: 'normal' });
-      await chrome.windows.update(tab.windowId, { width: m.width, height: m.height });
+      // Chrome refuses a size that would put most of the window off the screen from where it is.
+      await chrome.windows.update(tab.windowId, { width: m.width, height: m.height })
+        .catch(() => chrome.windows.update(tab.windowId, { width: m.width, height: m.height, left: 0, top: 0 }));
       await settle(tabId);
       return finish(tabId);
     case 'console': return listed(tab, (log) => log.showConsole(m.text, m.errors));
     case 'network': return listed(tab, (log) => log.showNetwork(m.text));
     case 'response': return response(tab, m.n);
-    case 'text': return { tab: tabId, text: await page(tabId, 'text', m.ref ? (await locate(tabId, m.ref)).ref : null) };
-    case 'find': return { tab: tabId, found: await page(tabId, 'findText', m.text), snap: await snapshot(tabId) };
+    case 'text': return { tab: tabId, text: await read(tabId, m.ref) };
+    case 'find': return { tab: tabId, found: await find(tabId, m.text), snap: await snapshot(tabId) };
     case 'wait': {
       const end = Date.now() + WAIT_MS;
       while (Date.now() < end) {
         await ready(tabId);
-        if (await page(tabId, 'shows', m.text).catch(() => false)) return finish(tabId);
+        if ((await everywhere(tabId, 'shows', m.text).catch(() => [])).includes(true)) return finish(tabId);
         await sleep(200);
       }
       throw new Error(`"${m.text}" did not show within ${WAIT_MS / 1000} s`);
@@ -839,8 +1118,9 @@ async function run(m) {
       case 'press': for (let i = 0; i < (m.times ?? 1); i++) await press(tabId, m.key); break;
       case 'scroll':
         if (m.to === 'ref') await page(tabId, 'scrollTo', (await locate(tabId, m.ref)).ref);
-        else await page(tabId, 'scroll', m.to, m.times ?? 1);
+        else await scroll(tabId, m.to, m.times ?? 1);
         break;
+      case 'phone': await phone(tabId, m.size); break;
       default: throw new Error(`unknown operation ${m.op}; update the extension`);
     }
     await settle(tabId);

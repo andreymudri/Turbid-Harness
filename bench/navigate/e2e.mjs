@@ -246,6 +246,53 @@ try {
     if (process.env.KEEP_GIF) writeFileSync(process.env.KEEP_GIF, gif);
     assert.ok(frames >= 4 && gif.length < 3e6);
   });
+  // The other port shares the page's process; the other host has its own.
+  for (const [kind, to] of [['same process', elsewhere], ['own process', elsewhere.replace('127.0.0.1', 'localhost')]]) {
+    await check(`frames, ${kind}: asked for by reading, then used like the page`, async (q) => {
+      await popup(`chrome.runtime.sendMessage({type:"revoke",origin:"${to}"})`);
+      const page = `open ${base}/frames.html?gap=900&to=${encodeURIComponent(to)}`;
+      const first = (await browse([page], 0)).text;
+      const frame = /(e\d+) frame "([^"]+)" \[not read\]/.exec(first);
+      assert.equal(frame?.[2], to, first); assert.doesNotMatch(first, /Street|Shipping/);
+      const from = q().length;
+      control.policy = () => 'no';
+      assert.match((await browse([`read ${frame[1]}`])).text, /did not allow/);
+      assert.match((await browse([`click ${frame[1]}`])).text, /did not allow/);
+      control.policy = () => 'yes';
+      const r = (await browse([`read ${frame[1]}`, 'see'])).text;
+      assert.equal(q().length, from + 3); assert.ok(q().at(-1).includes(to));
+      assert.match(r, /textbox "Street"/); assert.match(r, /user-only/); assert.doesNotMatch(r, /hunter2/);
+      const done = (await browse(["fill 'Street' 'Main 1'", "select 'Speed' 'Fast'", "click 'Apply'"])).text;
+      assert.match(done, /"Main 1 Fast"/, done);
+      const typed = (await browse(["click 'Street'", 'press End', "type '23'", 'press ArrowUp', "click 'Apply'", "find 'main 123'"])).text;
+      assert.match(typed, /Main 123 Fast/, typed);
+      const up = (await browse(["upload 'Proof' 'note.txt'"])).text;
+      assert.match(up, /"proof hello"/, up); assert.ok(q().at(-1).includes(to));
+      const secret = (await browse(["fill 'PIN' 'x'"])).text;
+      assert.match(secret, /ask the user/);
+    });
+  }
+  await check('phone: size, touch and user agent, points included, and back', async () => {
+    const js = "js [innerWidth, navigator.maxTouchPoints > 0, /Mobile/.test(navigator.userAgent), devicePixelRatio].join()";
+    const before = /^[\d.]+,\w+,\w+,[\d.]+$/m.exec((await browse([`open ${base}/mouse.html`, js], 0)).text)[0];
+    const r = await browse(['phone 400x700', `open ${base}/mouse.html`, js, 'shot']);
+    assert.match(r.text, /true,true,2/, r.text);
+    const jpg = Buffer.from(r.images[0].data, 'base64');
+    let i = 2; while (!(jpg[i + 1] >= 0xc0 && jpg[i + 1] <= 0xc2)) i += 2 + jpg.readUInt16BE(i + 2);
+    const size = [jpg.readUInt16BE(i + 7), jpg.readUInt16BE(i + 5)];
+    assert.ok(Math.max(...size) <= 800, String(size));
+    const click = await browse(["js const b = document.createElement('button'); b.textContent = 'Tap'; b.style = 'position:absolute;left:600px;top:500px'; b.onclick = () => { b.textContent = 'Tapped'; }; document.body.append(b); 1", "click 'Tap'"]);
+    assert.match(click.text, /button "Tapped"/, click.text);
+    // The page is 980 wide on a 400 wide screen, so the shot's pixels are not the page's.
+    await browse(['shot']);
+    const at = await browse(["js const r = document.querySelector('[style*=absolute]').getBoundingClientRect(); [r.x + r.width / 2, r.y + r.height / 2, visualViewport.width, visualViewport.height].join()"]);
+    const [x, y, w, h] = /([\d.]+),([\d.]+),([\d.]+),([\d.]+)/.exec(at.text).slice(1).map(Number);
+    const k = 800 / Math.max(w, h);
+    await browse(["js document.querySelector('[style*=absolute]').textContent = 'Again'; 1", `click @${Math.round(x * k)},${Math.round(y * k)}`]);
+    assert.match((await browse(['see'])).text, /button "Tapped"/);
+    const back = (await browse(['phone off', `open ${base}/mouse.html`, js])).text;
+    assert.ok(back.includes(before), back);
+  });
   await check('a browser has the name the user gives it', async () => {
     assert.match((await browse(['browsers'])).text, /browser "Chrome"/);
     await popup('chrome.runtime.sendMessage({type:"name",name:"Work"})');

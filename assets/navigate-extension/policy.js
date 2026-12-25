@@ -32,6 +32,7 @@ const soundsSensitive = (f) => {
 
 /** Why clicking the element described by `f` (see page.js `facts`) needs approval, or null. */
 export function clickReason(f) {
+  if (f.role === 'iframe' || f.role === 'frame') return 'is a page of another site that Turbid has not read';
   if (f.submits && !f.searchForm) return 'submits a form';
   if (soundsSensitive(f)) return 'may buy, send, publish, delete or grant something';
   if (f.role === 'button' && !f.name) return 'is a button without a name';

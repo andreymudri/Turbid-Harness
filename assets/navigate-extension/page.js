@@ -8,6 +8,22 @@ globalThis.__turbidPage ??= (() => {
   };
   const view = (el) => el.ownerDocument.defaultView;
 
+  // A point of `el`'s own window in this one, through frames of the same site.
+  const lift = (el, x, y) => {
+    for (let w = view(el); w !== window && w.frameElement; w = w.parent) {
+      const f = w.frameElement.getBoundingClientRect();
+      x += f.left + w.frameElement.clientLeft;
+      y += f.top + w.frameElement.clientTop;
+    }
+    return { x, y };
+  };
+  const inWindow = ({ x, y }) => x >= 0 && y >= 0 && x < innerWidth && y < innerHeight;
+  const foreign = (el) => {
+    if (el?.tagName !== 'IFRAME' && el?.tagName !== 'FRAME') return null;
+    try { if (el.contentDocument) return null; } catch { /* another site */ }
+    return nav.framePath(el);
+  };
+
   const isSearch = (form) => {
     if (!form || form.querySelector('input[type=password]')) return false;
     if (form.matches('[role=search]') || form.closest('[role=search],search')) return true;
@@ -65,13 +81,7 @@ globalThis.__turbidPage ??= (() => {
       const y = r.top + r.height / 2;
       const hit = el.getRootNode().elementFromPoint(x, y);
       if (hit && (el.contains(hit) || hit.contains(el) || [...(el.labels ?? [])].some((l) => l.contains(hit)))) {
-        let [px, py] = [x, y];
-        for (let w = view(el); w.frameElement; w = w.parent) {
-          const f = w.frameElement.getBoundingClientRect();
-          px += f.left + w.frameElement.clientLeft;
-          py += f.top + w.frameElement.clientTop;
-        }
-        return { x: px, y: py };
+        return lift(el, x, y);
       }
       cover ??= hit;
     }
@@ -79,15 +89,12 @@ globalThis.__turbidPage ??= (() => {
     throw new Error(`e${id} is covered by ${by}`);
   };
 
-  // What is at a point of the page, given in its coordinates when document `doc` was shot.
-  const at = (x, y, doc) => {
-    if (doc !== nav.doc) throw new Error('the page changed since the last shot; take another');
-    if (x < scrollX || y < scrollY || x >= scrollX + innerWidth || y >= scrollY + innerHeight) {
-      scrollTo({ left: x - innerWidth / 2, top: y - innerHeight / 2, behavior: 'instant' });
-    }
-    const here = { x: x - scrollX, y: y - scrollY };
-    let el = document.elementFromPoint(here.x, here.y);
-    for (let [px, py] = [here.x, here.y]; el;) {
+  // What is at a point of this window. For a frame of another site, also where that is in it.
+  const hit = (x, y, start) => {
+    nav.startAt(start);
+    let el = document.elementFromPoint(x, y);
+    let [px, py] = [x, y];
+    while (el) {
       let inner = el.shadowRoot?.elementFromPoint(px, py);
       try {
         if (!inner && el.contentDocument) {
@@ -101,21 +108,66 @@ globalThis.__turbidPage ??= (() => {
       el = inner;
     }
     if (!el) throw new Error('nothing is at that point');
-    return { ref: nav.refOf(el), ...here };
+    const out = { ref: nav.refOf(el), next: nav.last(), path: foreign(el) };
+    if (out.path) {
+      const c = content(el);
+      out.inner = { x: px - c.x, y: py - c.y };
+    }
+    return out;
+  };
+
+  // The same for a point of the page, in its coordinates when document `doc` was shot.
+  const at = (x, y, doc, start) => {
+    if (doc !== nav.doc) throw new Error('the page changed since the last shot; take another');
+    if (x < scrollX || y < scrollY || x >= scrollX + innerWidth || y >= scrollY + innerHeight) {
+      scrollTo({ left: x - innerWidth / 2, top: y - innerHeight / 2, behavior: 'instant' });
+    }
+    const here = { x: x - scrollX, y: y - scrollY };
+    return { ...hit(here.x, here.y, start), ...here };
+  };
+
+  // Where a frame's content begins, in its own window.
+  const content = (el) => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return { x: r.left + el.clientLeft + parseFloat(s.paddingLeft), y: r.top + el.clientTop + parseFloat(s.paddingTop) };
+  };
+
+  // Point `p` of the frame at `path` in this window. `scroll` brings it into view and checks
+  // that nothing covers it there.
+  const place = (path, p, scroll) => {
+    let w = window;
+    for (const i of path.slice(0, -1)) w = w[i];
+    const inner = w?.[path.at(-1)];
+    const el = inner && [...w.document.querySelectorAll('iframe,frame')].find((f) => f.contentWindow === inner);
+    if (!el) throw new Error('that frame is no longer on the page');
+    const own = () => { const c = content(el); return [c.x + p.x, c.y + p.y]; };
+    let out = lift(el, ...own());
+    if (scroll && !inWindow(out)) {
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      out = lift(el, ...own());
+      if (!inWindow(out)) {
+        scrollBy({ left: out.x - innerWidth / 2, top: out.y - innerHeight / 2, behavior: 'instant' });
+        out = lift(el, ...own());
+      }
+    }
+    if (scroll && el.getRootNode().elementFromPoint(...own()) !== el) throw new Error('the frame it is in is covered there');
+    return { ...out, seen: inWindow(out) };
   };
 
   // The middle of an element as the window stands, and whether that is in the window.
   const spot = (id) => {
-    const r = need(id).getBoundingClientRect();
-    const [x, y] = [r.left + r.width / 2, r.top + r.height / 2];
-    return { x, y, seen: x >= 0 && y >= 0 && x < innerWidth && y < innerHeight };
+    const el = need(id);
+    const r = el.getBoundingClientRect();
+    const p = lift(el, r.left + r.width / 2, r.top + r.height / 2);
+    return { ...p, seen: inWindow(p) };
   };
 
   const box = (id) => {
     const el = need(id);
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     const r = el.getBoundingClientRect();
-    return { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height };
+    return { ...lift(el, r.left, r.top), width: r.width, height: r.height };
   };
 
   const checkField = (el, id) => {
@@ -168,7 +220,8 @@ globalThis.__turbidPage ??= (() => {
   };
 
   // Scrolls what is in the middle of the window, or the page when that cannot scroll that way.
-  const scroll = (to, times) => {
+  // With `probe`, a frame of another site there is told instead, and a page without room is too.
+  const scroll = (to, times, probe) => {
     const side = to === 'left' || to === 'right';
     const sign = to === 'down' || to === 'right' ? 1 : -1;
     const room = (el) => {
@@ -176,15 +229,18 @@ globalThis.__turbidPage ??= (() => {
       return sign > 0 ? pos + size < all - 1 : pos > 0;
     };
     let el = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+    if (probe && foreign(el)) return { path: foreign(el) };
     while (el && el !== document.body && el !== document.documentElement) {
       const flow = getComputedStyle(el)[side ? 'overflowX' : 'overflowY'];
       if (/auto|scroll/.test(flow) && room(el)) break;
       el = el.parentElement ?? el.getRootNode().host;
     }
     const top = !el || el === document.body || el === document.documentElement;
+    if (probe && top && !room(document.scrollingElement ?? document.documentElement)) return { stuck: true };
     const box = top ? window : el;
     const step = 0.8 * sign * times * (side ? (top ? innerWidth : el.clientWidth) : (top ? innerHeight : el.clientHeight));
     box.scrollBy({ [side ? 'left' : 'top']: step, behavior: 'instant' });
+    return {};
   };
 
   // Selects the field's content, for the typed text to replace. True when the value was set
@@ -264,9 +320,13 @@ globalThis.__turbidPage ??= (() => {
 
   // Hides what is written in secret fields while a screenshot is taken.
   const maskSecrets = (on) => {
-    for (const el of document.querySelectorAll('input,textarea')) {
-      if (nav.blocked(el)) el.style.webkitTextSecurity = on ? 'disc' : '';
-    }
+    const mask = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) mask(el.shadowRoot);
+        if (nav.blocked(el)) el.style.webkitTextSecurity = on ? 'disc' : '';
+      }
+    };
+    mask(document);
   };
 
   return {
@@ -275,7 +335,9 @@ globalThis.__turbidPage ??= (() => {
     shows: (t) => bodyText().toLowerCase().includes(t.toLowerCase()),
     scrollTo: (id) => need(id).scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }),
     doc: () => nav.doc,
+    foreign: (id) => foreign(need(id)),
+    focusPath: () => foreign(deepActive()),
     checkFiles, dropField, sentFiles, drop,
-    at, spot, checkFocus, scroll, point, box, prepareFill, select, text, findText, quiet, maskSecrets,
+    at, hit, place, spot, checkFocus, scroll, point, box, prepareFill, select, text, findText, quiet, maskSecrets,
   };
 })();

@@ -48,7 +48,7 @@ const limit = setTimeout(() => { console.error('timed out'); children.forEach((c
 
 // ---- Chrome over its debugging pipe
 const chrome = start(chromePath(), ['--headless=new', '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
-  `--user-data-dir=${join(work, 'profile')}`, '--no-first-run', '--window-size=1280,900', 'about:blank'],
+  `--user-data-dir=${join(work, 'profile')}`, '--no-first-run', '--window-size=1280,900', ...(process.env.CHROME_ARGS?.split(' ') ?? []), 'about:blank'],
 { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
 let buf = ''; let id = 0; const waiting = new Map(); let onEvent = () => {};
 chrome.stdio[4].setEncoding('utf8').on('data', (d) => {

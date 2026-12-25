@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Frames</title>
+<h1>Checkout</h1>
+<button>Outside</button>
+<div id="gap"></div>
+<iframe id="pay" title="Pay" style="width:420px;height:260px;border:3px solid;padding:7px"></iframe>
+<div style="height:1500px"></div>
+<script>
+  const q = new URLSearchParams(location.search);
+  gap.style.height = `${q.get('gap') ?? 20}px`;
+  pay.src = `${q.get('to')}/inside.html`;
+</script>

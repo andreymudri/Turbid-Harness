@@ -581,7 +581,7 @@ pub struct Node {
 
 impl Node {
     fn is_control(&self) -> bool {
-        self.k != "heading" && self.k != "alert"
+        !matches!(self.k.as_str(), "heading" | "alert" | "frame")
     }
 
     /// The line without its ref: what tells whether a re-rendered element is the same one.
@@ -628,7 +628,7 @@ pub struct Snapshot {
     #[serde(default)]
     pub title: String,
     pub nodes: Vec<Node>,
-    /// Frames of other sites, which are not read.
+    /// Frames that have no site of their own to ask for, such as sandboxed ones.
     #[serde(default)]
     pub frames: u32,
 }
@@ -744,8 +744,11 @@ impl Snapshot {
             let parts: Vec<String> = left.iter().map(|(z, n)| format!("{n} {z}")).collect();
             let _ = write!(out, "\n… not shown: {}; use find or read", parts.join(", "));
         }
+        if self.nodes.iter().any(|n| n.k == "frame" && !n.s.is_empty()) {
+            out.push_str("\n(read a frame's ref to ask the user for its site)");
+        }
         if self.frames > 0 {
-            let _ = write!(out, "\n({} frames of other sites not read)", self.frames);
+            let _ = write!(out, "\n({} frames cannot be read)", self.frames);
         }
         out
     }

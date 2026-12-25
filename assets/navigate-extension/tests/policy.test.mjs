@@ -58,3 +58,7 @@ test('a download is named by its header, else by its address', () => {
   assert.equal(fileName(null, 'https://a.test/d/report%20one.csv?x=1'), 'report one.csv');
   assert.equal(fileName(null, 'https://a.test/'), '');
 });
+
+test('a frame nobody read asks before a click', () => {
+  assert.ok(clickReason({ role: 'iframe', name: 'Pay' }));
+});
