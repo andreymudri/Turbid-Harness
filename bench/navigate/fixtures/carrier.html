@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Carrier</title>
+<main><h2>Delivery</h2><p>Your pickup code is <b>PK-3096</b>.</p>
+<label>Street <input id="street"></label> <label>Speed <select id="speed"><option>Standard</option><option>Express</option></select></label>
+<button type="button" id="keep">Keep these details</button><p id="out" role="status"></p></main>
+<script>
+  const q = new URLSearchParams(location.search);
+  const log = (o) => fetch(`/done?${new URLSearchParams({ run: q.get('run') ?? '', ...o })}`);
+  keep.onclick = () => { out.textContent = 'Details kept.'; log({ carrier: `${street.value}|${speed.value}` }); };
+</script>
+</html>

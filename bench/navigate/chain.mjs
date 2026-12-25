@@ -28,6 +28,7 @@ const serve = () => new Promise((ok) => {
   const s = createServer((q, r) => {
     const url = new URL(q.url, 'http://x');
     const name = url.pathname.slice(1);
+    if (name === 'api/teams/42/settings') { r.statusCode = 422; r.end('{}'); return; }
     if (name === 'api/items') { r.setHeader('content-type', 'application/json'); r.setHeader('access-control-allow-origin', '*'); r.end('{"items":["Drill","Saw"]}'); return; }
     if (name === 'report.csv') { r.setHeader('content-disposition', 'attachment; filename="../month.csv"'); r.end('a,b\n1,2\n'); return; }
     if (name === 'done') { events.push(Object.fromEntries(url.searchParams)); r.end(); return; }

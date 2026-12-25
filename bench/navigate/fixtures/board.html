@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Board</title>
+<style>.board { display: flex; gap: 16px } .lane { width: 220px; min-height: 260px; border: 1px solid; padding: 8px } .card { border: 1px solid; padding: 8px; margin: 8px 0 }</style>
+<main><h1>Sprint board</h1><div class="board"></div><p id="out" role="status"></p></main>
+<script>
+  const q = new URLSearchParams(location.search);
+  const log = (o) => fetch(`/done?${new URLSearchParams({ run: q.get('run') ?? '', ...o })}`);
+  const cards = { 'To do': ['Fix login', 'Write guide', 'Update logo'], Doing: ['Tune search'], Done: ['Move server'] };
+  for (const [name, list] of Object.entries(cards)) {
+    const lane = document.createElement('section');
+    lane.className = 'lane'; lane.setAttribute('role', 'button'); lane.setAttribute('aria-label', `Lane ${name}`);
+    lane.innerHTML = `<h2>${name}</h2>`;
+    for (const c of list) {
+      const card = document.createElement('div');
+      Object.assign(card, { className: 'card', draggable: true, textContent: c });
+      card.setAttribute('role', 'button');
+      card.ondragstart = (e) => { e.dataTransfer.setData('text', c); };
+      lane.append(card);
+    }
+    lane.ondragover = (e) => e.preventDefault();
+    lane.ondrop = (e) => {
+      e.preventDefault();
+      const c = e.dataTransfer.getData('text');
+      lane.append([...document.querySelectorAll('.card')].find((x) => x.textContent === c));
+      out.textContent = `${c} moved to ${name}`; log({ moved: `${c}|${name}` });
+    };
+    document.querySelector('.board').append(lane);
+  }
+</script>
+</html>

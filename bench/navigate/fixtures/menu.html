@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Catalogue</title>
+<style>.has ul { display: none } .has:hover ul { display: block }</style>
+<nav><a href="#home">Home</a> <span class="has"><button type="button">Products</button><ul>
+<li><a href="#drills">Drills</a></li><li><a href="#saws">Saws</a></li><li><a href="#clamps">Clamps</a></li></ul></span></nav>
+<main><h1>Catalogue</h1><p id="out" role="status">Pick a category.</p></main>
+<script>
+  const q = new URLSearchParams(location.search);
+  const log = (o) => fetch(`/done?${new URLSearchParams({ run: q.get('run') ?? '', ...o })}`);
+  for (const a of document.querySelectorAll('.has a')) a.onclick = (e) => { e.preventDefault(); out.textContent = `Showing ${a.textContent}`; log({ menu: a.textContent }); };
+</script>
+</html>
