@@ -159,6 +159,12 @@ try {
     assert.match((await browse(['close'])).text, new RegExp(`closed tab ${mine}`));
     assert.doesNotMatch(await all(), new RegExp(`tab ${mine}\\b`));
   });
+  await check('a browser has the name the user gives it', async () => {
+    assert.match((await browse(['browsers'])).text, /browser "Chrome"/);
+    await popup('chrome.runtime.sendMessage({type:"name",name:"Work"})');
+    await sleep(200);
+    assert.match((await browse(['browsers', "use 'Work'", 'tabs'])).text, /browser "Work"[\s\S]*tab \d+/);
+  });
   await check('stop blocks everything until the user resumes', async () => {
     await popup('chrome.runtime.sendMessage({type:"stop"})');
     assert.match((await browse(['see'], shop)).text, /user stopped/);

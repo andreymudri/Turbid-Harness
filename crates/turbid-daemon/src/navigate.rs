@@ -29,12 +29,15 @@ const REPLY_LIMIT: Duration = Duration::from_secs(200);
 const FOUND_LINES: usize = 20;
 /// Pages remembered for differences; past it a page costs an outline again.
 const MAX_SEEN: usize = 200;
+/// More than anyone has open; it bounds what a broken extension can pile up.
+const MAX_BROWSERS: usize = 8;
 
 const NOT_CONNECTED: &str = "no browser is connected; ask the user to open Chrome with the Turbid Navigate extension (`turbid navigate install` sets it up)";
 
 #[derive(Default)]
 pub(crate) struct Hub {
-    link: Mutex<Option<Arc<Link>>>,
+    links: Mutex<Vec<Attached>>,
+    next: AtomicU64,
     /// The extension works on one request at a time, and so do batches.
     batch: tokio::sync::Mutex<()>,
     clients: Mutex<Clients>,
@@ -42,10 +45,40 @@ pub(crate) struct Hub {
 
 #[derive(Default)]
 struct Clients {
-    /// What each client last saw of each tab: differences are against this.
-    seen: HashMap<(String, i64), Snapshot>,
-    /// The tab each client used last.
-    tab: HashMap<String, i64>,
+    /// What each client last saw of each browser's tabs: differences are against this.
+    seen: HashMap<(String, u64, i64), Snapshot>,
+    /// The tab each client used last in each browser.
+    tab: HashMap<(String, u64), i64>,
+    /// The browser each client asked for with `use`, by [`Attached::who`].
+    chosen: HashMap<String, String>,
+}
+
+/// One browser. Another connection of the same one gets a new `key`.
+#[derive(Clone)]
+struct Attached {
+    key: u64,
+    /// The extension's own, the same each time it connects.
+    id: String,
+    name: String,
+    link: Arc<Link>,
+}
+
+impl Attached {
+    /// The same for a browser each time it connects.
+    fn who(&self) -> String {
+        if self.id.is_empty() {
+            format!("#{}", self.key)
+        } else {
+            self.id.clone()
+        }
+    }
+}
+
+/// The extension's first message.
+#[derive(Deserialize)]
+struct Hello {
+    id: String,
+    name: String,
 }
 
 struct Link {
@@ -155,8 +188,7 @@ struct Batch {
 }
 
 impl Hub {
-    /// Serves the native host on this connection until it closes. False when another browser
-    /// is attached already.
+    /// Serves the native host on this connection until it closes.
     pub async fn attach(&self, mut lines: Lines<BufReader<ReadHalf>>, mut w: WriteHalf) {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let link = Arc::new(Link {
@@ -164,24 +196,30 @@ impl Hub {
             waiting: Mutex::default(),
             next: AtomicU64::new(1),
         });
+        let key = self.next.fetch_add(1, Ordering::Relaxed);
         {
-            let mut slot = lock(&self.link);
-            if slot.is_some() {
+            let mut links = lock(&self.links);
+            if links.len() >= MAX_BROWSERS {
                 return;
             }
-            *slot = Some(link.clone());
+            let name = free_name(&links, "Chrome");
+            links.push(Attached {
+                key,
+                id: String::new(),
+                name,
+                link: link.clone(),
+            });
         }
-        // Another browser numbers its tabs anew.
-        *lock(&self.clients) = Clients::default();
-        let _detach = Detach {
-            hub: self,
-            link: &link,
-        };
+        let _detach = Detach { hub: self, key };
         tracing::info!("browser attached");
         loop {
             tokio::select! {
                 line = lines.next_line() => {
                     let Ok(Some(line)) = line else { break };
+                    if let Some(hello) = hello(&line) {
+                        self.greet(key, hello);
+                        continue;
+                    }
                     match serde_json::from_str::<Answer>(&line) {
                         Ok(a) => {
                             if let Some(tx) = lock(&link.waiting).remove(&a.id) {
@@ -213,8 +251,71 @@ impl Hub {
         tracing::info!("browser detached");
     }
 
-    pub fn attached(&self) -> bool {
-        lock(&self.link).is_some()
+    pub fn full(&self) -> bool {
+        lock(&self.links).len() >= MAX_BROWSERS
+    }
+
+    fn greet(&self, key: u64, hello: Hello) {
+        let mut links = lock(&self.links);
+        // The same browser again, before its old connection is seen to be closed.
+        links.retain(|a| a.key == key || hello.id.is_empty() || a.id != hello.id);
+        let Some(i) = links.iter().position(|a| a.key == key) else {
+            return;
+        };
+        let mut me = links.remove(i);
+        let name: String = hello.name.trim().chars().take(40).collect();
+        me.name = free_name(&links, if name.is_empty() { "Chrome" } else { &name });
+        me.id = hello.id;
+        links.insert(i, me);
+    }
+
+    /// The browser `client` works in: the one it chose, or the only one.
+    fn browser(&self, client: &str) -> Result<Attached, String> {
+        let chosen = lock(&self.clients).chosen.get(client).cloned();
+        let links = lock(&self.links);
+        if let Some(who) = chosen {
+            return links
+                .iter()
+                .find(|a| a.who() == who)
+                .cloned()
+                .ok_or_else(|| {
+                    "the browser chosen with `use` has disconnected; see browsers".to_owned()
+                });
+        }
+        match links.as_slice() {
+            [] => Err(NOT_CONNECTED.to_owned()),
+            [one] => Ok(one.clone()),
+            many => Err(format!(
+                "{} browsers are connected; ask the user which one, then start with use 'name':\n{}",
+                many.len(),
+                names(many)
+            )),
+        }
+    }
+
+    fn choose(&self, client: &str, name: &str) -> Result<Attached, String> {
+        let links = lock(&self.links).clone();
+        let found = links
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "no browser is called \"{name}\"; connected:\n{}",
+                    names(&links)
+                )
+            })?;
+        lock(&self.clients)
+            .chosen
+            .insert(client.to_owned(), found.who());
+        Ok(found)
+    }
+
+    fn known(&self, client: &str, key: u64) -> Option<i64> {
+        lock(&self.clients)
+            .tab
+            .get(&(client.to_owned(), key))
+            .copied()
     }
 
     pub async fn browse(&self, req: BrowseRequest) -> Result<BrowseReply, String> {
@@ -234,9 +335,19 @@ impl Hub {
                 images: Vec::new(),
             });
         }
-        let link = lock(&self.link).clone().ok_or(NOT_CONNECTED)?;
         let _turn = self.batch.lock().await;
-        let known = lock(&self.clients).tab.get(&req.client).copied();
+        // Asking for the list, or choosing, is how one gets out of having no single browser.
+        let mut at = match self.browser(&req.client) {
+            Ok(a) => a,
+            Err(e) => match steps.first() {
+                Some(Step::Browsers | Step::Use(_)) => {
+                    let links = lock(&self.links);
+                    links.first().cloned().ok_or(NOT_CONNECTED)?
+                }
+                _ => return Err(e),
+            },
+        };
+        let mut known = self.known(&req.client, at.key);
         let mut b = Batch {
             // 0 asks for a new tab.
             tab: req.tab.or(known).filter(|t| *t != 0),
@@ -244,7 +355,27 @@ impl Hub {
         };
         let mut failed = None;
         for (i, step) in steps.iter().enumerate() {
-            if let Err(f) = run(&link, &mut b, step).await {
+            let done = match step {
+                Step::Browsers => {
+                    b.help.push(names(&lock(&self.links)));
+                    Ok(())
+                }
+                Step::Use(name) => self
+                    .choose(&req.client, name)
+                    .map_err(Failure::from)
+                    .map(|a| {
+                        known = self.known(&req.client, a.key);
+                        b.tab = known;
+                        b.page = None;
+                        b.show = false;
+                        at = a;
+                    }),
+                _ => match self.browser(&req.client) {
+                    Ok(_) => run(&at.link, &mut b, step).await,
+                    Err(e) => Err(e.into()),
+                },
+            };
+            if let Err(f) = done {
                 b.show |= f.may_have_run;
                 failed = Some((i, f));
                 break;
@@ -253,12 +384,12 @@ impl Hub {
         // What the page looks like after an action nobody heard back from.
         if failed.as_ref().is_some_and(|(_, f)| f.may_have_run)
             && let Some(tab) = b.tab
-            && let Ok(a) = link.call(json!({"op": "see", "tab": tab}), false).await
+            && let Ok(a) = at.link.call(json!({"op": "see", "tab": tab}), false).await
         {
             b.page = a.snap;
         }
         let url = b.page.as_ref().map(|p| p.url.clone());
-        let text = self.render(&req.client, known, &steps, &mut b, failed);
+        let text = self.render(&req.client, at.key, known, &steps, &mut b, failed);
         let kinds: Vec<&str> = steps.iter().map(Step::kind).collect();
         tracing::info!(
             steps = kinds.join(","),
@@ -276,6 +407,7 @@ impl Hub {
     fn render(
         &self,
         client: &str,
+        browser: u64,
         known: Option<i64>,
         steps: &[Step],
         b: &mut Batch,
@@ -312,11 +444,11 @@ impl Hub {
             if known != Some(tab) {
                 let _ = write!(head, "{}tab {tab}", if head.is_empty() { "" } else { "\n" });
             }
-            clients.tab.insert(client.to_owned(), tab);
+            clients.tab.insert((client.to_owned(), browser), tab);
             if b.show
                 && let Some(page) = b.page.take()
             {
-                let key = (client.to_owned(), tab);
+                let key = (client.to_owned(), browser, tab);
                 let text = match clients.seen.get(&key) {
                     Some(old) if !b.whole => page.since(old),
                     _ => page.outline(),
@@ -328,8 +460,8 @@ impl Hub {
                 clients.seen.insert(key, page);
             }
         } else if let Some(tab) = b.closed {
-            clients.tab.remove(client);
-            clients.seen.remove(&(client.to_owned(), tab));
+            clients.tab.remove(&(client.to_owned(), browser));
+            clients.seen.remove(&(client.to_owned(), browser, tab));
             let _ = write!(
                 head,
                 "{}closed tab {tab}",
@@ -352,16 +484,58 @@ impl Hub {
     }
 }
 
-/// Frees the slot however `attach` ends, and fails whoever still waits.
+/// `name`, or with a number when another browser has it.
+fn free_name(links: &[Attached], name: &str) -> String {
+    let taken = |n: &str| links.iter().any(|a| a.name.eq_ignore_ascii_case(n));
+    if !taken(name) {
+        return name.to_owned();
+    }
+    (2..=MAX_BROWSERS + 1)
+        .map(|i| format!("{name} {i}"))
+        .find(|n| !taken(n))
+        .unwrap_or_else(|| name.to_owned())
+}
+
+fn names(links: &[Attached]) -> String {
+    let lines: Vec<String> = links
+        .iter()
+        .map(|a| format!("browser \"{}\"", a.name))
+        .collect();
+    lines.join("\n")
+}
+
+fn hello(line: &str) -> Option<Hello> {
+    #[derive(Deserialize)]
+    struct First {
+        hello: Hello,
+    }
+    // Answers can be large; only a greeting starts this way.
+    line.starts_with("{\"hello\"")
+        .then(|| serde_json::from_str::<First>(line).ok())
+        .flatten()
+        .map(|f| f.hello)
+}
+
+/// Frees the browser's place however `attach` ends, and fails whoever still waits.
 struct Detach<'a> {
     hub: &'a Hub,
-    link: &'a Link,
+    key: u64,
 }
 
 impl Drop for Detach<'_> {
     fn drop(&mut self) {
-        *lock(&self.hub.link) = None;
-        lock(&self.link.waiting).clear();
+        let gone = {
+            let mut links = lock(&self.hub.links);
+            let i = links.iter().position(|a| a.key == self.key);
+            i.map(|i| links.remove(i))
+        };
+        if let Some(a) = gone {
+            lock(&a.link.waiting).clear();
+        }
+        // Another connection numbers its tabs anew.
+        let mut clients = lock(&self.hub.clients);
+        clients.seen.retain(|(_, key, _), _| *key != self.key);
+        clients.tab.retain(|(_, key), _| *key != self.key);
     }
 }
 
@@ -417,11 +591,9 @@ async fn run(link: &Link, b: &mut Batch, step: &Step) -> Result<(), Failure> {
         Step::Phone(size) => json!({"op": "phone", "size": size}),
         Step::Record(Record::Start) => json!({"op": "record", "on": true}),
         Step::Record(Record::Stop) => json!({"op": "record", "on": false}),
-        Step::Browsers
-        | Step::Use(_)
-        | Step::SaveShot(_)
-        | Step::Pdf(_)
-        | Step::Record(Record::Save(_)) => {
+        // The hub's own.
+        Step::Browsers | Step::Use(_) => return Ok(()),
+        Step::SaveShot(_) | Step::Pdf(_) | Step::Record(Record::Save(_)) => {
             return Err(format!("`{}` is not available yet", step.kind()).into());
         }
     };

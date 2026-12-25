@@ -258,21 +258,92 @@ async fn a_lost_browser_mid_action_may_have_run_and_is_not_retried() {
     d.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_second_browser_waits_for_the_first() {
-    let d = daemon(true).await;
-    let (_seen, t) = extension(&d, shop).await;
-    let c = ControlClient::connect(d.socket.clone(), "ext2")
+/// An extension that greets as `name` and answers every page as one called `name`.
+async fn named(d: &Daemon, id: &str, name: &str) -> tokio::task::JoinHandle<()> {
+    let c = ControlClient::connect(d.socket.clone(), "ext")
         .await
         .unwrap();
-    assert!(c.attach_browser().await.is_err());
-    t.abort();
+    let (mut lines, mut w) = c.attach_browser().await.unwrap();
+    let hello = json!({"hello": {"id": id, "name": name}});
+    w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+    let button = name.to_owned();
+    let task = tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let op: Value = serde_json::from_str(&line).unwrap();
+            let a =
+                json!({"id": op["id"], "ok": true, "tab": 7, "snap": page("d", &[(1, &button)])});
+            w.write_all(format!("{a}\n").as_bytes()).await.unwrap();
+        }
+    });
+    // Greeted once its name is listed.
     for _ in 0..200 {
-        if c.attach_browser().await.is_ok() {
+        let list = d.browse("probe", &["browsers"], None).await.unwrap().text;
+        if list.contains(&format!("\"{name}")) {
+            return task;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{name} was never listed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_several_browsers_each_client_chooses_one() {
+    let d = daemon(true).await;
+    let _home = named(&d, "1", "Home").await;
+    assert!(d.text("a", &["open a.test"]).await.contains("\"Home\""));
+    let work = named(&d, "2", "Work").await;
+
+    let e = d.browse("b", &["see"], None).await.unwrap_err().to_string();
+    assert!(e.contains("\"Home\"") && e.contains("\"Work\""), "{e}");
+    let e = d.text("b", &["use 'Nope'", "see"]).await;
+    assert!(e.contains("no browser is called"), "{e}");
+    let out = d.text("b", &["use 'work'", "open a.test"]).await;
+    assert!(out.contains("button \"Work\""), "{out}");
+    // Tab 7 of each browser is another page: neither is told as a change of the other.
+    let out = d.text("b", &["use 'Home'", "open a.test"]).await;
+    assert!(
+        out.contains("button \"Home\"") && !out.contains("+ e"),
+        "{out}"
+    );
+
+    // The one chosen leaves: nothing moves to the other by itself.
+    d.text("b", &["use 'Work'"]).await;
+    work.abort();
+    for _ in 0..200 {
+        let r = d.browse("b", &["see"], None).await;
+        if let Err(e) = r {
+            assert!(e.to_string().contains("has disconnected"), "{e}");
             d.stop().await;
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the slot was never freed");
+    panic!("the browser never left");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_that_connects_again_replaces_itself_and_names_stay_apart() {
+    let d = daemon(true).await;
+    let _a = named(&d, "1", "Home").await;
+    let _b = named(&d, "1", "Home").await;
+    let list = || async { d.browse("p", &["browsers"], None).await.unwrap().text };
+    let mut names = list().await;
+    for _ in 0..100 {
+        if names.lines().count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        names = list().await;
+    }
+    assert_eq!(names, "browser \"Home\"");
+    let _c = named(&d, "2", "Home").await;
+    for _ in 0..100 {
+        names = list().await;
+        if names.contains("Home 2") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(names, "browser \"Home\"\nbrowser \"Home 2\"");
+    d.stop().await;
 }

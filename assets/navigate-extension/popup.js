@@ -7,6 +7,8 @@ async function show(message) {
     s.bridge === 'connected' ? 'Connected to Turbid.'
       : s.bridge === 'waiting' ? 'Waiting for Turbid: start it with "turbid run" and turn on features.navigate.'
         : `Not connected (${s.bridge}). Run "turbid navigate install".`;
+  $('name').value = s.name;
+  $('name').onchange = () => show({ type: 'name', name: $('name').value });
   const inGroup = s.group !== null && tab.groupId === s.group;
   const handed = s.handed.includes(tab.id);
   $('hand').textContent = inGroup ? 'This tab is in the Turbid group' : handed ? 'Take this tab back' : 'Hand this tab to Turbid';

@@ -28,10 +28,19 @@ const alwaysSites = async () => (await chrome.storage.local.get({ sites: [] })).
 let port = null;
 let bridge = 'off';
 
+/** This browser's name, for when several are connected, and what tells it from the others. */
+async function greet(to) {
+  const { me } = await chrome.storage.local.get('me');
+  const mine = me ?? { id: crypto.randomUUID(), name: 'Chrome' };
+  if (!me) await chrome.storage.local.set({ me: mine });
+  try { to.postMessage({ hello: mine }); } catch { /* closed meanwhile */ }
+}
+
 function connect() {
   if (port) return;
   port = chrome.runtime.connectNative(HOST);
   bridge = 'waiting';
+  greet(port);
   port.onMessage.addListener((m) => {
     if (m.status) bridge = m.status;
     else serve(m);
@@ -570,8 +579,14 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       await chrome.storage.local.set({ sites: (await alwaysSites()).filter((o) => o !== m.origin) });
     }
     await save();
+    if (m.type === 'name') {
+      const { me } = await chrome.storage.local.get('me');
+      await chrome.storage.local.set({ me: { id: me?.id ?? crypto.randomUUID(), name: String(m.name).trim().slice(0, 40) || 'Chrome' } });
+      if (port) await greet(port);
+    }
     if (m.type === 'status') connect();
-    return { bridge, stopped: s.stopped, handed: s.handed, group: s.group, session: s.sites, always: await alwaysSites() };
+    const { me } = await chrome.storage.local.get('me');
+    return { name: me?.name ?? 'Chrome', bridge, stopped: s.stopped, handed: s.handed, group: s.group, session: s.sites, always: await alwaysSites() };
   })().then(reply);
   return true;
 });

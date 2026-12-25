@@ -464,10 +464,10 @@ async fn handle(shared: Arc<Shared>, stream: Stream) {
                     Err(e) => err(id, RpcErrorCode::BadRequest, e),
                 }
             }
-            Method::BrowserAttach if shared.browser.attached() => err(
+            Method::BrowserAttach if shared.browser.full() => err(
                 id,
                 RpcErrorCode::BadRequest,
-                "another browser is connected already",
+                "too many browsers are connected",
             ),
             Method::BrowserAttach => {
                 if send(&mut w, &ok(id, Value::Null)).await.is_ok() {
