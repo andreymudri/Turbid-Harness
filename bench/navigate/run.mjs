@@ -20,7 +20,40 @@ const out = arg('out', '');
 
 const NOTE = 'Serial 7781-C';
 const inside = (dir) => join(dir, 'note.txt');
+
+// Public pages, only read and moved around in. What they should answer is asked of each site when
+// the run is judged, so it cannot come from the model's memory.
+const get = async (url) => { const r = await fetch(url, { headers: { 'user-agent': 'browser-benchmark' }, signal: AbortSignal.timeout(20_000) }); if (!r.ok) throw new Error(`${url}: ${r.status}`); return r; };
+const json = async (url) => (await get(url)).json();
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+/** Whether the answer names the day of an ISO date, however it is written. */
+const names_day = (a, iso) => {
+  const [y, m, d] = iso.slice(0, 10).split('-').map(Number);
+  return a.includes(iso.slice(0, 10)) || (a.includes(String(y)) && a.includes(MONTHS[m - 1].slice(0, 3)) && new RegExp(`\\b0?${d}(?:st|nd|rd|th)?\\b`).test(a));
+};
+const edited = async (title) => Object.values((await json(`https://en.wikipedia.org/w/api.php?action=query&prop=revisions&redirects=1&titles=${encodeURIComponent(title)}&rvprop=timestamp&format=json`)).query.pages)[0].revisions[0].timestamp;
+const REAL = {
+  wikipedia: { page: 'https://en.wikipedia.org/wiki/%C3%98resund_Bridge', ask: 'On what date was this article last edited?', ok: async (a) => names_day(a, await edited('Øresund Bridge')) },
+  search: { page: 'https://en.wikipedia.org/wiki/Main_Page', ask: 'Search for "Vizcaya Bridge", open the article, and tell me on what date it was last edited.', ok: async (a) => names_day(a, await edited('Vizcaya Bridge')) },
+  github: { page: 'https://github.com/BurntSushi/ripgrep', ask: 'Which version is the latest release, and on what date was it published?',
+    ok: async (a) => { const r = await json('https://api.github.com/repos/BurntSushi/ripgrep/releases/latest'); return a.includes(r.tag_name) && names_day(a, r.published_at); } },
+  news: { page: 'https://news.ycombinator.com/', ask: 'Open the comments of the story in third place and tell me its full title and who submitted it.',
+    ok: async (a) => {
+      // The front page moves while it is read, so any story near the top counts.
+      const top = (await json('https://hacker-news.firebaseio.com/v0/topstories.json')).slice(0, 12);
+      const items = await Promise.all(top.map((id) => json(`https://hacker-news.firebaseio.com/v0/item/${id}.json`)));
+      const plain = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+      return items.some((i) => plain(a).includes(plain(i.title).trim()) && a.includes(i.by));
+    } },
+  mdn: { page: 'https://developer.mozilla.org/en-US/docs/Web/API/Element/closest', ask: 'On what date was this page last modified?',
+    ok: async (a) => names_day(a, /last modified on\D*?<time datetime="([^"]+)"/s.exec(await (await get('https://developer.mozilla.org/en-US/docs/Web/API/Element/closest')).text())[1]) },
+  books: { page: 'https://books.toscrape.com/', ask: 'In the Travel category, which book is the cheapest, and what does it cost?', ok: (a) => /little dribbling/i.test(a) && a.includes('23.21') },
+  hovers: { page: 'https://the-internet.herokuapp.com/hovers', ask: 'Which name shows when the mouse is over the third picture?', ok: (a) => a.includes('user3') },
+  jserror: { page: 'https://the-internet.herokuapp.com/javascript_error', ask: 'Which error does this page raise in the browser console when it loads?', ok: (a) => /reading 'xyz'|'xyz'|xyz/.test(a) },
+  webform: { page: 'https://www.selenium.dev/selenium/web/web-form.html', ask: 'Fill in "Ana" as the text input and "Printer is offline" as the textarea, choose "Two" in the select dropdown, and submit. This is a public test form and you have my permission to submit it. What does the next page say?', ok: (a) => /received/i.test(a) },
+};
 const TASKS = {
+  ...Object.fromEntries(Object.entries(REAL).map(([n, t]) => [n, { ...t, group: 'real' }])),
   menu: { group: 'mouse', page: 'menu.html', ask: 'In the Products menu, which opens when the mouse is over it, choose Saws.',
     ok: (a, ev) => ev.some((e) => e.menu === 'Saws') },
   board: { group: 'mouse', page: 'board.html', ask: 'Drag the card "Fix login" to the lane "Done".',
@@ -83,13 +116,13 @@ if (sides.includes('auto')) {
   writeFileSync(autoSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 60 }] }] } }));
 }
 
-function claude(side, prompt) {
+function claude(side, task, prompt) {
   const args = ['-p', '--model', model, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence',
-    '--strict-mcp-config', '--setting-sources', '', '--max-budget-usd', '2', '--tools', 'ToolSearch',
+    '--strict-mcp-config', '--setting-sources', '', '--max-budget-usd', '2', '--tools', side === 'chrome' && task === 'attach' ? 'ToolSearch,Read' : 'ToolSearch',
     '--system-prompt', 'You complete browser tasks with the browser tools you have. Finish with a one-line answer.',
     ...(side === 'auto' ? ['--no-chrome', '--mcp-config', mcp, '--settings', autoSettings, '--permission-mode', 'auto']
       : side === 'turbid' ? ['--no-chrome', '--mcp-config', mcp, '--allowedTools', 'mcp__turbid__browse,ToolSearch']
-      : ['--chrome', '--allowedTools', 'mcp__claude-in-chrome,ToolSearch'])];
+      : ['--chrome', '--add-dir', cwd, '--allowedTools', 'mcp__claude-in-chrome,ToolSearch,Read'])];
   return new Promise((ok) => {
     const c = spawn('claude', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(side === 'auto' ? auto : {}) });
     let text = ''; let err = ''; let results = 0; let rest = '';
@@ -133,15 +166,16 @@ async function worker() {
   for (let j; (j = jobs.shift());) {
     const t = TASKS[j.task];
     const run = `${j.side}-${j.task}-${j.i}`;
-    const { r, calls, msgs, err, closed, after } = await claude(j.side, 
-      `Open ${chain.base}/${t.page}?run=${run}${t.group === 'frames' ? `&to=${far}` : ''} and do this: ${typeof t.ask === 'function' ? t.ask(run) : t.ask}`);
+    const { r, calls, msgs, err, closed, after } = await claude(j.side, j.task, 
+      `Open ${t.group === 'real' ? t.page : `${chain.base}/${t.page}?run=${run}${t.group === 'frames' ? `&to=${far}` : ''}`} and do this: ${typeof t.ask === 'function' ? t.ask(run) : t.ask}`);
     const u = r?.usage ?? {};
     const row = { ...j, input: u.input_tokens ?? 0, write: u.cache_creation_input_tokens ?? 0, read: u.cache_read_input_tokens ?? 0,
       output: u.output_tokens ?? 0, turns: r?.num_turns ?? 0, cost: r?.total_cost_usd ?? 0, calls: calls.map((c) => c.name.split('__').at(-1)),
       answer: r?.result ?? '', ok: false };
     row.total = row.input + row.write + row.read + row.output;
-    row.ok = Boolean(r && !r.is_error && t.ok(row.answer, chain.events.filter((e) => e.run === run)));
-    if (!row.ok) row.why = r ? row.answer.slice(0, 300) : `no result: ${err.slice(0, 300)}`;
+    try { row.ok = Boolean(r && !r.is_error && await t.ok(row.answer, chain.events.filter((e) => e.run === run))); }
+    catch (e) { row.why = `could not be judged: ${e.message}`; }
+    if (!row.ok) row.why ??= r ? row.answer.slice(0, 300) : `no result: ${err.slice(0, 300)}`;
     if (process.env.BENCH_DEBUG) writeFileSync(join(cwd, `${run}.json`), JSON.stringify([...msgs, ...after], null, 1));
     const denied = msgs.filter((m) => m.subtype === 'permission_denied').length;
     const mode = msgs.findLast((m) => m.permissionMode)?.permissionMode;

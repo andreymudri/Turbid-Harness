@@ -139,6 +139,6 @@ A task that Claude in Chrome's tools can do can be done with `browse`, for at mo
 
 **Depends:** T8
 
-- [ ] **Step 1:** two tasks per new group, 5 runs per side, and the first six against 0.7.0.
-- [ ] **Step 2:** the guides, with what stays unprotected under developer access.
-- [ ] **Step 3:** 0.8.0, only when both token goals are met.
+- [x] **Step 1:** two tasks per new group, 5 runs per side, and the first six against 0.7.0.
+- [x] **Step 2:** the guides, with what stays unprotected under developer access.
+- [x] **Step 3:** 0.8.0, only when both token goals are met.
