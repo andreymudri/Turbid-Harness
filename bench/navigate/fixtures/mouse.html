@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Mouse</title>
+<style>
+  #menu ul { display: none } #menu:hover ul { display: block }
+  .row { display: flex; gap: 20px } .lane { width: 200px; min-height: 60px; border: 1px solid }
+  #wide { width: 300px; overflow-x: auto; white-space: nowrap; position: fixed; left: calc(50vw - 150px); top: calc(50vh - 20px); height: 40px; background: #eee }
+  #wide span { display: inline-block; width: 900px }
+</style>
+<h1>Mouse</h1>
+<p id="log" role="status"></p>
+<div id="menu"><button type="button" id="products">Products</button><ul><li><a href="#saws">Saws</a></li></ul></div>
+<button id="dbl">Double me</button> <button id="ctx">Right me</button> <button id="mod">Held keys</button>
+<div class="row"><div class="lane" id="todo"><div draggable="true" id="card" role="button" aria-label="Card one">Card one</div></div>
+<div class="lane" id="done" role="button" aria-label="Lane two"></div></div>
+<label>Volume <input type="range" id="vol" min="0" max="100" value="0" style="width:200px"></label>
+<label>Note <input id="note" value="abc"></label>
+<canvas id="c" width="200" height="60" style="background:#def"></canvas>
+<div id="wide"><span>wide</span></div>
+<div style="height:2500px"></div><button id="far">Far away</button>
+<script>
+  const say = (t) => { log.textContent = t; };
+  dbl.ondblclick = () => say('double');
+  dbl.onclick = (e) => { if (e.detail === 3) say('triple'); };
+  ctx.oncontextmenu = (e) => { e.preventDefault(); say('context'); };
+  mod.onclick = (e) => say(`held ${[e.ctrlKey && 'ctrl', e.shiftKey && 'shift'].filter(Boolean).join(' ')}`);
+  card.ondragstart = (e) => e.dataTransfer.setData('text', 'card');
+  done.ondragover = (e) => e.preventDefault();
+  done.ondrop = (e) => { e.preventDefault(); done.append(card); say(`dropped ${e.dataTransfer.getData('text')}`); };
+  c.onclick = (e) => say(`canvas ${Math.round(e.offsetX)} ${Math.round(e.offsetY)}`);
+  wide.onscroll = () => say(`wide ${wide.scrollLeft > 0 ? 'moved' : 'back'}`);
+</script>

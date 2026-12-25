@@ -178,5 +178,5 @@ globalThis.__turbidNavigate ??= (() => {
     return { doc, next, url: location.href, title: squash(document.title, 120), nodes, frames };
   };
 
-  return { startAt, collect, resolve, blocked, roleOf, nameOf, visible, squash };
+  return { CONTROLS, doc, startAt, collect, refOf, resolve, blocked, roleOf, nameOf, visible, squash };
 })();

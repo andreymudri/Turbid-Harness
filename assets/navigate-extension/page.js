@@ -24,6 +24,9 @@ globalThis.__turbidPage ??= (() => {
     const form = control.form ?? control.closest('form');
     const button = /^(BUTTON|INPUT)$/.test(control.tagName);
     return {
+      // Whether it is something meant to be acted on, for points that hit just anything.
+      control: control.matches(nav.CONTROLS),
+      blank: el === document.body || el === document.documentElement,
       role: nav.roleOf(control),
       name: nav.nameOf(control),
       href: control.href ? String(control.href) : null,
@@ -76,6 +79,38 @@ globalThis.__turbidPage ??= (() => {
     throw new Error(`e${id} is covered by ${by}`);
   };
 
+  // What is at a point of the page, given in its coordinates when document `doc` was shot.
+  const at = (x, y, doc) => {
+    if (doc !== nav.doc) throw new Error('the page changed since the last shot; take another');
+    if (x < scrollX || y < scrollY || x >= scrollX + innerWidth || y >= scrollY + innerHeight) {
+      scrollTo({ left: x - innerWidth / 2, top: y - innerHeight / 2, behavior: 'instant' });
+    }
+    const here = { x: x - scrollX, y: y - scrollY };
+    let el = document.elementFromPoint(here.x, here.y);
+    for (let [px, py] = [here.x, here.y]; el;) {
+      let inner = el.shadowRoot?.elementFromPoint(px, py);
+      try {
+        if (!inner && el.contentDocument) {
+          const f = el.getBoundingClientRect();
+          px -= f.left + el.clientLeft;
+          py -= f.top + el.clientTop;
+          inner = el.contentDocument.elementFromPoint(px, py);
+        }
+      } catch { /* another site */ }
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    if (!el) throw new Error('nothing is at that point');
+    return { ref: nav.refOf(el), ...here };
+  };
+
+  // The middle of an element as the window stands, and whether that is in the window.
+  const spot = (id) => {
+    const r = need(id).getBoundingClientRect();
+    const [x, y] = [r.left + r.width / 2, r.top + r.height / 2];
+    return { x, y, seen: x >= 0 && y >= 0 && x < innerWidth && y < innerHeight };
+  };
+
   const box = (id) => {
     const el = need(id);
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -86,6 +121,35 @@ globalThis.__turbidPage ??= (() => {
   const checkField = (el, id) => {
     if (nav.blocked(el)) throw new Error(`e${id} is a password or card field; ask the user to fill it in`);
     if (el.disabled || el.readOnly) throw new Error(`e${id} cannot be edited`);
+  };
+
+  const checkFocus = () => {
+    const el = deepActive();
+    if (!el || nav.blocked(el)) throw new Error('a password or card field has the focus; ask the user to fill it in');
+    const typed = el.isContentEditable || el.tagName === 'TEXTAREA' ||
+      (el.tagName === 'INPUT' && !['checkbox', 'radio', 'file', 'button', 'submit', 'reset', 'image', 'range', 'color'].includes(el.type));
+    if (!typed) throw new Error('no text field has the focus; click one first, or use press');
+    if (el.disabled || el.readOnly) throw new Error('the field with the focus cannot be edited');
+  };
+
+  // Scrolls what is in the middle of the window, or the page when that cannot scroll that way.
+  const scroll = (to, times) => {
+    const side = to === 'left' || to === 'right';
+    const sign = to === 'down' || to === 'right' ? 1 : -1;
+    const room = (el) => {
+      const [pos, size, all] = side ? [el.scrollLeft, el.clientWidth, el.scrollWidth] : [el.scrollTop, el.clientHeight, el.scrollHeight];
+      return sign > 0 ? pos + size < all - 1 : pos > 0;
+    };
+    let el = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+    while (el && el !== document.body && el !== document.documentElement) {
+      const flow = getComputedStyle(el)[side ? 'overflowX' : 'overflowY'];
+      if (/auto|scroll/.test(flow) && room(el)) break;
+      el = el.parentElement ?? el.getRootNode().host;
+    }
+    const top = !el || el === document.body || el === document.documentElement;
+    const box = top ? window : el;
+    const step = 0.8 * sign * times * (side ? (top ? innerWidth : el.clientWidth) : (top ? innerHeight : el.clientHeight));
+    box.scrollBy({ [side ? 'left' : 'top']: step, behavior: 'instant' });
   };
 
   // Selects the field's content, for the typed text to replace. True when the value was set
@@ -174,7 +238,8 @@ globalThis.__turbidPage ??= (() => {
     facts: (id) => describe(need(id)),
     activeFacts: () => describe(deepActive() ?? document.body),
     shows: (t) => bodyText().toLowerCase().includes(t.toLowerCase()),
-    scroll: (down) => scrollBy({ top: (down ? 0.8 : -0.8) * innerHeight, behavior: 'instant' }),
-    point, box, prepareFill, select, text, findText, quiet, maskSecrets,
+    scrollTo: (id) => need(id).scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }),
+    doc: () => nav.doc,
+    at, spot, checkFocus, scroll, point, box, prepareFill, select, text, findText, quiet, maskSecrets,
   };
 })();

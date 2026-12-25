@@ -1,6 +1,6 @@
 // The extension's side of Turbid Navigate. It alone decides which tabs are in reach and what
 // the user must approve: neither the daemon nor a model can widen either.
-import { clickReason, keyReason, sameTarget, typesText, webOrigin } from './policy.js';
+import { clickReason, keyReason, pointReason, sameTarget, typesText, webOrigin } from './policy.js';
 
 const HOST = 'com.turbid.navigate';
 const GROUP = 'Turbid';
@@ -9,6 +9,7 @@ const SETTLE_MS = 8_000;
 const WAIT_MS = 10_000;
 const DETACH_MS = 20_000;
 const SHOT_WIDTH = 800;
+const ZOOM = 3;
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 /** An error raised once the action may have had an effect. */
@@ -106,6 +107,7 @@ chrome.tabs.onRemoved.addListener(async (id) => {
   const s = await state();
   s.handed = s.handed.filter((t) => t !== id);
   delete s.next[id];
+  shots.delete(id);
   await save();
 });
 chrome.tabGroups.onRemoved.addListener(async (g) => {
@@ -249,6 +251,7 @@ chrome.debugger.onDetach.addListener(async ({ tabId }, reason) => {
   }
 });
 chrome.debugger.onEvent.addListener(async ({ tabId }, method, p) => {
+  if (method === 'Input.dragIntercepted') dragged = p.data;
   if (method !== 'Page.javascriptDialogOpening') return;
   const text = `${p.type} dialog: "${p.message.slice(0, 200)}"`;
   let accept = p.type === 'alert';
@@ -295,24 +298,118 @@ async function effect(act) {
   try { return await act(); } catch (e) { throw new MayHaveRun(e.message); }
 }
 
-async function click(tabId, ref) {
+/** The last shot of each tab: points and regions are in its pixels. */
+const shots = new Map();
+
+function lastShot(tabId) {
+  const s = shots.get(tabId);
+  if (!s) throw new Error('points are in the pixels of the last shot; take a shot first');
+  return s;
+}
+
+/** The element a target names and, for a point, where in the window it is. */
+async function locate(tabId, target) {
+  if (typeof target === 'number') return { ref: target, at: null };
+  const s = lastShot(tabId);
+  const { ref, x, y } = await page(tabId, 'at', s.area.x + target.x / s.scale, s.area.y + target.y / s.scale, s.doc);
+  return { ref, at: { x, y } };
+}
+
+/** Where to put the mouse for `target`, after the user's approval when `reasonFor` gives a reason. */
+async function aim(tabId, target, verb, reasonFor) {
+  const { ref, at } = await locate(tabId, target);
   const facts = await page(tabId, 'facts', ref);
-  if (facts.disabled) throw new Error(`e${ref} is disabled`);
-  const target = facts.role === 'link' && webOrigin(facts.href);
-  if (target && target !== facts.origin) await allowSite(facts.href);
-  const reason = clickReason(facts);
-  if (reason) await allowAction(facts.origin, `click ${facts.role} "${facts.name}"`, reason);
+  const reason = reasonFor?.(facts, at);
+  const said = at ? `${verb} ${facts.role} "${facts.name}" at a point` : `${verb} ${facts.role} "${facts.name}"`;
+  if (reason) await allowAction(facts.origin, said, reason);
   await debug(tabId, 'Page.enable');
   await scopedTab(tabId);
-  const at = await page(tabId, 'point', ref);
+  const again = await locate(tabId, target);
+  const spot = again.at ?? await page(tabId, 'point', ref);
   // The page had time to change while the user was reading.
-  if (!sameTarget(facts, await page(tabId, 'facts', ref))) throw new Error(`e${ref} changed before the click; look again`);
-  const mouse = { ...at, button: 'left', clickCount: 1 };
-  await debug(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
+  if (again.ref !== ref || !sameTarget(facts, await page(tabId, 'facts', ref))) {
+    throw new Error(`${at ? 'what is at that point' : `e${ref}`} changed before the ${verb}; look again`);
+  }
+  return spot;
+}
+
+const actReason = (facts, at) => (at ? pointReason(facts) : clickReason(facts));
+const mouse = (tabId, type, at, more = {}) => debug(tabId, 'Input.dispatchMouseEvent', { type, ...at, ...more });
+
+async function click(tabId, target, { right = false, count = 1, with: held = '' } = {}) {
+  const first = await locate(tabId, target);
+  const facts = await page(tabId, 'facts', first.ref);
+  const thing = first.at ? 'what is there' : `e${first.ref}`;
+  if (facts.disabled) throw new Error(`${thing} is disabled`);
+  if (facts.type === 'file') throw new Error(`${thing} opens a file picker nobody can see; use upload`);
+  const goes = facts.role === 'link' && webOrigin(facts.href);
+  if (goes && goes !== facts.origin) await allowSite(facts.href);
+  // A right click opens a menu and does nothing by itself.
+  let at = await aim(tabId, target, 'click', right ? null : actReason);
+  const modifiers = held.split('+').reduce((m, k) => m | (MODIFIERS[k] ?? 0), 0);
+  const button = right ? 'right' : 'left';
+  await mouse(tabId, 'mouseMoved', at, { modifiers });
+  // Leaving a menu that opens on hover, or entering one, may move the page under the mouse.
+  for (let i = 0; !first.at && i < 3; i++) {
+    const now = await page(tabId, 'point', first.ref);
+    if (Math.abs(now.x - at.x) < 1 && Math.abs(now.y - at.y) < 1) break;
+    at = now;
+    await mouse(tabId, 'mouseMoved', at, { modifiers });
+  }
   await effect(async () => {
-    await debug(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse });
-    await debug(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
+    for (let clickCount = 1; clickCount <= count; clickCount++) {
+      await mouse(tabId, 'mousePressed', at, { modifiers, button, clickCount });
+      await mouse(tabId, 'mouseReleased', at, { modifiers, button, clickCount });
+    }
   });
+}
+
+/** What a page hands over when a drag of its own starts, instead of the system's drag. */
+let dragged = null;
+
+async function drag(tabId, from, onto) {
+  const start = await aim(tabId, from, 'drag', (f) => (f.blocked ? 'holds a secret' : null));
+  // Asking may move the page, so the end is found last and the start again after it.
+  await aim(tabId, onto, 'drop on', actReason);
+  const s = typeof from === 'number' ? await page(tabId, 'spot', from) : { ...start, seen: true };
+  const e = typeof onto === 'number' ? await page(tabId, 'spot', onto) : { ...(await locate(tabId, onto)).at, seen: true };
+  if (!s.seen || !e.seen) throw new Error('both ends must fit in the window at once; make it larger with window, or scroll');
+  const [a, z] = [{ x: s.x, y: s.y }, { x: e.x, y: e.y }];
+  const held = { button: 'left', buttons: 1 };
+  dragged = null;
+  await debug(tabId, 'Input.setInterceptDrags', { enabled: true });
+  try {
+    await effect(async () => {
+      await mouse(tabId, 'mouseMoved', a);
+      await mouse(tabId, 'mousePressed', a, { ...held, clickCount: 1 });
+      for (let i = 1; i <= 10 && !dragged; i++) {
+        await mouse(tabId, 'mouseMoved', { x: a.x + ((z.x - a.x) * i) / 10, y: a.y + ((z.y - a.y) * i) / 10 }, held);
+        await sleep(20);
+      }
+      if (dragged) {
+        for (const type of ['dragEnter', 'dragOver', 'drop']) {
+          await debug(tabId, 'Input.dispatchDragEvent', { type, ...z, data: dragged });
+        }
+      }
+      await mouse(tabId, 'mouseReleased', z, { button: 'left', clickCount: 1 });
+    });
+  } finally {
+    await debug(tabId, 'Input.setInterceptDrags', { enabled: false }).catch(() => {});
+  }
+}
+
+async function type(tabId, text) {
+  await page(tabId, 'checkFocus');
+  await debug(tabId, 'Page.enable');
+  await effect(() => debug(tabId, 'Input.insertText', { text }));
+}
+
+/** Closes a tab; one the user handed over is theirs, so that asks. */
+async function close(tab) {
+  const s = await state();
+  if (tab.groupId !== s.group) await allowAction(webOrigin(tab.url), `close the tab "${tab.title}"`, 'is not in the Turbid group');
+  await effect(() => chrome.tabs.remove(tab.id));
+  shots.delete(tab.id);
 }
 
 async function press(tabId, combo) {
@@ -335,16 +432,28 @@ async function fill(tabId, ref, text) {
   await effect(() => (text ? debug(tabId, 'Input.insertText', { text }) : sendKey(tabId, 'Backspace')));
 }
 
-async function shot(tabId, ref) {
-  const clip = ref ? await page(tabId, 'box', ref) : null;
+async function shot(tabId, target, region) {
+  let clip = null;
+  if (region) {
+    const s = lastShot(tabId);
+    if ((await page(tabId, 'doc')) !== s.doc) throw new Error('the page changed since the last shot; take another');
+    const [x, y, width, height] = region.map((n) => n / s.scale);
+    clip = { x: s.area.x + x, y: s.area.y + y, width, height };
+  } else if (typeof target === 'number') {
+    clip = await page(tabId, 'box', target);
+  } else if (target) {
+    throw new Error('shot takes a ref, a name or a region x,y,width,height');
+  }
   await page(tabId, 'maskSecrets', true);
   try {
     const { cssVisualViewport: v } = await debug(tabId, 'Page.getLayoutMetrics');
     const area = clip ?? { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight };
-    const scale = Math.min(1, SHOT_WIDTH / Math.max(area.width, area.height, 1));
+    const scale = Math.min(region ? ZOOM : 1, SHOT_WIDTH / Math.max(area.width, area.height, 1));
+    const doc = await page(tabId, 'doc');
     const { data } = await debug(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 60, clip: { ...area, scale } });
     // Not handed on if the tab moved to another site meanwhile.
     await ready(tabId);
+    shots.set(tabId, { doc, area, scale });
     return data;
   } finally {
     await page(tabId, 'maskSecrets', false).catch(() => {});
@@ -382,7 +491,14 @@ async function run(m) {
   const tab = await ready(tabId);
   switch (m.op) {
     case 'see': return finish(tabId);
-    case 'text': return { tab: tabId, text: await page(tabId, 'text', m.ref ?? null) };
+    case 'close': await close(tab); return {};
+    case 'pause': await sleep(Math.min(m.seconds, 10) * 1000); return finish(tabId);
+    case 'window':
+      await chrome.windows.update(tab.windowId, { state: 'normal' });
+      await chrome.windows.update(tab.windowId, { width: m.width, height: m.height });
+      await settle(tabId);
+      return finish(tabId);
+    case 'text': return { tab: tabId, text: await page(tabId, 'text', m.ref ? (await locate(tabId, m.ref)).ref : null) };
     case 'find': return { tab: tabId, found: await page(tabId, 'findText', m.text), snap: await snapshot(tabId) };
     case 'wait': {
       const end = Date.now() + WAIT_MS;
@@ -400,13 +516,24 @@ async function run(m) {
   acting = tabId;
   try {
     switch (m.op) {
-      case 'shot': return { tab: tabId, image: await shot(tabId, m.ref ?? null) };
+      case 'shot': return { tab: tabId, image: await shot(tabId, m.ref ?? null, m.region ?? null) };
       case 'back': await effect(() => chrome.tabs.goBack(tabId)); break;
-      case 'click': await click(tabId, m.ref); break;
-      case 'fill': await fill(tabId, m.ref, m.text); break;
-      case 'select': await page(tabId, 'select', m.ref, m.text); break;
-      case 'press': await press(tabId, m.key); break;
-      case 'scroll': await page(tabId, 'scroll', m.down); break;
+      case 'forward': await effect(() => chrome.tabs.goForward(tabId)); break;
+      case 'click': await click(tabId, m.ref, m); break;
+      case 'hover': {
+        const at = await aim(tabId, m.ref, 'hover', null);
+        await effect(() => mouse(tabId, 'mouseMoved', at));
+        break;
+      }
+      case 'drag': await drag(tabId, m.ref, m.onto); break;
+      case 'type': await type(tabId, m.text); break;
+      case 'fill': await fill(tabId, (await locate(tabId, m.ref)).ref, m.text); break;
+      case 'select': await page(tabId, 'select', (await locate(tabId, m.ref)).ref, m.text); break;
+      case 'press': for (let i = 0; i < (m.times ?? 1); i++) await press(tabId, m.key); break;
+      case 'scroll':
+        if (m.to === 'ref') await page(tabId, 'scrollTo', (await locate(tabId, m.ref)).ref);
+        else await page(tabId, 'scroll', m.to, m.times ?? 1);
+        break;
       default: throw new Error(`unknown operation ${m.op}; update the extension`);
     }
     await settle(tabId);

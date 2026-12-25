@@ -38,6 +38,14 @@ export function clickReason(f) {
   return null;
 }
 
+/** The same for whatever is at a point: it may be drawn, or made of parts without a role. */
+export function pointReason(f) {
+  if (!f.control && !f.blank && (!f.name || ['canvas', 'iframe', 'embed', 'object'].includes(f.role))) {
+    return 'is at a place Turbid cannot describe';
+  }
+  return clickReason(f);
+}
+
 /** Why pressing `key` with the element `f` focused needs approval, or null. */
 export function keyReason(key, f) {
   const base = key.split('+').at(-1);

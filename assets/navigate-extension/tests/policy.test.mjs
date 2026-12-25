@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { clickReason, keyReason, sameTarget, typesText, webOrigin } from '../policy.js';
+import { clickReason, pointReason, keyReason, sameTarget, typesText, webOrigin } from '../policy.js';
 
 const button = (name, more = {}) => ({ role: 'button', name, ...more });
 
@@ -41,4 +41,13 @@ test('typing keys and changed targets are recognised', () => {
   const f = button('Pay', { action: '/pay', origin: 'https://a.test' });
   assert.ok(sameTarget(f, { ...f }));
   assert.ok(!sameTarget(f, { ...f, action: '/other' }));
+});
+
+test('a point on something undescribed asks; on the bare page or plain text it does not', () => {
+  const at = (o) => pointReason({ role: 'div', name: '', control: false, blank: false, ...o });
+  assert.match(at({}), /cannot describe/);
+  assert.match(at({ role: 'canvas', name: 'Map' }), /cannot describe/);
+  assert.equal(at({ role: 'body', blank: true }), null);
+  assert.equal(at({ name: 'Some words' }), null);
+  assert.match(at({ role: 'button', name: 'Pay now', control: true }), /may buy/);
 });

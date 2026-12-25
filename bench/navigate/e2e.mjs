@@ -34,6 +34,8 @@ try {
     catch (e) { results.push([name, e]); console.log('FAIL ', name, '\n', e.message); }
   };
   let shop;
+  // The tab the last call used: the newest one in the group.
+  const currentTab = async () => Math.max(...[...(await browse(['tabs'])).text.matchAll(/^tab (\d+)/gm)].map((m) => Number(m[1])));
 
   await check('a refused site is neither opened nor read', async (q) => {
     control.policy = () => 'no';
@@ -113,6 +115,49 @@ try {
     const r = await browse(['shot'], shop);
     assert.equal(r.images.length, 1); assert.ok(r.images[0].data.length < 200_000);
     assert.equal(Buffer.from(r.images[0].data, 'base64').subarray(0, 2).toString('hex'), 'ffd8');
+  });
+  await check('mouse: hover, double, triple, right, held keys', async (q) => {
+    const r = await browse([`open ${base}/mouse.html`, "hover 'Products'"], 0);
+    assert.match(r.text, /"Saws"/);
+    assert.match((await browse(["doubleclick 'Double me'"])).text, /"double"/);
+    assert.match((await browse(["tripleclick 'Double me'"])).text, /"triple"/);
+    assert.match((await browse(["rightclick 'Right me'"])).text, /"context"/);
+    assert.match((await browse(["click 'Held keys' with ctrl+shift"])).text, /"held ctrl shift"/);
+    assert.equal(q().length, 0);
+  });
+  await check('drag: a page drag and a slider', async () => {
+    assert.match((await browse(["drag 'Card one' to 'Lane two'"])).text, /"dropped card"/);
+    const at = JSON.parse(await sw(`chrome.scripting.executeScript({ target: { tabId: ${await currentTab()} }, func: () => { const r = vol.getBoundingClientRect(); return JSON.stringify({ x: r.x + scrollX, y: r.y + r.height / 2 + scrollY, w: document.documentElement.clientWidth }); } }).then((r) => r[0].result)`));
+    const k = Math.min(1, 800 / at.w);
+    const p = (x) => `@${Math.round((at.x + x) * k)},${Math.round(at.y * k)}`;
+    const r = await browse(['shot', `drag ${p(9)} to ${p(150)}`, "read 'Volume'"]);
+    assert.ok(Number(/^(\d+)$/m.exec(r.text)?.[1]) > 50, r.text);
+  });
+  await check('a point asks before a canvas, and a stale shot is refused', async (q) => {
+    const at = JSON.parse(await sw(`chrome.scripting.executeScript({ target: { tabId: ${await currentTab()} }, func: () => { const r = c.getBoundingClientRect(); return JSON.stringify({ x: r.x + scrollX, y: r.y + scrollY, w: document.documentElement.clientWidth }); } }).then((r) => r[0].result)`));
+    const k = Math.min(1, 800 / at.w);
+    const r = await browse(['shot', `click @${Math.round((at.x + 50) * k)},${Math.round((at.y + 30) * k)}`]);
+    const [, x, y] = /canvas (\d+) (\d+)/.exec(r.text) ?? [];
+    assert.ok(Math.abs(x - 50) <= 2 && Math.abs(y - 30) <= 2, r.text);
+    assert.equal(q().length, 1);
+    const region = await browse(['shot 10,10,200,100']);
+    assert.equal(region.images.length, 1);
+    assert.match((await browse([`open ${base}/mouse.html`, 'click @5,5'])).text, /page changed since the last shot/);
+  });
+  await check('type keeps the text; keys repeat; scroll goes sideways and to a target', async () => {
+    const r = await browse(["click 'Note'", 'press End', "type 'def'", 'press Backspace x2', "read 'Note'"]);
+    assert.match(r.text, /^abcd$/m);
+    assert.match((await browse(['scroll right'])).text, /wide moved/);
+    await browse(["scroll to 'Far away'"]);
+    assert.equal(await sw(`chrome.scripting.executeScript({ target: { tabId: ${await currentTab()} }, func: () => scrollY > 1000 }).then((r) => r[0].result)`), true);
+  });
+  await check('forward, window size, a timed wait and closing the tab', async () => {
+    const r = await browse([`open ${base}/shop.html`, 'back', 'forward', 'wait 1', 'window 900x700']);
+    assert.doesNotMatch(r.text, /failed/); assert.match(r.text, /shop\.html/);
+    const all = async () => (await browse(['tabs'])).text;
+    const mine = await currentTab();
+    assert.match((await browse(['close'])).text, new RegExp(`closed tab ${mine}`));
+    assert.doesNotMatch(await all(), new RegExp(`tab ${mine}\\b`));
   });
   await check('stop blocks everything until the user resumes', async () => {
     await popup('chrome.runtime.sendMessage({type:"stop"})');
