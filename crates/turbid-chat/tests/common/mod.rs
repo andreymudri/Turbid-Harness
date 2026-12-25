@@ -61,6 +61,10 @@ pub struct Opts<'a> {
     pub program: Option<&'a str>,
     pub args: Vec<&'a str>,
     pub size: (u16, u16),
+    /// Where to run, when not in the harness's own folder.
+    pub cwd: Option<&'a std::path::Path>,
+    /// Variables of this process the program must not see.
+    pub env_remove: Vec<String>,
 }
 
 impl Default for Opts<'_> {
@@ -71,6 +75,8 @@ impl Default for Opts<'_> {
             program: None,
             args: Vec::new(),
             size: (100, 30),
+            cwd: None,
+            env_remove: Vec::new(),
         }
     }
 }
@@ -94,7 +100,10 @@ impl Pty {
             .map_or_else(|| harness().display().to_string(), ToOwned::to_owned);
         let mut cmd = CommandBuilder::new(program);
         cmd.args(&o.args);
-        cmd.cwd(dir.path());
+        cmd.cwd(o.cwd.unwrap_or(dir.path()));
+        for k in &o.env_remove {
+            cmd.env_remove(k);
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("HARNESS_DIR", dir.path());
         cmd.env("HARNESS_FAKE_CLAUDE", fake_claude());

@@ -963,3 +963,103 @@ fn sandbox_root_is_the_repo_root_found_upwards() {
         (Path::new("/").to_path_buf(), false)
     );
 }
+
+/// Records requests and answers each with one screenshot.
+#[derive(Default)]
+struct FakeBrowser(Mutex<Vec<turbid_core::protocol::BrowseRequest>>);
+
+#[async_trait::async_trait]
+impl turbid_mcp::browse::Browser for FakeBrowser {
+    async fn browse(
+        &self,
+        req: turbid_core::protocol::BrowseRequest,
+    ) -> anyhow::Result<turbid_core::protocol::BrowseReply> {
+        self.0.lock().unwrap().push(req);
+        Ok(turbid_core::protocol::BrowseReply {
+            text: "done".into(),
+            url: Some("https://a.test/".into()),
+            images: vec!["AAAA".into()],
+        })
+    }
+}
+
+#[tokio::test]
+async fn browse_is_offered_only_with_navigate_on() {
+    for on in [false, true] {
+        let dir = repo();
+        let mut r = resolved();
+        r.config.features.navigate = on;
+        let browser = Arc::new(FakeBrowser::default());
+        let server = TurbidMcp::new(Fake::new(vec![]), r, None, dir.path().to_path_buf(), None)
+            .with_browser(browser.clone());
+        let (a, b) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move { server.serve(a).await.unwrap().waiting().await });
+        let client = ().serve(b).await.unwrap();
+        let tools = client.list_all_tools().await.unwrap();
+        assert_eq!(tools.iter().any(|t| t.name == "browse"), on);
+        let Value::Object(args) = json!({"steps": ["open a.test", "shot"], "tab": 3}) else {
+            unreachable!()
+        };
+        let out = client
+            .call_tool(CallToolRequestParams::new("browse").with_arguments(args))
+            .await
+            .unwrap();
+        assert_eq!(out.is_error, Some(!on));
+        let seen = browser.0.lock().unwrap().clone();
+        assert_eq!(seen.len(), usize::from(on));
+        if on {
+            assert_eq!(out.content.len(), 2, "{out:?}");
+            assert_eq!(seen[0].tab, Some(3));
+            assert_eq!(seen[0].steps, ["open a.test", "shot"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_browse_returns_the_answer_and_its_pages_and_stays_on_this_machine() {
+    // (backend url, allow_remote_backend, whether it runs)
+    for (url, allow, runs) in [
+        ("http://127.0.0.1:11434", false, true),
+        ("http://10.0.0.9:11434", false, false),
+        ("http://10.0.0.9:11434", true, true),
+    ] {
+        let dir = repo();
+        let mut r = resolved();
+        r.config.features.navigate = true;
+        r.config.navigate.allow_remote_backend = allow;
+        r.config.backends.get_mut("qwen").unwrap().url = url.into();
+        let fake = Fake::new(vec![
+            tool_use("1", "browse", json!({"steps": ["open a.test"]})),
+            text("It costs $19."),
+        ]);
+        let browser = Arc::new(FakeBrowser::default());
+        let server = TurbidMcp::new(fake.clone(), r, None, dir.path().to_path_buf(), None)
+            .with_browser(browser.clone());
+        let (a, b) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move { server.serve(a).await.unwrap().waiting().await });
+        let client = ().serve(b).await.unwrap();
+        let tools = client.list_all_tools().await.unwrap();
+        assert_eq!(tools.iter().any(|t| t.name == "local_browse"), runs);
+        let Value::Object(args) = json!({"task": "find the price"}) else {
+            unreachable!()
+        };
+        let out = client
+            .call_tool(CallToolRequestParams::new("local_browse").with_arguments(args))
+            .await
+            .unwrap();
+        let shown = format!("{:?}", out.content);
+        assert_eq!(out.is_error, Some(!runs), "{url} {allow}: {shown}");
+        assert_eq!(browser.0.lock().unwrap().len(), usize::from(runs));
+        if runs {
+            assert!(
+                shown.contains("It costs $19.") && shown.contains("pages: https://a.test/"),
+                "{shown}"
+            );
+            // It gets the browser and nothing that reads this machine.
+            let tools = fake.requests()[0].body["tools"].as_array().unwrap().len();
+            assert_eq!(tools, 1);
+        } else {
+            assert!(shown.contains("allow_remote_backend"), "{shown}");
+        }
+    }
+}

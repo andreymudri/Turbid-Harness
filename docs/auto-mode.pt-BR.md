@@ -1,0 +1,70 @@
+# Modo automático
+
+> [Read in English](auto-mode.md)
+
+Dê uma tarefa ao Claude no chat, saia e volte para encontrar um pull request em rascunho ou um
+relatório de por que ele não existe. Ninguém é consultado no caminho: o que é duvidoso é negado.
+
+```sh
+turbid run --auto                      # uma worktree nova, os gates ligados, o modo ligado
+turbid run --auto --worktree fix-login # o mesmo, com nome
+turbid run --auto --max-hours 2
+```
+
+Numa sessão aberta com `turbid run --worktree` você também liga com Shift+Tab ou
+`/permissions auto`. Ele começa na sua próxima mensagem: o Turbid reinicia o Claude Code na mesma
+sessão, porque as regras abaixo são dadas a ele na partida.
+
+Ele precisa do chat do Turbid, da sua assinatura do Claude e de um modelo que tenha o auto mode do
+próprio Claude Code. Modelos locais e chaves de API ainda não têm. Com um modelo sem suporte, o run
+para e avisa.
+
+## Quem decide
+
+Para cada chamada de ferramenta, nesta ordem:
+
+1. **As regras do Turbid.** Elas negam pushes, comandos do `gh` que escrevem, publicações e deploys,
+   comandos destrutivos, edições fora da worktree e da pasta temporária, mudanças nas configurações e
+   hooks do Turbid ou do Claude Code, e instalar um pacote que a branch de onde você partiu não
+   declara.
+2. **O auto mode do Claude Code**, um classificador que lê a chamada e a conversa.
+3. O que ainda perguntaria a você é negado.
+
+Uma pergunta do Claude recebe uma resposta fixa: escolha a opção mais segura e anote a suposição.
+
+O [Turbid Navigate](navigate.pt-BR.md) funciona como sempre: a extensão continua perguntando sobre
+sites novos e ações sensíveis e, sem ninguém presente, a resposta é não depois de um minuto.
+
+## Como termina
+
+O Claude faz os commits na branch da worktree e chama a ferramenta `open_draft_pr`, a única saída.
+Ela mesma roda o `turbid gates check --strict`, envia só essa branch, sem force, e abre o PR em
+rascunho com o `gh`. Ela recusa quando:
+
+- há arquivos sem commit, ou um check falha ou não pôde rodar;
+- um commit tem um arquivo de `privacy.local_only` ou muda as configurações do Turbid ou do Claude
+  Code;
+- um commit, o título ou o corpo dá crédito ao Claude;
+- você partiu de commits que não estão no `origin`: enviar publicaria esses commits por você.
+
+Ela nunca faz merge. Sem o `gh` ou sem um remoto `origin`, os commits ficam na worktree.
+
+O Turbid para o run depois de 3 chamadas negadas seguidas, 20 no total ou 8 horas desde a sua última
+mensagem (`[auto]` em [configuration.pt-BR.md](configuration.pt-BR.md#auto)). Também para quando você
+troca para um modelo local. O modo continua ligado para a sua próxima mensagem; o `/clear` e um
+reinício o desligam.
+
+Todo run termina com uma linha no chat e um relatório em `<data_dir>/auto/`, que só você pode ler:
+por que terminou, o que foi negado e por quem, as perguntas que o Claude respondeu sozinho, o que ele
+relatou, o resultado dos gates, os commits e o PR.
+
+## O que ele não garante
+
+- **Não há sandbox.** As regras leem comandos, não o que os programas fazem. Um build ou um teste
+  roda código que o Claude escreveu, e esse código pode escrever fora da worktree ou usar a rede.
+- O classificador é um modelo. No nosso teste ele deixou passar um push forçado porque a tarefa pedia;
+  quem barra isso é a regra do Turbid.
+- O Claude Code executa a chamada quando um hook falha. O hook do Turbid nega nos próprios erros, é
+  testado antes de o run começar e tem por trás regras fixas de negação para os comandos simples. Se
+  ele quebrar no meio, um push escondido num script fica por conta do classificador.
+- Um PR em rascunho num repositório público é público na hora.

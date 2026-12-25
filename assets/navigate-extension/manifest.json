@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Turbid Navigate",
+  "version": "0.1.0",
+  "description": "Lets Turbid use the tabs you allow, asking before new sites and sensitive actions.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzqoOQGGK2q9FbKqOVM6K7UFaZs1jjtZaToNXME84ueIE6K5hbYSYaPjgkuvdlA3tmyqzahsSOs6jWd67iMFrnLBoECU5csxXTUF5saLrP5UGDZmy3SkJANJ8fm8q8GL35z2Gyp3mrTmuL0UvaKkW7e48+QxhyeoFdKlTcuKmIe62qB8D8iknDmQPDFoB4s/vRRgzsw+3KWRSMFa3qHRpdn0cEEHOh5pCMBvzU+rjhDonlkR6DH35yumUlhZV2svdihXhZvjFFF2GBhTdJolKWc3vLArh4BHJck1OK/43xbqK/FnXyTRIX2taQGEbOPpMio4+1+6KB8ER12uMDCfycQIDAQAB",
+  "minimum_chrome_version": "125",
+  "permissions": [
+    "nativeMessaging",
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Turbid Navigate"
+  }
+}

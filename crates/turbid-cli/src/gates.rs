@@ -29,10 +29,15 @@ pub enum HookEvent {
     PostTool,
     /// When Claude Code is about to stop: the whole diff's checks
     Stop,
+    /// Auto mode, before every tool call: deny what nobody is there to allow
+    AutoPreTool,
 }
 
-/// Reads the hook input on stdin and prints the answer; always exits 0.
+/// Reads the hook input on stdin and prints the answer; always exits 0, but for auto mode's.
 pub fn hook(event: HookEvent) -> ExitCode {
+    if matches!(event, HookEvent::AutoPreTool) {
+        return crate::auto::hook();
+    }
     let mut input = String::new();
     let answer = std::io::stdin()
         .read_to_string(&mut input)
@@ -113,7 +118,7 @@ fn answer(event: HookEvent, input: &str) -> anyhow::Result<Option<Value>> {
     let budget = match event {
         HookEvent::PostTool => Some(2 * g.post_timeout_s),
         HookEvent::PreTool | HookEvent::Stop => Some(g.stop_timeout_s),
-        HookEvent::SessionStart => None,
+        HookEvent::SessionStart | HookEvent::AutoPreTool => None,
     };
     ctx.until = budget.map(|s| Instant::now() + Duration::from_secs(s));
     let loaded = serde_json::to_vec(&ctx.state)?;
@@ -121,6 +126,7 @@ fn answer(event: HookEvent, input: &str) -> anyhow::Result<Option<Value>> {
         HookEvent::PreTool => pre_tool(&mut ctx, &input)?,
         HookEvent::PostTool => post_tool(&mut ctx, &input)?,
         HookEvent::Stop => stop(&mut ctx)?,
+        HookEvent::AutoPreTool => None,
         HookEvent::SessionStart => {
             if ctx.git && ctx.state.start_tree.is_none() {
                 ctx.state.start_tree = Some(tree_hash(&ctx)?);
@@ -1165,6 +1171,8 @@ pub(crate) struct Outcome {
     pub skipped: Vec<String>,
     /// Failure lines the suite printed that were there before the session.
     pub old_failures: u32,
+    /// Checks and tests that say nothing, because they did not run.
+    pub unrun: Vec<String>,
 }
 
 /// The tree the diff is taken against: `rev` as a tree, the empty tree for a repo with no
@@ -1214,6 +1222,7 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::R
         diff_lines: 0,
         skipped: all_skipped(ctx),
         old_failures: 0,
+        unrun: Vec::new(),
     };
     let numstat: String = git(
         &ctx.repo,
@@ -1277,6 +1286,7 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::R
                  Stop was not checked",
                 timeout.as_secs()
             ));
+            out.unrun.push("another gates run held the lock".into());
             return Ok(out);
         };
         if run_suite {
@@ -1293,6 +1303,7 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::R
                 &mut out.notes,
             )?;
             out.old_failures = run.old;
+            out.unrun = run.unrun;
             if let Some(m) = run.failed {
                 out.failed = Some(("check", m));
                 return Ok(out);
@@ -1329,6 +1340,8 @@ struct SuiteRun {
     old: u32,
     /// Failed tests that could not run on the baseline tree (it stopped at collection).
     unknown: u32,
+    /// Commands that are not installed, and touched languages without one.
+    unrun: Vec<String>,
 }
 
 /// Each detected language's check and test commands; the first failure that is new against
@@ -1347,8 +1360,18 @@ fn suite(
         failed: None,
         old: 0,
         unknown: 0,
+        unrun: Vec::new(),
     };
-    for (l, template) in suite_templates(ctx) {
+    let templates = suite_templates(ctx);
+    for l in lang::detect(&ctx.repo) {
+        if touched.iter().any(|f| lang::for_path(f) == Some(l))
+            && !templates.iter().any(|(t, _)| *t == l)
+        {
+            run.unrun
+                .push(format!("no check or test command for {l:?}"));
+        }
+    }
+    for (l, template) in templates {
         let mine: Vec<String> = touched
             .iter()
             .filter(|f| lang::for_path(f) == Some(l))
@@ -1367,6 +1390,8 @@ fn suite(
             }
             Some(_) if ran.missing() => {
                 notes.push(format!("turbid gates: `{}` could not run", short(&cmd)));
+                run.unrun
+                    .push(format!("`{}` is not installed", short(&cmd)));
             }
             Some(0) => {}
             Some(_) => {
@@ -1730,7 +1755,7 @@ fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
 
 /// `turbid gates check`: the Stop's checks on the working tree against `base`, with no session
 /// (no reviewer, no block counting). Exit 1 on a block.
-pub fn check(base: &str, task: Option<PathBuf>) -> anyhow::Result<ExitCode> {
+pub fn check(base: &str, task: Option<PathBuf>, strict: bool) -> anyhow::Result<ExitCode> {
     let paths = Paths::resolve()?;
     let cwd = crate::commands::cwd()?;
     let cfg = crate::commands::load_config(&paths, &cwd)?.config;
@@ -1776,6 +1801,10 @@ pub fn check(base: &str, task: Option<PathBuf>) -> anyhow::Result<ExitCode> {
     match outcome.failed {
         Some((_, m)) => {
             println!("{m}");
+            Ok(ExitCode::from(1))
+        }
+        None if strict && !outcome.unrun.is_empty() => {
+            println!("gates: not checked: {}", outcome.unrun.join("; "));
             Ok(ExitCode::from(1))
         }
         None => {

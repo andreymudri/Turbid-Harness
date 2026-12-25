@@ -1,0 +1,6 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Plans</title>
+<script>const log = (o) => fetch('/done?' + new URLSearchParams({ run: sessionStorage.run ??= new URLSearchParams(location.search).get('run') ?? '', ...o }));</script>
+<main><h1>Plans</h1><p>Pick how you hear from us.</p>
+<label><input type="checkbox" id="week"> Weekly summary</label> <label><input type="checkbox" id="day" checked> Daily summary</label>
+<button onclick="saved.textContent='Preferences stored'; log({ week: week.checked, day: day.checked })">Store preferences</button><div role="status" id="saved"></div></main>
+<div role="dialog" aria-label="Tour" id="tour" style="position:fixed;inset:0;background:#fffc"><h2>Welcome</h2><p>Take a short tour?</p><button onclick="alert('The tour is closed')">Start tour</button><button onclick="tour.remove()">Not now</button></div></html>

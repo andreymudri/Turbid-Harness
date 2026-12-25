@@ -172,6 +172,7 @@ impl World {
                 resume: None,
                 add_dirs: Vec::new(),
                 fork: false,
+                auto: false,
             },
         });
         w

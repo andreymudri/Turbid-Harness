@@ -199,7 +199,12 @@ sai com 1 num bloqueio. Use na CI ou num hook de pre-push:
 ```sh
 turbid gates check                  # contra o HEAD
 turbid gates check --base origin/main --task .turbid/task.toml
+turbid gates check --strict         # falha também quando os checks não puderam rodar
 ```
+
+O `--strict` falha quando um comando de check ou de teste não está instalado, quando uma linguagem
+que o diff toca não tem nenhum dos dois, ou quando outra execução dos gates segurava a trava.
+Linters ausentes só são listados.
 
 Ele não tem sessão: nem revisão nem contagem de bloqueios. Os achados só são comparados quando
 existe uma base em cache da árvore base, por exemplo de uma sessão que começou nela.

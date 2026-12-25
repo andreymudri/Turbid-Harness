@@ -767,6 +767,21 @@ fn gates_check_gives_the_stop_verdict() {
     assert_eq!(env.check(&["--base", "HEAD~1"]).0, 1);
 }
 
+/// What ran nothing proves nothing: `--strict` says so, and the plain check lets it through.
+#[test]
+fn a_strict_check_fails_when_the_tests_did_not_run() {
+    let env = Env::new();
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.write_user_config("[gates.python]\ncheck = \"no-such-check\"\ntest = \"no-such-test\"\n");
+    assert_eq!(env.check(&[]).0, 0);
+    let (code, out) = env.check(&["--strict"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("`no-such-test` is not installed"), "{out}");
+    env.fake_tests("");
+    let (code, out) = env.check(&["--strict"]);
+    assert_eq!(code, 0, "{out}");
+}
+
 impl Env {
     fn turbid(&self, args: &[&str]) -> String {
         let out = Command::new(BIN)

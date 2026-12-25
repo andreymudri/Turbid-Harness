@@ -99,6 +99,8 @@ pub(crate) struct Shared {
     pub prefix: crate::prefix_cache::PrefixMonitor,
     /// Schema keywords each backend was seen to reject (`features.schema_dialects`).
     pub quirks: QuirkStore,
+    /// The browser Turbid Navigate is connected to.
+    pub browser: crate::navigate::Hub,
 }
 
 /// The running plugins and exporter, with the config they were started from.
@@ -253,6 +255,7 @@ impl Shared {
             seen_unknown_fields: Mutex::new(HashSet::new()),
             settling: Mutex::new(HashMap::new()),
             stop,
+            browser: crate::navigate::Hub::default(),
             tasks: Mutex::new(Vec::new()),
             routing: crate::routing::RoutingState::default(),
             probe_lock: tokio::sync::Mutex::new(()),

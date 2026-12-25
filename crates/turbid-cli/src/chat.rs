@@ -2,7 +2,7 @@
 //! the same one `turbid run --claude-ui` would start (same arguments, environment, settings
 //! file, plugins and proxy token), run headless.
 
-use crate::run::{Prepared, Route, RunArgs, RunContext, RunGuard, prepare};
+use crate::run::{Prepared, Route, RunArgs, RunContext, RunGuard, prepare_as};
 use futures::future::BoxFuture;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ pub async fn prepared(
     req: &RelaunchRequest,
     dry_run: bool,
 ) -> anyhow::Result<Prepared> {
-    prepare(ctx, args, &route(&req.route), dry_run).await
+    prepare_as(ctx, args, &route(&req.route), req.auto, dry_run).await
 }
 
 /// The routes the chat can switch between: Claude (never in a local-only run) and every
@@ -174,6 +174,8 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
     let status_items = ctx.resolved.config.chat.status_items.clone();
     let keys = ctx.resolved.config.chat.keys.clone();
     let gates = args.gates || ctx.resolved.config.features.quality_gates;
+    let args_auto = args.auto;
+    let auto = crate::auto::options(&ctx, &args);
     let shared = Arc::new((ctx, args));
     let launcher: Launcher = Arc::new(move |req: RelaunchRequest| {
         let shared = Arc::clone(&shared);
@@ -192,6 +194,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
             resume,
             add_dirs: Vec::new(),
             fork: false,
+            auto: args_auto,
         },
         routes,
         local_only,
@@ -203,6 +206,7 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         status_items,
         keys,
         gates,
+        auto,
     })
     .await?;
     Ok(ExitCode::SUCCESS)

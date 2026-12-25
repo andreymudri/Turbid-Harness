@@ -235,6 +235,7 @@ context cost; see [claude-plugins.md](claude-plugins.md)).
 | `local_ask` | `prompt`, optional `backend` | One self-contained question to the local model. With the vault on, the answer is grounded in cited vault notes. |
 | `local_summarize` | `text` or `path`, optional `focus` | Summarizes a text or a repo file. |
 | `local_explore` | `question` | A local agent searches the repo with read-only tools and answers with `path:line` citations. |
+| `browse`, `local_browse` | `steps`; `task` | Use your Chrome, only with `features.navigate` on: see [navigate.md](navigate.md). |
 | `local_review` | `diff` or `paths`, optional `checklist` | A local agent does a first-pass review, one finding per line. |
 
 `local_explore` and `local_review` end their answer with a line such as

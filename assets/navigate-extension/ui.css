@@ -1,0 +1,11 @@
+:root { color-scheme: light dark; }
+body { font: 14px/1.45 system-ui, sans-serif; margin: 16px; min-width: 300px; overflow-wrap: anywhere; }
+h1 { font-size: 17px; margin: 0 0 8px; }
+h2 { font-size: 14px; margin: 16px 0 4px; }
+p { margin: 6px 0; }
+ul { margin: 0; padding: 0; list-style: none; }
+li { margin: 4px 0; }
+button { font: inherit; padding: 5px 12px; margin: 0 6px 6px 0; }
+.buttons { margin: 14px 0 8px; }
+.dim { opacity: .75; }
+#origin { font-weight: 600; }

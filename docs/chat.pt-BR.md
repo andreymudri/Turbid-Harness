@@ -17,6 +17,9 @@ branch `turbid/<nome>` (um nome `wt-…` aleatório quando nenhum é dado), cria
 mudanças, sem arquivos novos (nem ignorados) e sem commits novos é removida junto com o branch; qualquer outra fica, e o Turbid
 mostra o caminho, o branch e como removê-la.
 
+O `turbid run --auto` trabalha numa worktree assim sem ninguém presente
+([auto-mode.pt-BR.md](auto-mode.pt-BR.md)).
+
 ## A tela
 
 De cima para baixo: um cabeçalho (projeto, branch, sessão, tokens, tempo, custo), a conversa, um
@@ -134,7 +137,7 @@ Claude já a recebeu, a barra de status avisa e nada muda.
 | Enter (campo vazio, algo selecionado) | abre ou fecha o selecionado |
 | Alt+, / Alt+. | estreita / alarga a coluna da direita |
 | Alt+P | esconde ou mostra a coluna da direita |
-| Shift+Tab | próximo modo de permissão |
+| Shift+Tab | próximo modo de permissão (`auto` só numa sessão em worktree: [auto-mode.pt-BR.md](auto-mode.pt-BR.md)) |
 | ↑ (campo vazio) | edita a última mensagem na fila; sem nenhuma na fila, o prompt anterior |
 | Ctrl+T | próxima rota (Claude, cada backend local) |
 | PgUp / PgDn, roda do mouse | rola |

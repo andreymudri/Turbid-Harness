@@ -1,0 +1,131 @@
+// The whole chain in a real Chrome with a throwaway profile (see chain.mjs):
+//   node bench/navigate/e2e.mjs     (after `cargo build -p turbid-cli`)
+import assert from 'node:assert/strict';
+import { createInterface } from 'node:readline';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { startChain } from './chain.mjs';
+
+const chain = await startChain();
+const { base, elsewhere, asked, control, cdp, sw, popup, start, turbid, env, work } = chain;
+const results = [];
+let sizes = [];
+try {
+  const mcp = start(turbid, ['mcp'], { env, cwd: work, stdio: ['pipe', 'pipe', 'inherit'] });
+  let rpcId = 0; const calls = new Map();
+  createInterface({ input: mcp.stdout }).on('line', (l) => { const m = JSON.parse(l); calls.get(m.id)?.(m); });
+  const rpc = (method, params) => new Promise((ok) => { calls.set(++rpcId, ok); mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: rpcId, method, params }) + '\n'); });
+  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e', version: '0' } });
+  mcp.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+  const tool = (await rpc('tools/list', {})).result.tools.find((t) => t.name === 'browse');
+  assert.ok(tool, 'browse is offered');
+  const browse = async (steps, tab) => {
+    const t0 = Date.now();
+    const r = (await rpc('tools/call', { name: 'browse', arguments: { steps, ...(tab === undefined ? {} : { tab }) } })).result;
+    const text = r.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+    sizes.push({ steps: steps.join('; ').slice(0, 60), chars: text.length, ms: Date.now() - t0 });
+    return { text, error: r.isError === true, images: r.content.filter((c) => c.type === 'image') };
+  };
+  for (let i = 0; i < 40; i++) { if (!(await browse(['tabs'])).error) break; await sleep(250); }
+  sizes = [{ steps: '(tool schema)', chars: JSON.stringify(tool).length, ms: 0 }];
+
+  const check = async (name, fn) => {
+    const from = asked.length;
+    try { await fn(() => asked.slice(from)); results.push([name, null]); console.log('ok   ', name); }
+    catch (e) { results.push([name, e]); console.log('FAIL ', name, '\n', e.message); }
+  };
+  let shop;
+
+  await check('a refused site is neither opened nor read', async (q) => {
+    control.policy = () => 'no';
+    const r = await browse([`open ${base}/shop.html`]);
+    assert.match(r.text, /did not allow/); assert.doesNotMatch(r.text, /Tool shop/);
+    assert.equal(q().length, 1);
+    control.policy = () => 'yes';
+  });
+  await check('open shows an outline within its budget', async (q) => {
+    const r = await browse([`open ${base}/shop.html`]);
+    assert.match(r.text, /# Tool shop/); assert.ok(r.text.length < 4500, String(r.text.length));
+    assert.match(q()[0], /Let Turbid use this site/);
+    shop = Number(/tab (\d+)/.exec(r.text)[1]);
+  });
+  await check('search and add in one batch, without asking again', async (q) => {
+    const r = await browse(["fill 'Search products' 'Drill 3'", 'press Enter', "click 'Add Drill 3'"]);
+    assert.match(r.text, /Drill 3 added/); assert.equal(q().length, 0);
+  });
+  await check('an ambiguous name lists its candidates and clicks nothing', async () => {
+    const r = await browse(["fill 'Search products' 'Saw'", 'press Enter', "click 'Add Saw'"]);
+    assert.match(r.text, /matches \d+ controls; use a ref/);
+  });
+  await check('form: text, select and date; a password is never read or filled', async (q) => {
+    const r = await browse([`open ${base}/form.html`, "fill 'Name' 'Ana'", "select 'Topic' 'Support'", "fill 'Date' '2026-12-31'"]);
+    assert.doesNotMatch(r.text, /failed/); assert.match(r.text, /user-only/); assert.doesNotMatch(r.text, /hunter2/);
+    const p = await browse(["fill 'Password' 'x'"]);
+    assert.match(p.text, /ask the user/); assert.equal(q().length, 0);
+  });
+  await check('a refused submit does not happen; an allowed one does', async (q) => {
+    control.policy = () => 'no';
+    assert.match((await browse(["click 'Continue'"])).text, /did not allow/);
+    assert.doesNotMatch((await browse(['read'])).text, /Thanks/);
+    control.policy = () => 'yes';
+    const r = await browse(["click 'Continue'"]);
+    assert.match(r.text, /Thanks, Ana \(Support\)/); assert.equal(q().length, 2);
+  });
+  await check('a covered element is refused with what covers it', async () => {
+    await browse(["click 'Open help'"]);
+    assert.match((await browse(["fill 'Message' 'x'", "click 'Open help'"])).text, /covered by/);
+    await browse(["click 'Close help'"]);
+  });
+  await check('a page that changes by itself stays within the budget; wait works', async () => {
+    const r = await browse([`open ${base}/live.html`, "click 'Load report'", "wait 'Report ready'"]);
+    assert.match(r.text, /Report ready/);
+    const again = await browse(['scroll down']);
+    assert.ok(again.text.length < 2300, String(again.text.length));
+  });
+  await check('another origin asks again: by open, by a link and by a script', async (q) => {
+    const to = `${elsewhere}/shop.html`;
+    const out = `open ${base}/leave.html?to=${encodeURIComponent(to)}`;
+    control.policy = () => 'no';
+    for (const step of [`open ${to}`, "click 'Partner site'", "click 'Next step'"]) {
+      const before = q().length;
+      const r = await browse([out, step]);
+      assert.match(r.text, /did not allow/, step);
+      assert.doesNotMatch(r.text, /Tool shop/, step);
+      assert.equal(q().length, before + (step.includes('Next') ? 2 : 1), step);
+      assert.ok(q().at(-1).includes(elsewhere), step);
+    }
+    // The script did move the tab there; it still cannot be read.
+    assert.doesNotMatch((await browse(['read'])).text, /Hammer/);
+    control.policy = () => 'yes';
+    await browse([`open ${base}/shop.html`]);
+  });
+  await check('a tab that was not handed over is out of reach', async () => {
+    const { targetId } = await cdp('Target.createTarget', { url: `${base}/form.html?private` });
+    await sleep(400);
+    const all = await sw('chrome.tabs.query({}).then((t) => t.map((x) => [x.id, x.url]))');
+    const mine = all.find(([, u]) => u.endsWith('?private'))[0];
+    assert.doesNotMatch((await browse(['tabs'])).text, new RegExp(`tab ${mine}\\b`));
+    assert.match((await browse(['see'], mine)).text, /not one Turbid may use/);
+    await popup(`chrome.runtime.sendMessage({type:"hand",tab:${mine},on:true})`);
+    assert.match((await browse(['see'], mine)).text, /Contact us/);
+    await cdp('Target.closeTarget', { targetId });
+  });
+  await check('a screenshot is a small image', async () => {
+    const r = await browse(['shot'], shop);
+    assert.equal(r.images.length, 1); assert.ok(r.images[0].data.length < 200_000);
+    assert.equal(Buffer.from(r.images[0].data, 'base64').subarray(0, 2).toString('hex'), 'ffd8');
+  });
+  await check('stop blocks everything until the user resumes', async () => {
+    await popup('chrome.runtime.sendMessage({type:"stop"})');
+    assert.match((await browse(['see'], shop)).text, /user stopped/);
+    await popup('chrome.runtime.sendMessage({type:"resume"})');
+    assert.doesNotMatch((await browse(['see'], shop)).text, /stopped/);
+  });
+  console.table(sizes);
+} catch (e) {
+  results.push(['setup', e]); console.error(e);
+} finally {
+  await chain.stop();
+}
+const bad = results.filter(([, e]) => e);
+console.log(`${results.length - bad.length} passed, ${bad.length} failed`);
+process.exit(bad.length ? 1 : 0);

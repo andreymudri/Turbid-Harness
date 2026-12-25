@@ -12,6 +12,8 @@
 //! not; vault notes matching a `vault:` or `tag:` label are withheld, and search hits on them
 //! list only the path; `local_ask` is not grounded on them unless summaries are allowed.
 
+use crate::browse::{self, Browser};
+use crate::draft_pr::DraftPr;
 use crate::manifest::{Manifest, load_all};
 use crate::vault::{READ_TOOLS, Vault, note_tags, parse_hits};
 use rmcp::model::{
@@ -72,6 +74,12 @@ pub struct TurbidMcp {
     file_tools: bool,
     /// Used only while `features.privacy_routing` is on.
     privacy: Option<Arc<PrivacyGuard>>,
+    /// Used only while `features.navigate` is on.
+    browser: Option<Arc<dyn Browser>>,
+    /// This server's name to the browser: its own current tab and page differences.
+    client: String,
+    /// Set in an auto mode run, the only place `open_draft_pr` exists.
+    draft_pr: Option<Arc<DraftPr>>,
 }
 
 /// What Claude gets instead of an answer that used local-only content.
@@ -123,7 +131,53 @@ impl TurbidMcp {
             incidents: Incidents(None),
             file_tools: true,
             privacy: None,
+            browser: None,
+            client: format!(
+                "mcp-{}-{}",
+                std::process::id(),
+                std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
+            ),
+            draft_pr: None,
         }
+    }
+
+    /// Offer `browse` through `browser` while `features.navigate` is on.
+    pub fn with_browser(mut self, browser: Arc<dyn Browser>) -> Self {
+        self.browser = Some(browser);
+        self
+    }
+
+    fn browser(&self) -> Option<&Arc<dyn Browser>> {
+        if self.resolved.config.features.navigate {
+            self.browser.as_ref()
+        } else {
+            None
+        }
+    }
+
+    async fn browse(&self, args: &Map<String, Value>) -> anyhow::Result<Vec<ContentBlock>> {
+        let Some(browser) = self.browser() else {
+            anyhow::bail!(
+                "browse is off; the user can turn it on with `turbid feature navigate on`"
+            );
+        };
+        let req = browse::request(&self.client, args)?;
+        browse::check_outgoing(self.privacy(), &req.steps.join("\n"))?;
+        let reply = browser.browse(req).await?;
+        let mut out = vec![ContentBlock::text(self.screen(reply.text)?)];
+        out.extend(
+            reply
+                .images
+                .into_iter()
+                .map(|data| ContentBlock::image(data, "image/jpeg")),
+        );
+        Ok(out)
+    }
+
+    /// Offer `open_draft_pr` for this auto mode run.
+    pub fn with_draft_pr(mut self, run: Option<DraftPr>) -> Self {
+        self.draft_pr = run.map(Arc::new);
+        self
     }
 
     /// Fingerprint local-only content the tools read and keep it from Claude, while
@@ -210,11 +264,21 @@ impl TurbidMcp {
 
     async fn tools(&self) -> Vec<Tool> {
         let mut tools = vec![ask_tool(), summarize_tool()];
+        if self.browser().is_some() {
+            tools.push(browse::tool());
+        }
+        if self.draft_pr.is_some() {
+            tools.push(draft_pr_tool());
+        }
         if !self.agents_on() {
             return tools;
         }
         tools.push(explore_tool());
         tools.push(review_tool());
+        // Offered only when it can run: a call that must fail costs a turn.
+        if self.browser().is_some() && self.browse_backend().is_ok() {
+            tools.push(browse::local_tool());
+        }
         for m in &self.manifests {
             tools.push(
                 Tool::new(m.name.clone(), m.description.clone(), m.input_schema())
@@ -621,6 +685,70 @@ impl TurbidMcp {
         }
     }
 
+    /// The backend `local_browse` runs on, and where that is when off this machine. An error
+    /// when there is none or the pages may not be sent to it.
+    fn browse_backend(&self) -> anyhow::Result<(String, Option<&'static str>)> {
+        let backend = self.backend_for("browse", None)?;
+        let remote = self.remote_reason(&backend);
+        if let Some(reason) = remote
+            && !self.resolved.config.navigate.allow_remote_backend
+        {
+            anyhow::bail!(
+                "local_browse would send the pages it reads to {reason} ({backend}); use browse, or the user can allow it with navigate.allow_remote_backend"
+            );
+        }
+        Ok((backend, remote))
+    }
+
+    /// A local model does `task` in the browser; only its answer comes back.
+    async fn local_browse(&self, args: &Map<String, Value>) -> anyhow::Result<String> {
+        let task = required_str(args, "local_browse", "task")?;
+        let Some(browser) = self.browser() else {
+            anyhow::bail!(
+                "local_browse is off; the user can turn it on with `turbid feature navigate on`"
+            );
+        };
+        browse::check_outgoing(self.privacy(), &task)?;
+        let config = &self.resolved.config;
+        let (backend, remote) = self.browse_backend()?;
+        let agent_cfg = config.agents.get("browse");
+        let spec = AgentSpec {
+            name: "browse".to_owned(),
+            backend: backend.clone(),
+            system: browse::LOCAL_SYSTEM.to_owned(),
+            // No file tools: nothing on this machine can end up on a website.
+            tools: vec!["browse".to_owned()],
+            max_steps: agent_cfg.map_or(DEFAULT_MAX_STEPS, |a| a.max_steps),
+            root: self.root.clone(),
+            max_bad_tool_calls: config.escalation.max_bad_tool_calls,
+            session: self.session.clone(),
+            privacy: self.privacy().cloned(),
+            remote_backend: remote.map(str::to_owned),
+            context: self.context_limit(&backend).await,
+        };
+        let pages: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let started = Instant::now();
+        let tool: Arc<dyn ExternalTool> = Arc::new(browse::LocalBrowse {
+            browser: browser.clone(),
+            // A tab of its own, away from the caller's.
+            client: format!("{}-local-{}", self.client, stamp()),
+            privacy: self.privacy().cloned(),
+            pages: pages.clone(),
+        });
+        let outcome = turbid_agents::run(self.inference.as_ref(), &spec, &task, &[tool]).await?;
+        let pages = pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .join(" ");
+        Ok(format!(
+            "{}\n\npages: {}\n— local:{backend}, {} steps, {} ms",
+            outcome.text,
+            if pages.is_empty() { "none" } else { &pages },
+            outcome.steps,
+            started.elapsed().as_millis()
+        ))
+    }
+
     async fn vault_tool(&self, name: &str, args: Map<String, Value>) -> anyhow::Result<String> {
         let Some(vault) = self.vault() else {
             anyhow::bail!("the vault is off; turn on features.vault to use {name}");
@@ -677,13 +805,36 @@ impl TurbidMcp {
         }
     }
 
+    async fn open_draft_pr(
+        &self,
+        run: &DraftPr,
+        args: &Map<String, Value>,
+    ) -> anyhow::Result<String> {
+        let title = required_str(args, "open_draft_pr", "title")?;
+        let body = required_str(args, "open_draft_pr", "body")?;
+        // What Claude may not read may not go into a PR either.
+        for text in [&title, &body] {
+            anyhow::ensure!(
+                self.screen(text.clone())? == *text,
+                "the title or the body quotes a file that privacy.local_only keeps on this machine; rewrite it without that"
+            );
+        }
+        let labels = &self.resolved.config.privacy.local_only;
+        run.open(&title, &body, labels).await
+    }
+
     async fn dispatch(&self, name: &str, args: Map<String, Value>) -> anyhow::Result<String> {
         match name {
             "local_ask" => return self.local_ask(&args).await,
             "local_summarize" => return self.local_summarize(&args).await,
+            "open_draft_pr" => {
+                if let Some(run) = &self.draft_pr {
+                    return self.open_draft_pr(run, &args).await;
+                }
+            }
             _ => {}
         }
-        let known = matches!(name, "local_explore" | "local_review")
+        let known = matches!(name, "local_explore" | "local_review" | "local_browse")
             || self.manifests.iter().any(|m| m.name == name)
             || (READ_TOOLS.contains(&name) && self.vault().is_some());
         if !known {
@@ -697,6 +848,7 @@ impl TurbidMcp {
         match name {
             "local_explore" => self.local_explore(&args).await,
             "local_review" => self.local_review(&args).await,
+            "local_browse" => self.local_browse(&args).await,
             _ => {
                 if let Some(m) = self.manifests.iter().find(|m| m.name == name) {
                     self.manifest_tool(m, &args).await
@@ -729,6 +881,13 @@ impl ServerHandler for TurbidMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let args = request.arguments.unwrap_or_default();
+        if request.name == "browse" {
+            let result = match self.browse(&args).await {
+                Ok(content) => CallToolResult::success(content),
+                Err(e) => CallToolResult::error(vec![ContentBlock::text(error_text(&e))]),
+            };
+            return Ok(result.into());
+        }
         let output = match self.dispatch(request.name.as_ref(), args).await {
             Ok(text) => self.screen(text),
             Err(e) => Err(e),
@@ -785,6 +944,11 @@ pub fn manifests_for(resolved: &Resolved, config_dir: &Path) -> (Vec<Manifest>, 
         }
     }
     load_all(&paths)
+}
+
+/// A number no other call of this process gets, for naming browser clients.
+fn stamp() -> u128 {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
 }
 
 fn builtin(name: &str) -> anyhow::Result<(&'static str, Vec<String>)> {
@@ -880,6 +1044,23 @@ fn review_tool() -> Tool {
         })),
     )
     .annotate(read_only())
+}
+
+fn draft_pr_tool() -> Tool {
+    Tool::new(
+        "open_draft_pr",
+        "Finish an auto mode run: check the commits, run the quality gates, push the run's own \
+         branch and open a draft pull request. Commit everything first. It is the only way to \
+         push here; when it refuses, it says what to fix.",
+        schema(json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "One line."},
+                "body": {"type": "string", "description": "Markdown: what changed and why, how it was checked, and each assumption made because nobody was there to ask. No credit to an AI."}
+            },
+            "required": ["title", "body"]
+        })),
+    )
 }
 
 /// Records failed vault calls as incidents (metadata and redacted arguments only).

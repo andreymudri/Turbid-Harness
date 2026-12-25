@@ -11,6 +11,7 @@
 //! replay (ADR-012) keeps its runs in `shadow_runs.json` under the data directory.
 
 mod infer;
+mod navigate;
 pub mod otel;
 pub mod plugins;
 pub mod prefix_cache;

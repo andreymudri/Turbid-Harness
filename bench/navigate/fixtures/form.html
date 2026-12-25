@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Contact</title>
+<script>const log = (o) => fetch('/done?' + new URLSearchParams({ run: sessionStorage.run ??= new URLSearchParams(location.search).get('run') ?? '', ...o }));</script>
+<main><h1>Contact us</h1>
+<form onsubmit="event.preventDefault(); document.title='Sent'; done.textContent='Thanks, ' + this.elements.name.value + ' (' + topic.value + ')'; log({ sent: [this.elements.name.value, topic.value, this.elements.msg.value].join('|') })">
+<label>Name <input name="name" value="old"></label>
+<label>Password <input name="pw" type="password" value="hunter2"></label>
+<label>Topic <select id="topic"><option>Sales</option><option>Support</option></select></label>
+<label>Date <input type="date" name="when"></label>
+<label>Message <textarea name="msg"></textarea></label>
+<button>Continue</button></form><div role="status" id="done"></div>
+<button onclick="cover.hidden=false">Open help</button>
+<div id="cover" role="dialog" hidden style="position:fixed;inset:0;background:#fff"><p>Help</p><button onclick="cover.hidden=true">Close help</button></div>
+</main></html>

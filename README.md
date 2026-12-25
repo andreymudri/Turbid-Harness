@@ -73,6 +73,13 @@ What M3 adds:
   skips and suppressions without a reason, run your checks and tests before it may stop, and
   block only lint findings it added; `turbid gates check` runs the same checks in CI
   ([docs/gates.md](docs/gates.md)).
+- **Auto mode** (`turbid run --auto`): Claude works alone in a git worktree, what is doubtful is
+  denied instead of asked, and the run ends in a draft pull request that passed the gates, or in
+  a report ([docs/auto-mode.md](docs/auto-mode.md)).
+
+- **Turbid Navigate** (opt-in): Claude or a local model uses your own Chrome through Turbid's
+  extension, answering with short outlines and differences to save tokens, and asking before new
+  sites and sensitive actions ([docs/navigate.md](docs/navigate.md)).
 
 The guides are [docs/reliability.md](docs/reliability.md) and [docs/plugins.md](docs/plugins.md).
 

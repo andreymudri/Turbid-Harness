@@ -1,0 +1,450 @@
+// The extension's side of Turbid Navigate. It alone decides which tabs are in reach and what
+// the user must approve: neither the daemon nor a model can widen either.
+import { clickReason, keyReason, sameTarget, typesText, webOrigin } from './policy.js';
+
+const HOST = 'com.turbid.navigate';
+const GROUP = 'Turbid';
+const APPROVAL_MS = 60_000;
+const SETTLE_MS = 8_000;
+const WAIT_MS = 10_000;
+const DETACH_MS = 20_000;
+const SHOT_WIDTH = 800;
+
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+/** An error raised once the action may have had an effect. */
+class MayHaveRun extends Error {}
+
+// ---- state kept for the browser session
+
+const defaults = { group: null, handed: [], sites: [], next: {}, stopped: false };
+let session = null;
+const state = async () => (session ??= { ...defaults, ...(await chrome.storage.session.get(defaults)) });
+const save = () => chrome.storage.session.set(session);
+const alwaysSites = async () => (await chrome.storage.local.get({ sites: [] })).sites;
+
+// ---- bridge to turbid
+
+let port = null;
+let bridge = 'off';
+
+function connect() {
+  if (port) return;
+  port = chrome.runtime.connectNative(HOST);
+  bridge = 'waiting';
+  port.onMessage.addListener((m) => {
+    if (m.status) bridge = m.status;
+    else serve(m);
+  });
+  port.onDisconnect.addListener(() => {
+    bridge = chrome.runtime.lastError?.message ?? 'off';
+    port = null;
+  });
+}
+chrome.runtime.onInstalled.addListener(connect);
+chrome.runtime.onStartup.addListener(connect);
+chrome.alarms.create('connect', { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener(connect);
+connect();
+
+let queue = Promise.resolve();
+function serve(m) {
+  const from = port;
+  queue = queue.then(async () => {
+    let reply;
+    try {
+      reply = { id: m.id, ok: true, ...(await run(m)) };
+    } catch (e) {
+      reply = { id: m.id, ok: false, error: e.message, may_have_run: e instanceof MayHaveRun };
+    }
+    try { from.postMessage(reply); } catch { /* the bridge closed; the daemon reports it */ }
+  });
+}
+
+// ---- tab scope
+
+async function inScope(tab) {
+  const s = await state();
+  if (s.handed.includes(tab.id)) return true;
+  return s.group !== null && tab.groupId === s.group;
+}
+
+async function scopedTab(id) {
+  const tab = await chrome.tabs.get(id).catch(() => null);
+  // The same answer for both, so tabs out of reach cannot be probed.
+  if (!tab || !(await inScope(tab))) throw new Error(`tab ${id} is not one Turbid may use; see tabs`);
+  return tab;
+}
+
+async function newTab(url) {
+  const s = await state();
+  const group = s.group === null ? null : await chrome.tabGroups.get(s.group).catch(() => null);
+  if (group) {
+    const tab = await chrome.tabs.create({ windowId: group.windowId, url });
+    await chrome.tabs.group({ groupId: group.id, tabIds: tab.id });
+    return tab.id;
+  }
+  // A window of its own, so the user's tabs stay as they are.
+  const win = await chrome.windows.create({ url, focused: false });
+  const tab = win.tabs[0];
+  s.group = await chrome.tabs.group({ tabIds: tab.id, createProperties: { windowId: win.id } });
+  await chrome.tabGroups.update(s.group, { title: GROUP, color: 'cyan' });
+  await save();
+  return tab.id;
+}
+
+let opened = [];
+chrome.tabs.onCreated.addListener(async (tab) => {
+  if (tab.openerTabId === undefined) return;
+  const opener = await chrome.tabs.get(tab.openerTabId).catch(() => null);
+  if (!acting || !opener || opener.id !== acting || !(await inScope(opener))) return;
+  const s = await state();
+  if (!s.handed.includes(tab.id)) s.handed.push(tab.id);
+  await save();
+  opened.push(tab.id);
+});
+chrome.tabs.onRemoved.addListener(async (id) => {
+  const s = await state();
+  s.handed = s.handed.filter((t) => t !== id);
+  delete s.next[id];
+  await save();
+});
+chrome.tabGroups.onRemoved.addListener(async (g) => {
+  const s = await state();
+  if (s.group === g.id) { s.group = null; await save(); }
+});
+
+// ---- approvals
+
+const asks = new Map();
+
+function ask(question) {
+  const id = crypto.randomUUID();
+  return new Promise((done) => {
+    const finish = (answer) => {
+      const a = asks.get(id);
+      if (!a) return;
+      asks.delete(id);
+      clearTimeout(a.timer);
+      if (a.window) chrome.windows.remove(a.window).catch(() => {});
+      done(answer);
+    };
+    asks.set(id, { question, finish, timer: setTimeout(() => finish('no'), APPROVAL_MS) });
+    chrome.windows
+      .create({ url: `approve.html?id=${id}`, type: 'popup', width: 440, height: 330, focused: true })
+      .then((w) => { const a = asks.get(id); if (a) a.window = w.id; }, () => finish('no'));
+  });
+}
+chrome.windows.onRemoved.addListener((id) => {
+  for (const a of asks.values()) if (a.window === id) a.finish('no');
+});
+
+async function allowSite(url) {
+  const origin = webOrigin(url);
+  if (!origin) throw new Error('only http and https pages can be used');
+  const s = await state();
+  if (s.sites.includes(origin) || (await alwaysSites()).includes(origin)) return;
+  const answer = await ask({ kind: 'site', origin });
+  if (answer === 'session') { s.sites.push(origin); await save(); }
+  else if (answer === 'always') await chrome.storage.local.set({ sites: [...(await alwaysSites()), origin] });
+  else throw new Error(`the user did not allow ${origin}; do not retry unless they ask`);
+}
+
+async function allowAction(origin, what, reason) {
+  if ((await ask({ kind: 'action', origin, what, reason })) !== 'once') {
+    throw new Error(`the user did not allow this: ${what}; do not retry unless they ask`);
+  }
+}
+
+// ---- page access
+
+async function inject(tabId) {
+  await chrome.scripting.executeScript({ target: { tabId }, files: ['snapshot.js', 'page.js'] });
+}
+
+/** Calls `fn` of page.js in the tab, with its error as ours. */
+async function page(tabId, fn, ...args) {
+  await inject(tabId);
+  const [{ result }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: async (name, a) => {
+      const origin = location.origin;
+      try { return { origin, value: await globalThis.__turbidPage[name](...a) }; }
+      catch (e) { return { origin, error: e.message }; }
+    },
+    args: [fn, args],
+  });
+  if (!result) throw new Error('the page went away');
+  // The tab may have moved to another site since it was checked. `quiet` tells nothing of the page.
+  if (fn !== 'quiet') await allowSite(result.origin);
+  if (result.error) throw new Error(result.error);
+  return result.value;
+}
+
+/** The tab, once it is in scope and its site is approved. */
+async function ready(tabId) {
+  const tab = await scopedTab(tabId);
+  await allowSite(tab.url || tab.pendingUrl);
+  return tab;
+}
+
+async function snapshot(tabId) {
+  const tab = await ready(tabId);
+  await inject(tabId);
+  const s = await state();
+  const [{ result }] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: (n) => { globalThis.__turbidNavigate.startAt(n); return globalThis.__turbidNavigate.collect(); },
+    args: [s.next[tabId] ?? 1],
+  });
+  if (!result) throw new Error('the page could not be read');
+  // The page may have moved on after the check above.
+  if (webOrigin(result.url) !== webOrigin(tab.url)) return snapshot(tabId);
+  s.next[tabId] = result.next;
+  await save();
+  return result;
+}
+
+/** Waits until the tab has loaded and its page stops changing, or gives up waiting. */
+async function settle(tabId) {
+  const end = Date.now() + SETTLE_MS;
+  await sleep(80);
+  while (Date.now() < end) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return;
+    if (tab.status === 'loading') { await sleep(100); continue; }
+    // Reading nothing yet, so no approval is needed to wait.
+    const calm = await page(tabId, 'quiet', 200, 1500).catch(() => false);
+    if (calm && (await chrome.tabs.get(tabId).catch(() => null))?.status !== 'loading') return;
+    await sleep(100);
+  }
+}
+
+// ---- real input through the debugger
+
+const attached = new Map();
+let notes = [];
+let acting = null;
+
+async function debug(tabId, method, params = {}) {
+  if (!attached.has(tabId)) {
+    await chrome.debugger.attach({ tabId }, '1.3');
+    attached.set(tabId, null);
+    await chrome.debugger.sendCommand({ tabId }, 'Page.enable');
+    await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+  }
+  clearTimeout(attached.get(tabId));
+  attached.set(tabId, setTimeout(() => {
+    attached.delete(tabId);
+    chrome.debugger.detach({ tabId }).catch(() => {});
+  }, DETACH_MS));
+  return chrome.debugger.sendCommand({ tabId }, method, params);
+}
+chrome.debugger.onDetach.addListener(async ({ tabId }, reason) => {
+  clearTimeout(attached.get(tabId));
+  attached.delete(tabId);
+  if (reason === 'canceled_by_user') {
+    const s = await state();
+    s.stopped = true;
+    await save();
+  }
+});
+chrome.debugger.onEvent.addListener(async ({ tabId }, method, p) => {
+  if (method !== 'Page.javascriptDialogOpening') return;
+  const text = `${p.type} dialog: "${p.message.slice(0, 200)}"`;
+  let accept = p.type === 'alert';
+  if (!accept) {
+    const what = p.type === 'beforeunload' ? 'leave the page and lose unsaved changes' : `answer OK to "${p.message.slice(0, 200)}"`;
+    accept = (await ask({ kind: 'action', origin: webOrigin(p.url), what, reason: 'the page asks' })) === 'once';
+  }
+  notes.push(`${text} ${accept ? 'accepted' : 'dismissed'}`);
+  await chrome.debugger.sendCommand({ tabId }, 'Page.handleJavaScriptDialog', { accept }).catch(() => {});
+});
+
+const KEYS = {
+  Enter: ['Enter', 13, '\r'], Tab: ['Tab', 9], Escape: ['Escape', 27], Backspace: ['Backspace', 8],
+  Delete: ['Delete', 46], Space: ['Space', 32, ' '], ArrowUp: ['ArrowUp', 38], ArrowDown: ['ArrowDown', 40],
+  ArrowLeft: ['ArrowLeft', 37], ArrowRight: ['ArrowRight', 39], Home: ['Home', 36], End: ['End', 35],
+  PageUp: ['PageUp', 33], PageDown: ['PageDown', 34],
+};
+const MODIFIERS = { Alt: 1, Ctrl: 2, Control: 2, Meta: 4, Shift: 8 };
+
+function keyEvent(combo) {
+  const parts = combo.length === 1 ? [combo] : combo.split('+');
+  const key = parts.pop();
+  const modifiers = parts.reduce((m, p) => {
+    if (!MODIFIERS[p]) throw new Error(`unknown modifier ${p}`);
+    return m | MODIFIERS[p];
+  }, 0);
+  if (KEYS[key]) {
+    const [code, vk, text] = KEYS[key];
+    return { key: key === 'Space' ? ' ' : key, code, windowsVirtualKeyCode: vk, modifiers, text: modifiers & 7 ? undefined : text };
+  }
+  if ([...key].length !== 1) throw new Error(`unknown key ${key}; use ${Object.keys(KEYS).join(', ')} or one character`);
+  const vk = /[a-z0-9]/i.test(key) ? key.toUpperCase().charCodeAt(0) : 0;
+  return { key, windowsVirtualKeyCode: vk, modifiers, text: modifiers & 7 ? undefined : key };
+}
+
+async function sendKey(tabId, combo) {
+  const e = keyEvent(combo);
+  await debug(tabId, 'Input.dispatchKeyEvent', { type: e.text ? 'keyDown' : 'rawKeyDown', ...e });
+  await debug(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...e, text: undefined });
+}
+
+/** Runs `act`; from here on a failure may come after an effect. */
+async function effect(act) {
+  try { return await act(); } catch (e) { throw new MayHaveRun(e.message); }
+}
+
+async function click(tabId, ref) {
+  const facts = await page(tabId, 'facts', ref);
+  if (facts.disabled) throw new Error(`e${ref} is disabled`);
+  const target = facts.role === 'link' && webOrigin(facts.href);
+  if (target && target !== facts.origin) await allowSite(facts.href);
+  const reason = clickReason(facts);
+  if (reason) await allowAction(facts.origin, `click ${facts.role} "${facts.name}"`, reason);
+  await debug(tabId, 'Page.enable');
+  await scopedTab(tabId);
+  const at = await page(tabId, 'point', ref);
+  // The page had time to change while the user was reading.
+  if (!sameTarget(facts, await page(tabId, 'facts', ref))) throw new Error(`e${ref} changed before the click; look again`);
+  const mouse = { ...at, button: 'left', clickCount: 1 };
+  await debug(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
+  await effect(async () => {
+    await debug(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse });
+    await debug(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
+  });
+}
+
+async function press(tabId, combo) {
+  keyEvent(combo);
+  const facts = await page(tabId, 'activeFacts');
+  if (facts.blocked && typesText(combo)) throw new Error('a password or card field has the focus; ask the user to fill it in');
+  const reason = keyReason(combo, facts);
+  if (reason) {
+    await allowAction(facts.origin, `press ${combo} in ${facts.role} "${facts.name}"`, reason);
+    await scopedTab(tabId);
+    if (!sameTarget(facts, await page(tabId, 'activeFacts'))) throw new Error('the focus moved before the key; look again');
+  }
+  await effect(() => sendKey(tabId, combo));
+}
+
+async function fill(tabId, ref, text) {
+  await debug(tabId, 'Page.enable');
+  const done = await page(tabId, 'prepareFill', ref, text);
+  if (done) return;
+  await effect(() => (text ? debug(tabId, 'Input.insertText', { text }) : sendKey(tabId, 'Backspace')));
+}
+
+async function shot(tabId, ref) {
+  const clip = ref ? await page(tabId, 'box', ref) : null;
+  await page(tabId, 'maskSecrets', true);
+  try {
+    const { cssVisualViewport: v } = await debug(tabId, 'Page.getLayoutMetrics');
+    const area = clip ?? { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight };
+    const scale = Math.min(1, SHOT_WIDTH / Math.max(area.width, area.height, 1));
+    const { data } = await debug(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 60, clip: { ...area, scale } });
+    // Not handed on if the tab moved to another site meanwhile.
+    await ready(tabId);
+    return data;
+  } finally {
+    await page(tabId, 'maskSecrets', false).catch(() => {});
+  }
+}
+
+// ---- requests from the daemon
+
+async function run(m) {
+  const s = await state();
+  if (s.stopped) throw new Error('the user stopped Turbid Navigate; they can resume it from the extension');
+  notes = [];
+  opened = [];
+
+  if (m.op === 'tabs') {
+    const tabs = [];
+    for (const t of await chrome.tabs.query({})) {
+      if (!(await inScope(t))) continue;
+      const known = s.sites.concat(await alwaysSites()).includes(webOrigin(t.url));
+      tabs.push({ id: t.id, title: known ? t.title : '(site not approved yet)', url: webOrigin(t.url) ?? '' });
+    }
+    return { tabs };
+  }
+
+  let tabId = m.tab;
+  if (m.op === 'open') {
+    if (tabId !== undefined && tabId !== null) await scopedTab(tabId);
+    await allowSite(m.url);
+    if (tabId === undefined || tabId === null) tabId = await newTab(m.url);
+    else await effect(() => chrome.tabs.update(tabId, { url: m.url }));
+    await settle(tabId);
+    return finish(tabId);
+  }
+
+  const tab = await ready(tabId);
+  switch (m.op) {
+    case 'see': return finish(tabId);
+    case 'text': return { tab: tabId, text: await page(tabId, 'text', m.ref ?? null) };
+    case 'find': return { tab: tabId, found: await page(tabId, 'findText', m.text), snap: await snapshot(tabId) };
+    case 'wait': {
+      const end = Date.now() + WAIT_MS;
+      while (Date.now() < end) {
+        await ready(tabId);
+        if (await page(tabId, 'shows', m.text).catch(() => false)) return finish(tabId);
+        await sleep(200);
+      }
+      throw new Error(`"${m.text}" did not show within ${WAIT_MS / 1000} s`);
+    }
+  }
+
+  // What follows needs the tab drawn: bring it to the front of its own window.
+  if (!tab.active) await chrome.tabs.update(tabId, { active: true });
+  acting = tabId;
+  try {
+    switch (m.op) {
+      case 'shot': return { tab: tabId, image: await shot(tabId, m.ref ?? null) };
+      case 'back': await effect(() => chrome.tabs.goBack(tabId)); break;
+      case 'click': await click(tabId, m.ref); break;
+      case 'fill': await fill(tabId, m.ref, m.text); break;
+      case 'select': await page(tabId, 'select', m.ref, m.text); break;
+      case 'press': await press(tabId, m.key); break;
+      case 'scroll': await page(tabId, 'scroll', m.down); break;
+      default: throw new Error(`unknown operation ${m.op}; update the extension`);
+    }
+    await settle(tabId);
+  } finally {
+    acting = null;
+  }
+  return effect(() => finish(tabId));
+}
+
+async function finish(tabId) {
+  const out = { tab: tabId, snap: await snapshot(tabId) };
+  if (notes.length) out.notes = notes;
+  if (opened.length) out.opened = opened;
+  return out;
+}
+
+// ---- the popup and the approval window
+
+chrome.runtime.onMessage.addListener((m, sender, reply) => {
+  if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(''))) return false;
+  (async () => {
+    const s = await state();
+    const a = m.id && asks.get(m.id);
+    if (m.type === 'question') return a?.question ?? null;
+    if (m.type === 'answer') { a?.finish(m.answer); return true; }
+    if (m.type === 'hand') {
+      s.handed = s.handed.filter((t) => t !== m.tab);
+      if (m.on) s.handed.push(m.tab);
+    }
+    if (m.type === 'resume') s.stopped = false;
+    if (m.type === 'stop') s.stopped = true;
+    if (m.type === 'revoke') {
+      s.sites = s.sites.filter((o) => o !== m.origin);
+      await chrome.storage.local.set({ sites: (await alwaysSites()).filter((o) => o !== m.origin) });
+    }
+    await save();
+    if (m.type === 'status') connect();
+    return { bridge, stopped: s.stopped, handed: s.handed, group: s.group, session: s.sites, always: await alwaysSites() };
+  })().then(reply);
+  return true;
+});

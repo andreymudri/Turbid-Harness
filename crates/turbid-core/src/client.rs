@@ -8,8 +8,9 @@ use crate::incident::{Incident, IncidentState};
 use crate::ipc::{ReadHalf, WriteHalf};
 use crate::probe::Scorecard;
 use crate::protocol::{
-    Event, Hello, InferRequest, InferResponse, Inference, Method, PROTOCOL_VERSION, RpcErrorCode,
-    RpcRequest, RpcResponse, ServerMessage, ShadowRun, StatusReport, TraceRecord, WhyReport,
+    BrowseReply, BrowseRequest, Event, Hello, InferRequest, InferResponse, Inference, Method,
+    PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, ServerMessage, ShadowRun,
+    StatusReport, TraceRecord, WhyReport,
 };
 use crate::tuner::Proposal;
 use crate::types::{RequestClass, Target};
@@ -255,6 +256,19 @@ impl ControlClient {
     /// Every stored shadow run, newest first.
     pub async fn shadow_runs(&self) -> anyhow::Result<Vec<ShadowRun>> {
         self.call(Method::ShadowRuns).await
+    }
+    /// Runs steps in the user's browser (see [`Method::Browse`]).
+    pub async fn browse(&self, req: BrowseRequest) -> anyhow::Result<BrowseReply> {
+        self.call_long(Method::Browse(req)).await
+    }
+    /// A connection that carries the browser extension's messages from here on.
+    pub async fn attach_browser(&self) -> anyhow::Result<(Lines<BufReader<ReadHalf>>, WriteHalf)> {
+        let mut conn = self.open().await?;
+        let id = self.send(&mut conn, Method::BrowserAttach).await?;
+        tokio::time::timeout(self.reply_timeout, self.wait_for(&mut conn, id))
+            .await
+            .map_err(|_| self.silent(self.reply_timeout))??;
+        Ok((conn.lines, conn.writer))
     }
     /// Lets the proxy accept `token` (as `authorization: Bearer` or `x-api-key`). Only its
     /// sha256 is sent; the daemon keeps it in memory.

@@ -250,6 +250,7 @@ fn add_dir_restarts_on_the_same_route_and_session_and_sticks() {
             resume: Some("sess-1".into()),
             add_dirs: vec!["../shared".into()],
             fork: false,
+            auto: false,
         }
     );
     attach(&mut s, "local:qwen");

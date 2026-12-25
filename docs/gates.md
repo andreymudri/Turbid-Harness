@@ -194,7 +194,11 @@ exits 1 on a block. Use it in CI or a pre-push hook:
 ```sh
 turbid gates check                  # against HEAD
 turbid gates check --base origin/main --task .turbid/task.toml
+turbid gates check --strict         # also fail when the checks could not run
 ```
+
+`--strict` fails when a check or test command is not installed, when a language the diff touches
+has neither, or when another gates run held the lock. Missing linters are only listed.
 
 It has no session: no review and no block counting. Findings are compared only when a cached
 baseline of the base tree exists, for example from a session that started on it.

@@ -1203,7 +1203,7 @@ fn fold_line(blocks: &[Block], selected: bool, width: usize, theme: &ChatTheme) 
     }
 }
 
-fn result_text(content: &Value) -> String {
+pub(crate) fn result_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(items) => items

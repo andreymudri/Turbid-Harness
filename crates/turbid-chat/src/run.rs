@@ -48,6 +48,8 @@ pub struct RelaunchRequest {
     pub add_dirs: Vec<String>,
     /// `/fork`: resume `resume` into a new session (`--fork-session`).
     pub fork: bool,
+    /// Start Claude Code for auto mode.
+    pub auto: bool,
 }
 
 /// What must happen when a launch is over (withdraw the proxy token, stop supervising).
@@ -93,6 +95,8 @@ pub struct ChatOptions {
     pub keys: std::collections::BTreeMap<String, String>,
     /// The quality gates are on (`turbid run --gates` or `features.quality_gates`).
     pub gates: bool,
+    /// What auto mode needs, or why this chat has none.
+    pub auto: Result<crate::state::AutoOptions, String>,
 }
 
 /// Minimum time between two frames.
@@ -464,6 +468,40 @@ enum OpenPlan {
     Url(String),
     File(PathBuf, Option<u32>),
     Missing(String),
+}
+
+/// Writes an auto mode run's report, with its commits, outside the repository.
+fn write_report(o: &crate::state::AutoOptions, mut markdown: String) -> anyhow::Result<PathBuf> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&o.worktree)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map_or_else(
+                || "(git could not say)".to_owned(),
+                |out| String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            )
+    };
+    let or_none = |s: String| if s.is_empty() { "none".to_owned() } else { s };
+    let commits = git(&["log", "--oneline", &format!("{}..HEAD", o.base)]);
+    let left = git(&["status", "--short"]);
+    markdown.push_str(&format!(
+        "\n## Commits\n\n```\n{}\n```\n\n## Not committed\n\n```\n{}\n```\n\nWorktree: {}\n",
+        or_none(commits),
+        or_none(left),
+        o.worktree.display()
+    ));
+    turbid_core::fsutil::create_private_dir(&o.reports)?;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let name = o.branch.replace(['/', '\\'], "-");
+    let path = o.reports.join(format!("{name}-{ms}.md"));
+    crate::parity::write_new_private(&path, markdown.as_bytes())?;
+    Ok(path)
 }
 
 /// Writes `.turbid/task.toml` at the top of the git repo holding `cwd` (where the gate hooks
@@ -907,6 +945,12 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     state.local_only = opts.local_only;
     state.local_context = opts.local_context;
     state.gates = opts.gates;
+    if opts.initial.auto {
+        state.auto = crate::state::Auto::starting(opts.auto.clone());
+        state.status.permission_mode = crate::state::AUTO.to_owned();
+    } else {
+        state.auto = crate::state::Auto::new(opts.auto.clone());
+    }
     state.local_budget = crate::local::budget_chars(opts.local_context);
     // With no local backend the automatic recap could only fail: it stays off.
     state.recap_after_ms = opts
@@ -1091,7 +1135,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                 _ = job.tstp.recv() => effects = vec![Effect::Suspend],
                 _ = job.int.recv() => quit = true,
                 () = tokio::time::sleep(wait) => {
-                    update(&mut state, Msg::Tick(now()));
+                    effects = update(&mut state, Msg::Tick(now()));
                     dirty = dirty || state.animating();
                 },
             }
@@ -1331,6 +1375,17 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                         };
                         effects_after.extend(update(&mut state, m));
                         dirty = true;
+                    }
+                    Effect::AutoReport { options, markdown } => {
+                        let tx = aux_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = tx.send(match write_report(&options, markdown) {
+                                Ok(p) => Msg::Info(format!("Auto mode report: {}", p.display())),
+                                Err(e) => Msg::Notice(format!(
+                                    "The auto mode report could not be written: {e}"
+                                )),
+                            });
+                        });
                     }
                     Effect::LoadHooks => {
                         let read = |p: PathBuf| {

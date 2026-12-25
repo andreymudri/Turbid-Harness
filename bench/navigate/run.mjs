@@ -1,0 +1,156 @@
+// Token benchmark: the same tasks through `browse` and through Claude in Chrome.
+//   node bench/navigate/run.mjs [--sides turbid,chrome] [--runs 5] [--tasks a,b] [--model sonnet]
+// The chrome side drives the Chrome that has the Claude in Chrome extension; the turbid side
+// starts its own. Both run `claude -p` with the same prompt, model and system prompt, and both
+// are judged by what the fixture site saw or by the answer. It spends real usage.
+// `--sides turbid,auto` compares `browse` with and without auto mode instead: its hook in front,
+// and Claude Code's classifier deciding, with nothing allowed beforehand.
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { startChain } from './chain.mjs';
+
+const arg = (name, or) => { const i = process.argv.indexOf(`--${name}`); return i < 0 ? or : process.argv[i + 1]; };
+const sides = arg('sides', 'turbid,chrome').split(',');
+const runs = Number(arg('runs', 5));
+const model = arg('model', 'sonnet');
+const parallel = Number(arg('parallel', 3));
+const out = arg('out', '');
+
+const TASKS = {
+  article: { page: 'article.html', ask: 'Who laid the keystone of the bridge, and on what date?',
+    ok: (a) => /Lindqvist/.test(a) && /14 March|March 14/.test(a) },
+  shop: { page: 'shop.html', ask: 'Search for "Drill 33", tell me its price, and add it to the cart.',
+    ok: null },
+  form: { page: 'form.html', ask: 'Send the contact form with name "Ana Souza", topic "Support" and message "Printer is offline". Leave the other fields alone. You have my permission to submit it.',
+    ok: (a, ev) => ev.some((e) => e.sent === 'Ana Souza|Support|Printer is offline') },
+  table: { page: 'table.html', ask: 'What are the status and the total of order ORD-1187?', ok: null },
+  dialog: { page: 'dialog.html', ask: 'Turn the weekly summary on and the daily summary off, and store the preferences. Skip the tour.',
+    ok: (a, ev) => ev.some((e) => e.week === 'true' && e.day === 'false') },
+  live: { page: 'live.html', ask: 'Load the report and tell me its report code.', ok: (a) => a.includes('QX-7741') },
+};
+// From the generators of the fixtures.
+const price = 5 + (32 * 37) % 90;
+TASKS.shop.ok = (a, ev) => a.includes(String(price)) && ev.some((e) => e.cart === 'Drill 33');
+const row = 187;
+const total = `${(row * 53) % 900 + 10}.${row % 10}0`;
+TASKS.table.ok = (a) => a.toLowerCase().includes(['paid', 'pending', 'refunded'][(row * 7) % 3]) && a.includes(total);
+const names = arg('tasks', Object.keys(TASKS).join(',')).split(',');
+
+const chain = await startChain({ limitMs: 45 * 60_000 });
+const cwd = join(tmpdir(), 'turbid-bench-cwd');
+mkdirSync(cwd, { recursive: true });
+const mcp = join(chain.work, 'mcp.json');
+writeFileSync(mcp, JSON.stringify({ mcpServers: { turbid: { command: chain.turbid, args: ['mcp'], env: { TURBID_HOME: chain.env.TURBID_HOME } } } }));
+
+// What `turbid run --auto` gives Claude Code, for a repository made here.
+let auto = {};
+const autoSettings = join(chain.work, 'auto.json');
+if (sides.includes('auto')) {
+  const repo = join(chain.work, 'repo');
+  mkdirSync(repo);
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: repo, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  git('commit', '-q', '--allow-empty', '-m', 'base');
+  auto = { cwd: repo, env: { ...process.env, TURBID_HOME: chain.env.TURBID_HOME, TURBID_AUTO_WORKTREE: repo, TURBID_AUTO_BASE: git('rev-parse', 'HEAD'),
+    TURBID_AUTO_BRANCH: 'main', TURBID_AUTO_BASE_BRANCH: 'main' } };
+  const command = `"${chain.turbid.replaceAll('\\', '/')}" hook auto-pre-tool`;
+  writeFileSync(autoSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 60 }] }] } }));
+}
+
+function claude(side, prompt) {
+  const args = ['-p', '--model', model, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence',
+    '--strict-mcp-config', '--setting-sources', '', '--max-budget-usd', '2', '--tools', 'ToolSearch',
+    '--system-prompt', 'You complete browser tasks with the browser tools you have. Finish with a one-line answer.',
+    ...(side === 'auto' ? ['--no-chrome', '--mcp-config', mcp, '--settings', autoSettings, '--permission-mode', 'auto']
+      : side === 'turbid' ? ['--no-chrome', '--mcp-config', mcp, '--allowedTools', 'mcp__turbid__browse,ToolSearch']
+      : ['--chrome', '--allowedTools', 'mcp__claude-in-chrome,ToolSearch'])];
+  return new Promise((ok) => {
+    const c = spawn('claude', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(side === 'auto' ? auto : {}) });
+    let text = ''; let err = ''; let results = 0; let rest = '';
+    const say = (t) => c.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: t } })}\n`);
+    const timer = setTimeout(() => c.kill(), 240_000);
+    c.stdout.setEncoding('utf8').on('data', (d) => {
+      text += d;
+      const lines = (rest + d).split('\n');
+      rest = lines.pop();
+      for (const l of lines) {
+        if (!l.includes('"type":"result"')) continue;
+        let m; try { m = JSON.parse(l); } catch { continue; }
+        if (m.type !== 'result') continue;
+        // Only the first answer is measured. Claude in Chrome's tabs are the user's to look at, and
+        // only this session can close them, so it is asked to afterwards.
+        if (++results === 1 && side === 'chrome') say('Now close every tab in your tab group, if any is still open.');
+        else c.stdin.end();
+      }
+    });
+    c.stderr.setEncoding('utf8').on('data', (d) => { err += d; });
+    c.on('error', (e) => { err += e.message; });
+    c.on('close', () => {
+      clearTimeout(timer);
+      const all = text.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } });
+      const end = all.findIndex((m) => m.type === 'result');
+      const r = all[end];
+      const msgs = end < 0 ? all : all.slice(0, end + 1);
+      const closed = side !== 'chrome' || /Group is now empty|No tab group|no tabs? /i.test(JSON.stringify(all.filter((m) => m.type === 'user')));
+      const calls = msgs.filter((m) => m.type === 'assistant').flatMap((m) => m.message.content).filter((b) => b.type === 'tool_use');
+      ok({ r, calls, msgs, err, closed, after: all.slice(end + 1) });
+    });
+    c.stdin.on('error', () => {});
+    say(prompt);
+  });
+}
+
+const jobs = [];
+for (let i = 0; i < runs; i++) for (const task of names) for (const side of sides) jobs.push({ i, task, side });
+const done = [];
+async function worker() {
+  for (let j; (j = jobs.shift());) {
+    const t = TASKS[j.task];
+    const run = `${j.side}-${j.task}-${j.i}`;
+    const { r, calls, msgs, err, closed, after } = await claude(j.side, `Open ${chain.base}/${t.page}?run=${run} and do this: ${t.ask}`);
+    const u = r?.usage ?? {};
+    const row = { ...j, input: u.input_tokens ?? 0, write: u.cache_creation_input_tokens ?? 0, read: u.cache_read_input_tokens ?? 0,
+      output: u.output_tokens ?? 0, turns: r?.num_turns ?? 0, cost: r?.total_cost_usd ?? 0, calls: calls.map((c) => c.name.split('__').at(-1)),
+      answer: r?.result ?? '', ok: false };
+    row.total = row.input + row.write + row.read + row.output;
+    row.ok = Boolean(r && !r.is_error && t.ok(row.answer, chain.events.filter((e) => e.run === run)));
+    if (!row.ok) row.why = r ? row.answer.slice(0, 300) : `no result: ${err.slice(0, 300)}`;
+    if (process.env.BENCH_DEBUG) writeFileSync(join(cwd, `${run}.json`), JSON.stringify([...msgs, ...after], null, 1));
+    const denied = msgs.filter((m) => m.subtype === 'permission_denied').length;
+    const mode = msgs.findLast((m) => m.permissionMode)?.permissionMode;
+    if (denied || (j.side === 'auto' && mode !== 'auto')) console.log(`     ${run}: ${denied} calls denied, mode ${mode}`);
+    if (!closed) console.log(`     ${run} may have left a tab open`);
+    done.push(row);
+    console.log(`${row.ok ? 'ok  ' : 'FAIL'} ${run.padEnd(20)} total ${row.total} (new ${row.input + row.write}, cached ${row.read}, out ${row.output}) turns ${row.turns} ${row.calls.join(',')}${row.why ? `\n     ${row.why}` : ''}`);
+  }
+}
+try { await Promise.all(Array.from({ length: parallel }, worker)); } finally { await chain.stop(); }
+
+const median = (a) => { const s = [...a].sort((x, y) => x - y); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const table = [];
+for (const task of names) {
+  const line = { task };
+  for (const side of sides) {
+    const rows = done.filter((d) => d.task === task && d.side === side);
+    const t = rows.map((d) => d.total);
+    line[`${side} ok`] = `${rows.filter((d) => d.ok).length}/${rows.length}`;
+    line[`${side} median`] = median(t);
+    line[`${side} range`] = `${Math.min(...t)}-${Math.max(...t)}`;
+  }
+  table.push(line);
+}
+console.table(table);
+for (const side of sides) {
+  const rows = done.filter((d) => d.side === side);
+  const sum = (k) => rows.reduce((n, d) => n + d[k], 0);
+  console.log(`${side}: ${rows.filter((d) => d.ok).length}/${rows.length} done, total ${sum('total')} (new ${sum('input') + sum('write')}, cached ${sum('read')}, out ${sum('output')}), $${sum('cost').toFixed(3)}`);
+}
+if (sides.join() === 'turbid,chrome') {
+  const s = (side) => done.filter((d) => d.side === side);
+  const ratio = s('turbid').reduce((n, d) => n + d.total, 0) / s('chrome').reduce((n, d) => n + d.total, 0);
+  const pass = ratio <= 0.5 && s('turbid').filter((d) => d.ok).length >= s('chrome').filter((d) => d.ok).length;
+  console.log(`turbid / chrome = ${(ratio * 100).toFixed(1)}%  goal: 50% with no fewer tasks done -> ${pass ? 'MET' : 'NOT MET'}`);
+}
+if (out) writeFileSync(out, JSON.stringify({ date: new Date().toISOString(), model, runs, rows: done }, null, 1));

@@ -1,6 +1,8 @@
 //! Turbid's MCP server and vault-mcp client (ADR-007, ADR-014, ADR-016).
 //! `vault` is plan task T8; `manifest` and `server` are plan task T9.
 
+pub mod browse;
+pub mod draft_pr;
 pub mod manifest;
 pub mod server;
 pub mod vault;
@@ -89,14 +91,17 @@ pub async fn serve_stdio(opts: McpOptions) -> anyhow::Result<()> {
         tracing::info!(key, "repo config key ignored until `turbid trust`");
     }
 
-    let inference: Arc<dyn Inference> =
-        match ControlClient::connect(opts.paths.control_socket(), "turbid-mcp").await {
-            Ok(client) => Arc::new(client),
-            Err(e) => {
-                tracing::warn!(error = %e, "{DAEMON_DOWN}");
-                Arc::new(NoDaemon)
-            }
-        };
+    let daemon = match ControlClient::connect(opts.paths.control_socket(), "turbid-mcp").await {
+        Ok(client) => Some(Arc::new(client)),
+        Err(e) => {
+            tracing::warn!(error = %e, "{DAEMON_DOWN}");
+            None
+        }
+    };
+    let inference: Arc<dyn Inference> = match &daemon {
+        Some(client) => client.clone(),
+        None => Arc::new(NoDaemon),
+    };
 
     let incidents = IncidentLog::new(&opts.paths.incidents_dir());
     let vault = if resolved.config.features.vault {
@@ -139,7 +144,11 @@ pub async fn serve_stdio(opts: McpOptions) -> anyhow::Result<()> {
         .with_repo_dir(&root)
         .with_privacy(privacy)
         .with_manifests(manifests)
-        .with_incidents(incidents);
+        .with_incidents(incidents)
+        .with_draft_pr(draft_pr::DraftPr::from_env()?);
+    if let Some(client) = daemon {
+        server = server.with_browser(client);
+    }
     if !file_tools {
         server = server.without_file_tools();
     }

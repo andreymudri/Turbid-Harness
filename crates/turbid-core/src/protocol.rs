@@ -98,6 +98,33 @@ pub enum Method {
     },
     /// -> `Vec<ShadowRun>`, newest first
     ShadowRuns,
+    /// -> [`BrowseReply`]; runs steps in the browser Turbid Navigate is connected to
+    Browse(BrowseRequest),
+    /// -> `()`; then the connection carries the browser extension's own messages, one JSON
+    /// object per line each way, until it closes
+    BrowserAttach,
+}
+
+/// One `browse` call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowseRequest {
+    /// Who asks: each client has its own current tab and gets differences against what it saw.
+    pub client: String,
+    pub steps: Vec<String>,
+    /// The client's last tab when `None`; 0 for a new one.
+    #[serde(default)]
+    pub tab: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowseReply {
+    pub text: String,
+    /// The page the client's tab ended on, when the steps looked at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Screenshots: base64 JPEG.
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 // `Event::Trace` (a 360-byte `TraceRecord`) outweighs a response; a message lives for one
