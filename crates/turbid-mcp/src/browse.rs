@@ -25,6 +25,7 @@ pub const DESCRIPTION: &str = "Use the user's Chrome. Steps run in order and sto
 failure, so batch what you can predict.\n\
 open <url> | back | click T | fill T 'text' | select T 'option' | press <key> | scroll up|down | \
 wait 'text' | find 'text' | read [T] | see | shot [T] | tabs\n\
+`help mouse|files|dev|record|device` tells more steps: drag, upload, console, js, GIF, phone.\n\
 T is a ref (e5) or a quoted visible name ('Sign in'). Actions answer with what changed: + new, \
 ~ changed, - gone. They list controls, headings and alerts only: read or find gives other text, \
 such as a price. see lists the page again; shot is an image, use it only for what text cannot \

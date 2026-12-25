@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt as _, BufReader, Lines};
 use tokio::sync::{mpsc, oneshot};
 use turbid_core::ipc::{ReadHalf, WriteHalf};
-use turbid_core::navigate::{READ_BUDGET, Snapshot, Step, Target, cut, parse_steps};
+use turbid_core::navigate::{
+    Area, Files, READ_BUDGET, Record, Snapshot, Step, Target, cut, help, parse_steps,
+};
 use turbid_core::protocol::{BrowseReply, BrowseRequest};
 
 use crate::state::lock;
@@ -147,6 +149,9 @@ struct Batch {
     out: Vec<String>,
     notes: Vec<String>,
     images: Vec<String>,
+    /// Turbid's own words, so outside the page's tags.
+    help: Vec<String>,
+    closed: Option<i64>,
 }
 
 impl Hub {
@@ -214,6 +219,21 @@ impl Hub {
 
     pub async fn browse(&self, req: BrowseRequest) -> Result<BrowseReply, String> {
         let steps = parse_steps(&req.steps)?;
+        // Asked before a browser is connected as much as after.
+        let topics: Option<Vec<String>> = steps
+            .iter()
+            .map(|s| match s {
+                Step::Help(t) => Some(help(t.as_deref())),
+                _ => None,
+            })
+            .collect();
+        if let Some(topics) = topics {
+            return Ok(BrowseReply {
+                text: topics.join("\n"),
+                url: None,
+                images: Vec::new(),
+            });
+        }
         let link = lock(&self.link).clone().ok_or(NOT_CONNECTED)?;
         let _turn = self.batch.lock().await;
         let known = lock(&self.clients).tab.get(&req.client).copied();
@@ -284,6 +304,9 @@ impl Hub {
                 );
             }
         }
+        for h in &b.help {
+            let _ = write!(head, "{}{h}", if head.is_empty() { "" } else { "\n" });
+        }
         let mut clients = lock(&self.clients);
         if let Some(tab) = b.tab {
             if known != Some(tab) {
@@ -304,6 +327,14 @@ impl Hub {
                 }
                 clients.seen.insert(key, page);
             }
+        } else if let Some(tab) = b.closed {
+            clients.tab.remove(client);
+            clients.seen.remove(&(client.to_owned(), tab));
+            let _ = write!(
+                head,
+                "{}closed tab {tab}",
+                if head.is_empty() { "" } else { "\n" }
+            );
         }
         let mut body = std::mem::take(&mut b.notes);
         body.append(&mut b.out);
@@ -344,19 +375,55 @@ async fn run(link: &Link, b: &mut Batch, step: &Step) -> Result<(), Failure> {
         })
     };
     let mut op = match step {
+        Step::Help(t) => {
+            b.help.push(help(t.as_deref()));
+            return Ok(());
+        }
         Step::Open(url) => json!({"op": "open", "url": url}),
         Step::Tabs => json!({"op": "tabs"}),
         Step::Back => json!({"op": "back"}),
+        Step::Forward => json!({"op": "forward"}),
         Step::See => json!({"op": "see"}),
-        Step::Press(key) => json!({"op": "press", "key": key}),
-        Step::Scroll { down } => json!({"op": "scroll", "down": down}),
+        Step::Press(key, times) => json!({"op": "press", "key": key, "times": times}),
+        Step::Type(text) => json!({"op": "type", "text": text}),
+        Step::Scroll { to, times } => json!({"op": "scroll", "to": to, "times": times}),
+        Step::ScrollTo(_) => json!({"op": "scroll", "to": "ref"}),
         Step::Wait(text) => json!({"op": "wait", "text": text}),
+        Step::Pause(s) => json!({"op": "pause", "seconds": s}),
         Step::Find(text) => json!({"op": "find", "text": text}),
-        Step::Click(_) => json!({"op": "click"}),
+        Step::Click(_, c) => {
+            json!({"op": "click", "right": c.right, "count": c.count.max(1), "with": c.with})
+        }
+        Step::Hover(_) => json!({"op": "hover"}),
+        Step::Drag(..) => json!({"op": "drag"}),
         Step::Fill(_, text) => json!({"op": "fill", "text": text}),
         Step::Select(_, text) => json!({"op": "select", "text": text}),
         Step::Read(_) => json!({"op": "text"}),
+        Step::Shot(Some(Area::Region(r))) => json!({"op": "shot", "region": r}),
         Step::Shot(_) => json!({"op": "shot"}),
+        Step::Close => json!({"op": "close"}),
+        Step::Window(w, h) => json!({"op": "window", "width": w, "height": h}),
+        Step::Upload { files, drop, .. } => match files {
+            Files::Paths(p) => json!({"op": "upload", "files": p, "drop": drop}),
+            Files::LastShot => json!({"op": "upload", "shot": true, "drop": drop}),
+        },
+        Step::Download(_) => json!({"op": "download"}),
+        Step::Console { text, errors } => {
+            json!({"op": "console", "text": text, "errors": errors})
+        }
+        Step::Network(text) => json!({"op": "network", "text": text}),
+        Step::Response(n) => json!({"op": "response", "n": n}),
+        Step::Js(code) => json!({"op": "js", "code": code}),
+        Step::Phone(size) => json!({"op": "phone", "size": size}),
+        Step::Record(Record::Start) => json!({"op": "record", "on": true}),
+        Step::Record(Record::Stop) => json!({"op": "record", "on": false}),
+        Step::Browsers
+        | Step::Use(_)
+        | Step::SaveShot(_)
+        | Step::Pdf(_)
+        | Step::Record(Record::Save(_)) => {
+            return Err(format!("`{}` is not available yet", step.kind()).into());
+        }
     };
     if !matches!(step, Step::Open(_) | Step::Tabs) {
         need_tab()?;
@@ -364,27 +431,39 @@ async fn run(link: &Link, b: &mut Batch, step: &Step) -> Result<(), Failure> {
     if !matches!(step, Step::Tabs) {
         op["tab"] = json!(tab);
     }
-    let target = match step {
-        Step::Click(t) | Step::Fill(t, _) | Step::Select(t, _) => Some(t),
-        Step::Read(t) | Step::Shot(t) => t.as_ref(),
-        _ => None,
+    let targets: [(&str, Option<&Target>); 2] = match step {
+        Step::Drag(from, to) => [("ref", Some(from)), ("onto", Some(to))],
+        Step::Click(t, _)
+        | Step::Hover(t)
+        | Step::Fill(t, _)
+        | Step::Select(t, _)
+        | Step::ScrollTo(t)
+        | Step::Upload { to: t, .. }
+        | Step::Download(t)
+        | Step::Shot(Some(Area::Of(t))) => [("ref", Some(t)), ("", None)],
+        Step::Read(t) => [("ref", t.as_ref()), ("", None)],
+        _ => [("", None); 2],
     };
-    match target {
-        Some(Target::Ref(r)) => op["ref"] = json!(r),
-        Some(Target::Name(name)) => {
-            if b.page.is_none() {
-                b.page = link
-                    .call(json!({"op": "see", "tab": tab}), false)
-                    .await?
-                    .snap;
+    for (field, target) in targets {
+        match target {
+            Some(Target::Ref(r)) => op[field] = json!(r),
+            // The extension finds the element there.
+            Some(Target::Point(x, y)) => op[field] = json!({"x": x, "y": y}),
+            Some(Target::Name(name)) => {
+                if b.page.is_none() {
+                    b.page = link
+                        .call(json!({"op": "see", "tab": tab}), false)
+                        .await?
+                        .snap;
+                }
+                let page = b
+                    .page
+                    .as_ref()
+                    .ok_or_else(|| "the page could not be read".to_owned())?;
+                op[field] = json!(page.by_name(name)?);
             }
-            let page = b
-                .page
-                .as_ref()
-                .ok_or_else(|| "the page could not be read".to_owned())?;
-            op["ref"] = json!(page.by_name(name)?);
+            None => {}
         }
-        None => {}
     }
 
     let a = link.call(op, step.acts()).await?;
@@ -409,11 +488,27 @@ async fn run(link: &Link, b: &mut Batch, step: &Step) -> Result<(), Failure> {
                     .join("\n")
             });
         }
+        Step::Close => {
+            b.tab = None;
+            b.page = None;
+            b.closed = tab;
+        }
+        Step::Console { .. } | Step::Network(_) | Step::Response(_) | Step::Js(_) => {
+            b.out.push(cut(&a.text.unwrap_or_default(), READ_BUDGET));
+        }
         Step::Read(_) => b.out.push(cut(&a.text.unwrap_or_default(), READ_BUDGET)),
         Step::Shot(_) => b.images.extend(a.image),
         Step::Find(text) => {
             let lines = b.page.as_ref().map(|p| p.find(text)).unwrap_or_default();
-            b.out.push(found(text, &lines, a.found.as_ref()));
+            let none = lines.is_empty() && a.found.as_ref().is_none_or(|f| f.hits.is_empty());
+            let alike = b.page.as_ref().filter(|_| none).map(|p| p.alike(text));
+            b.out.push(match alike {
+                Some(alike) if !alike.is_empty() => format!(
+                    "\"{text}\" is not on the page; closest controls:\n{}",
+                    alike.join("\n")
+                ),
+                _ => found(text, &lines, a.found.as_ref()),
+            });
         }
         Step::See => {
             b.show = true;

@@ -143,6 +143,46 @@ async fn off_or_without_a_browser_it_says_so() {
     let d = daemon(true).await;
     let e = d.browse("a", &["see"], None).await.unwrap_err();
     assert!(e.to_string().contains("no browser is connected"), "{e}");
+    let help = d.browse("a", &["help dev"], None).await.unwrap().text;
+    assert!(help.starts_with("console"), "{help}");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn targets_reach_the_extension_as_refs_or_points() {
+    let d = daemon(true).await;
+    let (seen, _t) = extension(&d, shop).await;
+    let steps = [
+        "open a.test",
+        "drag 'Add' to e2",
+        "rightclick @5,6",
+        "click 'Boom' with ctrl",
+    ];
+    d.text("a", &steps).await;
+    let ops = seen.lock().unwrap().clone();
+    assert_eq!((&ops[1]["ref"], &ops[1]["onto"]), (&json!(1), &json!(2)));
+    assert_eq!(ops[2]["ref"], json!({"x": 5, "y": 6}));
+    assert_eq!(
+        (&ops[2]["right"], &ops[2]["count"]),
+        (&json!(true), &json!(1))
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_tab_is_forgotten_and_help_is_not_page_text() {
+    let d = daemon(true).await;
+    let (_seen, _t) = extension(&d, shop).await;
+    let out = d.text("a", &["open a.test", "help record", "close"]).await;
+    assert!(out.contains("closed tab 7"), "{out}");
+    assert!(
+        out.contains("record start") && !out.contains("<page>"),
+        "{out}"
+    );
+    let next = d.text("a", &["see"]).await;
+    assert!(next.contains("no tab yet"), "{next}");
+    let find = d.text("a", &["open a.test", "find 'add it now'"]).await;
+    assert!(find.contains("closest controls:\ne1 button"), "{find}");
     d.stop().await;
 }
 
