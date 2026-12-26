@@ -1,6 +1,7 @@
-//! `open_draft_pr`: the one way an auto mode run reaches the outside. The model does not push;
-//! it asks for this, and nothing is sent unless every check here passes. Never a merge, never
-//! a force push, never another branch than the run's own.
+//! `open_draft_pr` and `create_issue`: the only ways an auto mode run reaches the outside. The
+//! model does not push or run `gh`; it asks for these, and nothing is sent unless every check
+//! here passes. Never a merge, never a force push, never another branch than the run's own, never
+//! a change to an issue or label that exists.
 
 use anyhow::{Context as _, bail, ensure};
 use serde_json::Value;
@@ -24,6 +25,9 @@ pub const REMOTE_ENV: &str = "TURBID_AUTO_REMOTE";
 const REMOTE: &str = "origin";
 /// For one `git push` or `gh` call; the gates have their own limits.
 const NETWORK_LIMIT: Duration = Duration::from_secs(180);
+
+/// `gh` lists 30 unless told otherwise.
+const LIST_LIMIT: &str = "1000";
 
 /// A program and the arguments that always come first.
 #[derive(Debug, Clone)]
@@ -79,16 +83,7 @@ impl DraftPr {
         local_only: &[String],
     ) -> anyhow::Result<String> {
         let _one = self.busy.lock().await;
-        let title = title.trim();
-        ensure!(
-            !title.is_empty() && !title.contains(['\n', '\r']),
-            "the title must be one line"
-        );
-        for (what, text) in [("title", title), ("body", body)] {
-            if let Some(line) = attribution(text) {
-                bail!("the {what} credits Claude (\"{line}\"); remove that line and call again");
-            }
-        }
+        let title = checked(title, body)?;
         let head = self.commits(local_only).await?;
         let Some(remote) = &self.remote else {
             bail!("this repository has no `{REMOTE}` remote, so the commits stay in the worktree");
@@ -158,6 +153,103 @@ impl DraftPr {
             made.err
         );
         Ok(format!("Draft PR opened: {}\n{gates}", made.out))
+    }
+
+    /// Creates an issue in the run's repository, and the labels it lacks. The answer is for the
+    /// model.
+    pub async fn create_issue(
+        &self,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> anyhow::Result<String> {
+        let _one = self.busy.lock().await;
+        let title = checked(title, body)?;
+        for l in labels {
+            // `gh` splits `--label` at commas, and reads a leading `-` as an option.
+            ensure!(
+                !l.trim().is_empty() && !l.starts_with('-') && !l.contains([',', '"', '\n', '\r']),
+                "the label {l:?} is empty, starts with `-` or has a comma, a quote or a line break"
+            );
+        }
+        let Some(remote) = &self.remote else {
+            bail!("this repository has no `{REMOTE}` remote, so there is nowhere to create issues");
+        };
+        // A call repeated after a timeout must not make a second one.
+        let open = self
+            .gh_list(&[
+                "issue",
+                "list",
+                "--repo",
+                remote,
+                "--state",
+                "open",
+                "--limit",
+                LIST_LIMIT,
+                "--json",
+                "title,url",
+            ])
+            .await?;
+        if let Some(i) = open.iter().find(|i| i["title"] == title) {
+            return Ok(format!(
+                "An issue with this title is already open, so none was created: {}",
+                i["url"].as_str().unwrap_or_default()
+            ));
+        }
+        if !labels.is_empty() {
+            let known = self
+                .gh_list(&[
+                    "label", "list", "--repo", remote, "--limit", LIST_LIMIT, "--json", "name",
+                ])
+                .await?;
+            // GitHub's labels ignore case.
+            let mut known: BTreeSet<String> = known
+                .iter()
+                .filter_map(|l| l["name"].as_str())
+                .map(str::to_lowercase)
+                .collect();
+            for l in labels {
+                if known.insert(l.to_lowercase()) {
+                    let made = self
+                        .gh(&["label", "create", l, "--repo", remote], None)
+                        .await?;
+                    ensure!(
+                        made.ok,
+                        "gh could not create the label {l}, so there is no issue: {}",
+                        made.err
+                    );
+                }
+            }
+        }
+        let mut args = vec![
+            "issue",
+            "create",
+            "--repo",
+            remote,
+            "--title",
+            title,
+            "--body-file",
+            "-",
+        ];
+        for l in labels {
+            args.extend(["--label", l]);
+        }
+        let made = self.gh(&args, Some(body)).await?;
+        ensure!(made.ok, "gh could not create the issue: {}", made.err);
+        Ok(format!("Issue created: {}", made.out))
+    }
+
+    async fn gh_list(&self, args: &[&str]) -> anyhow::Result<Vec<Value>> {
+        let listed = self
+            .gh(args, None)
+            .await
+            .context("gh is needed to create issues")?;
+        ensure!(
+            listed.ok,
+            "gh cannot read this repository, so no issue was created: {}",
+            listed.err
+        );
+        serde_json::from_str(&listed.out).context("gh gave no list")
     }
 
     /// The run's commits, if all of them may leave this machine: the commit they end in.
@@ -355,6 +447,21 @@ fn command(p: &Program) -> std::process::Command {
     let mut c = std::process::Command::new(&p.exe);
     c.args(&p.args);
     c
+}
+
+/// The title, trimmed, if it and the body may be published.
+fn checked<'a>(title: &'a str, body: &str) -> anyhow::Result<&'a str> {
+    let title = title.trim();
+    ensure!(
+        !title.is_empty() && !title.contains(['\n', '\r']),
+        "the title must be one line"
+    );
+    for (what, text) in [("title", title), ("body", body)] {
+        if let Some(line) = attribution(text) {
+            bail!("the {what} credits Claude (\"{line}\"); remove that line and call again");
+        }
+    }
+    Ok(title)
 }
 
 /// The settings of Turbid and of Claude Code, which the run may not change.

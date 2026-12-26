@@ -64,6 +64,8 @@ struct Run {
     said: Vec<(Option<String>, String)>,
     /// What `open_draft_pr` last answered.
     pr: Option<String>,
+    /// The links `create_issue` gave.
+    issues: Vec<String>,
     /// Why Turbid stopped it.
     stopped: Option<String>,
 }
@@ -183,6 +185,7 @@ impl Run {
             questions: Vec::new(),
             said: Vec::new(),
             pr: None,
+            issues: Vec::new(),
             stopped: None,
         }
     }
@@ -304,6 +307,12 @@ pub(super) fn tool_result(
     }
     if tool.ends_with("__open_draft_pr") {
         run(s).pr = Some(text.to_owned());
+    }
+    if tool.ends_with("__create_issue")
+        && !is_error
+        && let Some(url) = text.split_whitespace().find(|w| w.starts_with("https://"))
+    {
+        run(s).issues.push(url.to_owned());
     }
     let run = run(s);
     // Neither a gate's block nor a call Claude Code put off is a call that went through.
@@ -434,6 +443,12 @@ pub(super) fn finish(s: &mut ChatState, why: &str, fx: &mut Vec<Effect>) {
         run.denied.len(),
         link.unwrap_or("none"),
     );
+    if !run.issues.is_empty() {
+        md.push_str("\n## Issues\n\n");
+        for i in &run.issues {
+            md.push_str(&format!("- {i}\n"));
+        }
+    }
     if !run.questions.is_empty() {
         md.push_str("\n## Questions Claude answered itself\n\n");
         for q in &run.questions {
