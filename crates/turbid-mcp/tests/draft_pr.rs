@@ -1,4 +1,4 @@
-//! `open_draft_pr` against a local bare remote, a fake `gh` and fake gates.
+//! `open_draft_pr` and `create_issue` against a local bare remote, a fake `gh` and fake gates.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -55,7 +55,7 @@ impl Env {
             d,
             "gh.sh",
             &format!(
-                "echo \"gh $*\" >> '{log}'; [ -f '{here}/logged-out' ] && echo 'not logged in' >&2 && exit 4\nif [ \"$2\" = list ]; then cat '{here}/open' 2>/dev/null || echo '[]'; else cat > '{here}/body'; echo https://h.example/pull/1; fi"
+                "echo \"gh $*\" >> '{log}'; [ -f '{here}/logged-out' ] && echo 'not logged in' >&2 && exit 4\nif [ \"$1 $2\" = 'label list' ]; then cat '{here}/labels' 2>/dev/null || echo '[]'; elif [ \"$1 $2\" = 'issue list' ]; then cat '{here}/issues' 2>/dev/null || echo '[]'; elif [ \"$1\" = issue ]; then cat > '{here}/body'; echo https://h.example/issues/7; elif [ \"$2\" = list ]; then cat '{here}/open' 2>/dev/null || echo '[]'; else cat > '{here}/body'; echo https://h.example/pull/1; fi"
             ),
         );
         let env = Self {
@@ -244,4 +244,70 @@ async fn refuses_a_branch_that_moved_while_the_gates_ran() {
     )
     .unwrap();
     env.refuses("changed while the gates ran").await;
+}
+
+#[tokio::test]
+async fn creates_an_issue_with_its_labels() {
+    let env = Env::new();
+    // An issue is not about the commits: loose files do not matter.
+    env.write("loose.txt");
+    std::fs::write(env.path("labels"), r#"[{"name":"Bug"}]"#).unwrap();
+    let labels = ["bug".to_owned(), "audit-1".to_owned()];
+    let out = env
+        .run
+        .create_issue("It crashes", "Steps.", &labels)
+        .await
+        .unwrap();
+    assert!(out.contains("https://h.example/issues/7"), "{out}");
+    let log = env.log();
+    let remote = env.run.remote.as_deref().unwrap();
+    assert!(
+        log.contains(&format!("issue create --repo {remote} --title It crashes")),
+        "{log}"
+    );
+    assert!(log.contains("--label bug --label audit-1"), "{log}");
+    // Only the label that was missing.
+    assert_eq!(log.matches("label create").count(), 1, "{log}");
+    assert!(log.contains("label create audit-1"), "{log}");
+    let body = std::fs::read_to_string(env.path("body")).unwrap();
+    assert_eq!(body, "Steps.");
+    assert_eq!(env.pushed(), None);
+}
+
+#[tokio::test]
+async fn an_open_issue_is_not_created_twice() {
+    let env = Env::new();
+    std::fs::write(
+        env.path("issues"),
+        r#"[{"title":"It crashes","url":"https://h.example/issues/3"}]"#,
+    )
+    .unwrap();
+    let out = env.run.create_issue("It crashes", "x", &[]).await.unwrap();
+    assert!(
+        out.contains("already open") && out.contains("/issues/3"),
+        "{out}"
+    );
+    assert!(!env.log().contains("issue create"));
+}
+
+#[tokio::test]
+async fn refuses_an_issue_that_may_not_leave() {
+    let mut env = Env::new();
+    for (title, body, label, why) in [
+        ("a\nb", "x", "bug", "one line"),
+        ("a", "Generated with Claude Code", "bug", "credits Claude"),
+        ("a", "x", "a,b", "label"),
+        ("a", "x", "--force", "label"),
+    ] {
+        let e = env.run.create_issue(title, body, &[label.into()]).await;
+        let e = format!("{:#}", e.unwrap_err());
+        assert!(e.contains(why), "{e}");
+    }
+    std::fs::write(env.path("logged-out"), "").unwrap();
+    let e = env.run.create_issue("a", "x", &[]).await.unwrap_err();
+    assert!(format!("{e:#}").contains("not logged in"), "{e:#}");
+    env.run.remote = None;
+    let e = env.run.create_issue("a", "x", &[]).await.unwrap_err();
+    assert!(format!("{e:#}").contains("no `origin` remote"), "{e:#}");
+    assert!(!env.log().contains("create"), "{}", env.log());
 }

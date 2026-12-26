@@ -648,8 +648,8 @@ impl Launch {
     }
 
     /// Auto mode: its hook in front of every tool, the plain forms of its rules as deny rules in
-    /// case the hook fails, the draft PR tool, and no credit to Claude in commits. Call it after
-    /// [`Launch::apply_gates`].
+    /// case the hook fails, the draft PR and issue tools, and no credit to Claude in commits.
+    /// Call it after [`Launch::apply_gates`].
     fn apply_auto(&mut self, exe: &Path, place: &crate::auto::Place) {
         let command = format!(
             "{} hook auto-pre-tool",
@@ -671,7 +671,7 @@ impl Launch {
             obj.insert(
                 "permissions".to_owned(),
                 json!({
-                    "allow": ["mcp__turbid__open_draft_pr"],
+                    "allow": ["mcp__turbid__open_draft_pr", "mcp__turbid__create_issue"],
                     "deny": crate::auto::deny_rules(),
                 }),
             );
@@ -2463,6 +2463,9 @@ mod chat_launch_tests {
         let deny = settings["permissions"]["deny"].as_array().expect("deny");
         assert!(deny.contains(&json!("Bash(git push:*)")));
         assert!(deny.contains(&json!("EnterPlanMode")));
+        let allow = settings["permissions"]["allow"].as_array().expect("allow");
+        assert!(allow.contains(&json!("mcp__turbid__open_draft_pr")));
+        assert!(allow.contains(&json!("mcp__turbid__create_issue")));
         assert_eq!(settings["attribution"], json!({"commit": "", "pr": ""}));
         let env = &p.launch.mcp["mcpServers"]["turbid"]["env"];
         assert_eq!(env["TURBID_AUTO_BRANCH"], "turbid/x");

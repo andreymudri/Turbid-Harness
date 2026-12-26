@@ -36,8 +36,7 @@ actions, and with nobody there the answer is no after a minute.
 
 ## How it ends
 
-Claude commits on the worktree's branch and calls the `open_draft_pr` tool, the only way out. The
-tool runs `turbid gates check --strict` itself, pushes that one branch without force, and opens the
+Claude commits on the worktree's branch and calls the `open_draft_pr` tool. The tool runs `turbid gates check --strict` itself, pushes that one branch without force, and opens the
 PR as a draft with `gh`. It refuses when:
 
 - files are not committed, or a check fails or could not run;
@@ -47,13 +46,19 @@ PR as a draft with `gh`. It refuses when:
 
 It never merges. Without `gh` or an `origin` remote, the commits stay in the worktree.
 
+When you ask for issues, Claude creates them with the `create_issue` tool, one call each, in the
+repository `origin` points to. It adds the labels you name and creates the missing ones. It returns
+an open issue with the same title instead of making another, and refuses text that credits Claude
+or quotes a `privacy.local_only` file. It cannot edit, close or comment. These two tools are the
+only ways out: `gh` commands that write stay denied.
+
 Turbid stops the run after 3 denied calls in a row, 20 in total, or 8 hours after your last message
 (`[auto]` in [configuration.md](configuration.md#auto)). It also stops when you switch to a local
 model. The mode stays on for your next message; `/clear` and a restart turn it off.
 
 Every run ends with a line in the chat and a report in `<data_dir>/auto/`, readable by you only: why
 it ended, what was denied and by whom, the questions Claude answered itself, what it reported, the
-gates' result, the commits and the PR.
+gates' result, the commits, the issues and the PR.
 
 ## What it does not guarantee
 
@@ -64,4 +69,5 @@ gates' result, the commits and the PR.
 - Claude Code runs a call when a hook fails. Turbid's hook denies on its own errors, is tried before
   the run starts, and is backed by fixed deny rules for the plain commands. If it breaks halfway, a
   push hidden in a script is up to the classifier.
-- A draft PR in a public repository is public at once.
+- A draft PR or an issue in a public repository is public at once. Turbid sets no limit on how many
+  issues a run creates.

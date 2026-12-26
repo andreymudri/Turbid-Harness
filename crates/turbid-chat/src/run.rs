@@ -499,9 +499,18 @@ fn write_report(o: &crate::state::AutoOptions, mut markdown: String) -> anyhow::
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let name = o.branch.replace(['/', '\\'], "-");
-    let path = o.reports.join(format!("{name}-{ms}.md"));
-    crate::parity::write_new_private(&path, markdown.as_bytes())?;
-    Ok(path)
+    let mut path = o.reports.join(format!("{name}-{ms}.md"));
+    let mut n = 1;
+    loop {
+        match crate::parity::write_new_private(&path, markdown.as_bytes()) {
+            // Another run ended in the same millisecond.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => {
+                n += 1;
+                path = o.reports.join(format!("{name}-{ms}-{n}.md"));
+            }
+            done => return Ok(done.map(|()| path)?),
+        }
+    }
 }
 
 /// Writes `.turbid/task.toml` at the top of the git repo holding `cwd` (where the gate hooks
@@ -1733,6 +1742,34 @@ mod tests {
             line.contains("1 task") && line.contains("100% first try"),
             "{line}"
         );
+    }
+
+    /// Short turns can end in the same millisecond, each with a report of its own.
+    #[test]
+    fn reports_written_at_once_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let o = crate::state::AutoOptions {
+            worktree: dir.path().join("gone"),
+            branch: "turbid/x".into(),
+            base: "abc".into(),
+            limits: Default::default(),
+            reports: dir.path().join("auto"),
+        };
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        for _ in 0..20 {
+                            write_report(&o, "# Report\n".into()).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for t in all {
+                t.join().unwrap();
+            }
+        });
+        assert_eq!(std::fs::read_dir(&o.reports).unwrap().count(), 160);
     }
 
     #[test]

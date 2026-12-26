@@ -81,7 +81,7 @@ pub struct TurbidMcp {
     client: String,
     /// Where `browse` saves files, which it may also send.
     saved_files: Option<std::path::PathBuf>,
-    /// Set in an auto mode run, the only place `open_draft_pr` exists.
+    /// Set in an auto mode run, the only place `open_draft_pr` and `create_issue` exist.
     draft_pr: Option<Arc<DraftPr>>,
 }
 
@@ -195,7 +195,7 @@ impl TurbidMcp {
         Ok(out)
     }
 
-    /// Offer `open_draft_pr` for this auto mode run.
+    /// Offer `open_draft_pr` and `create_issue` for this auto mode run.
     pub fn with_draft_pr(mut self, run: Option<DraftPr>) -> Self {
         self.draft_pr = run.map(Arc::new);
         self
@@ -290,6 +290,7 @@ impl TurbidMcp {
         }
         if self.draft_pr.is_some() {
             tools.push(draft_pr_tool());
+            tools.push(issue_tool());
         }
         if !self.agents_on() {
             return tools;
@@ -826,6 +827,36 @@ impl TurbidMcp {
         }
     }
 
+    /// What Claude may not read may not go to GitHub either.
+    fn may_be_published(&self, texts: &[&String]) -> anyhow::Result<()> {
+        for text in texts {
+            anyhow::ensure!(
+                self.screen((*text).clone())? == **text,
+                "the text quotes a file that privacy.local_only keeps on this machine; rewrite it without that"
+            );
+        }
+        Ok(())
+    }
+
+    async fn create_issue(
+        &self,
+        run: &DraftPr,
+        args: &Map<String, Value>,
+    ) -> anyhow::Result<String> {
+        let title = required_str(args, "create_issue", "title")?;
+        let body = required_str(args, "create_issue", "body")?;
+        let labels: Vec<String> = match args.get("labels") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+                anyhow::anyhow!("create_issue needs \"labels\" as a list of strings")
+            })?,
+        };
+        let mut texts = vec![&title, &body];
+        texts.extend(&labels);
+        self.may_be_published(&texts)?;
+        run.create_issue(&title, &body, &labels).await
+    }
+
     async fn open_draft_pr(
         &self,
         run: &DraftPr,
@@ -833,13 +864,7 @@ impl TurbidMcp {
     ) -> anyhow::Result<String> {
         let title = required_str(args, "open_draft_pr", "title")?;
         let body = required_str(args, "open_draft_pr", "body")?;
-        // What Claude may not read may not go into a PR either.
-        for text in [&title, &body] {
-            anyhow::ensure!(
-                self.screen(text.clone())? == *text,
-                "the title or the body quotes a file that privacy.local_only keeps on this machine; rewrite it without that"
-            );
-        }
+        self.may_be_published(&[&title, &body])?;
         let labels = &self.resolved.config.privacy.local_only;
         run.open(&title, &body, labels).await
     }
@@ -851,6 +876,11 @@ impl TurbidMcp {
             "open_draft_pr" => {
                 if let Some(run) = &self.draft_pr {
                     return self.open_draft_pr(run, &args).await;
+                }
+            }
+            "create_issue" => {
+                if let Some(run) = &self.draft_pr {
+                    return self.create_issue(run, &args).await;
                 }
             }
             _ => {}
@@ -1078,6 +1108,24 @@ fn draft_pr_tool() -> Tool {
             "properties": {
                 "title": {"type": "string", "description": "One line."},
                 "body": {"type": "string", "description": "Markdown: what changed and why, how it was checked, and each assumption made because nobody was there to ask. No credit to an AI."}
+            },
+            "required": ["title", "body"]
+        })),
+    )
+}
+
+fn issue_tool() -> Tool {
+    Tool::new(
+        "create_issue",
+        "Create one issue in this repository's GitHub, when the user asked for issues. Labels that \
+         do not exist are created. An open issue with the same title is returned instead of making \
+         another. It is the only way to create issues or labels here.",
+        schema(json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "One line."},
+                "body": {"type": "string", "description": "Markdown. No credit to an AI."},
+                "labels": {"type": "array", "items": {"type": "string"}, "description": "Names of labels."}
             },
             "required": ["title", "body"]
         })),

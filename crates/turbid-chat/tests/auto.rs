@@ -358,6 +358,28 @@ fn the_draft_pr_is_in_the_report() {
     assert!(md.contains("Ended: Claude finished"), "{md}");
 }
 
+#[test]
+fn the_issues_are_in_the_report() {
+    let mut s = running();
+    for (id, text, is_error) in [
+        ("i1", "Issue created: https://h.example/issues/7", false),
+        ("i2", "Issue created: https://h.example/issues/8", false),
+        ("i3", "gh failed: see https://h.example/help", true),
+    ] {
+        call(
+            &mut s,
+            id,
+            "mcp__turbid__create_issue",
+            json!({"title": "t"}),
+        );
+        result(&mut s, id, text, is_error);
+    }
+    let md = report(&end(&mut s)).unwrap();
+    assert!(md.contains("- https://h.example/issues/7\n"), "{md}");
+    assert!(md.contains("- https://h.example/issues/8\n"), "{md}");
+    assert!(!md.contains("h.example/help"), "{md}");
+}
+
 /// A gate's Stop hook sends Claude back to work after a message that ended the turn.
 #[test]
 fn the_report_keeps_every_closing_message_and_question() {

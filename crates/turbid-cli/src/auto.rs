@@ -36,7 +36,10 @@ task, and say in your last message what is left and why.
 - Install only packages the project already declares.
 - Commit your work on the current branch. Never credit an AI in a commit, a title or a body.
 - When the task is done and committed, call the `open_draft_pr` tool. It runs the quality gates, \
-pushes and opens the draft PR; when it refuses, fix what it says. Do not push or use `gh` yourself.";
+pushes and opens the draft PR; when it refuses, fix what it says.
+- When the user asked for GitHub issues, call the `create_issue` tool once for each. It also \
+creates the labels that are missing.
+- Do not push or change anything with `gh` yourself.";
 
 /// The worktree of a run, and what the user's checkout looked like when it was made.
 #[derive(Debug, Clone, PartialEq, Eq)]
