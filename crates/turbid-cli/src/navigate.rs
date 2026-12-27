@@ -18,6 +18,8 @@ use turbid_core::protocol::BrowseRequest;
 /// Fixed by `key` in the extension's manifest.
 const EXTENSION_ORIGIN: &str = "chrome-extension://dkdfafejekchlklaegbmbhieggpaikka/";
 const HOST: &str = "com.turbid.navigate";
+/// What Chrome starts on Windows, next to the host's manifest.
+const LAUNCHER: &str = "turbid-navigate.bat";
 /// Chrome's limits per message: to the host, and from it.
 const MAX_IN: usize = 64 * 1024 * 1024;
 const MAX_OUT: usize = 1024 * 1024;
@@ -76,6 +78,26 @@ fn host_manifest(exe: &Path) -> Value {
     })
 }
 
+/// The program Chrome is told to start for `exe`. On Windows a launcher in `dir`: Chrome starts
+/// the host in the folder of its program, and npm cannot replace a folder a process is in.
+#[cfg(windows)]
+fn host_program(dir: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
+    let exe = exe
+        .to_str()
+        .context("turbid's own path is not valid Unicode")?
+        .replace('%', "%%");
+    let file = dir.join(LAUNCHER);
+    // cmd reads the file in the console's code page; 65001 is UTF-8.
+    let text = format!("@echo off\r\nchcp 65001 >nul\r\n\"{exe}\" %*\r\n");
+    std::fs::write(&file, text).with_context(|| format!("could not write {}", file.display()))?;
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+fn host_program(_dir: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
+    Ok(exe.to_path_buf())
+}
+
 /// Writes the extension's files under `dir` and returns their folder.
 fn write_extension(dir: &Path) -> anyhow::Result<PathBuf> {
     let ext = dir.join("extension");
@@ -91,7 +113,8 @@ fn install(paths: &Paths) -> anyhow::Result<ExitCode> {
     let dir = dir(paths);
     let ext = write_extension(&dir)?;
     let exe = std::env::current_exe().context("could not find turbid's own path")?;
-    let text = serde_json::to_string_pretty(&host_manifest(&exe))?;
+    let program = host_program(&dir, &exe)?;
+    let text = serde_json::to_string_pretty(&host_manifest(&program))?;
     for place in register(&dir, &text)? {
         println!("registered with {place}");
     }
@@ -186,6 +209,7 @@ fn uninstall(paths: &Paths) -> anyhow::Result<ExitCode> {
         let _ = std::fs::remove_file(ext.join(name));
     }
     let _ = std::fs::remove_file(dir.join(format!("{HOST}.json")));
+    let _ = std::fs::remove_file(dir.join(LAUNCHER));
     let _ = std::fs::remove_dir(&ext);
     let _ = std::fs::remove_dir(&dir);
     println!("removed; take the extension out of chrome://extensions too");
@@ -349,6 +373,45 @@ mod tests {
         let m = host_manifest(Path::new("/x/turbid"));
         assert_eq!(m["allowed_origins"], json!([EXTENSION_ORIGIN]));
         assert_eq!(m["name"], HOST);
+    }
+
+    /// Chrome starts the host in the folder of its program, and Windows lets no one move a
+    /// folder a process is in: npm could not update the package while Chrome was connected.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_host_leaves_the_package_movable() {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        // A name cmd could misread: spaces, a percent sign and non-ASCII.
+        let package = tmp.path().join("50% pão & co");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&package).unwrap();
+        let exe = package.join("turbid.exe");
+        let cmd = std::env::var_os("ComSpec").unwrap();
+        std::fs::copy(cmd, &exe).unwrap();
+
+        let program = host_program(&data, &exe).unwrap();
+        let mut host = Command::new(&program)
+            .args(["/d", "/k", "echo", "started"])
+            .current_dir(program.parent().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(host.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        // As `turbid update` does before npm runs.
+        let aside = std::fs::rename(&exe, tmp.path().join("aside.exe"));
+        let moved = std::fs::rename(&package, tmp.path().join("moved"));
+        drop(host.stdin.take());
+        host.wait().unwrap();
+        assert_eq!(line.trim(), "started");
+        aside.unwrap();
+        moved.unwrap();
     }
 
     #[tokio::test]

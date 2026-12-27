@@ -217,11 +217,18 @@ pub async fn run(check: bool) -> anyhow::Result<ExitCode> {
             }
         }
         Ok(s) => {
+            let busy = if cfg!(windows) {
+                " If it says EBUSY, a program is using turbid's folder, usually Chrome through \
+                 Turbid Navigate: turn the extension off in chrome://extensions, run \
+                 `turbid update` again, then `turbid navigate install`, and turn it back on."
+            } else {
+                ""
+            };
             style.line(
                 Mark::Fail,
                 &format!(
                     "`npm install -g {spec}` failed ({s}); see npm's message above. turbid never \
-                     retries with sudo: fix npm's global prefix permissions instead."
+                     retries with sudo: fix npm's global prefix permissions instead.{busy}"
                 ),
             );
             return Ok(ExitCode::FAILURE);

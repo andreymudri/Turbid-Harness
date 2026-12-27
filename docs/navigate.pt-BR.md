@@ -21,6 +21,11 @@ Fica desligado até você ligar.
 O `turbid navigate status` diz se os três passos estão feitos. Depois de um `turbid update`, rode
 o install de novo e recarregue a extensão. O `turbid navigate uninstall` desfaz o passo 1.
 
+No Windows, um install feito pelo turbid 0.9.0 ou anterior impede o npm de atualizar o turbid
+enquanto o Chrome está conectado (`EBUSY`). Desligue a extensão em `chrome://extensions`, rode
+`turbid update` e `turbid navigate install` e ligue-a de novo. Installs feitos por versões
+posteriores não precisam disso.
+
 Para ele poder enviar arquivos, ligue também "Permitir acesso a URLs de arquivo" nos detalhes da
 extensão.
 
