@@ -2889,6 +2889,7 @@ fn update_reports_a_failed_install() {
         .unwrap());
     assert_eq!(out.code(), 1, "{}{}", out.stdout(), out.stderr());
     assert!(out.stdout().contains("never"), "{}", out.stdout());
+    assert_eq!(out.stdout().contains("EBUSY"), cfg!(windows));
     assert!(out.stderr().contains("EACCES"), "{}", out.stderr());
 }
 

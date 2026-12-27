@@ -21,6 +21,10 @@ You need Chrome 125 or later.
 `turbid navigate status` tells whether all three are done. After `turbid update`, run the install
 again and reload the extension. `turbid navigate uninstall` undoes step 1.
 
+On Windows, an install made by turbid 0.9.0 or older keeps npm from updating turbid while Chrome is
+connected (`EBUSY`). Turn the extension off in `chrome://extensions`, run `turbid update` and
+`turbid navigate install`, then turn it back on. Installs made by later versions do not need this.
+
 To let it send files, also turn on "Allow access to file URLs" in the extension's details.
 
 Several browsers or profiles may be connected, each with the extension. Name them in the
