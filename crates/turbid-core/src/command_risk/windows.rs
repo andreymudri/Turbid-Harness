@@ -102,6 +102,9 @@ fn assess(src: &str, lang: Lang, outer: &Ctx, depth: u32) -> Assessment {
             }
             *w = substitute(w, &ctx);
         }
+        if lang == Lang::PowerShell {
+            split_params(cmd, &ctx);
+        }
         worst.raise(alone::settle(rate_redirs(cmd, &ctx), &ctx));
         worst.raise(alone::settle(rate(cmd, prior, lang, &ctx, depth), &ctx));
         let name = cmd.words.first().map(|w| program_name(&w.text));
@@ -401,6 +404,112 @@ fn flag(args: &[Word], prefix: &str) -> bool {
         .any(|w| w.text.to_lowercase().starts_with(&format!("-{prefix}")))
 }
 
+/// `-Path:x` of a cmdlet as `-Path x`. A switch (`-Recurse:$true`) stays whole.
+fn split_params(cmd: &mut Cmd, ctx: &Ctx) {
+    let cmdlet = cmd.words.first().is_some_and(|w| {
+        let name = program_name(&w.text);
+        name.contains('-') || ALIASES.contains(&name.as_str())
+    });
+    if !cmdlet {
+        return;
+    }
+    let mut words = Vec::with_capacity(cmd.words.len());
+    for w in cmd.words.drain(..) {
+        let split = w
+            .text
+            .split_once(':')
+            .filter(|(p, _)| {
+                p.len() > 1 && p.starts_with('-') && p[1..].chars().all(char::is_alphabetic)
+            })
+            .map(|(p, v)| (p.to_owned(), v.to_owned()));
+        match split {
+            Some((_, v)) if ["$true", "$false"].contains(&v.to_lowercase().as_str()) => {
+                words.push(w);
+            }
+            Some((param, value)) => {
+                words.push(Word::plain(&param));
+                if !value.is_empty() {
+                    let value = finish(Word { text: value, ..w }, Lang::PowerShell);
+                    words.push(substitute(&value, ctx));
+                }
+            }
+            None => words.push(w),
+        }
+    }
+    cmd.words = words;
+}
+
+/// The arguments of a cmdlet that writes, by what they are for.
+#[derive(Default)]
+struct Bound<'a> {
+    path: Option<&'a Word>,
+    destination: Option<&'a Word>,
+    /// Given without a name, in order.
+    rest: Vec<&'a Word>,
+}
+
+fn bind(args: &[Word]) -> Bound<'_> {
+    const PATHS: &[&str] = &["path", "literalpath", "filepath", "pspath", "lp"];
+    // Any other parameter that takes a value.
+    const VALUED: &[&str] = &[
+        "credential",
+        "ea",
+        "encoding",
+        "erroraction",
+        "errorvariable",
+        "ev",
+        "exclude",
+        "filter",
+        "include",
+        "informationaction",
+        "inputobject",
+        "ov",
+        "outbuffer",
+        "outvariable",
+        "pipelinevariable",
+        "stream",
+        "value",
+        "variable",
+        "wa",
+        "warningaction",
+        "warningvariable",
+        "width",
+        "wv",
+    ];
+    let mut bound = Bound::default();
+    let mut args = args.iter().peekable();
+    while let Some(w) = args.next() {
+        let Some(param) = w.text.strip_prefix('-') else {
+            bound.rest.push(w);
+            continue;
+        };
+        // PowerShell takes any short form of a name.
+        let param = param.to_lowercase();
+        let one_of =
+            |names: &[&str]| !param.is_empty() && names.iter().any(|n| n.starts_with(&param));
+        let to = if one_of(PATHS) {
+            Some(&mut bound.path)
+        } else if one_of(&["destination"]) {
+            Some(&mut bound.destination)
+        } else if param.len() > 1 && one_of(VALUED) {
+            None
+        } else {
+            continue;
+        };
+        if let Some(value) = args.next_if(|v| !v.text.starts_with('-'))
+            && let Some(to) = to
+        {
+            *to = Some(value);
+        }
+    }
+    bound
+}
+
+/// The short names of the cmdlets rated here.
+const ALIASES: &[&str] = &[
+    "ac", "cd", "chdir", "clc", "copy", "cp", "cpi", "del", "dir", "erase", "gci", "gi", "ls",
+    "mi", "move", "mv", "pushd", "rd", "ri", "rm", "rmdir", "sl", "tee",
+];
 const LISTERS: &[&str] = &["get-childitem", "gci", "ls", "dir", "get-item", "gi"];
 const FETCHERS: &[&str] = &[
     "invoke-webrequest",
@@ -439,8 +548,10 @@ fn rate(cmd: &Cmd, prior: &[Cmd], lang: Lang, ctx: &Ctx, depth: u32) -> Assessme
     }
     let ps = lang == Lang::PowerShell;
     let dest = |append: bool| {
-        operands(args)
-            .first()
+        let bound = bind(args);
+        bound
+            .path
+            .or(bound.rest.first().copied())
             .map_or_else(Assessment::safe, |w| write(w, ctx, append))
     };
     match name.as_str() {
@@ -478,13 +589,25 @@ fn rate(cmd: &Cmd, prior: &[Cmd], lang: Lang, ctx: &Ctx, depth: u32) -> Assessme
         "set-content" | "out-file" | "clear-content" | "clc" | "tee-object" if ps => dest(false),
         "add-content" | "ac" if ps => dest(true),
         "copy-item" | "copy" | "cpi" | "cp" | "xcopy" | "move-item" | "move" | "mi" | "mv" => {
-            let operands = operands(args);
-            let mut worst = match operands.as_slice() {
-                [_, .., last] => write(last, ctx, false),
-                _ => Assessment::safe(),
+            let bound = if ps {
+                bind(args)
+            } else {
+                Bound {
+                    rest: operands(args),
+                    ..Bound::default()
+                }
             };
+            let last = if bound.path.is_some() || bound.rest.len() > 1 {
+                bound.rest.last().copied()
+            } else {
+                None
+            };
+            let from = bound.path.or(bound.rest.first().copied());
+            let to = bound.destination.or(last);
+            let mut worst = to.map_or_else(Assessment::safe, |w| write(w, ctx, false));
             if name.starts_with('m')
-                && let [from, _, ..] = operands.as_slice()
+                && to.is_some()
+                && let Some(from) = from
                 && place(from, ctx) == Place::RootOrHome
             {
                 worst.raise(Assessment::new(
@@ -789,6 +912,45 @@ mod tests {
                 "& 'C:\\Program Files\\Git\\bin\\git.exe' push -f",
                 "force-pushes to a remote",
             ),
+        ] {
+            assert_eq!(ps(cmd), want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn powershell_parameters_by_name() {
+        const OVER: &str = "overwrites a file outside the workspace";
+        for (cmd, want) in [
+            ("Set-Content -Encoding utf8 C:\\Windows\\x y", OVER),
+            ("Set-Content -Value y -Path C:\\Windows\\x", OVER),
+            ("Set-Content -Value y -LiteralPath:C:\\Windows\\x", OVER),
+            ("'y' | Out-File -Enc utf8 -FilePath C:\\Windows\\x", OVER),
+            ("'y' | Out-File -Width 80 C:\\Windows\\x", OVER),
+            ("Copy-Item -Destination C:\\Windows\\x -Path a", OVER),
+            ("Copy-Item a C:\\Windows\\x -Filter *.log", OVER),
+            ("Copy-Item -Path a C:\\Windows\\x", OVER),
+            ("Copy-Item a,b C:\\Windows\\x -ErrorAction Stop", OVER),
+            ("Move-Item -Dest:C:\\Windows\\x a", OVER),
+            (
+                "Move-Item -Destination old -Path $HOME",
+                "moves the root or home directory",
+            ),
+            (
+                "Add-Content -Value x -Path $PROFILE",
+                "changes a shell startup file",
+            ),
+            ("Remove-Item -Path:C:\\Windows -Recurse", OUT),
+            ("Remove-Item -Path:$env:USERPROFILE -Recurse", HOME),
+            ("$d = 'C:\\data'; Remove-Item -Path:$d -Recurse", OUT),
+            ("gci -Path:C:\\ | Remove-Item -Recurse", HOME),
+            // Values that are not the target.
+            ("Set-Content -Value C:\\Windows\\x -Path a.txt", SAFE),
+            ("Set-Content a.txt C:\\Windows\\x", SAFE),
+            ("Set-Content -Force a.txt $text", SAFE),
+            ("Copy-Item C:\\Windows\\x -Destination a.txt", SAFE),
+            ("Copy-Item -Path C:\\Windows\\x a.txt", SAFE),
+            ("Get-Date | Tee-Object -Variable now", SAFE),
+            ("Remove-Item target -Recurse:$true -Confirm:$false", IN),
         ] {
             assert_eq!(ps(cmd), want, "{cmd}");
         }
