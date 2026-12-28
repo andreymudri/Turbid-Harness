@@ -641,10 +641,64 @@ fn bind(args: &[Word]) -> Bound<'_> {
     bound
 }
 
+/// The command line `Start-Process` runs. Its arguments are one text that the program splits
+/// again, so `'/c rd x'` is three words.
+fn started(args: &[Word]) -> Vec<Word> {
+    const VALUED: &[&str] = &[
+        "credential",
+        "environment",
+        "redirectstandarderror",
+        "redirectstandardinput",
+        "redirectstandardoutput",
+        "verb",
+        "windowstyle",
+        "workingdirectory",
+    ];
+    const SWITCHES: &[&str] = &[
+        "argumentlist",
+        "args",
+        "loaduserprofile",
+        "nonewwindow",
+        "passthru",
+        "usenewenvironment",
+        "wait",
+    ];
+    let mut program = None;
+    let mut rest: Vec<Word> = Vec::new();
+    let mut args = args.iter();
+    while let Some(w) = args.next() {
+        let param = w.text.strip_prefix('-').unwrap_or("").to_lowercase();
+        // Shorter forms are more likely an argument of the program.
+        let one_of =
+            |names: &[&str]| param.len() > 2 && names.iter().any(|n| n.starts_with(&param));
+        if one_of(&["filepath"]) {
+            program = args.next().cloned();
+        } else if one_of(VALUED) {
+            args.next();
+        } else if one_of(SWITCHES) {
+        } else if let ("$()" | "@$()", [list]) = (w.text.as_str(), w.subs.as_slice()) {
+            // `@('/c', 'rd x')`
+            let cmds = split(list, Lang::PowerShell).unwrap_or_default();
+            rest.extend(cmds.into_iter().flat_map(|c| c.words));
+        } else {
+            rest.push(w.clone());
+        }
+    }
+    let mut rest = rest.into_iter();
+    let mut words: Vec<Word> = program.or_else(|| rest.next()).into_iter().collect();
+    for w in rest {
+        words.extend(w.text.replace('"', "").split_whitespace().map(|t| Word {
+            text: t.to_owned(),
+            ..w.clone()
+        }));
+    }
+    words
+}
+
 /// The short names of the cmdlets rated here.
 const ALIASES: &[&str] = &[
     "ac", "cd", "chdir", "clc", "copy", "cp", "cpi", "del", "dir", "erase", "gci", "gi", "ls",
-    "mi", "move", "mv", "pushd", "rd", "ri", "rm", "rmdir", "sl", "tee",
+    "mi", "move", "mv", "pushd", "rd", "ri", "rm", "rmdir", "saps", "sl", "start", "tee",
 ];
 const LISTERS: &[&str] = &["get-childitem", "gci", "ls", "dir", "get-item", "gi"];
 const FETCHERS: &[&str] = &[
@@ -777,12 +831,23 @@ fn rate(cmd: &Cmd, prior: &[Cmd], lang: Lang, ctx: &Ctx, depth: u32) -> Assessme
             }
         },
         "start-process" | "start" | "saps" => {
-            let rest: Vec<Word> = operands(args).into_iter().cloned().collect();
-            let inner = Cmd {
-                words: rest,
-                ..Cmd::default()
+            let run = |words: Vec<Word>| {
+                let inner = Cmd {
+                    words,
+                    ..Cmd::default()
+                };
+                rate(&inner, &[], lang, ctx, depth + 1)
             };
-            let a = rate(&inner, &[], lang, ctx, depth + 1);
+            if !ps {
+                // `start "title" /d folder program …`: any of the first three can be it.
+                let mut worst = Assessment::safe();
+                let at = (0..args.len()).filter(|&k| !args[k].text.starts_with('-'));
+                for k in at.take(3) {
+                    worst.raise(run(args[k..].to_vec()));
+                }
+                return worst;
+            }
+            let a = run(started(args));
             if a.level == Caution && args.iter().any(|w| w.text.eq_ignore_ascii_case("runas")) {
                 return Assessment::new(Destructive, "runs a risky command as root");
             }
@@ -1166,6 +1231,70 @@ mod tests {
         .iter()
         .filter(|(cmd, want)| ps(cmd) != *want)
         .map(|(cmd, want)| format!("MISS {cmd:?}: want {want}, got {}", ps(cmd)))
+        .collect();
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn started_processes_are_rated() {
+        const FORCE: &str = "force-pushes to a remote";
+        let of_cmd = |c: &str| ps(&format!("cmd /c '{c}'"));
+        let wrong: Vec<String> = [
+            ("Start-Process rm -ArgumentList '-r','C:\\Users\\u'", HOME),
+            (
+                "Start-Process powershell -ArgumentList '-Command Remove-Item C:\\ -Recurse'",
+                HOME,
+            ),
+            (
+                "Start-Process pwsh -Verb RunAs -ArgumentList '-NoProfile','-Command','ri C:\\ -r'",
+                HOME,
+            ),
+            (
+                "Start-Process powershell -Args \"-WindowStyle Hidden -Command `\"ri C:\\ -r`\"\"",
+                HOME,
+            ),
+            (
+                "Start-Process cmd -ArgumentList '/c rd /s /q D:\\data'",
+                OUT,
+            ),
+            (
+                "Start-Process cmd -ArgumentList '/c \"rd /s /q D:\\data\"' -Wait",
+                OUT,
+            ),
+            (
+                "Start-Process cmd -ArgumentList '/c','rd /s /q D:\\data' -Wait",
+                OUT,
+            ),
+            ("Start-Process cmd @('/c', 'rd /s /q D:\\data')", OUT),
+            (
+                "Start-Process -ArgumentList '/c rd D:\\data' -FilePath:cmd.exe",
+                OUT,
+            ),
+            ("saps git 'push --force' -NoNewWindow", FORCE),
+            (
+                "Start-Process winget 'install x' -Verb RunAs",
+                "runs a risky command as root",
+            ),
+            ("Start-Process 'C:\\Program Files\\x\\x.exe' -Wait", SAFE),
+            ("Start-Process notepad a.txt -WindowStyle Maximized", SAFE),
+            ("Start-Process npm 'run dev' -WorkingDirectory C:\\x", SAFE),
+        ]
+        .iter()
+        .map(|(cmd, want)| (cmd, want, ps(cmd)))
+        .chain(
+            [
+                ("start \"\" /b rd /s /q D:\\data", OUT),
+                ("start rd /s /q D:\\data", OUT),
+                ("start \"t\" cmd /c rd /s /q D:\\data", OUT),
+                ("start /wait cmd /c \"rd /s /q D:\\data\"", OUT),
+                ("start \"\" /d D:\\ rd /s /q D:\\data", OUT),
+                ("start \"\" index.html", SAFE),
+            ]
+            .iter()
+            .map(|(cmd, want)| (cmd, want, of_cmd(cmd))),
+        )
+        .filter(|(_, want, got)| got != *want)
+        .map(|(cmd, want, got)| format!("MISS {cmd}: want {want}, got {got}"))
         .collect();
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
