@@ -3392,6 +3392,129 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A panic would take the check down with it, so any text gets a rating. The pieces are
+    /// what the lexers give a meaning to, put together at random from fixed seeds.
+    #[test]
+    fn any_text_gets_a_rating() {
+        const PIECES: &[&str] = &[
+            " ",
+            " ",
+            " ",
+            "\n",
+            "\r\n",
+            "\\\n",
+            "`\r\n",
+            "\\",
+            "`",
+            "'",
+            "\"",
+            "$(",
+            "(",
+            ")",
+            "{",
+            "}",
+            "|",
+            "||",
+            "&",
+            "&&",
+            ";",
+            ";;",
+            "<",
+            ">",
+            ">>",
+            "<<EOF",
+            "<<'E'",
+            "<<-",
+            "<<<",
+            "<(",
+            "\nEOF\n",
+            "@'",
+            "@\"\n",
+            "\n'@",
+            "\n\"@",
+            "<#",
+            "#>",
+            "#",
+            "$",
+            "$x",
+            "${",
+            "%",
+            "%A%",
+            "=",
+            "==",
+            ":",
+            "-",
+            "--",
+            "/",
+            "/c",
+            "é",
+            "’",
+            "“",
+            "–",
+            "*",
+            "x",
+            "x=rm",
+            "rm",
+            "-rf",
+            "~",
+            "cd",
+            "case",
+            "in",
+            "esac",
+            "if",
+            "not",
+            "exist",
+            "for",
+            "do",
+            "else",
+            "call",
+            "return",
+            ".",
+            "start",
+            "Start-Process",
+            "-ArgumentList",
+            "-FilePath",
+            "-Path:",
+            "Set-Content",
+            "Copy-Item",
+            "-Destination",
+            "cmd",
+            "powershell",
+            "-Command",
+            "bash",
+            "-c",
+            "env",
+            "-S",
+            "xargs",
+            "-I",
+            "find",
+            "-exec",
+            "sudo",
+            "parallel",
+            ":::",
+            "git",
+        ];
+        let ws = Some(Path::new(WS));
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % n as u64).unwrap()
+        };
+        for _ in 0..20_000 {
+            let len = 1 + next(24);
+            let cmd: String = (0..len).map(|_| PIECES[next(PIECES.len())]).collect();
+            for tool in ["Bash", "PowerShell"] {
+                let rated = std::panic::catch_unwind(|| {
+                    assess_tool(tool, &cmd, ws);
+                    alone::judge(tool, &json!({ "command": cmd }), Path::new(WS));
+                });
+                assert!(rated.is_ok(), "{tool} panicked on {cmd:?}");
+            }
+        }
+    }
+
     #[test]
     fn nesting_deeper_than_four_is_destructive() {
         // Five nested `bash -c` levels around a harmless `ls`.
