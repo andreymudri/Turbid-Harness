@@ -111,6 +111,8 @@ fn assess(src: &str, lang: Lang, outer: &Ctx, depth: u32) -> Assessment {
                 cmd.words.remove(0);
             }
             split_params(cmd, &ctx);
+        } else {
+            skip_control(&mut cmd.words);
         }
         worst.raise(alone::settle(rate_redirs(cmd, &ctx), &ctx));
         worst.raise(alone::settle(rate(cmd, prior, lang, &ctx, depth), &ctx));
@@ -486,6 +488,42 @@ fn operands(args: &[Word]) -> Vec<&Word> {
 fn flag(args: &[Word], prefix: &str) -> bool {
     args.iter()
         .any(|w| w.text.to_lowercase().starts_with(&format!("-{prefix}")))
+}
+
+/// Drops what `cmd` allows before the command that runs: `@`, `call`, `if <condition>`,
+/// `else`, `do`, and the quote of `for /f … in ('command')`.
+fn skip_control(words: &mut Vec<Word>) {
+    while let Some(first) = words.first_mut() {
+        let bare = first.text.trim_start_matches(['@', '\'']);
+        if bare.len() < first.text.len() {
+            first.text = bare.to_owned();
+        }
+        let skip = match first.text.to_lowercase().as_str() {
+            "" | "call" | "else" | "do" => 1,
+            "if" => {
+                let at = |k: usize| words.get(k).map_or("", |w| w.text.as_str());
+                let mut k = 1;
+                while at(k) == "-i" || at(k).eq_ignore_ascii_case("not") {
+                    k += 1;
+                }
+                let unary = ["exist", "defined", "errorlevel", "cmdextversion"]
+                    .contains(&at(k).to_lowercase().as_str());
+                let (left, op) = (at(k), at(k + 1));
+                k + if left.contains("==") && !left.ends_with("==") {
+                    // `a==b`
+                    1
+                } else if unary || left.ends_with("==") || (op.starts_with("==") && op != "==") {
+                    // `exist x`, `a== b`, `a ==b`
+                    2
+                } else {
+                    // `a == b`, `a equ b`
+                    3
+                }
+            }
+            _ => return,
+        };
+        words.drain(..skip.min(words.len()));
+    }
 }
 
 /// `-Path:x` of a cmdlet as `-Path x`. A switch (`-Recurse:$true`) stays whole.
@@ -1097,6 +1135,38 @@ mod tests {
         .iter()
         .filter(|(cmd, want)| ps(cmd) != *want)
         .map(|(cmd, want)| format!("MISS {cmd:?}: want {want}, got {}", ps(cmd)))
+        .collect();
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn cmd_words_before_a_command() {
+        let wrong: Vec<String> = [
+            ("if exist D:\\data rd /s /q D:\\data", OUT),
+            ("IF /I NOT EXIST x rd /s /q D:\\data", OUT),
+            ("if not defined X rd /s /q D:\\data", OUT),
+            ("if errorlevel 1 rd /s /q D:\\data", OUT),
+            ("if \"%A%\"==\"b c\" rd /s /q D:\\data", OUT),
+            ("if %A% == b rd /s /q D:\\data", OUT),
+            ("if %A% equ 1 if exist x rd /s /q D:\\data", OUT),
+            ("if exist x (rd /s /q D:\\data)", OUT),
+            ("if exist x (dir) else rd /s /q D:\\data", OUT),
+            ("for %i in (a b) do rd /s /q D:\\data", OUT),
+            ("for /d %i in (*) do @rd /s /q D:\\data", OUT),
+            ("for /f %i in ('rd /s /q D:\\data') do echo %i", OUT),
+            ("@rd /s /q D:\\data", OUT),
+            ("@echo off & call rd /s /q D:\\data", OUT),
+            ("call cd /d D:\\data && del x", OUT),
+            ("if exist target rd /s /q target", IN),
+            ("if exist D:\\data dir D:\\data", SAFE),
+            ("if exist D:\\data", SAFE),
+            ("for %i in (a b) do echo %i", SAFE),
+            ("echo if exist x rd /s /q D:\\data", SAFE),
+        ]
+        .map(|(cmd, want)| (format!("cmd /c '{}'", cmd.replace('\'', "'\\''")), want))
+        .iter()
+        .filter(|(cmd, want)| bash(cmd) != *want)
+        .map(|(cmd, want)| format!("MISS {cmd}: want {want}, got {}", bash(cmd)))
         .collect();
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
