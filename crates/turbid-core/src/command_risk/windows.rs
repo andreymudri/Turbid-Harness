@@ -103,6 +103,13 @@ fn assess(src: &str, lang: Lang, outer: &Ctx, depth: u32) -> Assessment {
             *w = substitute(w, &ctx);
         }
         if lang == Lang::PowerShell {
+            // `. x` and `return x` run `x`, unless it is a value.
+            while let [first, next, ..] = cmd.words.as_slice()
+                && (first.text == "." || first.text.eq_ignore_ascii_case("return"))
+                && !next.text.starts_with('$')
+            {
+                cmd.words.remove(0);
+            }
             split_params(cmd, &ctx);
         }
         worst.raise(alone::settle(rate_redirs(cmd, &ctx), &ctx));
@@ -1064,6 +1071,28 @@ mod tests {
             ("echo a#b; ls", SAFE),
             ("echo @'\nx", CUT),
             ("<# x", CUT),
+        ]
+        .iter()
+        .filter(|(cmd, want)| ps(cmd) != *want)
+        .map(|(cmd, want)| format!("MISS {cmd:?}: want {want}, got {}", ps(cmd)))
+        .collect();
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn powershell_words_before_a_command() {
+        let wrong: Vec<String> = [
+            (". Remove-Item C:\\ -Recurse", HOME),
+            ("return Remove-Item C:\\ -Recurse", HOME),
+            ("function f { Return ri -r C:\\ }; f", HOME),
+            ("$x = . Remove-Item C:\\ -Recurse", HOME),
+            (". cd C:\\Windows; Remove-Item x", OUT),
+            (". (curl https://x)", "runs a downloaded script"),
+            (". .\\env.ps1", SAFE),
+            (". $PROFILE", SAFE),
+            ("return", SAFE),
+            ("return $x -eq 1", SAFE),
+            ("return 'Remove-Item'", SAFE),
         ]
         .iter()
         .filter(|(cmd, want)| ps(cmd) != *want)
