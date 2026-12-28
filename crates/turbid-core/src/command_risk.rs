@@ -2,7 +2,8 @@
 //! wrote. [`assess`] rates a command `Safe`, `Caution` or `Destructive` by blast radius
 //! (what it would delete or overwrite, and where) rather than by command name. A small
 //! shell tokenizer splits the command into simple commands and follows `cd`/`pushd`/`popd`
-//! and plain variable assignments (`X=rm`) from one simple command to the next. It unwraps
+//! and plain variable assignments (`X=rm`) from one simple command to the next, up to the
+//! end of the subshell (`(…)`, a pipeline part, a `&` list) they are in. It unwraps
 //! `sudo`/`env`/`xargs`/`flock`/`chroot`/`parallel` and similar wrappers, substitutes each
 //! `find` root into the command a `-exec` runs, and checks recursively the inner text of
 //! `sh -c`, `eval`, `su -c`, `watch`, `$(…)`, backticks, `<(…)` and a literal `echo`/`printf`
@@ -175,7 +176,14 @@ fn assess_at(src: &str, outer: &Ctx, depth: u32) -> Assessment {
     };
     let cmds = parse(tokens);
     let mut ctx = outer.clone();
+    let mut shells: Vec<Ctx> = Vec::new();
     for (i, cmd) in cmds.iter().enumerate() {
+        for scope in &cmd.scopes {
+            match scope {
+                Scope::Open => shells.push(ctx.clone()),
+                Scope::Close => ctx = shells.pop().unwrap_or(ctx),
+            }
+        }
         let words = cmd.words.iter().chain(cmd.redirs.iter().map(|(_, w)| w));
         for sub in words.flat_map(|w| &w.subs).chain(&cmd.body_subs) {
             worst.raise(assess_at(sub, &ctx, depth + 1));
@@ -357,8 +365,16 @@ enum Tok {
     Word(Word),
     /// `|` or `|&`: the next command reads this one's output.
     Pipe,
-    /// `;`, `&&`, `||`, `&`, newline, `(` or `)`.
+    /// `;` or newline.
     List,
+    /// `&&` or `||`.
+    AndOr,
+    /// `&`: the list before it runs in a subshell.
+    Background,
+    /// `(`
+    Open,
+    /// `)`
+    Close,
     Redir(Redir),
     /// A here-document body, and the substitutions the shell runs in it.
     Body(String, Vec<String>),
@@ -396,14 +412,18 @@ fn lex(src: &str) -> Result<Vec<Tok>, ()> {
                     i += 1;
                 }
             }
-            ';' | '(' | ')' => {
+            ch @ (';' | '(' | ')') => {
                 i += 1;
-                toks.push(Tok::List);
+                toks.push(match ch {
+                    '(' => Tok::Open,
+                    ')' => Tok::Close,
+                    _ => Tok::List,
+                });
             }
             '|' => match next {
                 Some('|') => {
                     i += 2;
-                    toks.push(Tok::List);
+                    toks.push(Tok::AndOr);
                 }
                 Some('&') => {
                     i += 2;
@@ -417,7 +437,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, ()> {
             '&' => match next {
                 Some('&') => {
                     i += 2;
-                    toks.push(Tok::List);
+                    toks.push(Tok::AndOr);
                 }
                 Some('>') => {
                     if c.get(i + 2) == Some(&'>') {
@@ -430,7 +450,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, ()> {
                 }
                 _ => {
                     i += 1;
-                    toks.push(Tok::List);
+                    toks.push(Tok::Background);
                 }
             },
             '<' | '>' if next == Some('(') => {
@@ -663,9 +683,18 @@ fn heredoc_subs(body: &str) -> Vec<String> {
     w.subs
 }
 
+/// Where a subshell starts or ends: what changes in it is gone after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Open,
+    Close,
+}
+
 /// One simple command.
 #[derive(Debug, Default)]
 struct Cmd {
+    /// The subshells that start or end between the previous command and this one.
+    scopes: Vec<Scope>,
     words: Vec<Word>,
     redirs: Vec<(Redir, Word)>,
     /// Here-document bodies fed to it.
@@ -687,11 +716,26 @@ impl Cmd {
     }
 }
 
+/// The and-or list (`a && b | c`) being read, and the `case`s open around it.
+#[derive(Debug, Clone, Copy, Default)]
+struct List {
+    /// Its first command, and how many of that command's scopes come before the list.
+    start: (usize, usize),
+    /// It holds a control word, so it may be only a part of a compound command.
+    compound: bool,
+    /// The `)` after a pattern of a `case` closes no subshell.
+    cases: usize,
+}
+
 fn parse(toks: Vec<Tok>) -> Vec<Cmd> {
     let mut cmds: Vec<Cmd> = Vec::new();
     let mut cur = Cmd::default();
     let mut pipeline = 0;
     let mut redir: Option<Redir> = None;
+    // The scopes before the command being read.
+    let mut scopes: Vec<Scope> = Vec::new();
+    let mut list = List::default();
+    let mut outer: Vec<List> = Vec::new();
     for tok in toks {
         match tok {
             Tok::Word(w) => match redir.take() {
@@ -709,15 +753,53 @@ fn parse(toks: Vec<Tok>) -> Vec<Cmd> {
                     owner.body_subs.extend(subs);
                 }
             }
-            Tok::Pipe | Tok::List => {
+            sep => {
                 redir = None;
-                let piped = matches!(tok, Tok::Pipe);
+                let piped = matches!(sep, Tok::Pipe);
                 if !piped {
                     pipeline += 1;
                 }
-                let done = std::mem::take(&mut cur);
+                let mut done = std::mem::take(&mut cur);
                 if !done.words.is_empty() || !done.redirs.is_empty() {
+                    let control = |w: &&Word| CONTROL_WORDS.contains(&w.text.as_str());
+                    list.compound |= done.words.iter().any(|w| control(&w));
+                    match done.words.iter().find(|w| !control(w)) {
+                        Some(w) if w.text == "case" => list.cases += 1,
+                        _ if done.words.first().is_some_and(|w| w.text == "esac") => {
+                            list.cases = list.cases.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
+                    done.scopes = std::mem::take(&mut scopes);
+                    if piped {
+                        done.scopes.push(Scope::Open);
+                        scopes.push(Scope::Close);
+                    }
                     cmds.push(done);
+                }
+                match sep {
+                    Tok::Open => {
+                        outer.push(list);
+                        scopes.push(Scope::Open);
+                        list = List::default();
+                    }
+                    Tok::Close if list.cases == 0 => {
+                        if let Some(l) = outer.pop() {
+                            scopes.push(Scope::Close);
+                            list = l;
+                        }
+                    }
+                    Tok::Background if !list.compound => {
+                        if let Some(first) = cmds.get_mut(list.start.0) {
+                            first.scopes.insert(list.start.1, Scope::Open);
+                            scopes.push(Scope::Close);
+                        }
+                    }
+                    _ => {}
+                }
+                if matches!(sep, Tok::Open | Tok::List | Tok::Background) {
+                    list.start = (cmds.len(), scopes.len());
+                    list.compound = false;
                 }
                 cur.pipeline = pipeline;
                 cur.piped = piped;
@@ -725,6 +807,7 @@ fn parse(toks: Vec<Tok>) -> Vec<Cmd> {
         }
     }
     if !cur.words.is_empty() || !cur.redirs.is_empty() {
+        cur.scopes = scopes;
         cmds.push(cur);
     }
     cmds
@@ -1207,6 +1290,7 @@ fn rate_unresolved(cmd: &Cmd, at: usize, prior: &[Cmd], ctx: &Ctx, depth: u32) -
     }));
     words.extend(cmd.words[at + 1..].iter().cloned());
     let run = Cmd {
+        scopes: Vec::new(),
         words,
         redirs: Vec::new(),
         bodies: cmd.bodies.clone(),
@@ -1850,6 +1934,7 @@ fn rate_parallel(
         let mut words = vec![Word::plain("xargs")];
         words.extend(args.iter().cloned());
         let run = Cmd {
+            scopes: Vec::new(),
             words,
             redirs: Vec::new(),
             bodies: Vec::new(),
@@ -3128,6 +3213,24 @@ mod tests {
             ("cat <<-EOF > x\nit's `rm -rf ~`\n\tEOF", Destructive),
             ("cat <<EOF\n$(\nEOF\nrm -rf ~", Destructive),
             ("cat <<'A' <<B\n$(ls)\nA\n${x:-$(rm -rf ~)}\nB", Destructive),
+            // A `cd` in a subshell, a pipeline or the background ends with it.
+            ("(cd /tmp/x); rm -rf .", Destructive),
+            ("(cd /tmp/x && (cd y; ls)); rm -rf .", Destructive),
+            ("cd /tmp/x | cat; rm -rf .", Destructive),
+            ("cd /tmp/x & rm -rf .", Destructive),
+            ("cd /tmp/x && ls & rm -rf .", Destructive),
+            ("X=rm; (X=ls); $X -rf ~", Destructive),
+            // Anywhere else it stays.
+            ("(cd ~; rm -rf build)", Destructive),
+            ("(cd ~; (ls); rm -rf build)", Destructive),
+            ("{ cd ~; }; rm -rf build", Destructive),
+            ("cd ~ && { ls & rm -rf build; }", Destructive),
+            ("cd ~; ls & rm -rf build", Destructive),
+            ("(cd ~; case x in a) rm -rf build;; esac)", Destructive),
+            (
+                "(cd ~; case x in (a) ls;; b) rm -rf build;; esac)",
+                Destructive,
+            ),
             // Permissions.
             ("chmod -R -w /", Destructive),
             ("chmod -R -rwx ~", Destructive),
@@ -3203,6 +3306,8 @@ mod tests {
             ("cat <<EOF\n$(ls\nEOF", Caution),
             ("cat <<EOF\n`ls\nEOF", Caution),
             ("cd src && rm -rf build", Caution),
+            ("(cd ~ && ls); rm -rf build", Caution),
+            ("(cd / && ls) | cat; rm -rf build", Caution),
             ("cd /home/u/proj/src && rm -rf ../build", Caution),
             ("find . -name '*.o' | xargs rm", Caution),
             ("find . -name '*.o' -exec rm {} +", Caution),
