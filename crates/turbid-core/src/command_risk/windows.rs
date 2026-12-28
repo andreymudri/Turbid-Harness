@@ -146,10 +146,24 @@ fn substitute(w: &Word, ctx: &Ctx) -> Word {
     w
 }
 
+/// PowerShell reads typographic quotes and dashes as the plain ones.
+fn plain_char(c: char) -> char {
+    match c {
+        '\u{2018}'..='\u{201b}' => '\'',
+        '\u{201c}'..='\u{201e}' => '"',
+        '\u{2013}'..='\u{2015}' => '-',
+        c => c,
+    }
+}
+
 /// The simple commands of `src`. `None` when a quote or bracket is not closed.
 fn split(src: &str, lang: Lang) -> Option<Vec<Cmd>> {
-    let c: Vec<char> = src.chars().collect();
     let ps = lang == Lang::PowerShell;
+    let c: Vec<char> = if ps {
+        src.chars().map(plain_char).collect()
+    } else {
+        src.chars().collect()
+    };
     let mut out: Vec<Cmd> = Vec::new();
     let mut cur = Cmd::default();
     let mut word: Option<Word> = None;
@@ -1131,6 +1145,23 @@ mod tests {
             ("return", SAFE),
             ("return $x -eq 1", SAFE),
             ("return 'Remove-Item'", SAFE),
+        ]
+        .iter()
+        .filter(|(cmd, want)| ps(cmd) != *want)
+        .map(|(cmd, want)| format!("MISS {cmd:?}: want {want}, got {}", ps(cmd)))
+        .collect();
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn powershell_reads_typographic_quotes_and_dashes() {
+        let wrong: Vec<String> = [
+            ("echo 'a’; Remove-Item C:\\ -Recurse #'", HOME),
+            ("echo “a' ”; Remove-Item C:\\ -Recurse #'", HOME),
+            ("Remove-Item ‘C:\\Users\\u\\proj\\a b‛ -Recurse", IN),
+            ("if (1) { echo „a' “; Remove-Item C:\\ -Recurse }", HOME),
+            ("Remove-Item –Path:C:\\Windows —Recurse", OUT),
+            ("git commit -m \"it’s\"; ls", SAFE),
         ]
         .iter()
         .filter(|(cmd, want)| ps(cmd) != *want)
