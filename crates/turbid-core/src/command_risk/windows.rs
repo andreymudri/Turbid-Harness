@@ -175,6 +175,10 @@ fn split(src: &str, lang: Lang) -> Option<Vec<Cmd>> {
             '`' if ps => {
                 if let Some(n) = next {
                     i += 1;
+                    // The end of a line can be two characters.
+                    if n == '\r' && c.get(i) == Some(&'\n') {
+                        i += 1;
+                    }
                     if !matches!(n, '\n' | '\r') {
                         word.get_or_insert_default().text.push(n);
                     }
@@ -187,6 +191,35 @@ fn split(src: &str, lang: Lang) -> Option<Vec<Cmd>> {
                         word.get_or_insert_default().text.push(n);
                     }
                 }
+            }
+            '@' if ps
+                && here_string(&c, i - 1)
+                && word.as_ref().is_none_or(|w| w.text.ends_with('=')) =>
+            {
+                let (body, end) = here_body(&c, i - 1)?;
+                let w = word.get_or_insert_default();
+                let mut k = 0;
+                while let Some(&x) = body.get(k) {
+                    k += 1;
+                    match x {
+                        '`' if next == Some('"') => {
+                            w.text.extend(body.get(k));
+                            k += 1;
+                        }
+                        '$' if next == Some('"') && body.get(k) == Some(&'(') => {
+                            let (inner, end) = bracketed(body, k, lang)?;
+                            w.text.push_str("$()");
+                            w.subs.push(inner);
+                            k = end;
+                        }
+                        x => w.text.push(x),
+                    }
+                }
+                i = end;
+            }
+            '<' if ps && next == Some('#') => {
+                end_word!();
+                i = comment_end(&c, i + 1)?;
             }
             '\'' if ps => {
                 let w = word.get_or_insert_default();
@@ -302,14 +335,58 @@ fn split(src: &str, lang: Lang) -> Option<Vec<Cmd>> {
     Some(out)
 }
 
+/// A here-string (`@'` or `@"`, then a new line) starts at `at`.
+fn here_string(c: &[char], at: usize) -> bool {
+    c.get(at) == Some(&'@')
+        && matches!(c.get(at + 1), Some('\'' | '"'))
+        && c.get(at + 2..).is_some_and(|rest| {
+            rest.iter()
+                .find(|x| **x == '\n' || !x.is_whitespace())
+                .is_some_and(|x| *x == '\n')
+        })
+}
+
+/// The lines of the here-string at `at`, and the index after it. It ends only where a line
+/// starts with its closing quote.
+fn here_body(c: &[char], at: usize) -> Option<(&[char], usize)> {
+    let quote = *c.get(at + 1)?;
+    let first = (at + 2..c.len()).find(|&k| c[k] == '\n')?;
+    let last = (first..c.len()).find(|&k| c[k..].starts_with(&['\n', quote, '@']))?;
+    // An empty one has a single line end.
+    Some((c.get(first + 1..last).unwrap_or_default(), last + 3))
+}
+
+/// The index after the `#>` that closes a `<#` whose text starts at `i`.
+fn comment_end(c: &[char], i: usize) -> Option<usize> {
+    (i..c.len())
+        .find(|&k| c[k..].starts_with(&['#', '>']))
+        .map(|k| k + 2)
+}
+
 /// The text inside the bracket at `open`, and the index after its partner.
 fn bracketed(c: &[char], open: usize, lang: Lang) -> Option<(String, usize)> {
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
     let mut i = open;
+    let ps = lang == Lang::PowerShell;
     while let Some(&ch) = c.get(i) {
+        if ps && quote.is_none() {
+            if here_string(c, i) {
+                i = here_body(c, i)?.1;
+                continue;
+            }
+            if ch == '<' && c.get(i + 1) == Some(&'#') {
+                i = comment_end(c, i + 2)?;
+                continue;
+            }
+            // `#` starts a comment only where a word would start.
+            if ch == '#' && (c[i - 1].is_whitespace() || matches!(c[i - 1], ';' | '{' | '(')) {
+                i = (i..c.len()).find(|&k| c[k] == '\n')?;
+                continue;
+            }
+        }
         match (quote, ch) {
-            (q, '`') if lang == Lang::PowerShell && q != Some('\'') => i += 1,
+            (q, '`') if ps && q != Some('\'') => i += 1,
             (Some(q), x) if q == x => quote = None,
             (Some(_), _) => {}
             (None, '\'' | '"') => quote = Some(ch),
@@ -954,6 +1031,45 @@ mod tests {
         ] {
             assert_eq!(ps(cmd), want, "{cmd}");
         }
+    }
+
+    #[test]
+    fn powershell_here_strings_comments_and_continued_lines() {
+        const CUT: &str = "could not parse";
+        let wrong: Vec<String> = [
+            ("$m = @'\nit's\n'@; Remove-Item C:\\ -Recurse #'", HOME),
+            ("$m=@'\nit's\n'@; Remove-Item C:\\ -Recurse #'", HOME),
+            (
+                "$m = @\"\r\na \" b\r\n\"@\r\nRemove-Item C:\\ -Recurse #\"",
+                HOME,
+            ),
+            ("echo @\"\n\" $(Remove-Item C:\\ -Recurse)\n\"@", HOME),
+            ("iex @'\nRemove-Item C:\\ -Recurse\n'@", HOME),
+            (
+                "if (1) { echo @'\n}'\n'@; Remove-Item C:\\ -Recurse }",
+                HOME,
+            ),
+            ("<# x #> Remove-Item C:\\ -Recurse", HOME),
+            ("<#\n it's\n#>\nRemove-Item C:\\ -Recurse", HOME),
+            ("if (1) { # it's\n Remove-Item C:\\ -Recurse }", HOME),
+            ("if (1) { <# } ' #> Remove-Item C:\\ -Recurse }", HOME),
+            ("Remove-Item `\r\n  C:\\ -Recurse", HOME),
+            (
+                "git commit -m @'\nit's; Remove-Item C:\\ -Recurse\n'@",
+                SAFE,
+            ),
+            ("git commit -m @'\n$(Remove-Item C:\\ -Recurse)\n'@", SAFE),
+            ("echo @\"\n`$(Remove-Item C:\\ -Recurse)\n\"@", SAFE),
+            ("<# Remove-Item C:\\ -Recurse #> ls", SAFE),
+            ("echo a#b; ls", SAFE),
+            ("echo @'\nx", CUT),
+            ("<# x", CUT),
+        ]
+        .iter()
+        .filter(|(cmd, want)| ps(cmd) != *want)
+        .map(|(cmd, want)| format!("MISS {cmd:?}: want {want}, got {}", ps(cmd)))
+        .collect();
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
     #[test]
