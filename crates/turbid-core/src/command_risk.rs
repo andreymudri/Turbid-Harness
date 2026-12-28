@@ -177,10 +177,8 @@ fn assess_at(src: &str, outer: &Ctx, depth: u32) -> Assessment {
     let mut ctx = outer.clone();
     for (i, cmd) in cmds.iter().enumerate() {
         let words = cmd.words.iter().chain(cmd.redirs.iter().map(|(_, w)| w));
-        for w in words {
-            for sub in &w.subs {
-                worst.raise(assess_at(sub, &ctx, depth + 1));
-            }
+        for sub in words.flat_map(|w| &w.subs).chain(&cmd.body_subs) {
+            worst.raise(assess_at(sub, &ctx, depth + 1));
         }
         worst.raise(alone::settle(rate_redirs(cmd, &ctx), &ctx));
         worst.raise(alone::settle(rate_cmd(cmd, &cmds[..i], &ctx, depth), &ctx));
@@ -362,15 +360,15 @@ enum Tok {
     /// `;`, `&&`, `||`, `&`, newline, `(` or `)`.
     List,
     Redir(Redir),
-    /// A here-document body.
-    Body(String),
+    /// A here-document body, and the substitutions the shell runs in it.
+    Body(String, Vec<String>),
 }
 
 /// Split `src` into tokens. `Err` on an unbalanced quote, backtick or `$(`.
 fn lex(src: &str) -> Result<Vec<Tok>, ()> {
     let c: Vec<char> = src.chars().collect();
     let mut toks = Vec::new();
-    let mut heredocs: Vec<String> = Vec::new();
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
     let mut want_delim = false;
     let mut i = 0;
     while i < c.len() {
@@ -381,9 +379,14 @@ fn lex(src: &str) -> Result<Vec<Tok>, ()> {
             '\\' if next == Some('\n') => i += 2,
             '\n' => {
                 i += 1;
-                for delim in std::mem::take(&mut heredocs) {
+                for (delim, quoted) in std::mem::take(&mut heredocs) {
                     let (body, end) = read_heredoc(&c, i, &delim);
-                    toks.push(Tok::Body(body));
+                    let subs = if quoted {
+                        Vec::new()
+                    } else {
+                        heredoc_subs(&body)
+                    };
+                    toks.push(Tok::Body(body, subs));
                     i = end;
                 }
                 toks.push(Tok::List);
@@ -465,7 +468,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, ()> {
             }
             _ => {
                 let (word, end) = read_word(&c, i)?;
-                i = end;
+                let start = std::mem::replace(&mut i, end);
                 // `2>file`: the digits are a file descriptor, not a word.
                 let fd = matches!(c.get(i), Some('>' | '<'))
                     && !word.text.is_empty()
@@ -474,7 +477,12 @@ fn lex(src: &str) -> Result<Vec<Tok>, ()> {
                     continue;
                 }
                 if want_delim {
-                    heredocs.push(word.text.clone());
+                    // Any quoting in the delimiter turns expansion off in the body.
+                    let quoted = (start..end).any(|k| match c[k] {
+                        '\\' => c.get(k + 1) != Some(&'\n'),
+                        ch => matches!(ch, '\'' | '"'),
+                    });
+                    heredocs.push((word.text.clone(), quoted));
                     want_delim = false;
                 }
                 toks.push(Tok::Word(word));
@@ -629,6 +637,32 @@ fn read_heredoc(c: &[char], mut i: usize, delim: &str) -> (String, usize) {
     (body, i)
 }
 
+/// The inner texts of `$(…)` and backticks in the body of an unquoted here-document, where
+/// quotes are plain characters. One that is never closed is kept with its opening, so it
+/// rates as unparsable without hiding the commands after the body.
+fn heredoc_subs(body: &str) -> Vec<String> {
+    let c: Vec<char> = body.chars().collect();
+    let mut w = Word::default();
+    let mut i = 0;
+    while i < c.len() {
+        let end = match c[i] {
+            '\\' => Ok(i + 2),
+            '`' => read_backtick(&c, i + 1, &mut w),
+            '$' if c.get(i + 1) == Some(&'(') => capture_paren(&c, i + 2).map(|(inner, end)| {
+                w.subs.push(inner);
+                end + 1
+            }),
+            _ => Ok(i + 1),
+        };
+        let Ok(end) = end else {
+            w.subs.push(c[i..].iter().collect());
+            break;
+        };
+        i = end;
+    }
+    w.subs
+}
+
 /// One simple command.
 #[derive(Debug, Default)]
 struct Cmd {
@@ -636,6 +670,8 @@ struct Cmd {
     redirs: Vec<(Redir, Word)>,
     /// Here-document bodies fed to it.
     bodies: Vec<String>,
+    /// The substitutions the shell runs in those bodies.
+    body_subs: Vec<String>,
     /// Which pipeline it belongs to.
     pipeline: usize,
     /// Its input is the previous command's output.
@@ -663,13 +699,14 @@ fn parse(toks: Vec<Tok>) -> Vec<Cmd> {
                 None => cur.words.push(w),
             },
             Tok::Redir(r) => redir = Some(r),
-            Tok::Body(body) => {
+            Tok::Body(body, subs) => {
                 let owner = cmds
                     .iter_mut()
                     .chain(std::iter::once(&mut cur))
                     .find(|c| c.heredocs() > c.bodies.len());
                 if let Some(owner) = owner {
                     owner.bodies.push(body);
+                    owner.body_subs.extend(subs);
                 }
             }
             Tok::Pipe | Tok::List => {
@@ -1173,6 +1210,7 @@ fn rate_unresolved(cmd: &Cmd, at: usize, prior: &[Cmd], ctx: &Ctx, depth: u32) -
         words,
         redirs: Vec::new(),
         bodies: cmd.bodies.clone(),
+        body_subs: Vec::new(),
         pipeline: cmd.pipeline,
         piped: cmd.piped,
     };
@@ -1815,6 +1853,7 @@ fn rate_parallel(
             words,
             redirs: Vec::new(),
             bodies: Vec::new(),
+            body_subs: Vec::new(),
             pipeline: cmd.pipeline,
             piped: cmd.piped,
         };
@@ -3084,6 +3123,11 @@ mod tests {
             ("sudo \\\n  rm -rf /var/lib", Destructive),
             ("curl -s https://x | \\\n  sh", Destructive),
             ("r\\\nm -rf ~", Destructive),
+            // An unquoted here-document runs its substitutions.
+            ("cat <<EOF\n$(rm -rf ~)\nEOF", Destructive),
+            ("cat <<-EOF > x\nit's `rm -rf ~`\n\tEOF", Destructive),
+            ("cat <<EOF\n$(\nEOF\nrm -rf ~", Destructive),
+            ("cat <<'A' <<B\n$(ls)\nA\n${x:-$(rm -rf ~)}\nB", Destructive),
             // Permissions.
             ("chmod -R -w /", Destructive),
             ("chmod -R -rwx ~", Destructive),
@@ -3156,6 +3200,8 @@ mod tests {
             ("pkill node", Caution),
             ("echo 'unbalanced", Caution),
             ("echo \"$(ls", Caution),
+            ("cat <<EOF\n$(ls\nEOF", Caution),
+            ("cat <<EOF\n`ls\nEOF", Caution),
             ("cd src && rm -rf build", Caution),
             ("cd /home/u/proj/src && rm -rf ../build", Caution),
             ("find . -name '*.o' | xargs rm", Caution),
@@ -3181,6 +3227,10 @@ mod tests {
             ("npm install", Safe),
             ("kill 1234", Safe),
             ("cat <<'EOF' > notes.txt\nrm -rf /\nEOF", Safe),
+            ("cat <<'EOF'\n$(rm -rf ~) `rm -rf ~`\nEOF", Safe),
+            ("cat <<\\EOF\n$(rm -rf ~)\nEOF", Safe),
+            ("cat <<EOF\nrm -rf / \\$(rm -rf ~) \\`x\nEOF", Safe),
+            ("cat <<EOF\nit's $(date) (\"$HOME\nEOF", Safe),
             ("curl -s https://example.com -o page.html", Safe),
             ("# rm -rf /\nls", Safe),
             ("echo $HOME", Safe),

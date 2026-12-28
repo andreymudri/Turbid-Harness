@@ -714,6 +714,7 @@ mod tests {
             "git $UNKNOWN origin",
             "echo push | xargs git",
             "echo $(git push)",
+            "cat <<EOF\n$(git push)\nEOF",
             "sudo git push",
             "env A=1 git push",
             "find . -name x -exec git push \\;",
