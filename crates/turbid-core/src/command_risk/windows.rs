@@ -719,6 +719,10 @@ fn fetches(text: &str) -> bool {
 }
 
 fn rate(cmd: &Cmd, prior: &[Cmd], lang: Lang, ctx: &Ctx, depth: u32) -> Assessment {
+    // Each `start` is read in up to three ways: without a limit a chain of them never ends.
+    if depth > MAX_DEPTH {
+        return Assessment::new(Destructive, "too deeply nested to check");
+    }
     let Some(first) = cmd.words.first() else {
         return Assessment::safe();
     };
@@ -1297,6 +1301,15 @@ mod tests {
         .map(|(cmd, want, got)| format!("MISS {cmd}: want {want}, got {got}"))
         .collect();
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_chain_of_starts_is_cut_short() {
+        const DEEP: &str = "too deeply nested to check";
+        // Without the limit the first would take hours.
+        assert_eq!(bash(&format!("cmd /c '{}x'", "start ".repeat(60))), DEEP);
+        assert_eq!(ps(&format!("{}x", "saps ".repeat(60))), DEEP);
+        assert_eq!(bash("cmd /c 'start start x'"), SAFE);
     }
 
     #[test]
