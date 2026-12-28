@@ -702,6 +702,8 @@ mod tests {
         for c in [
             "git push",
             "git push origin HEAD:x",
+            "git add -A && \\\n  git push",
+            "git \\\n  push",
             "git -C sub push",
             "git -c user.name=x push",
             "/usr/bin/git push",
