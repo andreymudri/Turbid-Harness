@@ -19,7 +19,7 @@ pub(super) fn engine(s: &mut ChatState, e: EngineEvent, fx: &mut Vec<Effect>) {
             s.status.engine = EngineState::Booting;
         }
         EngineEvent::Ready(info) => {
-            s.status.engine = EngineState::Ready;
+            s.set_ready();
             if let Some(m) = &info.current_permission_mode {
                 s.status.permission_mode = m.clone();
             }

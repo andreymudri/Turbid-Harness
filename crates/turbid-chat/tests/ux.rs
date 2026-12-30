@@ -1565,3 +1565,116 @@ fn a_cramped_screen_never_loses_the_task_list() {
         );
     }
 }
+
+/// The logo, at rest.
+const LOGO: [&str; 5] = [
+    r" _____ _   _ ____  ____ ___ ____",
+    r"|_   _| | | |  _ \| __ )_ _|  _ \",
+    r"  | | | | | | |_) |  _ \| || | | |",
+    r"  | | | |_| |  _ <| |_) | || |_| |",
+    r"  |_|  \___/|_| \_\____/___|____/",
+];
+
+fn has_logo(shown: &str) -> bool {
+    LOGO.iter().all(|l| shown.contains(l))
+}
+
+/// A chat whose card has every field, so it is as tall as it gets.
+fn full_card(mut s: ChatState) -> ChatState {
+    s.project = "proj".into();
+    s.branch = Some("main".into());
+    s.status.model = "claude-opus-5-6".into();
+    s.status.permission_mode = "default".into();
+    s
+}
+
+#[test]
+fn the_logo_moves_while_loading_and_rests_when_ready() {
+    let mut s = full_card(ChatState::new(ChatTheme::dark(), "claude"));
+    update(&mut s, Msg::Tick(1000));
+    let a = draw(&mut s, 100, 30);
+    assert!(text(&a).contains("╭─ welcome"), "{}", text(&a));
+    update(&mut s, Msg::Tick(1200));
+    assert_ne!(a, draw(&mut s, 100, 30), "nothing moved");
+    assert!(s.logo_moving());
+
+    let mut s = full_card(on());
+    update(&mut s, Msg::Tick(1000));
+    let ring = draw(&mut s, 100, 30);
+    assert!(s.logo_moving(), "the last ring still runs");
+    update(&mut s, Msg::Tick(4000));
+    let rest = draw(&mut s, 100, 30);
+    assert_ne!(ring, rest);
+    assert!(has_logo(&text(&rest)), "{}", text(&rest));
+    assert!(!s.logo_moving() && !s.animating());
+    update(&mut s, Msg::Tick(9000));
+    assert_eq!(rest, draw(&mut s, 100, 30));
+}
+
+#[test]
+fn the_logo_gives_way_on_a_small_terminal() {
+    let mut s = full_card(on());
+    update(&mut s, Msg::Tick(4000));
+    let shown = text(&draw(&mut s, 80, 24));
+    assert!(has_logo(&shown), "{shown}");
+    assert!(shown.contains("manage") && shown.contains("╰"), "{shown}");
+    for (w, h) in [(80, 23), (36, 40)] {
+        let shown = text(&draw(&mut s, w, h));
+        assert!(!has_logo(&shown), "{shown}");
+        assert!(shown.contains("◆ Turbid"), "{shown}");
+        assert!(w < 80 || shown.contains("manage"), "{shown}");
+    }
+    // Every size draws, in every phase.
+    for now in [0, 700, 2500] {
+        let mut s = full_card(ChatState::new(ChatTheme::dark(), "claude"));
+        update(&mut s, Msg::Tick(now));
+        for w in (1..130).step_by(7) {
+            for h in 1..40 {
+                draw(&mut s, w, h);
+            }
+        }
+    }
+}
+
+#[test]
+fn startup_notes_show_under_the_welcome_card() {
+    let mut s = full_card(ChatState::new(ChatTheme::dark(), "local:qwen"));
+    draw(&mut s, 100, 30);
+    update(
+        &mut s,
+        Msg::Attached {
+            route: "local:qwen".into(),
+            notes: vec!["turbid: nothing is sent to Anthropic".into()],
+        },
+    );
+    update(&mut s, Msg::Engine(EngineEvent::Switched));
+    update(&mut s, Msg::Engine(EngineEvent::Ready(Box::default())));
+    update(&mut s, Msg::Tick(4000));
+    let shown = text(&draw(&mut s, 100, 30));
+    assert!(has_logo(&shown), "{shown}");
+    assert!(shown.contains("nothing is sent to Anthropic"), "{shown}");
+    // The notes come first when there is no room for both.
+    let shown = text(&draw(&mut s, 100, 14));
+    assert!(!shown.contains("╭─ welcome"), "{shown}");
+    assert!(shown.contains("nothing is sent to Anthropic"), "{shown}");
+    // The conversation takes the card's place.
+    send(&mut s, "hi");
+    let shown = text(&draw(&mut s, 100, 40));
+    assert!(!shown.contains("╭─ welcome"), "{shown}");
+    assert!(!s.logo_moving());
+}
+
+#[test]
+fn the_logo_has_no_colour_with_no_color() {
+    let mut s = full_card(ChatState::new(ChatTheme::plain(), "claude"));
+    for now in [0, 900, 1800] {
+        update(&mut s, Msg::Tick(now));
+        let b = draw(&mut s, 100, 30);
+        assert!(
+            b.content
+                .iter()
+                .all(|c| c.fg == ratatui::style::Color::Reset
+                    && c.bg == ratatui::style::Color::Reset)
+        );
+    }
+}

@@ -629,6 +629,10 @@ pub struct ChatState {
     pub scroll: usize,
     pub size: (u16, u16),
     pub now_ms: u64,
+    /// When Claude Code was last ready: the welcome logo settles from here.
+    ready_ms: u64,
+    /// The welcome logo is on the screen, as last drawn.
+    pub logo_shown: bool,
     pub busy_since_ms: u64,
     quit_armed: Option<u64>,
     pub init: Option<InitInfo>,
@@ -834,6 +838,8 @@ impl ChatState {
             scroll: 0,
             size: (80, 24),
             now_ms: 0,
+            ready_ms: 0,
+            logo_shown: false,
             busy_since_ms: 0,
             quit_armed: None,
             init: None,
@@ -940,9 +946,34 @@ impl ChatState {
         self.quit_armed.is_some()
     }
 
+    /// Claude Code is up (or up again).
+    fn set_ready(&mut self) {
+        self.status.engine = EngineState::Ready;
+        self.ready_ms = self.now_ms;
+    }
+
+    /// How long the chat has been past loading; `None` while it loads.
+    pub fn loaded_for(&self) -> Option<u64> {
+        match self.status.engine {
+            EngineState::Preparing | EngineState::Booting | EngineState::Restarting { .. } => None,
+            EngineState::Ready => Some(self.now_ms.saturating_sub(self.ready_ms)),
+            // Nothing is coming: the logo rests.
+            EngineState::Dead(_) | EngineState::Stopped => Some(u64::MAX),
+        }
+    }
+
+    /// Whether the welcome logo is on the screen and moving.
+    pub fn logo_moving(&self) -> bool {
+        self.logo_shown
+            && self
+                .loaded_for()
+                .is_none_or(|ms| ms < crate::logo::SETTLE_MS)
+    }
+
     /// Whether the screen changes on its own (spinner, quit hint), so the loop keeps ticking.
     pub fn animating(&self) -> bool {
         self.busy
+            || self.logo_moving()
             || self.quit_armed.is_some()
             || self
                 .flash
@@ -1299,7 +1330,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 s.busy = s.busy_before_switch;
                 // Unless the old child crashed or died meanwhile, it is still up.
                 if matches!(s.status.engine, EngineState::Preparing) {
-                    s.status.engine = EngineState::Ready;
+                    s.set_ready();
                 }
                 s.transcript.local = maybe_local(&s.status.route);
                 // A switch to a new session that failed: the old session goes on.

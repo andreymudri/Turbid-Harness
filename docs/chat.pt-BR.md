@@ -115,6 +115,12 @@ limite renova. Só assinaturas recebem esse evento, e o `total_cost_usd` de uma 
 conta a pagar: a partir do primeiro, nenhum valor em dólar aparece no cabeçalho, nos separadores
 de turno nem no `/status`.
 
+**O cartão de boas-vindas** abre um chat novo: o logo, onde o chat roda e as primeiras teclas.
+Enquanto o chat carrega, gotas ondulam o logo; quando o Claude Code fica pronto, um último anel o
+atravessa e ele para (cerca de 2,6 segundos, e nada espera por isso). Abaixo de 80x24, uma linha de
+título ocupa o lugar do logo. As notas da inicialização aparecem sob o cartão quando os dois cabem,
+e a primeira mensagem o substitui.
+
 O primeiro quadro é desenhado antes de a rota ficar pronta. Digite logo: o que você enviar entra
 na fila e sai quando o Claude Code estiver pronto.
 
