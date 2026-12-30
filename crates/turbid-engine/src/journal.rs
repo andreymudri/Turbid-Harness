@@ -22,6 +22,17 @@ pub struct Prompt {
     pub sent_ms: i64,
 }
 
+/// A chat nobody closed: it still runs, or it was interrupted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenChat {
+    pub chat: String,
+    pub claude_session: Option<String>,
+    pub route: String,
+    pub updated_ms: i64,
+    /// What the user had written and not sent.
+    pub draft: String,
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -93,6 +104,24 @@ impl Journal {
                  name TEXT NOT NULL
              );",
         )?;
+        // Columns that came later. Two chats may start at once: a column the other one just added
+        // is not a failure.
+        for (name, decl) in [
+            ("cwd", "cwd TEXT"),
+            ("draft", "draft TEXT NOT NULL DEFAULT ''"),
+            ("closed", "closed INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let has = |db: &Connection| {
+                db.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = ?1")
+                    .and_then(|mut st| st.exists(params![name]))
+            };
+            if !has(&db)?
+                && let Err(e) = db.execute(&format!("ALTER TABLE chats ADD COLUMN {decl}"), [])
+                && !has(&db)?
+            {
+                return Err(e.into());
+            }
+        }
         let this = Self { db };
         if let Err(e) = this.prune(now_ms()) {
             tracing::warn!(error = %e, "could not prune the chat journal");
@@ -244,12 +273,152 @@ impl Journal {
             )
             .optional()?)
     }
+
+    /// Chat `chat` runs in `cwd` from now on, until [`Self::close_chat`].
+    pub fn open_chat(&self, chat: &str, cwd: &str, route: &str) -> anyhow::Result<()> {
+        self.db.execute(
+            "INSERT INTO chats (chat, route, updated_ms, cwd) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(chat) DO UPDATE SET cwd = excluded.cwd, closed = 0,
+                 updated_ms = excluded.updated_ms",
+            params![chat, route, now_ms(), cwd],
+        )?;
+        Ok(())
+    }
+
+    /// What the user wrote and has not sent in `chat`.
+    pub fn save_draft(&self, chat: &str, text: &str) -> anyhow::Result<()> {
+        self.db.execute(
+            "UPDATE chats SET draft = ?2, updated_ms = ?3 WHERE chat = ?1",
+            params![chat, text, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// The user ended `chat`: it is not offered again.
+    pub fn close_chat(&self, chat: &str) -> anyhow::Result<()> {
+        self.db.execute(
+            "UPDATE chats SET closed = 1, draft = '' WHERE chat = ?1",
+            params![chat],
+        )?;
+        Ok(())
+    }
+
+    /// The chats of `cwd` nobody closed, used since `since_ms`, newest first.
+    pub fn open_chats(&self, cwd: &str, since_ms: i64) -> anyhow::Result<Vec<OpenChat>> {
+        let mut st = self.db.prepare(
+            "SELECT chat, claude_session, route, updated_ms, draft FROM chats
+             WHERE cwd = ?1 AND closed = 0 AND updated_ms >= ?2 ORDER BY updated_ms DESC",
+        )?;
+        let rows = st.query_map(params![cwd, since_ms], |r| {
+            Ok(OpenChat {
+                chat: r.get(0)?,
+                claude_session: r.get(1)?,
+                route: r.get(2)?,
+                updated_ms: r.get(3)?,
+                draft: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Chat `new` takes over from `old`: its session and its unsent text, all or nothing.
+    pub fn adopt(
+        &self,
+        old: &[String],
+        new: &str,
+        session: Option<&str>,
+        text: &str,
+    ) -> anyhow::Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE chats SET draft = ?2, claude_session = COALESCE(claude_session, ?3),
+                 updated_ms = ?4 WHERE chat = ?1",
+            params![new, text, session, now_ms()],
+        )?;
+        for o in old {
+            tx.execute(
+                "UPDATE chats SET closed = 1, draft = '' WHERE chat = ?1",
+                params![o],
+            )?;
+            tx.execute(
+                "UPDATE messages SET dropped = 1 WHERE chat = ?1 AND acked = 0",
+                params![o],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What Claude Code never echoed of `chat`: the text the user typed and the message, oldest
+    /// first.
+    pub fn unsent(&self, chat: &str) -> anyhow::Result<Vec<(String, Value)>> {
+        let mut st = self.db.prepare(
+            "SELECT text, body FROM messages WHERE chat = ?1 AND acked = 0 AND dropped = 0 ORDER BY seq",
+        )?;
+        let rows = st.query_map(params![chat], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (text, body) = row?;
+            out.push((text, serde_json::from_str(&body).unwrap_or(Value::Null)));
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_journal_gains_the_new_columns_and_offers_none_of_its_chats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("chat.db");
+        Connection::open(&p)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE chats (chat TEXT PRIMARY KEY, claude_session TEXT,
+                 route TEXT NOT NULL, updated_ms INTEGER NOT NULL);
+             INSERT INTO chats VALUES ('old', 's', 'claude', 9000000000000);",
+            )
+            .unwrap();
+        drop(Journal::open(&p).unwrap());
+        let j = Journal::open(&p).unwrap(); // a second open does not add them again
+        assert!(j.open_chats("/repo", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_open_chat_is_listed_until_closed_and_only_in_its_folder() {
+        let j = Journal::in_memory().unwrap();
+        j.open_chat("c1", "/repo", "local:q").unwrap();
+        j.save_draft("c1", "half").unwrap();
+        j.set_chat("c1", Some("s1"), "local:q").unwrap(); // keeps cwd and draft
+        let l = j.open_chats("/repo", 0).unwrap();
+        assert_eq!((l.len(), l[0].draft.as_str()), (1, "half"));
+        assert_eq!(l[0].claude_session.as_deref(), Some("s1"));
+        assert!(j.open_chats("/other", 0).unwrap().is_empty());
+        assert!(j.open_chats("/repo", i64::MAX).unwrap().is_empty());
+        j.close_chat("c1").unwrap();
+        assert!(j.open_chats("/repo", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn adopting_moves_everything_at_once() {
+        let j = Journal::in_memory().unwrap();
+        j.open_chat("old", "/repo", "claude").unwrap();
+        j.append("old", "u1", &serde_json::json!({}), "queued")
+            .unwrap();
+        j.open_chat("new", "/repo", "claude").unwrap();
+        j.adopt(&["old".to_owned()], "new", Some("s1"), "queued")
+            .unwrap();
+        let l = j.open_chats("/repo", 0).unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!((l[0].chat.as_str(), l[0].draft.as_str()), ("new", "queued"));
+        assert_eq!(l[0].claude_session.as_deref(), Some("s1"));
+        assert!(j.unacked("old").unwrap().is_empty());
+    }
 
     fn mode(p: &Path) -> Option<u32> {
         turbid_core::fsutil::mode_of(&std::fs::metadata(p).unwrap())
