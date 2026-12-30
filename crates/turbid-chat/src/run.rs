@@ -662,7 +662,7 @@ async fn load_stats(
 
 /// Put text on the clipboard: through the terminal (OSC 52, which also reaches a local
 /// clipboard over ssh and in most terminals), and through `wl-copy` or `xclip` when they are
-/// there (`clip.exe` on Windows), for terminals that ignore OSC 52.
+/// there (PowerShell on Windows), for terminals that ignore OSC 52.
 fn copy_to_clipboard(text: &str) {
     use base64::Engine as _;
     use std::io::Write;
@@ -670,44 +670,60 @@ fn copy_to_clipboard(text: &str) {
     let mut out = stdout();
     let _ = write!(out, "\x1b]52;c;{b64}\x07");
     let _ = out.flush();
-    let tools: &[(&str, &[&str])] = if cfg!(windows) {
-        &[("clip.exe", &[])]
-    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
-    } else {
-        &[("xclip", &["-selection", "clipboard"]), ("wl-copy", &[])]
+    #[cfg(windows)]
+    let child = powershell_with("[System.Windows.Forms.Clipboard]::SetText($t)", text);
+    #[cfg(not(windows))]
+    let child = {
+        let tools: [(&str, &[&str]); 2] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            [("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])]
+        } else {
+            [("xclip", &["-selection", "clipboard"]), ("wl-copy", &[])]
+        };
+        tools
+            .into_iter()
+            .find_map(|(prog, args)| feed(std::process::Command::new(prog).args(args), text))
     };
-    for (prog, args) in tools {
-        let child = std::process::Command::new(prog)
-            .args(*args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        if let Ok(mut c) = child {
-            if let Some(mut stdin) = c.stdin.take() {
-                let _ = stdin.write_all(&clipboard_bytes(text));
-            }
-            // xclip and wl-copy stay to serve the selection; reap them in the background.
-            std::thread::spawn(move || {
-                let _ = c.wait();
-            });
-            return;
-        }
+    // xclip and wl-copy stay to serve the selection; reap them in the background.
+    if let Some(mut c) = child {
+        std::thread::spawn(move || {
+            let _ = c.wait();
+        });
     }
 }
 
-/// `text` as the clipboard programs read it: UTF-8, or for `clip.exe`, which takes anything else
-/// for the console's code page, UTF-16 with its mark.
-fn clipboard_bytes(text: &str) -> Vec<u8> {
-    if cfg!(windows) {
-        std::iter::once(0xFEFF)
-            .chain(text.encode_utf16())
-            .flat_map(u16::to_le_bytes)
-            .collect()
-    } else {
-        text.as_bytes().to_vec()
+/// Start `cmd` with `text` as its whole input; `None` when it does not start.
+fn feed(cmd: &mut std::process::Command, text: &str) -> Option<std::process::Child> {
+    use std::io::Write;
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
     }
+    Some(child)
+}
+
+/// Run the PowerShell statement `sink` with `text` in `$t`. Not `clip.exe`: it leaves the
+/// UTF-16 mark on the clipboard, where it is pasted before the text and breaks a command, and
+/// without the mark it guesses the encoding and garbles some text.
+#[cfg(windows)]
+fn powershell_with(sink: &str, text: &str) -> Option<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $r = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), \
+         [System.Text.Encoding]::UTF8); $t = $r.ReadToEnd(); {sink}"
+    );
+    feed(
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW),
+        text,
+    )
 }
 
 /// A notification through the terminal (see [`crate::parity::notification`]).
@@ -1956,5 +1972,25 @@ mod tests {
         assert_eq!(g, 2);
         assert!(superseded(1, g));
         assert!(!superseded(2, g));
+    }
+
+    /// A mark before the text would be pasted with it, and a shell then finds no such command.
+    /// Written to a file here, so the test leaves the clipboard alone.
+    #[cfg(windows)]
+    #[test]
+    fn copied_text_arrives_whole_and_without_a_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, text) in ["git status", "ação →\r\nls", "你好"].iter().enumerate() {
+            let file = dir.path().join(i.to_string());
+            let sink = format!("[System.IO.File]::WriteAllText('{}', $t)", file.display());
+            assert!(
+                powershell_with(&sink, text)
+                    .unwrap()
+                    .wait()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), text.as_bytes(), "{text}");
+        }
     }
 }
