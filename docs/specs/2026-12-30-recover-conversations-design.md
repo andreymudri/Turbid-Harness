@@ -1,7 +1,7 @@
 # Recovering a conversation after a crash
 
-Date: 2026-12-30. Status: the first two decisions were made by the user; the rest of the design
-is for review.
+Date: 2026-12-30. Status: approved by the user. Details corrected
+while planning are marked (plan).
 
 ## Goal
 
@@ -49,22 +49,26 @@ missing. Rows from before the change have no `cwd` and are never offered.
 - **Still running** is told by an OS file lock, held for the life of the process on
   `<data>/chats/<chat id>.lock`. The system releases it however the process ends, so a second
   chat open in the same folder is never offered, and no process id is compared. If the lock cannot
-  be created, the chat works as before and is not recoverable. Lock files of chats that ended are
-  removed at the next start.
+  be created, the chat works as before. Free lock files older than a day are removed at the next
+  start: a younger one may belong to a chat that is just opening (plan).
 
 A chat is offered when it has the same `cwd`, `closed = 0`, a free lock, and either a session file
 or unsent text.
 
 ## The offer
 
-One line under the welcome card, shown when the lookup finishes, off the first frame:
+One line above the welcome card, on the row that is blank otherwise, so neither the card nor the
+logo moves (plan). It shows when the lookup finishes, after the first frame:
 
     Interrupted 5 min ago: "fix the flaky gate test" · Enter reopens it · /resume lists all
 
 - Typing or sending anything starts a new chat as usual, and the line goes away with the card. The
   conversation stays available: it is offered again next time, and is in `/resume`.
-- Taking the offer marks the old chat closed only after the new one attaches. A second crash
-  during recovery loses nothing.
+- The old chat is closed, and its texts put in the input, only when the new launch attaches. If
+  the launch fails or a switch replaces it, the old chat is still interrupted and no local text
+  is left in the input of a Claude chat (plan).
+- A chat that died before it had a session is offered by its first unsent text, and reopens as a
+  new session on the same route (plan).
 - With several interrupted chats, the newest is offered. The others stay in `/resume`, marked
   `interrupted`.
 - A chat whose route cannot be used now (local backend off, or a Claude session in a local-only
@@ -74,9 +78,11 @@ One line under the welcome card, shown when the lookup finishes, off the first f
 ## Unsent text
 
 - **Queued:** messages with `acked = 0 AND dropped = 0` for that chat, oldest first.
-- **Half-typed:** saved to `chats.draft` one second after the last key, and cleared on send. It
+- **Half-typed:** saved to `chats.draft` at most one second after it changes, so steady typing
+  is saved too, and cleared on send. Messages waiting for Claude Code to start are saved with it,
+  because the journal does not have them yet (plan). It
   goes in the journal, which already holds prompts in plain text and is readable by its owner
-  only. `!command` lines and masked answers to questions are not saved.
+  only. `!command` lines and answers to questions are not saved.
 - On reopening, the texts go to the input joined by a blank line, with the note "2 unsent messages
   are back in the input". The old rows are then marked dropped.
 - Claude Code may have received a message just before the crash without echoing it. That is why
@@ -89,9 +95,12 @@ One line under the welcome card, shown when the lookup finishes, off the first f
   none, a new chat opens with a note.
 - `--resume <id>` and `--continue` go through the same function as `/resume`: route check, earlier
   messages shown, unsent text restored.
-- A local session, or one that may be local, opens on its local route or not at all. An id that is
-  not in this folder's list has no known route, so it opens only in a local-only run; otherwise
-  the chat says why and starts new.
+- A local session, or one that may be local, opens on its local route or not at all. An id with no
+  file in this folder has no known route: the chat says so and starts new.
+- In a local-only run, any session of the folder opens on the run's local route, Claude's too, as
+  `docs/local-only.md` already documents for `--resume`. Nothing leaves the machine (plan).
+- In API-key mode every session goes through the proxy, so it counts as maybe local, as it does in
+  `/resume` today.
 - `--resume` without an id opens the `/resume` list.
 - `--claude-ui` is unchanged: the flags go to Claude Code as they are.
 
