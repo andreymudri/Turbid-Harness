@@ -214,9 +214,10 @@ impl Hub {
         }
     }
 
-    /// Serves the native host on this connection until it closes.
-    pub async fn attach(&self, mut lines: Lines<BufReader<ReadHalf>>, mut w: WriteHalf) {
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    /// Makes room for one more browser, which steps can use from here on; `None` when there are
+    /// too many. Tell the browser it is connected only after this.
+    pub fn join(&self) -> Option<Joined<'_>> {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
         let link = Arc::new(Link {
             tx,
             waiting: Mutex::default(),
@@ -226,7 +227,7 @@ impl Hub {
         {
             let mut links = lock(&self.links);
             if links.len() >= MAX_BROWSERS {
-                return;
+                return None;
             }
             let name = free_name(&links, "Chrome");
             links.push(Attached {
@@ -236,7 +237,26 @@ impl Hub {
                 link: link.clone(),
             });
         }
-        let _detach = Detach { hub: self, key };
+        Some(Joined {
+            link,
+            rx,
+            detach: Detach { hub: self, key },
+        })
+    }
+
+    /// Serves the native host on this connection until it closes.
+    pub async fn attach(
+        &self,
+        joined: Joined<'_>,
+        mut lines: Lines<BufReader<ReadHalf>>,
+        mut w: WriteHalf,
+    ) {
+        let Joined {
+            link,
+            mut rx,
+            detach,
+        } = joined;
+        let key = detach.key;
         tracing::info!("browser attached");
         loop {
             tokio::select! {
@@ -275,10 +295,6 @@ impl Hub {
             }
         }
         tracing::info!("browser detached");
-    }
-
-    pub fn full(&self) -> bool {
-        lock(&self.links).len() >= MAX_BROWSERS
     }
 
     fn greet(&self, key: u64, hello: Hello) {
@@ -680,6 +696,13 @@ fn hello(line: &str) -> Option<Hello> {
         .map(|f| f.hello)
 }
 
+/// A browser that has its place. Dropping it gives the place back.
+pub struct Joined<'a> {
+    link: Arc<Link>,
+    rx: mpsc::UnboundedReceiver<String>,
+    detach: Detach<'a>,
+}
+
 /// Frees the browser's place however `attach` ends, and fails whoever still waits.
 struct Detach<'a> {
     hub: &'a Hub,
@@ -921,5 +944,20 @@ mod tests {
         assert!(one.ends_with("x.jpg") && two.ends_with("x-2.jpg"));
         assert_eq!(std::fs::read(one).unwrap(), b"a");
         assert_eq!(std::fs::read(two).unwrap(), b"b");
+    }
+
+    /// The daemon answers "connected" after `join`: a step sent right then must find the browser.
+    #[test]
+    fn a_browser_has_its_place_before_it_is_served() {
+        let hub = Hub::default();
+        assert!(hub.browser("a").is_err());
+        let all: Vec<_> = (0..MAX_BROWSERS).map_while(|_| hub.join()).collect();
+        assert_eq!(all.len(), MAX_BROWSERS);
+        assert!(hub.join().is_none());
+        drop(all);
+        let one = hub.join();
+        assert!(one.is_some() && hub.browser("a").is_ok());
+        drop(one);
+        assert!(hub.browser("a").is_err());
     }
 }
