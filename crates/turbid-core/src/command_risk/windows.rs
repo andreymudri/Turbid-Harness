@@ -737,7 +737,7 @@ fn rate(cmd: &Cmd, prior: &[Cmd], lang: Lang, ctx: &Ctx, depth: u32) -> Assessme
         };
     }
     let name = program_name(&first.text);
-    if let Some(a) = alone::rate(&name, args, false, ctx) {
+    if let Some(a) = alone::rate(&name, &first.text, args, false, ctx, depth) {
         return a;
     }
     let ps = lang == Lang::PowerShell;

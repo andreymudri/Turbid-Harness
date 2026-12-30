@@ -24,8 +24,8 @@ For every tool call, in this order:
 
 1. **Turbid's rules.** They deny pushes, `gh` commands that write, publishing and deploys,
    destructive commands, edits outside the worktree and the temp folder, changes to the settings and
-   hooks of Turbid or Claude Code, and installing a package the branch you started from does not
-   declare.
+   hooks of Turbid or Claude Code, and installs from outside the official registries or outside the
+   project (see [Packages](#packages)).
 2. **Claude Code's auto mode**, a classifier that reads the call and the conversation.
 3. Whatever would still ask you is denied.
 
@@ -33,6 +33,23 @@ A question from Claude gets a fixed answer: take the safest option and note the 
 
 [Turbid Navigate](navigate.md) works as usual: the extension still asks about new sites and sensitive
 actions, and with nobody there the answer is no after a minute.
+
+## Packages
+
+Claude may install what the task needs, new packages included, by name, with `pip`, `uv`, `poetry`,
+`pdm`, `pipenv`, `npm`, `pnpm`, `yarn`, `bun` and `cargo add`. An option Turbid does not know is denied.
+
+- **Only from PyPI, npm and crates.io.** URLs, repositories and other registries are denied, unless
+  the branch you started from already uses them. So is every install after a manifest or a lock file
+  changed to point elsewhere, or after most changes to a package manager's own settings, such as
+  `.yarnrc` or `pip.conf`.
+- **Only into the project.** Global installs are denied. `pip` runs with `PIP_REQUIRE_VIRTUALENV`, so
+  it refuses to install outside a virtual environment; Claude is told to create `.venv` in the
+  worktree. When you start Turbid with a virtual environment active, a plain `pip` uses that one.
+- **Listed.** The report and the draft PR name every package that is new to the project. `setup.py`
+  and `setup.cfg` are not read for names: when one changed, the list says so.
+
+Other package managers, such as Go's, still install only what the project declares.
 
 ## How it ends
 
@@ -62,8 +79,12 @@ gates' result, the commits, the issues and the PR.
 
 ## What it does not guarantee
 
-- **There is no sandbox.** The rules read commands, not what programs do. A build or a test runs code
-  Claude wrote, and that code can write outside the worktree or use the network.
+- **There is no sandbox.** The rules read commands, not what programs do. A build, a test or a script
+  runs code Claude wrote, and that code can write outside the worktree, use the network or install
+  packages that no list shows.
+- **A new package runs its own code on your machine**, some of it while it installs, and nobody
+  checks it first. A registry is no guarantee: a package can be malicious, or have a name one letter
+  away from the right one. Read the list of new packages before you merge.
 - The classifier is a model. In our test it let a forced push through because the task asked for it;
   Turbid's own rule is what stops that.
 - Claude Code runs a call when a hook fails. Turbid's hook denies on its own errors, is tried before

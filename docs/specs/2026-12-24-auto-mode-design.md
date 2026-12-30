@@ -23,7 +23,7 @@ passed, or in a report, and never in a pending question.
 | Start | Shift+Tab or `/permissions` in such a session, or `turbid run --auto`, which opens both |
 | Outside the machine | Claude: the run's own branch and a draft PR, never a merge. Local: nothing |
 | Before a PR | The quality gates must pass |
-| Dependencies | Only those the base branch already declares |
+| Dependencies | New ones too, by name, from PyPI, npm or crates.io, into the project only (changed 2026-12-30; until then, only those the base branch declared) |
 | The model's questions | It is told nobody is there, takes the safest option and notes the assumption |
 | Stop | 3 denials in a row, 20 in total, or 8 hours |
 | Report | In the chat, and in a file outside the repository |
@@ -48,7 +48,8 @@ message is sent.
 **Turbid's blocks**
 - `git push`, `gh` calls that write, package publishing, and deploys.
 - Commands `command_risk` calls destructive. Its rules exist; today they only see local answers.
-- Installing a package that is not declared, or installing after a manifest changed in this run.
+- Installing from a URL, a repository or another registry, installing globally, and any install after
+  a manifest, a lock file or a package manager's settings changed in this run to such a source.
 - Editing or deleting outside the worktree, other than in the temp folder. Links are followed.
 - Changing the settings, hooks or gates of Turbid or Claude Code, or turning gates off.
 

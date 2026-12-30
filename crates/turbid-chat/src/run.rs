@@ -490,8 +490,11 @@ fn write_report(o: &crate::state::AutoOptions, mut markdown: String) -> anyhow::
     let or_none = |s: String| if s.is_empty() { "none".to_owned() } else { s };
     let commits = git(&["log", "--oneline", &format!("{}..HEAD", o.base)]);
     let left = git(&["status", "--short"]);
+    let packages = turbid_core::manifests::added(&o.worktree, &o.base)
+        .map_or_else(|_| "(could not be listed)".to_owned(), |l| l.join("\n"));
     markdown.push_str(&format!(
-        "\n## Commits\n\n```\n{}\n```\n\n## Not committed\n\n```\n{}\n```\n\nWorktree: {}\n",
+        "\n## New packages\n\n```\n{}\n```\n\n## Commits\n\n```\n{}\n```\n\n## Not committed\n\n```\n{}\n```\n\nWorktree: {}\n",
+        or_none(packages),
         or_none(commits),
         or_none(left),
         o.worktree.display()
