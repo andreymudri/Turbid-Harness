@@ -275,3 +275,27 @@ fn a_renamed_session_is_listed_by_its_name() {
     assert_eq!(by("s-plain").title, "other question");
     assert_eq!(by("s-plain").name, None);
 }
+
+#[test]
+fn one_session_is_found_by_id_or_name_and_never_outside_the_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("projects");
+    std::fs::create_dir_all(&dir).unwrap();
+    session(&dir, "s1", None, "hello", "ok");
+    session(tmp.path(), "outside", None, "secret", "ok");
+    let jp = tmp.path().join("chat.db");
+    let j = turbid_engine::Journal::open(&jp).unwrap();
+    j.set_chat("c", Some("s1"), "local:qwen").unwrap();
+    j.set_name("s1", "auth refactor").unwrap();
+    for id in ["s1", "auth refactor"] {
+        let si = sessions::one(&dir, &jp, id).unwrap();
+        assert_eq!(si.id, "s1");
+        assert_eq!(si.title, "auth refactor");
+        assert_eq!(si.route, SessionRoute::Local("local:qwen".into()));
+    }
+    assert_eq!(sessions::newest(&dir, &jp).unwrap().id, "s1");
+    assert!(sessions::newest(&tmp.path().join("none"), &jp).is_none());
+    for id in ["../outside", "nope", ""] {
+        assert!(sessions::one(&dir, &jp, id).is_none(), "{id}");
+    }
+}

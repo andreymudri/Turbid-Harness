@@ -80,6 +80,9 @@ pub(super) fn relaunch_as(
     fx: &mut Vec<Effect>,
 ) {
     drop_prompts(s);
+    // Another launch: what was on offer or being reopened is not its business.
+    s.offer = None;
+    s.recovering = None;
     s.clipboard_pending = false;
     if new_chat {
         // A new conversation: nothing typed or run for the old one may go to it.

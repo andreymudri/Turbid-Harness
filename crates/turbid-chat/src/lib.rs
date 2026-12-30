@@ -18,6 +18,7 @@ pub mod markdown;
 pub mod mentions;
 pub mod panels;
 pub mod parity;
+pub mod recover;
 pub mod run;
 pub mod search;
 pub mod sessions;
@@ -26,4 +27,4 @@ pub mod text;
 pub mod transcript;
 pub mod view;
 
-pub use run::{ChatOptions, Guard, Launched, Launcher, RelaunchRequest, RouteChoice, run};
+pub use run::{ChatOptions, Guard, Launched, Launcher, RelaunchRequest, RouteChoice, Start, run};

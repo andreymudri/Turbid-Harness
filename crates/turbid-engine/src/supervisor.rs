@@ -47,7 +47,10 @@ pub fn with_resume_fork(args: &[String], session: Option<&str>, fork: bool) -> V
     for a in args {
         if skip_value {
             skip_value = false;
-            continue;
+            // `--resume` alone asks for a list: the next flag is not its value.
+            if !a.starts_with('-') {
+                continue;
+            }
         }
         match a.as_str() {
             "--resume" | "-r" | "--session-id" => skip_value = true,
@@ -92,6 +95,12 @@ mod tests {
             with_resume(&args, Some("new")),
             v(&["--model", "x", "--resume", "new"])
         );
+        assert_eq!(with_resume(&args, None), v(&["--model", "x"]));
+    }
+
+    #[test]
+    fn resume_without_an_id_does_not_take_the_next_flag() {
+        let args = v(&["--resume", "--model", "x"]);
         assert_eq!(with_resume(&args, None), v(&["--model", "x"]));
     }
 

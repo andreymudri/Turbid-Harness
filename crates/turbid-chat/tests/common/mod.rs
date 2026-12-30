@@ -65,6 +65,8 @@ pub struct Opts<'a> {
     pub cwd: Option<&'a std::path::Path>,
     /// Variables of this process the program must not see.
     pub env_remove: Vec<String>,
+    /// The folder of an earlier chat ([`Pty::crash`]), to start again over it.
+    pub dir: Option<tempfile::TempDir>,
 }
 
 impl Default for Opts<'_> {
@@ -77,13 +79,14 @@ impl Default for Opts<'_> {
             size: (100, 30),
             cwd: None,
             env_remove: Vec::new(),
+            dir: None,
         }
     }
 }
 
 impl Pty {
     pub fn spawn(o: Opts<'_>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = o.dir.unwrap_or_else(|| tempfile::tempdir().unwrap());
         let scenario = dir.path().join("scenario.jsonl");
         let body: String = o.scenario.iter().map(|v| format!("{v}\n")).collect();
         std::fs::write(&scenario, body).unwrap();
@@ -306,6 +309,21 @@ impl Pty {
         } else {
             self.signal("TERM");
         }
+    }
+
+    /// Kill the chat, with no chance to clean up, and keep its folder.
+    pub fn crash(mut self) -> tempfile::TempDir {
+        if cfg!(windows) {
+            self.child.kill().unwrap();
+        } else {
+            self.signal("KILL");
+        }
+        self.child.wait().unwrap();
+        self.into_dir()
+    }
+
+    pub fn into_dir(mut self) -> tempfile::TempDir {
+        std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap())
     }
 
     pub fn signal(&self, sig: &str) {

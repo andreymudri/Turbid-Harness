@@ -10,12 +10,15 @@
 //!   that the panic hook gives the terminal back.
 //! - `HARNESS_ROUTES`: the routes offered, comma-separated (default `claude`).
 //! - `HARNESS_GATES`: `1` turns the quality gates on.
+//! - `HARNESS_SESSIONS_DIR`: where the session files are (default: none).
+//! - `HARNESS_START`: `continue`, or the id of the session to open.
+//! - `HARNESS_FAIL_LAUNCH`: the launch with this number, from 1, fails.
 
 use futures::future::BoxFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use turbid_chat::{ChatOptions, Guard, Launched, Launcher, RelaunchRequest, RouteChoice};
+use turbid_chat::{ChatOptions, Guard, Launched, Launcher, RelaunchRequest, RouteChoice, Start};
 use turbid_engine::LaunchSpec;
 
 struct NoGuard;
@@ -59,10 +62,17 @@ async fn main() -> anyhow::Result<()> {
         route: "claude".into(),
         fork: false,
     };
+    // The launch with this number (from 1) fails.
+    let fails = var("HARNESS_FAIL_LAUNCH").and_then(|n| n.parse::<usize>().ok());
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let launcher: Launcher = Arc::new(move |_req: RelaunchRequest| {
         let spec = spec.clone();
+        let n = 1 + count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
             tokio::time::sleep(prep).await;
+            if fails == Some(n) {
+                return Err("forced launch failure".to_owned());
+            }
             Ok(Launched {
                 spec,
                 notes: vec![],
@@ -81,12 +91,18 @@ async fn main() -> anyhow::Result<()> {
             fork: false,
             auto: false,
         },
+        start: match var("HARNESS_START").as_deref() {
+            None => Start::Fresh,
+            Some("continue") => Start::Newest,
+            Some(id) => Start::Session(id.to_owned()),
+        },
+        default_route: "claude".into(),
         routes: var("HARNESS_ROUTES").map_or_else(
             || vec!["claude".into()],
             |r| r.split(',').map(str::to_owned).collect(),
         ),
         local_only: false,
-        sessions_dir: PathBuf::new(),
+        sessions_dir: var("HARNESS_SESSIONS_DIR").map_or_else(PathBuf::new, PathBuf::from),
         socket: dir.join("no-daemon.sock"),
         local_backend: None,
         local_context: None,

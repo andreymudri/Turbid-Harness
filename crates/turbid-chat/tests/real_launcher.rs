@@ -138,6 +138,51 @@ fn turbid_run_never_sends_a_local_conversation_to_claude() {
     p.drain(Duration::from_millis(800));
     p.end();
     p.wait_exit(LIMIT);
+    let ps = procs(&log);
+
+    // Opened again from the command line, the session that ran on local stays there.
+    let dir = p.into_dir();
+    let sessions =
+        turbid_chat::sessions::project_dir(&home.path().join("home/.claude"), dir.path());
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        sessions.join("fake-session-1.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type": "user", "message": {"role": "user", "content": "REOPENED"}})
+        ),
+    )
+    .unwrap();
+    for (i, args) in [&["--resume", "fake-session-1"][..], &["--continue"]]
+        .iter()
+        .enumerate()
+    {
+        let mut all = vec!["run", "--"];
+        all.extend(*args);
+        let mut p = Pty::spawn(Opts {
+            program: Some(&program),
+            args: all,
+            env: vars.clone(),
+            size: (120, 40),
+            cwd: Some(dir.path()),
+            ..Opts::default()
+        });
+        p.wait(b"REOPENED", LIMIT);
+        p.wait(b"LOCAL", LIMIT);
+        p.drain(Duration::from_millis(800));
+        p.end();
+        p.wait_exit(LIMIT);
+        let again = procs(&log);
+        assert_eq!(again.len(), ps.len() + i + 1, "{args:?}: one launch, local");
+        assert!(
+            again
+                .last()
+                .unwrap()
+                .argv
+                .windows(2)
+                .any(|w| w == ["--resume", "fake-session-1"])
+        );
+    }
 
     let mut stop = std::process::Command::new(turbid());
     stop.args(["daemon", "stop"]);
@@ -146,7 +191,6 @@ fn turbid_run_never_sends_a_local_conversation_to_claude() {
     }
     let _ = stop.output();
 
-    let ps = procs(&log);
     assert_eq!(ps.len(), 3, "claude, then local, then claude again");
     let sent = |p: &Proc, s: &str| p.stdin.iter().any(|l| l.contains(s));
     let local = &ps[1];
