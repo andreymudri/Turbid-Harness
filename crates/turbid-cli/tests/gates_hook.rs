@@ -576,6 +576,17 @@ fn stop_blocks_a_bare_suppression_until_the_forced_release() {
 }
 
 #[test]
+fn stop_reads_the_diff_whatever_the_git_config_says() {
+    for key in ["diff.noprefix", "diff.mnemonicPrefix"] {
+        let env = Env::new();
+        env.git(&["config", key, "true"]);
+        env.file("app/a.py", "import os  # noqa\n\ndef f():\n    return 1\n");
+        let reason = blocked(&env.stop("s1")).to_string();
+        assert!(reason.contains("See: app/a.py:1"), "{key}: {reason}");
+    }
+}
+
+#[test]
 fn stop_blocks_over_budget_and_releases_within_it() {
     let env = Env::new();
     env.fake_tests("");
