@@ -61,7 +61,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins
-      - run: cargo test --locked --release --no-fail-fast -p turbid-chat --test pty_windows --test perf --test real_launcher -- --include-ignored --test-threads=1 --nocapture
+      - run: cargo test --locked --release --no-fail-fast -p turbid-chat --test pty_windows --test recover_pty --test perf --test real_launcher -- --include-ignored --test-threads=1 --nocapture
   bench:
     # Performance regression gate: proxy overhead, daemon RSS growth and CLI startup against
     # bench/baseline.json (see bench/README.md).
@@ -113,7 +113,7 @@ jobs:
           toolchain: "1.97"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins
-      - run: cargo test --locked --release -p turbid-chat --test pty --test perf --test theme_lint --test real_launcher -- --include-ignored --test-threads=1 --nocapture
+      - run: cargo test --locked --release -p turbid-chat --test pty --test recover_pty --test perf --test theme_lint --test real_launcher -- --include-ignored --test-threads=1 --nocapture
       # The route-switch privacy model, far past the 3,000 sequences of the normal suite.
       - run: cargo test --locked --release -p turbid-chat --test privacy_model
         env:

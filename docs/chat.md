@@ -229,6 +229,29 @@ are not passed to a Claude launch either (switch, `/clear` or `/resume`).
 - A session that ever ran on a local route, or that Turbid cannot prove ran only on Claude,
   resumes only on a local route.
 
+## After a crash
+
+If the chat, the terminal or the machine dies, the next `turbid run` in the same folder offers the
+conversation above the welcome card. Enter on the empty input reopens it; typing starts a new chat.
+
+- **What comes back:** the conversation, with its earlier messages, and in the input the messages
+  Claude Code had not confirmed and the text you were typing. Nothing is sent by itself: a message
+  may have arrived just before the crash, so read it first. Images are not kept.
+- **What is offered:** a chat you did not end with `/exit`, `/quit`, Ctrl+D or Ctrl+C twice, for
+  seven days. Closing the window counts as interrupted. A chat still open is never offered.
+- **The others:** `/resume` lists every session of the folder and marks the interrupted ones.
+- **Routes:** a conversation that ran on a local model reopens only on a local route.
+- **What is saved:** the unsent text, a second after it changes, in `chat.db` in Turbid's data
+  folder. It already holds your prompts, and only your user can read it. `!` commands are not saved.
+
+A run with `--worktree` belongs to its worktree: run `turbid run` in that folder to get the offer.
+`turbid run --auto` makes no offer.
+
+From the command line, `turbid run -- --continue` opens the newest session of the folder,
+`turbid run -- --resume <id>` that one, by id or `/rename` name, and `turbid run -- --resume` the
+list. The rule about local conversations holds here too. In API-key mode every session went through
+the proxy, so it counts as maybe local.
+
 ## Suspending
 
 Not on Windows, where Ctrl+Z undoes the last edit of the input ([windows.md](windows.md)).

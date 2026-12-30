@@ -238,6 +238,30 @@ numa rota local também não vão para um início no Claude (troca, `/clear` ou 
 - Uma sessão que já rodou numa rota local, ou que o Turbid não consegue provar que rodou só no
   Claude, só é retomada numa rota local.
 
+## Depois de uma queda
+
+Se o chat, o terminal ou a máquina cair, o próximo `turbid run` na mesma pasta oferece a conversa
+acima do cartão de boas-vindas. Enter com a entrada vazia reabre; digitar começa um chat novo.
+
+- **O que volta:** a conversa, com as mensagens anteriores, e na entrada as mensagens que o Claude
+  Code não tinha confirmado e o texto que você estava digitando. Nada é enviado sozinho: uma
+  mensagem pode ter chegado logo antes da queda, então leia antes. Imagens não são guardadas.
+- **O que é oferecido:** um chat que você não encerrou com `/exit`, `/quit`, Ctrl+D ou Ctrl+C duas
+  vezes, por sete dias. Fechar a janela conta como interrupção. Um chat ainda aberto nunca aparece.
+- **Os outros:** o `/resume` lista todas as sessões da pasta e marca as interrompidas.
+- **Rotas:** uma conversa que rodou num modelo local só reabre numa rota local.
+- **O que é salvo:** o texto não enviado, um segundo depois de mudar, no `chat.db` da pasta de dados
+  do Turbid. Ele já guarda seus prompts, e só o seu usuário consegue ler. Comandos `!` não são
+  salvos.
+
+Uma execução com `--worktree` pertence à worktree dela: rode `turbid run` naquela pasta para receber
+a oferta. O `turbid run --auto` não oferece nada.
+
+Pela linha de comando, `turbid run -- --continue` abre a sessão mais nova da pasta,
+`turbid run -- --resume <id>` abre aquela, pelo id ou pelo nome do `/rename`, e
+`turbid run -- --resume` abre a lista. A regra das conversas locais também vale aqui. No modo com API
+key, toda sessão passou pelo proxy, então conta como possivelmente local.
+
 ## Suspender
 
 Não existe no Windows, onde Ctrl+Z desfaz a última edição do campo ([windows.pt-BR.md](windows.pt-BR.md)).

@@ -426,11 +426,10 @@ if let Some(it) = s.recovering.take() {
 ### Task 5: end to end, privacy model and docs
 
 **Files:**
-- Modify: `crates/turbid-chat/tests/pty.rs`
-- Modify: `crates/turbid-chat/tests/pty_windows.rs`
+- Modify: `.github/workflows/ci.yml`
+- Modify: `crates/turbid-chat/tests/recover_pty.rs`
 - Modify: `crates/turbid-chat/tests/real_launcher.rs`
 - Modify: `crates/turbid-chat/tests/privacy_model.rs`
-- Modify: `crates/turbid-chat/tests/common/mod.rs`
 - Modify: `docs/chat.md`
 - Modify: `docs/chat.pt-BR.md`
 - Modify: `docs/usage.md`
