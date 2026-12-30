@@ -1,7 +1,7 @@
 //! Auto mode on the command line: what a run needs to be started in it, and
 //! `turbid hook auto-pre-tool`, which it asks before every tool call. The rules are
 //! `turbid_core::command_risk::alone`; this file adds what needs the disk: symlinks, and
-//! whether the project declares what a command would install.
+//! whether a manifest leads an install outside the official registries.
 //!
 //! Claude Code runs the call when a hook crashes, times out or answers nonsense, and blocks it
 //! only on a denial or exit code 2. So every failure here ends in exit code 2.
@@ -9,13 +9,13 @@
 use crate::gates::git;
 use anyhow::{Context as _, anyhow};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
-use turbid_core::command_risk::alone::{Verdict, judge};
+use turbid_core::command_risk::alone::{Verdict, judge, judge_from};
 use turbid_core::config::{AuthMode, Config};
+use turbid_core::manifests;
 use turbid_mcp::draft_pr::{BASE_BRANCH_ENV, BASE_ENV, BRANCH_ENV, REMOTE_ENV, WORKTREE_ENV};
 
 /// Claude Code's timeout for the hook. It lets the call through when this runs out, so the hook
@@ -33,7 +33,12 @@ Nobody is at the keyboard until this turn ends. Do the whole task in this turn.
 - Do not ask questions. Take the safest option, and list every such assumption in your last message.
 - A denied call stays denied: do not look for another way to do the same thing. Do the rest of the \
 task, and say in your last message what is left and why.
-- Install only packages the project already declares.
+- You may install packages the task needs, new ones too: by name, from the official registry (PyPI, \
+npm, crates.io), and into the project, never globally. Check the exact name first, and add each to \
+the project's manifest. Write the manifest and install in separate commands.
+- Python packages go in a virtual environment: if the worktree has none, create it with `python -m \
+venv .venv`, install with `.venv/bin/python -m pip install` (`.venv/Scripts/python` on Windows), \
+and never commit it.
 - Commit your work on the current branch. Never credit an AI in a commit, a title or a body.
 - When the task is done and committed, call the `open_draft_pr` tool. It runs the quality gates, \
 pushes and opens the draft PR; when it refuses, fix what it says.
@@ -77,6 +82,8 @@ impl Place {
             (WORKTREE_ENV, self.worktree.display().to_string()),
             (BASE_ENV, self.base.clone()),
             (BRANCH_ENV, self.branch.clone()),
+            // pip itself then refuses to install outside a virtual environment.
+            ("PIP_REQUIRE_VIRTUALENV", "1".to_owned()),
         ];
         out.extend(self.base_branch.clone().map(|b| (BASE_BRANCH_ENV, b)));
         out.extend(self.remote.clone().map(|r| (REMOTE_ENV, r)));
@@ -235,7 +242,19 @@ fn answer() -> anyhow::Result<Option<&'static str>> {
         .and_then(Value::as_str)
         .context("the call names no tool")?;
     let call = input.get("tool_input").unwrap_or(&Value::Null);
-    decide(tool, call, &worktree, &base)
+    // An earlier `cd` can have left the shell in another folder.
+    let cwd = match input.get("cwd").and_then(Value::as_str) {
+        Some(cwd) => {
+            let real = real_path(Path::new(cwd))?;
+            match real.strip_prefix(real_path(&worktree)?) {
+                Ok(rel) if rel.as_os_str().is_empty() => worktree.clone(),
+                Ok(rel) => worktree.join(rel),
+                Err(_) => real,
+            }
+        }
+        None => worktree.clone(),
+    };
+    decide(tool, call, &worktree, &base, &cwd)
 }
 
 fn decide(
@@ -243,12 +262,33 @@ fn decide(
     call: &Value,
     worktree: &Path,
     base: &str,
+    cwd: &Path,
 ) -> anyhow::Result<Option<&'static str>> {
-    match judge(tool, call, worktree) {
+    match judge_from(tool, call, worktree, cwd) {
         Verdict::Deny(why) => return Ok(Some(why)),
-        Verdict::IfDeclared => {
-            return Ok(adds_packages(worktree, base)?
-                .then_some("the project's manifests name a package its base branch does not"));
+        Verdict::Installs(what) => {
+            for folder in &what.folders {
+                if !manifests::contained(worktree, folder)? {
+                    return Ok(Some(
+                        "installs in a folder that a link leads out of the worktree",
+                    ));
+                }
+            }
+            if what
+                .runs_in
+                .iter()
+                .any(|f| manifests::in_environment(worktree, f))
+            {
+                return Ok(Some("installs from within a virtual environment"));
+            }
+            let changes = manifests::changes(worktree, base, &what.lists)?;
+            if changes.elsewhere {
+                return Ok(Some(
+                    "a manifest, a lock file or a package manager's settings changed in this run to a source outside the official registries",
+                ));
+            }
+            manifests::note(worktree, changes.new.iter().chain(&what.packages))?;
+            return Ok(None);
         }
         Verdict::Pass => {}
     }
@@ -292,192 +332,5 @@ fn plain(p: &Path) -> PathBuf {
     match s.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
         _ => p.to_path_buf(),
-    }
-}
-
-/// Files that name packages to install. A change to one that is not read by [`packages`]
-/// counts as a new package.
-const MANIFESTS: &[&str] = &[
-    "Cargo.toml",
-    "Cargo.lock",
-    "package.json",
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "pnpm-lock.yaml",
-    "pnpm-workspace.yaml",
-    "yarn.lock",
-    "bun.lock",
-    "bun.lockb",
-    ".npmrc",
-    ".yarnrc.yml",
-    "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
-    "uv.lock",
-    "poetry.lock",
-    "pdm.lock",
-    "Pipfile",
-    "Pipfile.lock",
-    "go.mod",
-    "go.sum",
-    "Gemfile",
-    "Gemfile.lock",
-    "composer.json",
-    "composer.lock",
-    "nuget.config",
-    "Directory.Packages.props",
-];
-
-fn is_manifest(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    MANIFESTS.iter().any(|m| m.eq_ignore_ascii_case(name))
-        || name.ends_with(".csproj")
-        || (name.contains("requirements") && name.ends_with(".txt"))
-        || path.ends_with(".cargo/config.toml")
-}
-
-fn adds_packages(worktree: &Path, base: &str) -> anyhow::Result<bool> {
-    // `-z`: names as they are, without quotes.
-    let mut changed = git(worktree, &["diff", "--name-only", "-z", base, "--"])?;
-    changed.push_str(&git(worktree, &["ls-files", "-o", "-z"])?);
-    let changed: Vec<&str> = changed
-        .split('\0')
-        .filter(|p| is_manifest(p) && !vendored(p) && worktree.join(p).exists())
-        .collect();
-    if changed.is_empty() {
-        return Ok(false);
-    }
-    let tree = git(worktree, &["ls-tree", "-r", "-z", "--name-only", base])?;
-    for path in changed {
-        let text = std::fs::read_to_string(worktree.join(path)).context("a manifest")?;
-        let Some(now) = packages(path, &text) else {
-            return Ok(true);
-        };
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let mut before = BTreeSet::new();
-        for old in tree
-            .split('\0')
-            .filter(|p| p.rsplit('/').next() == Some(name) && !vendored(p))
-        {
-            let text = git(worktree, &["show", &format!("{base}:{old}")])?;
-            before.extend(packages(old, &text).unwrap_or_default());
-        }
-        if !now.is_subset(&before) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Installed code, not the project's own manifests.
-fn vendored(path: &str) -> bool {
-    path.split('/')
-        .any(|d| matches!(d, "node_modules" | "target" | ".venv" | "venv" | "vendor"))
-}
-
-/// The packages a manifest names, with where they come from when that is not the usual
-/// registry. A new version of a package already named is not a new package. `None` when the
-/// file is of a kind not read here, or does not parse.
-fn packages(path: &str, text: &str) -> Option<BTreeSet<String>> {
-    match path.rsplit('/').next()? {
-        "package.json" => {
-            let v: Value = serde_json::from_str(text).ok()?;
-            let mut out = BTreeSet::new();
-            for (key, list) in v.as_object()? {
-                if !key.to_ascii_lowercase().ends_with("dependencies") {
-                    // These can point a known name at other code.
-                    if matches!(key.as_str(), "overrides" | "resolutions" | "pnpm") {
-                        out.insert(format!("{key}={list}"));
-                    }
-                    continue;
-                }
-                let Some(list) = list.as_object() else {
-                    continue;
-                };
-                for (name, spec) in list {
-                    let spec = spec.as_str()?;
-                    let elsewhere = spec.contains([':', '/']);
-                    out.insert(if elsewhere {
-                        format!("{name}={spec}")
-                    } else {
-                        name.clone()
-                    });
-                }
-            }
-            Some(out)
-        }
-        "Cargo.toml" => {
-            let mut out = BTreeSet::new();
-            cargo_tables(&text.parse::<toml::Table>().ok()?, &mut out);
-            Some(out)
-        }
-        "Cargo.lock" => {
-            let lock = text.parse::<toml::Table>().ok()?;
-            let list = lock.get("package")?.as_array()?;
-            Some(
-                list.iter()
-                    // Without a source it is a crate of this workspace.
-                    .filter_map(|p| {
-                        let source = p.get("source")?.as_str()?;
-                        Some(format!("{}={source}", p.get("name")?.as_str()?))
-                    })
-                    .collect(),
-            )
-        }
-        _ => None,
-    }
-}
-
-fn cargo_tables(table: &toml::Table, out: &mut BTreeSet<String>) {
-    for (key, value) in table {
-        let Some(inner) = value.as_table() else {
-            continue;
-        };
-        if matches!(key.as_str(), "patch" | "replace") {
-            out.insert(format!("{key}={inner}"));
-        } else if key.ends_with("dependencies") {
-            for (name, spec) in inner {
-                let from = |k: &str| spec.get(k).and_then(toml::Value::as_str);
-                // A crate of the project; its path is judged when it is edited.
-                if from("path").is_some_and(|p| !Path::new(p).is_absolute()) {
-                    continue;
-                }
-                let name = from("package").unwrap_or(name);
-                let source = ["git", "registry", "registry-index", "path"]
-                    .iter()
-                    .find_map(|k| from(k));
-                out.insert(match source {
-                    Some(s) => format!("{name}={s}"),
-                    None => name.to_owned(),
-                });
-            }
-        } else {
-            cargo_tables(inner, out);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn set(path: &str, text: &str) -> Vec<String> {
-        packages(path, text).unwrap().into_iter().collect()
-    }
-
-    #[test]
-    fn a_manifest_lists_its_packages_and_odd_sources() {
-        let cargo = "[package]\nname = \"a\"\n[dependencies]\nserde = \"1\"\nb = { path = \"../b\" }\nx = { package = \"y\", version = \"1\" }\ng = { git = \"https://h/g\" }\n[target.'cfg(unix)'.dev-dependencies]\nlibc = \"0.2\"\n";
-        assert_eq!(
-            set("c/Cargo.toml", cargo),
-            ["g=https://h/g", "libc", "serde", "y"]
-        );
-        let npm = r#"{"scripts":{"t":"x"},"dependencies":{"a":"^1"},"devDependencies":{"b":"git+https://h/b"}}"#;
-        assert_eq!(set("package.json", npm), ["a", "b=git+https://h/b"]);
-        let lock =
-            "[[package]]\nname = \"me\"\n[[package]]\nname = \"serde\"\nsource = \"registry+x\"\n";
-        assert_eq!(set("Cargo.lock", lock), ["serde=registry+x"]);
-        assert!(packages("go.mod", "").is_none());
-        assert!(packages("package.json", "{").is_none());
     }
 }

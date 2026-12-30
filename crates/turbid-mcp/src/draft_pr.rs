@@ -129,6 +129,15 @@ impl DraftPr {
                 "Pushed to the draft PR that was already open: {url}\nIts title and body are unchanged.\n{gates}"
             ));
         }
+        let (worktree, base) = (self.worktree.clone(), self.base.clone());
+        let packages =
+            tokio::task::spawn_blocking(move || turbid_core::manifests::added(&worktree, &base))
+                .await?;
+        let body = &match packages {
+            Ok(l) if l.is_empty() => body.to_owned(),
+            Ok(l) => format!("{body}\n\n## New packages\n\n- `{}`\n", l.join("`\n- `")),
+            Err(_) => format!("{body}\n\n## New packages\n\nThey could not be listed.\n"),
+        };
         let mut args = vec![
             "pr",
             "create",

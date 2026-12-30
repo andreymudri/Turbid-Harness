@@ -1326,7 +1326,8 @@ fn rate_invocation(
     depth: u32,
 ) -> Assessment {
     let name = inv.name;
-    if let Some(a) = alone::rate(name, inv.args, inv.stdin_args, ctx) {
+    let path = inv.prog.map_or(name, |at| cmd.words[at].text.as_str());
+    if let Some(a) = alone::rate(name, path, inv.args, inv.stdin_args, ctx, depth) {
         return a;
     }
     match name {

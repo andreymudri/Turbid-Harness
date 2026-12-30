@@ -15,6 +15,7 @@ pub mod gates;
 pub mod guard;
 pub mod incident;
 pub mod ipc;
+pub mod manifests;
 pub mod navigate;
 pub mod otlp;
 pub mod paths;

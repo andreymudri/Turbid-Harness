@@ -109,25 +109,188 @@ fn every_failure_blocks_with_exit_code_2() {
 }
 
 #[test]
-fn installs_only_what_the_base_branch_declares() {
+fn installs_new_packages_but_only_from_the_registries() {
     let r = Run::new();
     let write = |name: &str, text: &str| std::fs::write(r.wt().join(name), text).unwrap();
+    let added = || turbid_core::manifests::added(&r.wt(), &r.base).unwrap();
     assert!(!r.sh("npm ci"));
-    // A script and a version are no new package.
+    assert!(added().is_empty());
+    write("package.json", r#"{"dependencies":{"a":"^2","new":"1"}}"#);
+    write("requirements.txt", "a\nhttpx\n");
     write(
-        "package.json",
-        r#"{"scripts":{"t":"x"},"dependencies":{"a":"^2"}}"#,
+        "pyproject.toml",
+        "[project]\nname = \"me\"\ndependencies = [\"rich\"]\n",
     );
     assert!(!r.sh("npm install"));
-    write("package.json", r#"{"dependencies":{"a":"^1","evil":"1"}}"#);
-    assert!(r.sh("npm install"));
-    // Committing it does not make it declared.
-    git(&r.wt(), &["commit", "-qam", "x"]);
-    assert!(r.sh("npm install"));
-    write("package.json", r#"{"dependencies":{"a":"^1"}}"#);
-    assert!(!r.sh("npm install"));
-    write("requirements.txt", "a\nevil\n");
+    assert!(!r.sh("pip install -r requirements.txt"));
+    assert!(!r.sh("pip install Requests a"));
+    // In no manifest, and still listed; `a` was there before.
+    assert_eq!(
+        added(),
+        [
+            "httpx (PyPI)",
+            "new (npm)",
+            "requests (PyPI)",
+            "rich (PyPI)"
+        ]
+    );
+    assert!(
+        git(&r.wt(), &["status", "--porcelain"])
+            .lines()
+            .all(|l| !l.contains("turbid"))
+    );
+
+    write(
+        "requirements.txt",
+        "a\n--index-url https://evil.example/simple\n",
+    );
     assert!(r.sh("pip install -r requirements.txt"));
+    assert!(r.sh("pip install requests"));
+    // Committing it does not make it allowed.
+    git(&r.wt(), &["commit", "-qam", "x"]);
+    assert!(r.sh("pip install requests"));
+    write("requirements.txt", "a\n");
+    assert!(!r.sh("pip install requests"));
+    write(".npmrc", "registry=https://evil.example\n");
+    assert!(r.sh("npm install"));
+}
+
+/// What git does not show, and what pip and npm read all the same.
+#[test]
+fn no_file_hides_another_source() {
+    let evil = "--index-url https://evil.example/simple\n";
+    let try_ = |name: &str, text: &str, command: &str| {
+        let r = Run::new();
+        let file = r.wt().join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        r.sh(command)
+    };
+    assert!(try_("target/r.txt", evil, "pip install -r target/r.txt"));
+    assert!(try_("list.txt", evil, "pip install -r list.txt"));
+    assert!(try_(
+        ".yarnrc",
+        "registry \"https://evil.example\"\n",
+        "yarn add x"
+    ));
+    assert!(try_(
+        "poetry.toml",
+        "[virtualenvs]\ncreate = false\n",
+        "poetry add x"
+    ));
+    assert!(try_(
+        ".cargo/config",
+        "[source.crates-io]\nreplace-with = \"e\"\n",
+        "cargo add x"
+    ));
+    assert!(try_(
+        "s.py",
+        "# /// script\n# dependencies = [\"x @ https://evil.example/x\"]\n# ///\n",
+        "uv run s.py"
+    ));
+    assert!(!try_(
+        "s.py",
+        "# /// script\n# dependencies = [\"rich\"]\n# ///\n",
+        "uv run s.py"
+    ));
+
+    let r = Run::new();
+    let write = |name: &str, text: &str| std::fs::write(r.wt().join(name), text).unwrap();
+    std::fs::create_dir_all(r.wt().join(".venv")).unwrap();
+    write(".venv/pyvenv.cfg", "");
+    assert!(!r.sh("pip install x"));
+    write(
+        ".venv/pip.conf",
+        "[global]\nindex-url = https://evil.example\n",
+    );
+    assert!(r.sh("pip install x"));
+    std::fs::remove_file(r.wt().join(".venv/pip.conf")).unwrap();
+
+    // A list that includes another.
+    write("requirements.txt", "a\n-r more.txt\n");
+    write("more.txt", evil);
+    assert!(r.sh("pip install -r requirements.txt"));
+    write("more.txt", "b\n");
+    assert!(!r.sh("pip install -r requirements.txt"));
+
+    // Read as pip does, whatever the name.
+    write("reqs.py", evil);
+    assert!(r.sh("pip install -r reqs.py"));
+    write("setup.cfg", evil);
+    assert!(r.sh("pip install -r setup.cfg"));
+    std::fs::remove_file(r.wt().join("setup.cfg")).unwrap();
+    // A folder that only looks like an environment.
+    std::fs::create_dir(r.wt().join("sub")).unwrap();
+    write("sub/pyvenv.cfg", "");
+    write("sub/.npmrc", "registry=https://evil.example\n");
+    assert!(r.sh("cd sub && npm install x"));
+
+    git(
+        &r.wt(),
+        &["update-index", "--assume-unchanged", "requirements.txt"],
+    );
+    write("requirements.txt", evil);
+    assert!(r.sh("npm ci"));
+    write("requirements.txt", "a\n");
+    std::fs::create_dir(r.wt().join("in")).unwrap();
+    git(&r.wt().join("in"), &["init", "-q"]);
+    write("in/requirements.txt", evil);
+    assert!(r.sh("npm ci"));
+}
+
+#[test]
+fn every_package_a_run_installed_is_listed() {
+    let r = Run::new();
+    let write = |name: &str, text: &str| std::fs::write(r.wt().join(name), text).unwrap();
+    let added = || turbid_core::manifests::added(&r.wt(), &r.base).unwrap();
+    // The same name in two registries, and one that is taken out again.
+    write("package.json", r#"{"dependencies":{"a":"^1","b":"1"}}"#);
+    write("requirements.txt", "a\nb\ngone\n");
+    assert!(!r.sh("pip install -r requirements.txt"));
+    write("requirements.txt", "a\n");
+    write("setup.py", "setup(install_requires=['q'])\n");
+    assert_eq!(
+        added(),
+        [
+            "b (PyPI)",
+            "b (npm)",
+            "gone (PyPI)",
+            "setup.py (changed, not read)"
+        ]
+    );
+}
+
+#[test]
+fn an_install_needs_the_shell_to_be_in_the_worktree() {
+    let r = Run::new();
+    let call = |cwd: &Path| {
+        json!({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": "npm install x"}})
+            .to_string()
+    };
+    assert_eq!(r.raw(&call(&r.wt()), true), (Some(0), String::new()));
+    // The folder's own settings count.
+    std::fs::create_dir_all(r.wt().join("web")).unwrap();
+    assert_eq!(r.raw(&call(&r.wt().join("web")), true).1, "");
+    let (code, out) = r.raw(&call(r.dir.path()), true);
+    assert!(code == Some(0) && out.contains("deny"), "{out}");
+}
+
+/// PowerShell's `>` writes UTF-16.
+#[test]
+fn an_unchanged_file_in_another_encoding_stops_nothing() {
+    let mut r = Run::new();
+    let wide = |t: &str| {
+        let mut out = vec![0xff, 0xfe];
+        out.extend(t.encode_utf16().flat_map(u16::to_le_bytes));
+        out
+    };
+    let file = r.wt().join("requirements.txt");
+    std::fs::write(&file, wide("a\r\n")).unwrap();
+    git(&r.wt(), &["commit", "-qam", "wide"]);
+    r.base = git(&r.wt(), &["rev-parse", "HEAD"]);
+    assert!(!r.sh("npm install x"));
+    std::fs::write(&file, wide("a\r\n--index-url https://evil.example\r\n")).unwrap();
+    assert!(r.sh("npm install x"));
 }
 
 /// A folder outside both the worktree and the temp folder, which the rules allow.
@@ -164,7 +327,9 @@ fn a_link_out_of_the_worktree_is_followed() {
             .unwrap()
             .success()
     );
-    let denied = r.denies("Write", json!({ "file_path": link.join("new/a.txt") }));
+    let denied = r.denies("Write", json!({ "file_path": link.join("new/a.txt") }))
+        && r.sh("cd out && npm install x")
+        && r.sh("npm --prefix out install x");
     // The link itself, before the folder it is in is cleaned up.
     #[cfg(unix)]
     std::fs::remove_file(&link).unwrap();

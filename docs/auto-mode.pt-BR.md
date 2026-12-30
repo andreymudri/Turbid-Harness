@@ -25,8 +25,8 @@ Para cada chamada de ferramenta, nesta ordem:
 
 1. **As regras do Turbid.** Elas negam pushes, comandos do `gh` que escrevem, publicações e deploys,
    comandos destrutivos, edições fora da worktree e da pasta temporária, mudanças nas configurações e
-   hooks do Turbid ou do Claude Code, e instalar um pacote que a branch de onde você partiu não
-   declara.
+   hooks do Turbid ou do Claude Code, e instalações de fora dos registros oficiais ou para fora do
+   projeto (veja [Pacotes](#pacotes)).
 2. **O auto mode do Claude Code**, um classificador que lê a chamada e a conversa.
 3. O que ainda perguntaria a você é negado.
 
@@ -34,6 +34,24 @@ Uma pergunta do Claude recebe uma resposta fixa: escolha a opção mais segura e
 
 O [Turbid Navigate](navigate.pt-BR.md) funciona como sempre: a extensão continua perguntando sobre
 sites novos e ações sensíveis e, sem ninguém presente, a resposta é não depois de um minuto.
+
+## Pacotes
+
+O Claude pode instalar o que a tarefa precisa, inclusive pacotes novos, pelo nome, com `pip`, `uv`,
+`poetry`, `pdm`, `pipenv`, `npm`, `pnpm`, `yarn`, `bun` e `cargo add`. Uma opção que o Turbid não
+conhece é negada.
+
+- **Só do PyPI, do npm e do crates.io.** URLs, repositórios e outros registros são negados, a menos
+  que a branch de onde você partiu já os use. Também é negada toda instalação depois que um
+  manifesto ou um lock file muda para apontar para outro lugar, ou depois da maioria das mudanças nas
+  configurações do próprio gerenciador, como `.yarnrc` ou `pip.conf`.
+- **Só no projeto.** Instalações globais são negadas. O `pip` roda com `PIP_REQUIRE_VIRTUALENV` e se
+  recusa a instalar fora de um ambiente virtual; o Claude é instruído a criar o `.venv` na worktree.
+  Se você abrir o Turbid com um ambiente virtual ativo, um `pip` simples usa esse.
+- **Listados.** O relatório e o PR em rascunho citam todo pacote novo no projeto. Os nomes dentro de
+  `setup.py` e `setup.cfg` não são lidos: quando um deles muda, a lista avisa.
+
+Outros gerenciadores, como o do Go, continuam instalando só o que o projeto declara.
 
 ## Como termina
 
@@ -65,8 +83,12 @@ relatou, o resultado dos gates, os commits, as issues e o PR.
 
 ## O que ele não garante
 
-- **Não há sandbox.** As regras leem comandos, não o que os programas fazem. Um build ou um teste
-  roda código que o Claude escreveu, e esse código pode escrever fora da worktree ou usar a rede.
+- **Não há sandbox.** As regras leem comandos, não o que os programas fazem. Um build, um teste ou um
+  script roda código que o Claude escreveu, e esse código pode escrever fora da worktree, usar a rede
+  ou instalar pacotes que nenhuma lista mostra.
+- **Um pacote novo roda código próprio na sua máquina**, parte dele já na instalação, e ninguém
+  confere antes. Estar num registro não é garantia: o pacote pode ser malicioso, ou ter um nome a uma
+  letra do certo. Leia a lista de pacotes novos antes do merge.
 - O classificador é um modelo. No nosso teste ele deixou passar um push forçado porque a tarefa pedia;
   quem barra isso é a regra do Turbid.
 - O Claude Code executa a chamada quando um hook falha. O hook do Turbid nega nos próprios erros, é
