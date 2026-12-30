@@ -15,6 +15,9 @@ use serde_json::Value;
 /// The widest the conversation wraps, rail included: about 110 characters of text a line.
 pub const READ_MAX: usize = 114;
 
+/// What Turbid is, on the welcome card.
+const TAGLINE: &str = "Claude Code and local models, one chat";
+
 const SPINNER: [&str; 8] = ["✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳"];
 /// The prompt editor grows to this many rows, then scrolls.
 const MAX_INPUT_ROWS: usize = 8;
@@ -202,10 +205,26 @@ fn draw_screen(f: &mut Frame<'_>, s: &mut ChatState) {
         s.scroll = s.transcript.rows_after(i, rw, &theme, route) + rows.saturating_sub(trans_h);
     }
     let (mut lines, _top) = s.transcript.visible(rw, trans_h, s.scroll, &theme, route);
+    s.logo_shown = false;
     if s.transcript.blocks.is_empty() && trans_h >= 12 {
         // A fresh chat opens on what it runs on and the keys that matter, at the top.
-        lines = welcome_lines(s, tw);
+        lines = welcome_lines(s, tw, trans_h);
         lines.resize(trans_h, Line::default());
+    } else if s.scroll == 0 && s.transcript.only_notices() {
+        // What starting had to say goes under the card, when both fit.
+        let room = trans_h.saturating_sub(lines.len());
+        let card = welcome_lines(s, tw, room);
+        if card.len() <= room {
+            let r = Rect::new(
+                area.x,
+                area.y,
+                u16::try_from(tw).unwrap_or(area.width),
+                u16::try_from(card.len()).unwrap_or(0),
+            );
+            f.render_widget(Paragraph::new(card), r);
+        } else {
+            s.logo_shown = false;
+        }
     }
     if todo_w > 0 {
         let r = Rect::new(
@@ -416,28 +435,49 @@ fn draw_screen(f: &mut Frame<'_>, s: &mut ChatState) {
     }
 }
 
-/// The card a fresh chat opens on: where it runs and the first keys to know.
-fn welcome_lines(s: &ChatState, w: usize) -> Vec<Line<'static>> {
-    let t = &s.theme;
+/// The card a fresh chat opens on: the logo when `room` rows have a place for it, where the
+/// chat runs and the first keys to know.
+fn welcome_lines(s: &mut ChatState, w: usize, room: usize) -> Vec<Line<'static>> {
+    /// Every row but the logo's, with all five fields: one that comes later (the model, once
+    /// Claude Code is ready) never changes the logo's size.
+    const REST: usize = 13;
     let local = crate::state::maybe_local(s.target_route());
-    let accent = t.side(local);
     let bw = w.saturating_sub(2).min(64);
     let inner = bw.saturating_sub(4);
+    let water = [crate::logo::ROOMY, crate::logo::SNUG]
+        .into_iter()
+        .find(|h| inner >= crate::logo::WIDTH && REST + h <= room);
+    s.logo_shown = water.is_some();
+    let s = &*s;
+    let t = &s.theme;
+    let accent = t.side(local);
     let folder = if s.project.is_empty() {
         s.status.cwd.clone()
     } else {
         s.project.clone()
     };
-    let mut rows: Vec<Line<'static>> = vec![
-        Line::from(vec![
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    if let Some(h) = water {
+        for row in crate::logo::frame(inner, h, s.now_ms, s.loaded_for()) {
+            rows.push(Line::from_iter(row.into_iter().map(|(ch, tone)| {
+                Span::styled(ch.to_string(), t.logo(local, tone))
+            })));
+        }
+        let pad = inner.saturating_sub(width(TAGLINE)) / 2;
+        rows.push(Line::from(Span::styled(
+            truncate(&format!("{}{TAGLINE}", " ".repeat(pad)), inner),
+            t.base.dim,
+        )));
+    } else {
+        rows.push(Line::from(vec![
             Span::styled(
                 "◆ Turbid",
                 accent.add_modifier(ratatui::style::Modifier::BOLD),
             ),
-            Span::styled("  Claude Code and local models, one chat", t.base.dim),
-        ]),
-        Line::default(),
-    ];
+            Span::styled(format!("  {TAGLINE}"), t.base.dim),
+        ]));
+    }
+    rows.push(Line::default());
     let mut field = |k: &str, v: String, st: Style| {
         if !v.is_empty() {
             rows.push(Line::from(vec![

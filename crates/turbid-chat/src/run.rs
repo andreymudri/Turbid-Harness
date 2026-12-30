@@ -103,6 +103,8 @@ pub struct ChatOptions {
 const FRAME: Duration = Duration::from_millis(16);
 /// Tick while something animates.
 const TICK: Duration = Duration::from_millis(100);
+/// Tick while the welcome logo moves.
+const LOGO_TICK: Duration = Duration::from_millis(33);
 /// How long quitting waits for Claude Code to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(3);
 
@@ -1065,6 +1067,8 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
         while !quit {
             let wait = if dirty {
                 FRAME.saturating_sub(last_draw.elapsed())
+            } else if state.logo_moving() {
+                LOGO_TICK
             } else if state.animating() {
                 TICK
             } else {

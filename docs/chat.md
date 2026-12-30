@@ -111,6 +111,11 @@ back when the limit resets. Only subscriptions get this event, and a subscriptio
 `total_cost_usd` is not a bill: from the first one on, no dollar amount shows in the header, the
 turn separators or `/status`.
 
+**The welcome card** opens a fresh chat: the logo, where the chat runs and the first keys. While
+the chat loads, drops ripple through the logo; when Claude Code is ready, one last ring crosses it
+and it rests (about 2.6 seconds, and nothing waits for it). Below 80x24 a title line takes the
+logo's place. Startup notes show under the card when both fit, and the first message replaces it.
+
 The first frame is drawn before the route is ready. Type at once: what you send is queued and
 goes out when Claude Code is ready.
 

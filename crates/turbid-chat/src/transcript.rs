@@ -911,6 +911,13 @@ impl Transcript {
 
     /// The lines to show for a viewport `height` rows tall, `scroll` rows up from the bottom.
     /// Returns the lines and whether the top of the conversation is in view.
+    /// Nothing but notices so far: no conversation has started.
+    pub fn only_notices(&self) -> bool {
+        self.blocks
+            .iter()
+            .all(|b| matches!(b.kind, Kind::Notice { .. }))
+    }
+
     pub fn visible(
         &mut self,
         width: usize,

@@ -13,6 +13,7 @@ pub mod images;
 pub mod input;
 pub mod keys;
 pub mod local;
+pub mod logo;
 pub mod markdown;
 pub mod mentions;
 pub mod panels;

@@ -54,6 +54,16 @@ pub fn syntax_color(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb(r, g, b)
 }
 
+/// `f` of the way from `a` to `b`; `a` when either is not an RGB colour.
+fn mix(a: Color, b: Color, f: f64) -> Color {
+    let (Color::Rgb(r0, g0, b0), Color::Rgb(r1, g1, b1)) = (a, b) else {
+        return a;
+    };
+    let f = f.clamp(0.0, 1.0);
+    let at = |x: u8, y: u8| (f64::from(x) + (f64::from(y) - f64::from(x)) * f).round() as u8;
+    Color::Rgb(at(r0, r1), at(g0, g1), at(b0, b1))
+}
+
 /// Every style the views use, so a view never names a colour itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
@@ -255,6 +265,28 @@ impl ChatTheme {
         }
     }
 
+    /// The welcome logo in the route's colour, `tone` bright: 0 sinks into the background, 1 is
+    /// the colour itself, above it a highlight. Without colour, only the brightest is bold.
+    pub fn logo(&self, local: bool, tone: f64) -> Style {
+        // In steps, so a frame changes only the cells whose brightness really moved.
+        let tone = (tone.clamp(0.0, 1.6) * 16.0).round() / 16.0;
+        let style = if !self.syntax {
+            Style::new()
+        } else {
+            let accent = if local { TEAL } else { AMBER };
+            Style::new().fg(if tone <= 1.0 {
+                mix(INK, accent, 0.12 + 0.88 * tone)
+            } else {
+                mix(accent, Color::Rgb(0xFF, 0xFF, 0xFF), (tone - 1.0) * 1.3)
+            })
+        };
+        if tone >= 0.9 {
+            style.add_modifier(Modifier::BOLD)
+        } else {
+            style
+        }
+    }
+
     /// The route badge: dark ink on the route colour, or reverse video without colour.
     pub fn side_badge(&self, local: bool) -> Style {
         if !self.syntax {
@@ -293,6 +325,14 @@ mod tests {
             assert_eq!(s.fg, None);
             assert_eq!(s.bg, None);
         }
+    }
+
+    #[test]
+    fn the_logo_is_the_routes_colour_at_rest() {
+        let t = ChatTheme::dark();
+        assert_eq!(t.logo(true, 1.0).fg, Some(TEAL));
+        assert_eq!(t.logo(false, 1.0).fg, Some(AMBER));
+        assert_eq!(ChatTheme::plain().logo(true, 0.5), Style::new());
     }
 
     #[test]
