@@ -9,34 +9,48 @@ pub struct Added {
     pub text: String,
 }
 
-/// The added lines of a unified diff (`git diff -U0` or more context).
+/// The added lines of a unified diff (`git diff -U0` or more context) with git's default
+/// `a/` and `b/` prefixes. A hunk header says how many lines follow, so a line of content that
+/// looks like a header is still content.
 pub fn added_lines(unified: &str) -> Vec<Added> {
     let mut out = Vec::new();
     let mut path: Option<String> = None;
-    let mut next = 0u32;
+    // The next line of the new file, and the lines of each side still to come in the hunk.
+    let (mut next, mut old, mut new) = (0u32, 0u32, 0u32);
     for line in unified.lines() {
-        if let Some(rest) = line.strip_prefix("+++ ") {
+        if old > 0 || new > 0 {
+            if let Some(text) = line.strip_prefix('+') {
+                if let Some(p) = &path {
+                    out.push(Added {
+                        path: p.clone(),
+                        line: next,
+                        text: text.to_owned(),
+                    });
+                }
+                next += 1;
+                new = new.saturating_sub(1);
+            } else if line.starts_with('-') {
+                old = old.saturating_sub(1);
+            } else if !line.starts_with('\\') {
+                next += 1;
+                old = old.saturating_sub(1);
+                new = new.saturating_sub(1);
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
             let rest = rest.trim_end_matches('\t').trim_matches('"');
             path = rest.strip_prefix("b/").map(str::to_owned);
-        } else if line.starts_with("--- ") || line.starts_with("diff --git ") {
-            continue;
         } else if let Some(rest) = line.strip_prefix("@@ ") {
-            // "-a,b +c,d @@ context": new lines start at c.
-            next = rest
-                .split_whitespace()
-                .find_map(|w| w.strip_prefix('+'))
-                .and_then(|w| w.split(',').next())
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-        } else if let (Some(text), Some(p)) = (line.strip_prefix('+'), &path) {
-            out.push(Added {
-                path: p.clone(),
-                line: next,
-                text: text.to_owned(),
-            });
-            next += 1;
-        } else if line.starts_with(' ') {
-            next += 1;
+            // "-a,b +c,d @@ context": b old lines, and d new ones from c. No count means 1.
+            let side = |sign: char| {
+                let range = rest
+                    .split_whitespace()
+                    .find_map(|w| w.strip_prefix(sign))
+                    .unwrap_or("0,0");
+                let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+                (start.parse().unwrap_or(0), count.parse().unwrap_or(0))
+            };
+            old = side('-').1;
+            (next, new) = side('+');
         }
     }
     out
@@ -106,6 +120,23 @@ deleted file mode 100644\n\
                 ("docs/my notes.md", 1, "hello"),
             ]
         );
+    }
+
+    #[test]
+    fn content_that_looks_like_a_header_is_content() {
+        let diff = "--- a/a.md\n+++ b/a.md\n@@ -1,2 +1,4 @@\n--- old\n+++ new\n+@@ x\n+-- y\n keep\n\
+--- a/b.rs\n+++ b/b.rs\n@@ -0,0 +1 @@\n+z\n\\ No newline at end of file\n";
+        let got: Vec<(String, u32, String)> = added_lines(diff)
+            .into_iter()
+            .map(|x| (x.path, x.line, x.text))
+            .collect();
+        let want = [
+            ("a.md", 1, "++ new"),
+            ("a.md", 2, "@@ x"),
+            ("a.md", 3, "-- y"),
+            ("b.rs", 1, "z"),
+        ];
+        assert_eq!(got, want.map(|(p, n, t)| (p.to_owned(), n, t.to_owned())));
     }
 
     #[test]

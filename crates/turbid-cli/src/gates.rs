@@ -1239,6 +1239,9 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::R
             "--no-renames",
             "--no-color",
             "--no-ext-diff",
+            // `diff.noprefix` and `diff.mnemonicPrefix` would hide the paths.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "-U0",
             base,
             &tree,

@@ -702,6 +702,8 @@ mod tests {
         for c in [
             "git push",
             "git push origin HEAD:x",
+            "git add -A && \\\n  git push",
+            "git \\\n  push",
             "git -C sub push",
             "git -c user.name=x push",
             "/usr/bin/git push",
@@ -712,6 +714,7 @@ mod tests {
             "git $UNKNOWN origin",
             "echo push | xargs git",
             "echo $(git push)",
+            "cat <<EOF\n$(git push)\nEOF",
             "sudo git push",
             "env A=1 git push",
             "find . -name x -exec git push \\;",
