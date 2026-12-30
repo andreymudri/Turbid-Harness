@@ -18,6 +18,7 @@ pub mod markdown;
 pub mod mentions;
 pub mod panels;
 pub mod parity;
+pub mod recover;
 pub mod run;
 pub mod search;
 pub mod sessions;

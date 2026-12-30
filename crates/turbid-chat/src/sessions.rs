@@ -40,6 +40,8 @@ pub struct SessionInfo {
     pub route: SessionRoute,
     /// The name given with `/rename` (then also the title).
     pub name: Option<String>,
+    /// A crash interrupted it, and this was not sent (maybe nothing).
+    pub unsent: Option<crate::recover::Unsent>,
 }
 
 /// One message to show again after a resume.
@@ -214,30 +216,72 @@ pub fn list_capped(
     files.truncate(MAX_SESSIONS);
     files
         .into_iter()
-        .filter_map(|(modified, path, len)| {
-            let id = path.file_stem()?.to_string_lossy().into_owned();
-            let (title, last, custom_endpoint) = if len <= max_scan {
-                scan(&path)
-            } else {
-                (String::new(), String::new(), true)
-            };
-            if title.is_empty() && last.is_empty() && len <= max_scan {
-                return None;
-            }
-            let routes = route_of(&id);
-            let route = classify(&routes, custom_endpoint);
-            Some(SessionInfo {
-                id,
-                path,
-                title,
-                last,
-                modified,
-                custom_endpoint,
-                route,
-                name: None,
-            })
-        })
+        .filter_map(|(modified, path, len)| info(path, modified, len, route_of, max_scan))
         .collect()
+}
+
+/// One session file, or `None` when it holds no message.
+fn info(
+    path: PathBuf,
+    modified: SystemTime,
+    len: u64,
+    route_of: &dyn Fn(&str) -> Vec<String>,
+    max_scan: u64,
+) -> Option<SessionInfo> {
+    let id = path.file_stem()?.to_string_lossy().into_owned();
+    let (title, last, custom_endpoint) = if len <= max_scan {
+        scan(&path)
+    } else {
+        (String::new(), String::new(), true)
+    };
+    if title.is_empty() && last.is_empty() && len <= max_scan {
+        return None;
+    }
+    let routes = route_of(&id);
+    let route = classify(&routes, custom_endpoint);
+    Some(SessionInfo {
+        id,
+        path,
+        title,
+        last,
+        modified,
+        custom_endpoint,
+        route,
+        name: None,
+        unsent: None,
+    })
+}
+
+/// The session `id` of this folder, or the one named so with `/rename`.
+pub fn one(dir: &Path, journal: &Path, id: &str) -> Option<SessionInfo> {
+    // An id is a file name, never a path out of the folder.
+    let plain = !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    let path = dir.join(format!("{id}.jsonl"));
+    let meta = plain
+        .then(|| std::fs::symlink_metadata(&path).ok())
+        .flatten()
+        .filter(std::fs::Metadata::is_file);
+    let Some(meta) = meta else {
+        return list_with_journal(dir, journal)
+            .into_iter()
+            .find(|s| s.name.as_deref() == Some(id));
+    };
+    let j = turbid_engine::Journal::open(journal).ok();
+    let route_of = |id: &str| {
+        j.as_ref()
+            .and_then(|j| j.routes_of_session(id).ok())
+            .unwrap_or_default()
+    };
+    let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut si = info(path, modified, meta.len(), &route_of, MAX_SCAN)?;
+    if let Some(Ok(Some(name))) = j.as_ref().map(|j| j.name_of(&si.id)) {
+        si.title.clone_from(&name);
+        si.name = Some(name);
+    }
+    Some(si)
 }
 
 /// Local if the journal ever saw it on a local route. Otherwise Proxied when the file names a
