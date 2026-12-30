@@ -1541,6 +1541,15 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                         next_launch(&mut chat_id, &mut generation, new_chat);
                         launch(generation, chat_id.clone(), request, prep_tx.clone());
                     }
+                    Effect::Adopt { .. } => {}
+                    Effect::StartFresh => {
+                        launch(
+                            generation,
+                            chat_id.clone(),
+                            opts.initial.clone(),
+                            prep_tx.clone(),
+                        );
+                    }
                     Effect::LoadSessions => {
                         let dir = opts.sessions_dir.clone();
                         let journal = opts.journal.clone();
