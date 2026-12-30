@@ -383,6 +383,10 @@ if let Some(it) = s.recovering.take() {
 - Modify: `crates/turbid-chat/src/bin/turbid-chat-harness.rs`
 - Modify: `crates/turbid-chat/tests/common/mod.rs`
 - Modify: `crates/turbid-cli/src/chat.rs`
+- Modify: `crates/turbid-engine/src/supervisor.rs`
+- Modify: `crates/turbid-chat/src/sessions.rs`
+- Modify: `crates/turbid-chat/src/state.rs`
+- Modify: `crates/turbid-chat/tests/sessions.rs`
 - Test: `crates/turbid-chat/tests/recover_pty.rs`
 
 **Depends:** T3

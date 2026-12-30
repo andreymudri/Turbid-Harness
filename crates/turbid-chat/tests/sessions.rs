@@ -293,6 +293,8 @@ fn one_session_is_found_by_id_or_name_and_never_outside_the_folder() {
         assert_eq!(si.title, "auth refactor");
         assert_eq!(si.route, SessionRoute::Local("local:qwen".into()));
     }
+    assert_eq!(sessions::newest(&dir, &jp).unwrap().id, "s1");
+    assert!(sessions::newest(&tmp.path().join("none"), &jp).is_none());
     for id in ["../outside", "nope", ""] {
         assert!(sessions::one(&dir, &jp, id).is_none(), "{id}");
     }

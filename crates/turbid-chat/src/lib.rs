@@ -27,4 +27,4 @@ pub mod text;
 pub mod transcript;
 pub mod view;
 
-pub use run::{ChatOptions, Guard, Launched, Launcher, RelaunchRequest, RouteChoice, run};
+pub use run::{ChatOptions, Guard, Launched, Launcher, RelaunchRequest, RouteChoice, Start, run};

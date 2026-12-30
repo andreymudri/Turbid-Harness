@@ -194,6 +194,24 @@ pub fn list_capped(
     route_of: &dyn Fn(&str) -> Vec<String>,
     max_scan: u64,
 ) -> Vec<SessionInfo> {
+    let mut files = files(dir);
+    files.truncate(MAX_SESSIONS);
+    files
+        .into_iter()
+        .filter_map(|(modified, path, len)| info(path, modified, len, route_of, max_scan))
+        .collect()
+}
+
+/// The newest session of this folder, reading no more files than it takes to find it.
+pub fn newest(dir: &Path, journal: &Path) -> Option<SessionInfo> {
+    files(dir)
+        .into_iter()
+        .filter_map(|(_, path, _)| one(dir, journal, path.file_stem()?.to_str()?))
+        .next()
+}
+
+/// The session files in `dir`, newest first.
+fn files(dir: &Path) -> Vec<(SystemTime, PathBuf, u64)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -213,11 +231,7 @@ pub fn list_capped(
         })
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.truncate(MAX_SESSIONS);
     files
-        .into_iter()
-        .filter_map(|(modified, path, len)| info(path, modified, len, route_of, max_scan))
-        .collect()
 }
 
 /// One session file, or `None` when it holds no message.

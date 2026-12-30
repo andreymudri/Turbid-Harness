@@ -472,6 +472,8 @@ pub enum Msg {
         session: Box<SessionInfo>,
         auto: bool,
     },
+    /// It was not found, and this says so: start a new one.
+    NothingToOpen(String),
     /// The messages of a resumed session, to show again.
     History(Vec<HistoryItem>),
     /// The project's files, for `@`.
@@ -1416,6 +1418,10 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::OpenAtStart { session, auto } => open_at_start(s, *session, auto, &mut fx),
+        Msg::NothingToOpen(why) => {
+            s.transcript.notice(why, Level::Warn);
+            fx.push(Effect::StartFresh);
+        }
         Msg::Sessions(list) => open_sessions(s, list),
         Msg::Files(f) => s.files = Some(f),
         Msg::ClipboardImage(r) if s.clipboard_pending => {
