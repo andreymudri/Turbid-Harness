@@ -2,11 +2,11 @@
 //! the same one `turbid run --claude-ui` would start (same arguments, environment, settings
 //! file, plugins and proxy token), run headless.
 
-use crate::run::{Prepared, Route, RunArgs, RunContext, RunGuard, prepare_as};
+use crate::run::{Prepared, Route, RunArgs, RunContext, RunGuard, prepare_as, run_local_target};
 use futures::future::BoxFuture;
 use std::process::ExitCode;
 use std::sync::Arc;
-use turbid_chat::{ChatOptions, Guard, Launched, Launcher, RelaunchRequest, RouteChoice};
+use turbid_chat::{ChatOptions, Guard, Launched, Launcher, RelaunchRequest, RouteChoice, Start};
 
 struct GuardBox(RunGuard);
 
@@ -131,24 +131,36 @@ pub fn add_dir_args(
     (args, notes)
 }
 
-/// The session a `--resume <id>` among claude's arguments asks for.
-pub fn resume_arg(args: &[String]) -> Option<String> {
+/// The conversation `--resume` or `--continue` among claude's arguments asks for.
+pub fn start_arg(args: &[String]) -> Start {
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a == "--resume" || a == "-r" {
-            return it.next().cloned();
+        match a.as_str() {
+            "--continue" | "-c" => return Start::Newest,
+            "--resume" | "-r" => {
+                return match it.next() {
+                    Some(id) if !id.starts_with('-') => Start::Session(id.clone()),
+                    _ => Start::Pick,
+                };
+            }
+            _ => {}
         }
         if let Some(v) = a.strip_prefix("--resume=") {
-            return Some(v.to_owned());
+            return Start::Session(v.to_owned());
         }
     }
-    None
+    Start::Fresh
 }
 
 pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
     let journal = ctx.paths.data_dir.join("chat.db");
     let no_color = no_color(std::env::var_os("NO_COLOR"));
-    let resume = resume_arg(&args.claude_args);
+    let start = start_arg(&args.claude_args);
+    // A problem here is the launch's to report.
+    let default_route = run_local_target(&ctx.resolved, args.local.as_deref())
+        .ok()
+        .flatten()
+        .map_or_else(|| "claude".to_owned(), |t| format!("local:{}", t.name));
     let routes = routes(&ctx, &args);
     let local_only = args.local.is_some();
     let home = turbid_core::platform::home_dir();
@@ -191,11 +203,13 @@ pub async fn run(ctx: RunContext, args: RunArgs) -> anyhow::Result<ExitCode> {
         launcher,
         initial: RelaunchRequest {
             route: RouteChoice::Default,
-            resume,
+            resume: None,
             add_dirs: Vec::new(),
             fork: false,
             auto: args_auto,
         },
+        start,
+        default_route,
         routes,
         local_only,
         sessions_dir,
@@ -265,6 +279,30 @@ mod chat_backend_tests {
         .unwrap();
         assert_eq!(chat_local(&c), (Some("plain".to_owned()), None));
         assert_eq!(chat_local(&Config::default()), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::{Start, start_arg};
+
+    #[test]
+    fn the_arguments_say_which_conversation_to_open() {
+        let id = || Start::Session("x".to_owned());
+        for (args, want) in [
+            (&[][..], Start::Fresh),
+            (&["--model", "opus"], Start::Fresh),
+            (&["--continue"], Start::Newest),
+            (&["--model", "opus", "-c"], Start::Newest),
+            (&["--resume", "x"], id()),
+            (&["-r", "x", "--model", "opus"], id()),
+            (&["--resume=x"], id()),
+            (&["--resume"], Start::Pick),
+            (&["-r", "--model", "opus"], Start::Pick),
+        ] {
+            let v: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(start_arg(&v), want, "{args:?}");
+        }
     }
 }
 

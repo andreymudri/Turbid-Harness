@@ -465,6 +465,15 @@ pub enum Msg {
     AttachFailed(String),
     /// The sessions `/resume` offers, newest first.
     Sessions(Vec<SessionInfo>),
+    /// A conversation a crash interrupted, to offer on the welcome card.
+    Offer(Box<crate::recover::Interrupted>),
+    /// The session the command line asked for (`--resume`, `--continue`); nothing runs yet.
+    OpenAtStart {
+        session: Box<SessionInfo>,
+        auto: bool,
+    },
+    /// It was not found, and this says so: start a new one.
+    NothingToOpen(String),
     /// The messages of a resumed session, to show again.
     History(Vec<HistoryItem>),
     /// The project's files, for `@`.
@@ -577,6 +586,14 @@ pub enum Effect {
         request: RelaunchRequest,
         new_chat: bool,
     },
+    /// The running chat took over from the interrupted chats `old`, with their unsent text.
+    Adopt {
+        old: Vec<String>,
+        session: Option<String>,
+        text: String,
+    },
+    /// The session the command line asked for cannot be opened: start a new one.
+    StartFresh,
     /// List the sessions for `/resume` (answered with [`Msg::Sessions`]).
     LoadSessions,
     /// Read a resumed session's messages (answered with [`Msg::History`]).
@@ -659,6 +676,12 @@ pub struct ChatState {
     /// The quality gates are on: a plan approved to run on local writes its task file.
     pub gates: bool,
     pub auto: Auto,
+    /// A conversation a crash interrupted: Enter on the empty input of a fresh chat reopens it.
+    pub offer: Option<crate::recover::Interrupted>,
+    /// The one being reopened, until its launch attaches. Its old chat holds its text till then.
+    recovering: Option<crate::recover::Interrupted>,
+    /// The route this run starts on: `local:<backend>` with `--local` or a local pin.
+    pub default_route: String,
     /// The sessions last listed for `/resume`.
     sessions: Vec<SessionInfo>,
     /// Claude's task list: as its last `TodoWrite` left it, or built from `TaskCreate`,
@@ -854,6 +877,9 @@ impl ChatState {
             local_context: None,
             gates: false,
             auto: Auto::new(Err("Auto mode is not available here".to_owned())),
+            offer: None,
+            recovering: None,
+            default_route: "claude".to_owned(),
             sessions: Vec::new(),
             todos: Vec::new(),
             task_creates: Vec::new(),
@@ -942,6 +968,22 @@ impl ChatState {
         Some((entries, matches))
     }
 
+    /// What the user wrote and no Claude Code has, to be saved in case of a crash. `None` while
+    /// an interrupted chat is being reopened: its own record still holds the text.
+    pub fn unsent_text(&self) -> Option<String> {
+        if self.recovering.is_some() {
+            return None;
+        }
+        let typed = Some(self.input.text()).filter(|t| !t.trim().is_empty() && !t.starts_with('!'));
+        let all: Vec<&str> = self
+            .queue
+            .iter()
+            .map(|o| o.text.as_str())
+            .chain(typed)
+            .collect();
+        Some(all.join("\n\n"))
+    }
+
     pub fn quit_armed(&self) -> bool {
         self.quit_armed.is_some()
     }
@@ -993,6 +1035,7 @@ impl ChatState {
         attached: (Vec<Value>, Vec<String>),
         effects: &mut Vec<Effect>,
     ) {
+        self.offer = None;
         let images = o
             .content
             .iter()
@@ -1298,8 +1341,11 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                 s.busy_since_ms = s.now_ms;
                 fx.push(Effect::Send(o));
             }
+            recovered(s, &mut fx);
         }
         Msg::AttachFailed(e) => {
+            // It is still interrupted, and can be tried again.
+            s.offer = s.recovering.take();
             let wanted = s.pending_route.take();
             auto::attach_failed(s);
             s.transcript.notice(e.clone(), Level::Error);
@@ -1364,6 +1410,17 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                     );
                 }
             }
+        }
+        Msg::Offer(it) => {
+            // Too late once the user is in a conversation.
+            if s.transcript.only_notices() && s.recovering.is_none() {
+                s.offer = Some(*it);
+            }
+        }
+        Msg::OpenAtStart { session, auto } => open_at_start(s, *session, auto, &mut fx),
+        Msg::NothingToOpen(why) => {
+            s.transcript.notice(why, Level::Warn);
+            fx.push(Effect::StartFresh);
         }
         Msg::Sessions(list) => open_sessions(s, list),
         Msg::Files(f) => s.files = Some(f),
@@ -1806,6 +1863,15 @@ fn key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {
         KeyCode::Enter if !shift && !alt && s.input.is_empty() => {
             if let Some(i) = s.transcript.selected {
                 s.scroll_to = Some(s.transcript.toggle(i));
+                return;
+            }
+            if s.transcript.only_notices()
+                && let Some(it) = s.offer.clone()
+            {
+                match route_for(s, &it.session_route()) {
+                    Ok(route) => recover(s, it, &route, fx),
+                    Err(why) => s.transcript.notice(why, Level::Warn),
+                }
                 return;
             }
         }
@@ -2400,8 +2466,13 @@ fn open_sessions(s: &mut ChatState, list: Vec<SessionInfo>) {
             PickItem {
                 label: title,
                 detail: format!(
-                    "{} ago · {tag} · {}",
+                    "{} ago · {tag}{} · {}",
                     crate::sessions::age(si.modified, now),
+                    if si.unsent.is_some() {
+                        " · interrupted"
+                    } else {
+                        ""
+                    },
                     crate::text::truncate(&si.last, 50)
                 ),
                 value: si.id.clone(),
@@ -2418,54 +2489,125 @@ fn open_sessions(s: &mut ChatState, list: Vec<SessionInfo>) {
     s.picker = Some(Picker::new(PickKind::Session, "Resume a session", items));
 }
 
-/// Resume a session on the route it may run on: a local (or maybe-local) session only on a
+/// Where a session may be reopened, or why it may not: a local (or maybe-local) one only on a
 /// local route.
+pub fn route_for(s: &ChatState, route: &SessionRoute) -> Result<String, String> {
+    let route = match route {
+        SessionRoute::Claude if s.local_only => {
+            return Err("That session ran on Claude; this run is local-only".to_owned());
+        }
+        SessionRoute::Claude => "claude".to_owned(),
+        SessionRoute::Local(r) => r.clone(),
+        // Stay on the current local route if there is one, else the first local one.
+        SessionRoute::Proxied => [&s.status.route, &s.default_route]
+            .into_iter()
+            .chain(&s.routes)
+            .find(|r| r.starts_with("local:"))
+            .cloned()
+            .ok_or("That session went through a custom endpoint and may be local; no local backend is enabled to resume it on")?,
+    };
+    if route != "claude" && !s.routes.contains(&route) {
+        return Err(format!("That session ran on {route}, which is not enabled"));
+    }
+    Ok(route)
+}
+
+/// Resume a session picked in `/resume`.
 fn resume_session(s: &mut ChatState, id: &str, fx: &mut Vec<Effect>) {
     let Some(si) = s.sessions.iter().find(|x| x.id == id).cloned() else {
         return;
     };
-    let route = match &si.route {
-        SessionRoute::Claude if s.local_only => {
-            s.transcript.notice(
-                "That session ran on Claude; this run is local-only",
-                Level::Error,
-            );
-            return;
+    match route_for(s, &si.route) {
+        Ok(route) => {
+            s.transcript.clear();
+            relaunch(s, &route, Some(si.id.clone()), true, fx);
+            opening(s, si, &route, fx);
         }
-        SessionRoute::Claude => "claude".to_owned(),
-        SessionRoute::Local(r) => r.clone(),
-        SessionRoute::Proxied => {
-            // Stay on the current local route if there is one, else the first local one.
-            match (
-                s.status.route.starts_with("local:"),
-                s.routes.iter().find(|r| r.starts_with("local:")),
-            ) {
-                (true, _) => s.status.route.clone(),
-                (false, Some(r)) => r.clone(),
-                (false, None) => {
-                    s.transcript.notice(
-                        "That session went through a custom endpoint and may be local; no local backend is enabled to resume it on",
-                        Level::Error,
-                    );
-                    return;
-                }
-            }
-        }
-    };
-    if route != "claude" && !s.routes.contains(&route) {
-        s.transcript.notice(
-            format!("That session ran on {route}, which is not enabled"),
-            Level::Error,
-        );
-        return;
+        Err(why) => s.transcript.notice(why, Level::Error),
     }
-    s.transcript.clear();
-    relaunch(s, &route, Some(si.id.clone()), true, fx);
+}
+
+/// `si` is being opened on `route`: show its messages, and expect its unsent text if a crash
+/// interrupted it.
+fn opening(s: &mut ChatState, si: SessionInfo, route: &str, fx: &mut Vec<Effect>) {
     fx.push(Effect::LoadHistory(si.path.clone()));
     s.transcript.notice(
         format!("Resuming session {} on {route}", short(&si.id)),
         Level::Info,
     );
+    if let Some(unsent) = si.unsent.clone() {
+        s.recovering = Some(crate::recover::Interrupted {
+            at: si.modified,
+            session: Some(si),
+            route: route.to_owned(),
+            unsent,
+        });
+    }
+}
+
+/// Reopen the interrupted conversation on offer, on `route`.
+fn recover(s: &mut ChatState, it: crate::recover::Interrupted, route: &str, fx: &mut Vec<Effect>) {
+    s.transcript.clear();
+    let id = it.session.as_ref().map(|si| si.id.clone());
+    relaunch(s, route, id, true, fx);
+    if let Some(si) = it.session.clone() {
+        opening(s, si, route, fx);
+    }
+    s.recovering = Some(it);
+}
+
+/// Open the session the command line asked for. A run that starts local (`--local`, or a folder
+/// pinned to a local model) opens any of them on its own route: nothing leaves the machine.
+fn open_at_start(s: &mut ChatState, si: SessionInfo, auto: bool, fx: &mut Vec<Effect>) {
+    let route = if s.default_route.starts_with("local:") {
+        Ok(s.default_route.clone())
+    } else {
+        route_for(s, &si.route)
+    };
+    match route {
+        Ok(route) => {
+            // The same chat: what was typed while the session was looked up still goes.
+            route::relaunch_as(s, &route, Some(si.id.clone()), false, auto, fx);
+            opening(s, si, &route, fx);
+        }
+        Err(why) => {
+            s.transcript
+                .notice(format!("{why}. Starting a new session."), Level::Error);
+            fx.push(Effect::StartFresh);
+        }
+    }
+}
+
+/// The interrupted conversation is open again: its unsent text goes to the input, before
+/// anything typed since. Nothing is sent.
+fn recovered(s: &mut ChatState, fx: &mut Vec<Effect>) {
+    let Some(it) = s.recovering.take() else {
+        return;
+    };
+    let text = it.unsent.texts.join("\n\n");
+    if !text.is_empty() {
+        let typed = s.input.text().to_owned();
+        s.input.set(&if typed.is_empty() {
+            text.clone()
+        } else {
+            format!("{text}\n\n{typed}")
+        });
+        let mut note = match it.unsent.texts.len() {
+            1 => "1 unsent message is back in the input".to_owned(),
+            n => format!("{n} unsent messages are back in the input"),
+        };
+        match it.unsent.images {
+            0 => {}
+            1 => note.push_str("; 1 image was not kept"),
+            n => note.push_str(&format!("; {n} images were not kept")),
+        }
+        s.transcript.notice(note, Level::Info);
+    }
+    fx.push(Effect::Adopt {
+        old: it.unsent.chats,
+        session: it.session.map(|si| si.id),
+        text,
+    });
 }
 
 fn picker_key(s: &mut ChatState, k: KeyEvent, fx: &mut Vec<Effect>) {

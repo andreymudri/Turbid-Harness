@@ -11,7 +11,9 @@
 //!   neither directly nor re-sent from the journal;
 //! - a permission request from a local child is never answered into a Claude child;
 //! - a rewind never names a local message id to a Claude child;
-//! - a Claude launch never resumes a session a local child produced.
+//! - a Claude launch never resumes a session a local child produced;
+//! - the unsent text of a local chat a crash interrupted never reaches a Claude child, however
+//!   its recovery is interleaved with switches and failed launches.
 //!
 //! `PROPTEST_CASES` raises the number of runs (CI default below).
 
@@ -21,6 +23,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use turbid_chat::recover::{Interrupted, Unsent};
 use turbid_chat::state::{ChatState, Effect, Msg, maybe_local, update};
 use turbid_chat::{RelaunchRequest, RouteChoice};
 use turbid_engine::EngineEvent;
@@ -60,6 +63,10 @@ enum Op {
     /// The oldest running `!` command finishes.
     BangDone,
     AddDir,
+    /// The lookup finds a chat interrupted on this route, with unsent text.
+    Offer(u8),
+    /// Enter on the empty input: takes the offer, if there is one.
+    TakeOffer,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -86,6 +93,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Bang),
         2 => Just(Op::BangDone),
         1 => Just(Op::AddDir),
+        2 => (0u8..3).prop_map(Op::Offer),
+        3 => Just(Op::TakeOffer),
     ]
 }
 
@@ -119,6 +128,8 @@ struct World {
     s: ChatState,
     now: u64,
     said: usize,
+    /// Recoveries that ended with their text in the input.
+    recovered: usize,
     /// Token -> typed while aimed at a local route.
     tainted: BTreeMap<String, bool>,
     generation: u64,
@@ -148,6 +159,7 @@ impl World {
             s,
             now: 0,
             said: 0,
+            recovered: 0,
             tainted: BTreeMap::new(),
             generation: 0,
             chat: "chat-0".into(),
@@ -367,6 +379,11 @@ impl World {
         if fresh {
             self.msg(Msg::Engine(EngineEvent::Switched));
         }
+        // Recovered text waits in the input: the user sends it, and it must not be a leak.
+        if self.s.prompts.is_empty() && self.s.input.text().starts_with("rec") {
+            self.recovered += 1;
+            self.key(KeyCode::Enter, KeyModifiers::NONE);
+        }
     }
 
     /// The child whose lines arrive now, if it can still write.
@@ -543,6 +560,23 @@ impl World {
                 self.typed(&format!("/add-dir /tmp/{token} "));
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
             }
+            Op::Offer(r) => {
+                self.said += 1;
+                let token = format!("rec{}", self.said);
+                let route = ROUTES[usize::from(*r)];
+                self.tainted.insert(token.clone(), maybe_local(route));
+                self.msg(Msg::Offer(Box::new(Interrupted {
+                    session: None,
+                    route: route.to_owned(),
+                    at: std::time::SystemTime::UNIX_EPOCH,
+                    unsent: Unsent {
+                        chats: vec![format!("old-{token}")],
+                        texts: vec![token],
+                        images: 0,
+                    },
+                })));
+            }
+            Op::TakeOffer if idle_input => self.key(KeyCode::Enter, KeyModifiers::NONE),
             _ => {}
         }
     }
@@ -606,6 +640,7 @@ fn parse_ops(text: &str) -> Vec<Op> {
         let one = rest[..end].trim();
         let num = |s: &str| -> u8 {
             s.trim_start_matches("Route(")
+                .trim_start_matches("Offer(")
                 .trim_end_matches(')')
                 .parse()
                 .expect(s)
@@ -636,6 +671,8 @@ fn parse_ops(text: &str) -> Vec<Op> {
             "Bang" => Op::Bang,
             "BangDone" => Op::BangDone,
             "AddDir" => Op::AddDir,
+            "TakeOffer" => Op::TakeOffer,
+            o if o.starts_with("Offer(") => Op::Offer(num(o)),
             r if r.starts_with("Route(") => Op::Route(num(r)),
             r if r.starts_with("Resolve {") => Op::Resolve {
                 ok: flag("ok"),
@@ -671,6 +708,28 @@ fn every_recorded_failure_replays_clean() {
     }
     assert_eq!(n, REPLAYS.len() + seeds);
     assert!(seeds >= 6, "the recorded seeds are gone");
+}
+
+/// The model does recover a chat, so its rule about recovered text is not checked on nothing.
+#[test]
+fn the_model_recovers_a_local_chat_and_a_switch_cancels_it() {
+    let ok = Op::Resolve {
+        ok: true,
+        default_claude: true,
+    };
+    let mut w = World::new();
+    for o in [ok.clone(), Op::Offer(1), Op::TakeOffer, ok.clone()] {
+        w.step(&o);
+    }
+    assert_eq!(w.recovered, 1);
+    assert_eq!(w.children.last().unwrap().route, "local:qwen");
+    assert!(!w.children.last().unwrap().unechoed.is_empty());
+    let mut w = World::new();
+    for o in [ok.clone(), Op::Offer(1), Op::TakeOffer, Op::Route(0), ok] {
+        w.step(&o);
+    }
+    assert_eq!(w.recovered, 0);
+    assert_eq!(w.children.last().unwrap().route, "claude");
 }
 
 /// The model itself catches a leak: a message typed on a local route, then the route

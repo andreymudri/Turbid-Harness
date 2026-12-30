@@ -11,7 +11,7 @@ pub mod protocol;
 pub mod supervisor;
 
 pub use driver::{EngineConfig, EngineEvent, EngineHandle, HEADLESS_ARGS, LaunchSpec, start};
-pub use journal::Journal;
+pub use journal::{Journal, OpenChat};
 
 /// The Claude Code versions Turbid's chat was tested against: `>=2.1.346,<2.2`.
 pub const CLAUDE_TESTED: ((u64, u64, u64), (u64, u64)) = ((2, 1, 346), (2, 2));

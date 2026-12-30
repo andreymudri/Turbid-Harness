@@ -141,7 +141,8 @@ showing its content), and installing the systemd units. `doctor` never edits
 
 ```sh
 turbid run
-turbid run -- --resume <session-id>   # anything after `--` goes to claude unchanged
+turbid run -- --continue              # the newest session of this folder
+turbid run -- --resume <session-id>   # anything else after `--` goes to claude unchanged
 ```
 
 Use `turbid run` where you would type `claude`. It opens Turbid's own chat, which drives

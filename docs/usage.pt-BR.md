@@ -145,7 +145,8 @@ exata que você deve remover.
 
 ```sh
 turbid run
-turbid run -- --resume <id-da-sessão>   # tudo depois de `--` vai para o claude sem mudança
+turbid run -- --continue                # a sessão mais nova desta pasta
+turbid run -- --resume <id-da-sessão>   # o resto depois de `--` vai para o claude sem mudança
 ```
 
 Use `turbid run` onde você digitaria `claude`. Ele abre o chat próprio do Turbid, que controla o

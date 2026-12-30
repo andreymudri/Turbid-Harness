@@ -317,6 +317,7 @@ fn a_folder_added_on_a_local_route_never_reaches_claude() {
             custom_endpoint: false,
             route: turbid_chat::sessions::SessionRoute::Claude,
             name: None,
+            unsent: None,
         }]),
     );
     let fx = update(

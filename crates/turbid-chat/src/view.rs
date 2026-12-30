@@ -259,6 +259,16 @@ fn draw_screen(f: &mut Frame<'_>, s: &mut ChatState) {
     );
     transcript_hits(s, &lines, trans_rect);
     f.render_widget(Paragraph::new(lines), trans_rect);
+    // On the row above the card, blank otherwise: neither the card nor the logo moves for it.
+    if trans_h > 0
+        && s.scroll == 0
+        && s.transcript.only_notices()
+        && let Some(line) = offer_line(s, tw)
+    {
+        let r = Rect::new(area.x, area.y, u16::try_from(tw).unwrap_or(area.width), 1);
+        f.render_widget(Clear, r);
+        f.render_widget(Paragraph::new(line), r);
+    }
     // Links and paths look clickable.
     for h in s.hits.iter().filter(|h| matches!(h.click, Click::Open(_))) {
         for x in h.x..h.x + h.w {
@@ -433,6 +443,30 @@ fn draw_screen(f: &mut Frame<'_>, s: &mut ChatState) {
             click,
         });
     }
+}
+
+/// The offer to reopen the conversation a crash interrupted, or why it cannot be. The title gives
+/// way first: how to reopen it always shows.
+fn offer_line(s: &ChatState, w: usize) -> Option<Line<'static>> {
+    let it = s.offer.as_ref()?;
+    let t = &s.theme;
+    let age = crate::sessions::age(it.at, std::time::SystemTime::now());
+    let head = format!(" Interrupted {age} ago: ");
+    let (how, style) = match crate::state::route_for(s, &it.session_route()) {
+        Ok(_) if w >= 80 => (
+            " · Enter reopens it · /resume lists all".to_owned(),
+            t.base.key,
+        ),
+        Ok(_) => (" · Enter reopens it".to_owned(), t.base.key),
+        Err(why) => (format!(" · {why}"), t.base.dim),
+    };
+    let title = it.title().split_whitespace().collect::<Vec<_>>().join(" ");
+    let room = w.saturating_sub(width(&head) + width(&how) + 2).max(8);
+    Some(Line::from(vec![
+        Span::styled(head, t.base.dim),
+        Span::styled(format!("\"{}\"", truncate(&title, room)), t.base.text),
+        Span::styled(how, style),
+    ]))
 }
 
 /// The card a fresh chat opens on: the logo when `room` rows have a place for it, where the

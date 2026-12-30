@@ -4,6 +4,8 @@
 //! warm-up) is prepared in the background and the engine starts when it is ready. Messages
 //! typed meanwhile are queued and sent then.
 
+use crate::recover::{self, Keep, Keeper};
+use crate::sessions::SessionInfo;
 use crate::state::{ChatState, Effect, MouseKind, Msg, update};
 use crate::view;
 use crossterm::event::{
@@ -22,7 +24,7 @@ use ratatui::backend::CrosstermBackend;
 use std::io::{Stdout, stdout};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 use turbid_core::platform::{self, DetachExt as _};
 use turbid_core::signal::{self, Kind, Signal};
@@ -68,12 +70,29 @@ pub struct Launched {
 pub type Launcher =
     Arc<dyn Fn(RelaunchRequest) -> BoxFuture<'static, Result<Launched, String>> + Send + Sync>;
 
+/// The conversation a chat opens with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    /// A new one; one that a crash interrupted is offered.
+    Fresh,
+    /// `--continue`: the newest of the folder.
+    Newest,
+    /// `--resume <id>`: by id, or by the name `/rename` gave it.
+    Session(String),
+    /// `--resume` alone: a new one, with the list of `/resume` open.
+    Pick,
+}
+
 pub struct ChatOptions {
     pub no_color: bool,
     /// Where the message journal lives.
     pub journal: PathBuf,
     pub launcher: Launcher,
+    /// The first launch of a new conversation (it resumes nothing; `start` says what to open).
     pub initial: RelaunchRequest,
+    pub start: Start,
+    /// The route `initial` is on: `local:<backend>`, or `claude`.
+    pub default_route: String,
     /// Routes `/route` and Ctrl+T offer: `claude` and `local:<backend>` per enabled backend.
     pub routes: Vec<String>,
     /// `turbid run --local`: Claude is never offered.
@@ -105,6 +124,8 @@ const FRAME: Duration = Duration::from_millis(16);
 const TICK: Duration = Duration::from_millis(100);
 /// Tick while the welcome logo moves.
 const LOGO_TICK: Duration = Duration::from_millis(33);
+/// How long after the unsent text first changes it is saved.
+const SAVE_AFTER: Duration = Duration::from_secs(1);
 /// How long quitting waits for Claude Code to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(3);
 
@@ -970,6 +991,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut state = ChatState::new(ChatTheme::pick(opts.no_color), "…");
     state.routes = opts.routes.clone();
     state.local_only = opts.local_only;
+    state.default_route = opts.default_route.clone();
     state.local_context = opts.local_context;
     state.gates = opts.gates;
     if opts.initial.auto {
@@ -1043,17 +1065,66 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
         };
     let mut chat_id = uuid::Uuid::new_v4().to_string();
     let mut generation: u64 = 0;
-    launch(
-        generation,
-        chat_id.clone(),
-        opts.initial.clone(),
-        prep_tx.clone(),
-    );
     // Answers to effects done off the loop (session list, history).
     let (aux_tx, mut aux_rx) = mpsc::unbounded_channel::<Msg>();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    // The chat saved for recovery: the one Claude Code runs, or the first while it loads.
+    let mut kept = chat_id.clone();
+    let mut saved = String::new();
+    let mut save_due: Option<Instant> = None;
+    let keeper = Keeper::start(opts.journal.clone(), cwd.display().to_string());
+    keeper.send(Keep::Open {
+        chat: kept.clone(),
+        route: opts.default_route.clone(),
+    });
+    let found = {
+        let (journal, dir, cwd) = (
+            opts.journal.clone(),
+            opts.sessions_dir.clone(),
+            cwd.display().to_string(),
+        );
+        move || recover::interrupted(&journal, &dir, &cwd, SystemTime::now())
+    };
+    match &opts.start {
+        Start::Fresh | Start::Pick => {
+            launch(
+                generation,
+                chat_id.clone(),
+                opts.initial.clone(),
+                prep_tx.clone(),
+            );
+            if opts.start == Start::Pick {
+                load_sessions(&opts, found.clone(), aux_tx.clone());
+            } else if !opts.initial.auto {
+                // Nobody is there to take an offer in auto mode.
+                let (found, tx) = (found.clone(), aux_tx.clone());
+                tokio::task::spawn_blocking(move || {
+                    if let Some(it) = found().into_iter().next() {
+                        let _ = tx.send(Msg::Offer(Box::new(it)));
+                    }
+                });
+            }
+        }
+        start @ (Start::Newest | Start::Session(_)) => {
+            let (start, found, tx) = (start.clone(), found.clone(), aux_tx.clone());
+            let (dir, journal) = (opts.sessions_dir.clone(), opts.journal.clone());
+            let auto = opts.initial.auto;
+            tokio::task::spawn_blocking(move || {
+                let _ = tx.send(match find_start(&start, &dir, &journal) {
+                    Ok(mut si) => {
+                        recover::mark(std::slice::from_mut(&mut si), &found());
+                        Msg::OpenAtStart {
+                            session: Box::new(si),
+                            auto,
+                        }
+                    }
+                    Err(why) => Msg::NothingToOpen(why),
+                });
+            });
+        }
+    }
     let reader_pause = ReaderPause::new();
     let mut keys = spawn_reader(reader_pause.clone());
-    let cwd = std::env::current_dir().unwrap_or_default();
     // The daemon knows the context the local server really serves, which a config often
     // leaves out: ask it off the loop and size local prompts to it.
     if let Some(backend) = opts.local_backend.clone() {
@@ -1076,6 +1147,8 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     let mut urgent = false;
     let mut dirty = false;
     let mut quit = false;
+    // The user asked to quit: the chat is over, and not offered again.
+    let mut asked = false;
 
     // Every way out of the loop, an error included, restores the terminal and then stops
     // the engine and retires the launch tokens below.
@@ -1090,6 +1163,9 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
             } else {
                 Duration::from_secs(3600)
             };
+            let wait = save_due.map_or(wait, |t| {
+                wait.min(t.saturating_duration_since(Instant::now()))
+            });
             let mut effects = Vec::new();
             tokio::select! {
                 k = keys.recv() => match k {
@@ -1122,6 +1198,12 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                                 tokio::spawn(old.finish());
                             }
                             let route = l.spec.route.clone();
+                            // Only now: a launch that fails leaves the old conversation running.
+                            if chat != kept {
+                                keeper.send(Keep::Close { chat: std::mem::replace(&mut kept, chat.clone()) });
+                                keeper.send(Keep::Open { chat: chat.clone(), route: route.clone() });
+                                saved.clear();
+                            }
                             let mut fresh = false;
                             match &engine {
                                 None => {
@@ -1286,7 +1368,10 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                             ));
                         }
                     },
-                    Effect::Quit => quit = true,
+                    Effect::Quit => {
+                        quit = true;
+                        asked = true;
+                    }
                     Effect::SaveLayout {
                         side_width,
                         side_hidden,
@@ -1541,15 +1626,25 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                         next_launch(&mut chat_id, &mut generation, new_chat);
                         launch(generation, chat_id.clone(), request, prep_tx.clone());
                     }
-                    Effect::LoadSessions => {
-                        let dir = opts.sessions_dir.clone();
-                        let journal = opts.journal.clone();
-                        let tx = aux_tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let _ = tx.send(Msg::Sessions(crate::sessions::list_with_journal(
-                                &dir, &journal,
-                            )));
+                    Effect::Adopt { old, session, text } => {
+                        saved.clone_from(&text);
+                        keeper.send(Keep::Adopt {
+                            old,
+                            new: kept.clone(),
+                            session,
+                            text,
                         });
+                    }
+                    Effect::StartFresh => {
+                        launch(
+                            generation,
+                            chat_id.clone(),
+                            opts.initial.clone(),
+                            prep_tx.clone(),
+                        );
+                    }
+                    Effect::LoadSessions => {
+                        load_sessions(&opts, found.clone(), aux_tx.clone());
                     }
                     Effect::LoadHistory(path) => {
                         let tx = aux_tx.clone();
@@ -1608,6 +1703,21 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
                 }
                 pending.extend(effects_after);
             }
+            // Saved a second after it first changed: steady typing is saved too.
+            if save_due.is_some_and(|t| t <= Instant::now()) {
+                save_due = None;
+                if let Some(text) = state.unsent_text()
+                    && text != saved
+                {
+                    saved.clone_from(&text);
+                    keeper.send(Keep::Draft {
+                        chat: kept.clone(),
+                        text,
+                    });
+                }
+            } else if save_due.is_none() && state.unsent_text().is_some_and(|t| t != saved) {
+                save_due = Some(Instant::now() + SAVE_AFTER);
+            }
             if dirty && (urgent || last_draw.elapsed() >= FRAME) {
                 state.now_ms = now();
                 term.frame(&mut state)?;
@@ -1622,6 +1732,13 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
 
     // The terminal first: nothing below may leave the user in raw mode.
     drop(term);
+    // Before the wait below: a console that closes gives the chat a few seconds at most. A hangup
+    // or a kill is not the user ending the chat (a terminal that crashes sends one too).
+    if asked {
+        keeper.send(Keep::Close { chat: kept });
+    } else if let Some(text) = state.unsent_text() {
+        keeper.send(Keep::Draft { chat: kept, text });
+    }
     if let Some(mut e) = engine {
         e.handle.shutdown();
         let _ = tokio::time::timeout(EXIT_WAIT, async {
@@ -1636,7 +1753,39 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
     for g in guards {
         g.finish().await;
     }
+    keeper.finish();
     outcome
+}
+
+/// The session `--continue` or `--resume <id>` names, or why there is none.
+fn find_start(
+    start: &Start,
+    dir: &std::path::Path,
+    journal: &std::path::Path,
+) -> Result<SessionInfo, String> {
+    match start {
+        Start::Session(id) => crate::sessions::one(dir, journal, id).ok_or_else(|| {
+            format!(
+                "Session {id} is not in this folder, so where it ran is not known. Starting a new session."
+            )
+        }),
+        _ => crate::sessions::newest(dir, journal)
+            .ok_or_else(|| "No earlier session in this folder. Starting a new one.".to_owned()),
+    }
+}
+
+/// List the sessions for `/resume`, the interrupted ones marked.
+fn load_sessions(
+    opts: &ChatOptions,
+    found: impl FnOnce() -> Vec<recover::Interrupted> + Send + 'static,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    let (dir, journal) = (opts.sessions_dir.clone(), opts.journal.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut list = crate::sessions::list_with_journal(&dir, &journal);
+        recover::mark(&mut list, &found());
+        let _ = tx.send(Msg::Sessions(list));
+    });
 }
 
 /// Where the chat remembers its layout: beside the journal.
