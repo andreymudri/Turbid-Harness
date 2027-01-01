@@ -53,6 +53,72 @@ pub fn stopped_before_tests(output: &str) -> bool {
         .is_some_and(|c| c[1].contains("error") && !RAN_TESTS.is_match(&c[1]))
 }
 
+/// Why a run failed that says nothing about the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Machine {
+    Disk,
+    Memory,
+    /// The compiler or the linker crashed, or its earlier output is damaged.
+    Tool,
+}
+
+impl Machine {
+    pub fn what(self) -> &'static str {
+        match self {
+            Self::Disk => "the disk is full",
+            Self::Memory => "the machine ran out of memory",
+            Self::Tool => "the compiler or the linker crashed, or its build output is damaged",
+        }
+    }
+    /// What may help.
+    pub fn instead(self) -> &'static str {
+        match self {
+            Self::Disk => {
+                "do not change the code for this. Delete what this task used, such as this worktree's build output"
+            }
+            Self::Memory => "do not change the code for this. Run it with fewer jobs",
+            Self::Tool => {
+                "run it again. If it happens again, delete this worktree's build output and run it once more"
+            }
+        }
+    }
+}
+
+/// Whether the machine is why the run failed, from what `output` says. Not when a test failed
+/// too: that one may be about the code, or only print such a message.
+pub fn machine(output: &str) -> Option<Machine> {
+    use Machine::{Disk, Memory, Tool};
+    // The cause first: a full disk also makes the tools crash.
+    const SIGNS: [(&str, Machine); 14] = [
+        ("No space left on device", Disk),
+        ("no space on device", Disk),
+        ("not enough space on the disk", Disk),
+        ("(os error 112)", Disk),
+        ("LNK1180", Disk),
+        ("Cannot allocate memory", Memory),
+        ("paging file is too small", Memory),
+        ("(os error 1455)", Memory),
+        ("LNK1102", Memory),
+        ("error: the compiler unexpectedly panicked", Tool),
+        // An access violation, as Windows reports it.
+        ("failed: exit code: 0xc0000005", Tool),
+        ("LNK1318", Tool),
+        ("should have an object file, but doesn't", Tool),
+        (
+            "required to be available in rlib format, but was not found",
+            Tool,
+        ),
+    ];
+    let clean = strip_ansi(output);
+    if clean.lines().any(|l| failed_test(l.trim())) {
+        return None;
+    }
+    SIGNS
+        .iter()
+        .find(|(sign, _)| clean.contains(sign))
+        .map(|(_, why)| *why)
+}
+
 /// The normalized failure lines of `output`: the first tool pattern that matches anything
 /// (pytest, then mypy and pyright, then cargo), else the generic error lines. Colour codes are
 /// stripped first, so `--color=yes` output matches like plain output.
@@ -160,6 +226,14 @@ fn closing(l: &str, open: usize) -> Option<usize> {
 
 fn pytest(l: &str) -> bool {
     l.starts_with("FAILED ") || l.starts_with("ERROR ")
+}
+
+/// A line that names a failed test: pytest, cargo, Go, then Jest and Vitest.
+fn failed_test(l: &str) -> bool {
+    pytest(l)
+        || (l.starts_with("test ") && l.ends_with("FAILED"))
+        || l.starts_with("--- FAIL")
+        || l.starts_with("FAIL ")
 }
 
 fn typecheck(l: &str) -> bool {
@@ -279,6 +353,41 @@ mod tests {
             lines(out),
             v(&["FAILED tests/t.py::test_a", "ERROR tests/u.py"])
         );
+    }
+
+    /// Lines of real runs.
+    #[test]
+    fn a_full_disk_is_not_a_failure_of_the_code() {
+        let windows = "error: failed to write query cache to `C:\\t\\query-cache.bin`: There is not \
+                       enough space on the disk. (os error 112)\n\
+                       error: the compiler unexpectedly panicked. This is a bug\n\
+                       error: could not compile `server` (test \"limits\")\n";
+        assert_eq!(machine(windows), Some(Machine::Disk));
+        let linux = "error: failed to write /t/x.rmeta: No space left on device (os error 28)\n";
+        assert_eq!(machine(linux), Some(Machine::Disk));
+        let memory = "error: couldn't read x: The paging file is too small for this operation to \
+                      complete. (os error 1455)\n";
+        assert_eq!(machine(memory), Some(Machine::Memory));
+        let llvm = "rustc-LLVM ERROR: IO failure on output stream: no space on device\n";
+        assert_eq!(machine(llvm), Some(Machine::Disk));
+        for tool in [
+            "error: the compiler unexpectedly panicked. This is a bug\n",
+            "error: linking with `link.exe` failed: exit code: 0xc0000005\n",
+            "error: cached cgu aoxaum7g should have an object file, but doesn't\n",
+            "error: crate `npc` required to be available in rlib format, but was not found in this form\n",
+        ] {
+            assert_eq!(machine(tool), Some(Machine::Tool), "{tool}");
+        }
+        // A test that failed may be about the code.
+        for test in [
+            "test store::full ... FAILED",
+            "FAILED tests/t.py::test_full - OSError",
+            "--- FAIL: TestFull (0.00s)",
+            "FAIL  src/store.test.ts",
+        ] {
+            assert_eq!(machine(&format!("{linux}{test}\n")), None, "{test}");
+        }
+        assert_eq!(machine("error[E0425]: cannot find value `x`\n"), None);
     }
 
     #[test]

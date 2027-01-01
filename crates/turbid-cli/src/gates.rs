@@ -73,6 +73,8 @@ pub(crate) struct SessionState {
     pub last_green_tree: Option<String>,
     /// The current task (until a Stop releases) had its simplification review.
     pub reviewed: bool,
+    /// The files as the last Stop that went through left them.
+    pub released: Option<Released>,
     /// The tree hash the findings baseline was taken on.
     pub baseline: Option<String>,
     /// A baseline command could not run: findings warn instead of blocking.
@@ -81,6 +83,14 @@ pub(crate) struct SessionState {
     pub skipped_warned: Vec<String>,
     /// Suite commands already noted as failing before the session.
     pub old_noted: Vec<String>,
+}
+
+/// What a Stop let through: on the same files the next one has nothing new to say.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Released {
+    pub tree: String,
+    /// What still failed, when the Stop gave up after `gates.max_blocks`.
+    pub failed: Option<String>,
 }
 
 /// Everything one hook call works with.
@@ -1002,6 +1012,18 @@ fn take_suite_baseline(
             out.incomplete.push(template);
             continue;
         };
+        // Its errors would pass for old ones.
+        if code != 0
+            && let Some(why) = failures::machine(&ran.output)
+        {
+            notes.push(format!(
+                "turbid gates: {}, so `{}` has no baseline and its failures will block",
+                why.what(),
+                short(&cmd)
+            ));
+            out.incomplete.push(template);
+            continue;
+        }
         out.commands
             .insert(template, failures::Baseline::of(code, &ran.output));
     }
@@ -1206,6 +1228,12 @@ pub(crate) struct Outcome {
     pub old_failures: u32,
     /// Checks and tests that say nothing, because they did not run.
     pub unrun: Vec<String>,
+    /// The files that were checked.
+    pub tree: String,
+    /// Every check had its turn.
+    pub complete: bool,
+    /// It failed for a reason that says nothing about the code, such as a full disk.
+    pub machine: bool,
 }
 
 /// The tree the diff is taken against: `rev` as a tree, the empty tree for a repo with no
@@ -1272,6 +1300,9 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, what: Checks) -> anyhow::Re
         },
         old_failures: 0,
         unrun: Vec::new(),
+        tree: tree.clone(),
+        complete: false,
+        machine: false,
     };
     let numstat: String = git(
         &ctx.repo,
@@ -1362,6 +1393,7 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, what: Checks) -> anyhow::Re
             )?;
             out.old_failures = run.old;
             out.unrun = run.unrun;
+            out.machine = run.machine;
             if let Some(m) = run.failed {
                 out.failed = Some(("check", m));
                 return Ok(out);
@@ -1383,17 +1415,21 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, what: Checks) -> anyhow::Re
     if session
         && !touched.is_empty()
         && !ctx.state.reviewed
+        && ctx.state.released.as_ref().is_none_or(|r| r.tree != tree)
         && let Some(m) = review(ctx, &unified, &mut out.notes)
     {
         ctx.state.reviewed = true;
         out.failed = Some(("reviewer", m));
     }
+    out.complete = true;
     Ok(out)
 }
 
 /// What the suite did at a Stop.
 struct SuiteRun {
     failed: Option<Message>,
+    /// `failed` says nothing about the code.
+    machine: bool,
     /// Failure lines that were already there on the baseline tree.
     old: u32,
     /// Failed tests that could not run on the baseline tree (it stopped at collection).
@@ -1416,6 +1452,7 @@ fn suite(
         .unwrap_or_default();
     let mut run = SuiteRun {
         failed: None,
+        machine: false,
         old: 0,
         unknown: 0,
         unrun: Vec::new(),
@@ -1458,6 +1495,18 @@ fn suite(
             }
             Some(0) => {}
             Some(_) => {
+                if let Some(why) = failures::machine(&ran.output) {
+                    run.machine = true;
+                    run.failed = Some(Message::new(
+                        format!("`{}` could not finish: {}", short(&cmd), why.what()),
+                        format!(
+                            "{}. Or say in your answer that the checks could not run",
+                            why.instead()
+                        ),
+                        ran.tail(10),
+                    ));
+                    return Ok(run);
+                }
                 let now = failures::lines(&ran.output);
                 let entry = baseline.get(&template);
                 if let Some(b) = entry
@@ -1747,6 +1796,17 @@ fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
     if !ctx.git {
         return Ok(None);
     }
+    if let Some(Released {
+        tree,
+        failed: Some(what),
+    }) = &ctx.state.released
+        && *tree == tree_hash(ctx)?
+    {
+        let note = format!(
+            "turbid gates: not checked. The code has not changed since the gates gave up on this: {what}"
+        );
+        return Ok(Some(json!({ "systemMessage": note })));
+    }
     let base = session_base(ctx)?;
     let outcome = stop_checks(ctx, &base, Checks::Session)?;
     let mut notes = outcome.notes;
@@ -1757,7 +1817,13 @@ fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
         None => StopStep::AllGreen,
     };
     let blocks_before = ctx.state.blocks;
-    let verdict = decide(&mut ctx.state.blocks, step, ctx.cfg.gates.max_blocks);
+    // Claude often cannot help what the machine lacks: it hears of it once.
+    let max_blocks = if outcome.machine {
+        ctx.cfg.gates.max_blocks.min(2)
+    } else {
+        ctx.cfg.gates.max_blocks
+    };
+    let verdict = decide(&mut ctx.state.blocks, step, max_blocks);
     let extra = |first_try: Option<bool>| json!({"diff_lines": outcome.diff_lines, "first_try": first_try, "skipped": outcome.skipped, "old_failures": outcome.old_failures});
     let mut answer = serde_json::Map::new();
     match verdict {
@@ -1771,11 +1837,27 @@ fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
             let first_try = !ctx.state.ever_blocked;
             ctx.state.ever_blocked = false;
             ctx.state.reviewed = false;
+            if outcome.complete {
+                ctx.state.released = Some(Released {
+                    tree: outcome.tree.clone(),
+                    failed: None,
+                });
+            }
             event(ctx, "stop", gate, "release", extra(Some(first_try)));
+        }
+        // Not given up on: the same files are checked again once there is room.
+        StopVerdict::ForcedRelease(m) if outcome.machine => {
+            ctx.state.ever_blocked = false;
+            event(ctx, "stop", gate, "release", extra(Some(false)));
+            notes.insert(0, format!("turbid gates: not checked. {}", m.what));
         }
         StopVerdict::ForcedRelease(m) => {
             ctx.state.ever_blocked = false;
             ctx.state.reviewed = false;
+            ctx.state.released = Some(Released {
+                tree: outcome.tree.clone(),
+                failed: Some(m.what.clone()),
+            });
             event(ctx, "stop", gate, "forced_release", extra(Some(false)));
             let recorded = turbid_core::incident::IncidentLog::new(&ctx.paths.incidents_dir())
                 .record(

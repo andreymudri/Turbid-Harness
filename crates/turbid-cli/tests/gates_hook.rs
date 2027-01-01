@@ -652,6 +652,58 @@ fn stop_runs_the_tests_once_per_tree() {
     assert_eq!(env.test_runs(), 3, "the same tree ran the tests again");
 }
 
+/// Blocking again over files that did not change only repeats the blocks it gave up on.
+#[test]
+fn after_a_forced_release_the_same_files_are_not_checked_again() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.bash("s1", "ls");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.flag("test_fail");
+    blocked(&env.stop("s1"));
+    blocked(&env.stop("s1"));
+    assert!(message(&env.stop("s1")).contains("released after 3 blocks"));
+    let (runs, events) = (env.test_runs(), env.events().len());
+    for _ in 0..2 {
+        let out = env.stop("s1");
+        assert_ne!(out["decision"], "block", "{out}");
+        assert!(message(&out).contains("has not changed since"), "{out}");
+    }
+    assert_eq!(env.test_runs(), runs);
+    assert_eq!(env.events().len(), events, "no task of its own");
+    assert_eq!(env.incidents().len(), 1);
+    // Any edit has it checked again.
+    env.file("app/a.py", "import os\n\ndef f():\n    return 3\n");
+    blocked(&env.stop("s1"));
+    assert_eq!(env.test_runs(), runs + 1);
+}
+
+/// With a full disk nothing compiles, and no change to the code helps.
+#[test]
+fn a_full_disk_blocks_once_and_is_not_blamed_on_the_code() {
+    const FULL: &str = "error: failed to write x.rmeta: No space left on device (os error 28)\n\
+                        error: could not compile `x` (test \"t\")\n";
+    let env = Env::new();
+    env.fake_tests("");
+    // The baseline is taken with the disk full already.
+    env.test_out(FULL);
+    env.edit_a("import os\n\ndef f():\n    return 2\n");
+    let reason = blocked(&env.stop("s1")).to_string();
+    assert!(reason.contains("the disk is full"), "{reason}");
+    assert!(!reason.contains("fix the code"), "{reason}");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(message(&out).contains("not checked"), "{out}");
+    assert!(env.incidents().is_empty());
+    let (code, said) = env.check(&["--strict"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("the disk is full"), "{said}");
+    // With room again the same files are checked, and what fails is new.
+    env.test_out("error: could not compile `x` (test \"t\")\n");
+    let reason = blocked(&env.stop("s1")).to_string();
+    assert!(reason.contains("fix the code"), "{reason}");
+}
+
 #[test]
 fn stop_blocks_only_new_dead_code_and_duplication() {
     let env = Env::new();
@@ -741,6 +793,9 @@ fn the_reviewer_asks_once_per_task() {
     );
     // Following its advice changes the tree; the review does not ask again for this task.
     env.file("app/a.py", "def f():\n    return 2\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    // A question answered since: the same diff is not reviewed again.
     let out = env.stop("s1");
     assert_ne!(out["decision"], "block", "{out}");
     // The next task (after a release) is reviewed again.

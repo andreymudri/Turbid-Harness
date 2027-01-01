@@ -95,7 +95,7 @@ See: app/a.py:1
 
 Depois de `gates.max_blocks` bloqueios seguidos (3 por padrão), o Stop passa mesmo assim, com um
 aviso e um incidente `gate_forced_release` (`turbid incidents`), então um gate nunca prende uma
-sessão.
+sessão. Enquanto nenhum arquivo muda, os próximos Stops não são checados de novo, e um aviso diz isso.
 
 O Stop compara com a árvore de trabalho de quando a sessão começou. Arquivos que já estavam lá,
 rastreados ou não, não contam como mudanças da sessão.
@@ -159,6 +159,10 @@ próxima sessão na mesma árvore roda o comando de novo para a base. Quando vá
 chamadas chegam juntas (o Claude Code roda em paralelo as chamadas de Bash só de leitura de um
 turno), uma tira a base e as outras esperam por ela.
 
+Quando falta disco ou memória, ou o compilador ou o linker trava, e nenhum teste falhou, o bloqueio
+diz isso em vez de pedir uma correção, e só bloqueia uma vez: o Stop seguinte passa com "not checked". O `gates check --strict` continua
+falhando, e essa execução nunca vira baseline.
+
 Quando o pytest parou na coleta na árvore intocada (erros de coleta, e nenhum teste passou ou
 falhou), a base não tem como dizer quais testes falhavam antes. Um teste que falha no Stop então
 não bloqueia: todo Stop que o vê o cita numa nota, para o modelo conferir. Um erro de coleta novo
@@ -189,7 +193,8 @@ Uma revisão local só conta como achado quando cita um `arquivo:linha`; uma res
 cita nenhum passa, sejam quais forem as palavras.
 
 Uma revisão que acha algo bloqueia uma vez com as sugestões. O próximo Stop passa, mesmo depois
-das edições que a revisão pediu; a revisão volta a rodar depois que um Stop passa.
+das edições que a revisão pediu; depois que um Stop passa, a revisão volta a rodar quando os
+arquivos mudam.
 
 ## Fora do Claude Code
 

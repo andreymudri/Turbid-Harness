@@ -91,7 +91,7 @@ See: app/a.py:1
 
 After `gates.max_blocks` blocks in a row (3 by default), the Stop goes through anyway with a
 warning and a `gate_forced_release` incident (`turbid incidents`), so a gate can never trap a
-session.
+session. Until a file changes, the next Stops are not checked again and say so.
 
 The Stop diffs against the working tree as it was when the session started. Files that were
 already there, tracked or not, are not counted as the session's changes.
@@ -154,6 +154,10 @@ on the same tree runs it again for the baseline. When several first calls arrive
 Code runs a turn's read-only Bash calls in parallel), one takes the baseline and the others wait
 for it.
 
+When the disk or the memory runs out, or the compiler or linker crashes, and no test failed, the
+block says so instead of asking for a fix, and it blocks only once: the next Stop goes through with "not checked". `gates check --strict`
+still fails, and such a run is never used as a baseline.
+
 When pytest stopped at collection on the untouched tree (collection errors, and no test passed or
 failed), the baseline cannot say which tests failed before. A failed test at the Stop then does
 not block: every Stop that sees it names it in a note, for the model to check. A new collection
@@ -184,7 +188,8 @@ A local review counts as a finding only when it names a `file:line`; an answer t
 passes, whatever its words.
 
 A review that finds something blocks once with its suggestions. The next Stop passes, even after
-the edits the review asked for; the review runs again after a Stop goes through.
+the edits the review asked for; after a Stop goes through, the review runs again once the files
+change.
 
 ## Outside Claude Code
 
