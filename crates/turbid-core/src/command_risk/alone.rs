@@ -14,6 +14,7 @@ use super::{
 use crate::manifests::{List, Package, is_manifest};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -58,6 +59,12 @@ pub(super) struct Alone {
     rewrites: Cell<bool>,
     /// A part installs from what an earlier part wrote.
     unseen: Cell<bool>,
+    /// `mktemp -d` and `git rev-parse --show-toplevel` print what they always do: nothing in the
+    /// command replaces them or tells them to look elsewhere.
+    plain_mktemp: bool,
+    plain_toplevel: bool,
+    /// From [`named_once`].
+    set_once: HashSet<String>,
 }
 
 impl Alone {
@@ -82,9 +89,22 @@ pub fn judge_from(tool: &str, input: &Value, worktree: &Path, cwd: &Path) -> Ver
     {
         ctx.cwd = Cwd::At(at);
     }
-    let state = Rc::new(Alone::default());
-    ctx.alone = Some(Rc::clone(&state));
     let text = |key: &str| input.get(key).and_then(Value::as_str);
+    let command = text("command").unwrap_or_default();
+    let speaks_of = |f: &dyn Fn(&str) -> bool| {
+        command
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(f)
+    };
+    let state = Rc::new(Alone {
+        plain_mktemp: !redefines(command, "mktemp")
+            && !speaks_of(&|t| matches!(t, "TMPDIR" | "TMP" | "TEMP")),
+        plain_toplevel: !redefines(command, "git")
+            && !speaks_of(&|t| t.starts_with("GIT_") || t.eq_ignore_ascii_case("worktree")),
+        set_once: named_once(command),
+        ..Alone::default()
+    });
+    ctx.alone = Some(Rc::clone(&state));
     match tool {
         "Bash" | "PowerShell" => {
             let Some(command) = text("command") else {
@@ -153,6 +173,101 @@ const FINE: &[&str] = &[
     "discards working-tree changes",
     "drops a git stash",
 ];
+
+/// Whether `command` may make a function or an alias called `name`. Too careful is fine.
+fn redefines(command: &str, name: &str) -> bool {
+    let packed: String = command.split_whitespace().collect();
+    [
+        format!("{name}()"),
+        format!("function{name}"),
+        format!("{name}="),
+    ]
+    .iter()
+    .any(|f| packed.contains(f.as_str()))
+}
+
+/// The names that `command` has once without a `$`. For a variable that is where it is set, so no
+/// loop, branch or `read` gives it another value.
+fn named_once(command: &str) -> HashSet<String> {
+    let (mut once, mut more) = (HashSet::new(), HashSet::new());
+    for (at, _) in command.match_indices(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        // Only where a name starts.
+        if command[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let before = &command[..at];
+        let name: String = command[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !before.ends_with('$') && !before.ends_with("${") && !once.insert(name.clone()) {
+            more.insert(name);
+        }
+    }
+    once.retain(|n| !more.contains(n));
+    once
+}
+
+/// Fills in what `cmd` takes from a substitution whose output is known (a new folder in `/tmp`,
+/// the root of the worktree the shell is in) and from a variable set earlier. Work in a scratch
+/// copy is ordinary, and without this every path in it is one that cannot be resolved.
+pub(super) fn known_outputs(cmd: &mut Cmd, ctx: &Ctx, depth: u32) {
+    let Some(state) = &ctx.alone else {
+        return;
+    };
+    let in_worktree = matches!(
+        place(&Word::plain("."), ctx),
+        Place::Workspace | Place::Inside
+    );
+    let output = |sub: &String| match sub.trim() {
+        "mktemp -d" if state.plain_mktemp => Some("/tmp/mktemp-d".to_owned()),
+        "git rev-parse --show-toplevel" if state.plain_toplevel && in_worktree => ctx
+            .ws
+            .as_ref()
+            .map(|ws| ws.to_string_lossy().replace('\\', "/")),
+        _ => None,
+    };
+    for w in cmd
+        .words
+        .iter_mut()
+        .chain(cmd.redirs.iter_mut().map(|(_, w)| w))
+    {
+        // One in single quotes is text, and would shift the others.
+        if !w.subs.is_empty()
+            && w.text.matches("$()").count() == w.subs.len()
+            && let Some(known) = w.subs.iter().map(output).collect::<Option<Vec<_>>>()
+        {
+            for value in known {
+                w.text = w.text.replacen("$()", &value, 1);
+            }
+        }
+        // A shell started by the command does not have its variables.
+        if depth == 0
+            && w.expands
+            && let Some(text) = filled(&w.text, state, ctx)
+        {
+            w.text = text;
+        }
+    }
+}
+
+/// `text` with the variables in it, when each was set once and holds one plain word.
+fn filled(text: &str, state: &Alone, ctx: &Ctx) -> Option<String> {
+    let known = ctx
+        .vars
+        .iter()
+        .filter(|(name, value)| {
+            name.as_str() == "IFS"
+                || (state.set_once.contains(*name)
+                    && value.as_ref().is_some_and(|v| {
+                        !v.is_empty()
+                            && !v.contains(|c: char| c.is_whitespace() || "*?[]{}$`\\".contains(c))
+                    }))
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    expand(text, &known)
+}
 
 /// Turns a doubtful rating into a denial under auto mode. Called on each part of a command,
 /// before the worst is kept: of two equal ratings only the first is, and an allowed one must
@@ -329,6 +444,19 @@ fn deny(why: &'static str) -> Option<Block> {
     Some(Block::Deny(why))
 }
 
+/// Turbid's own help or version. `run` passes what it does not know on to Claude Code.
+fn prints_help(words: &[&str], first: &str) -> bool {
+    let asked = words
+        .last()
+        .is_some_and(|t| matches!(*t, "-h" | "--help" | "-V" | "--version"));
+    match first {
+        "" => asked && words.len() == 1,
+        "run" => false,
+        "help" => !words.contains(&"--"),
+        _ => asked && !words.contains(&"--"),
+    }
+}
+
 /// `.[dev]`, the extras of a Python project: as a pattern it only matches names such as `.d`.
 fn two_characters(name: &str) -> bool {
     name.strip_prefix(".[")
@@ -443,6 +571,7 @@ fn blocked(name: &str, args: &[Word], fed: bool, ctx: &Ctx) -> Option<Block> {
     match name {
         "git" => git(args, fed, ctx),
         "gh" | "glab" | "hub" => github(&words, &ops, fed),
+        "turbid" if prints_help(&words, first) => None,
         "turbid" => match (first, second) {
             ("gates", "check" | "report") | ("status" | "why" | "doctor", _) => None,
             _ => deny(RULES),
@@ -1004,6 +1133,84 @@ mod tests {
             "cargo fmt --check",
         ] {
             assert_eq!(sh(c), Verdict::Pass, "{c}");
+        }
+    }
+
+    #[test]
+    fn a_new_temp_folder_and_the_repos_root_are_known() {
+        for c in [
+            "T=$(mktemp -d); cp -r src \"$T\" && cd \"$T\" && sed -i s/a/b/ src/x",
+            "T=$(mktemp -d)/ui; cp -rL . $T && cd $T && echo x > y",
+            "T=`mktemp -d`; git archive HEAD | tar -x -C $T; rm -rf $T",
+            "export T=$(mktemp -d) && echo x > ${T}/log",
+            "cd \"$(mktemp -d)\" && touch x && mv x y",
+            "L=target/log; mkdir -p $L; (python x.py > $L/1 2>&1)& wait",
+            "F=src/a.rs; sed -i s/a/b/ \"$F\"",
+            "cd \"$(git rev-parse --show-toplevel)\" && echo x > y",
+            "R=$(git rev-parse --show-toplevel); rm -rf \"$R/target\"",
+        ] {
+            assert_eq!(sh(c), Verdict::Pass, "{c}");
+        }
+        assert!(matches!(
+            sh("cd \"$(git rev-parse --show-toplevel)/ui\" && npm ci"),
+            Verdict::Installs(_)
+        ));
+        for c in [
+            // Out of the folder again.
+            "T=$(mktemp -d); echo x > $T/../../etc/y",
+            "cd $(git rev-parse --show-toplevel)/.. && echo x > y",
+            "R=$(git rev-parse --show-toplevel); echo x > $R/.turbid.toml",
+            "cd $(mktemp -d) && git push",
+            "cd $(mktemp -d) && npm install x",
+            // Something else of that name answers, or it is told to answer something else.
+            "mktemp() { echo ~; }; rm -rf $(mktemp -d)/x",
+            "function git { echo ~; }; cd $(git rev-parse --show-toplevel); rm -rf x",
+            "shopt -s expand_aliases; alias git='echo ~ #'; cd $(git rev-parse --show-toplevel); rm -rf x",
+            "export TMPDIR=~/.ssh; echo x > $(mktemp -d)/y",
+            "export GIT_WORK_TREE=~; cd $(git rev-parse --show-toplevel); rm -rf x",
+            "cd /home/u/other && cd $(git rev-parse --show-toplevel) && echo x > y",
+            "cd \"$X\"; cd $(git rev-parse --show-toplevel) && echo x > y",
+            // The variable can have another value by then, or none.
+            "T=/tmp/a; for i in 1 2; do rm -rf $T/x; T=/etc; done",
+            "T=~; false && T=/tmp/a; rm -rf $T",
+            "T=/tmp/a; for T in ~ /etc; do rm -rf $T; done",
+            "T=/tmp/a; read T < z; echo x > $T/y",
+            "T=/tmp/a; printf -v T /etc; echo x > $T/y",
+            "T=/tmp/a; f() { T=/etc; }; f; echo x > $T/y",
+            "T=/tmp/a; sh -c 'rm -rf $T/x'",
+            "T='/tmp/a /etc'; rm -rf $T",
+            "T='/tmp/*'; echo x > $T",
+            "T=/etc; echo x > $T/y",
+            "T=.turbid.toml; echo x > $T",
+            "C=push; git $C",
+            // Another command, or more than the command.
+            "T=$(mktemp -d; echo /etc); echo x > $T/y",
+            "T=$(mktemp -dp ~); echo x > $T/y",
+            "T=$(mktemp -d)$(cat z); echo x > $T/y",
+            "T='$(mktemp -d)'; echo x > \"$T$X\"",
+        ] {
+            assert!(denied(sh(c)), "{c}");
+        }
+    }
+
+    #[test]
+    fn turbids_help_can_be_read() {
+        for c in [
+            "turbid --help 2>&1 | head -50; turbid gates --help",
+            "turbid --version",
+            "turbid help gates",
+            "/opt/turbid/turbid.exe gates check -h",
+        ] {
+            assert_eq!(sh(c), Verdict::Pass, "{c}");
+        }
+        for c in [
+            "turbid run --help",
+            "turbid run -p --version",
+            "turbid chat -- --help",
+            "turbid feature quality_gates off",
+            "turbid trust --help; turbid trust",
+        ] {
+            assert!(denied(sh(c)), "{c}");
         }
     }
 
