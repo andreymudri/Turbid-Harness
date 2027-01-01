@@ -305,6 +305,7 @@ pub(super) fn tool_result(
     let (tool, what) = called(s, id).unwrap_or_default();
     if is_error && let Some((_, why)) = text.split_once(OWN_DENIAL) {
         let why = why.split_once(". ").map_or(why, |(w, _)| w).to_owned();
+        let what = denied_part(s, id).unwrap_or(what);
         denied(s, id.to_owned(), &tool, &what, &why, fx);
         return;
     }
@@ -382,6 +383,15 @@ fn run(s: &mut ChatState) -> &mut Run {
 fn called(s: &mut ChatState, id: &str) -> Option<(String, String)> {
     let t = s.transcript.tool_mut(id)?;
     Some((t.name.clone(), named(&t.name, &t.input)))
+}
+
+/// The part of a command that Turbid's rules deny: its first line may have nothing to do with it.
+fn denied_part(s: &mut ChatState, id: &str) -> Option<String> {
+    let worktree = s.auto.support.as_ref().ok()?.worktree.clone();
+    let t = s.transcript.tool_mut(id)?;
+    let command = t.input.get("command").and_then(Value::as_str)?;
+    let part = turbid_core::command_risk::alone::culprit(&t.name, command, &worktree, &worktree)?;
+    Some(crate::text::truncate(&format!("{} {part}", t.name), 200))
 }
 
 fn named(tool: &str, input: &Value) -> String {

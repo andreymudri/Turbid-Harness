@@ -80,6 +80,7 @@ pub(super) fn relaunch_as(
     fx: &mut Vec<Effect>,
 ) {
     drop_prompts(s);
+    repeat::relaunching(s, route);
     // Another launch: what was on offer or being reopened is not its business.
     s.offer = None;
     s.recovering = None;

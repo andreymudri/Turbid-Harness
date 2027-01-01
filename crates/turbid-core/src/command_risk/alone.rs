@@ -14,7 +14,7 @@ use super::{
 use crate::manifests::{List, Package, is_manifest};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -63,7 +63,7 @@ pub(super) struct Alone {
     /// command replaces them or tells them to look elsewhere.
     plain_mktemp: bool,
     plain_toplevel: bool,
-    /// From [`named_once`].
+    /// From [`set_once`].
     set_once: HashSet<String>,
 }
 
@@ -101,7 +101,7 @@ pub fn judge_from(tool: &str, input: &Value, worktree: &Path, cwd: &Path) -> Ver
             && !speaks_of(&|t| matches!(t, "TMPDIR" | "TMP" | "TEMP")),
         plain_toplevel: !redefines(command, "git")
             && !speaks_of(&|t| t.starts_with("GIT_") || t.eq_ignore_ascii_case("worktree")),
-        set_once: named_once(command),
+        set_once: set_once(command),
         ..Alone::default()
     });
     ctx.alone = Some(Rc::clone(&state));
@@ -153,6 +153,41 @@ pub fn judge_from(tool: &str, input: &Value, worktree: &Path, cwd: &Path) -> Ver
     }
 }
 
+/// The part of `command` that [`judge_from`] denies it for: the shortest beginning it denies with
+/// the same words, without what came before. For people to read, never for a decision.
+pub fn culprit<'a>(tool: &str, command: &'a str, worktree: &Path, cwd: &Path) -> Option<&'a str> {
+    /// A command with more parts than this is shown from its start.
+    const MOST: usize = 300;
+    let why =
+        |text: &str| match judge_from(tool, &serde_json::json!({ "command": text }), worktree, cwd)
+        {
+            Verdict::Deny(why) => Some(why),
+            _ => None,
+        };
+    let whole = why(command)?;
+    let ends: Vec<usize> = command
+        .match_indices(['\n', ';', '&', '|'])
+        .map(|(at, _)| at)
+        .chain([command.len()])
+        .collect();
+    if ends.len() > MOST {
+        return None;
+    }
+    let mut start = 0;
+    for end in ends {
+        match why(&command[..end]) {
+            Some(w) if w == whole => {
+                let part = command[start..end].trim_matches([' ', '\t', '\r', '\n', ';', '&', '|']);
+                return (!part.is_empty()).then_some(part);
+            }
+            // A cut inside quotes or a here-document does not parse, and is denied for that.
+            Some(_) => {}
+            None => start = end,
+        }
+    }
+    None
+}
+
 const RULES: &str = "changes the settings, hooks or gates of the run";
 const PUSH: &str = "pushes to a remote; use the open_draft_pr tool";
 const GITHUB: &str =
@@ -186,10 +221,10 @@ fn redefines(command: &str, name: &str) -> bool {
     .any(|f| packed.contains(f.as_str()))
 }
 
-/// The names that `command` has once without a `$`. For a variable that is where it is set, so no
-/// loop, branch or `read` gives it another value.
-fn named_once(command: &str) -> HashSet<String> {
-    let (mut once, mut more) = (HashSet::new(), HashSet::new());
+/// The names that `command` has once without a `$`, where it surely sets them. So no loop, branch
+/// or `read` gives the variable another value, or leaves it empty.
+fn set_once(command: &str) -> HashSet<String> {
+    let mut seen: HashMap<String, Option<usize>> = HashMap::new();
     for (at, _) in command.match_indices(|c: char| c.is_ascii_alphabetic() || c == '_') {
         // Only where a name starts.
         if command[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
@@ -200,12 +235,77 @@ fn named_once(command: &str) -> HashSet<String> {
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
-        if !before.ends_with('$') && !before.ends_with("${") && !once.insert(name.clone()) {
-            more.insert(name);
+        if !before.ends_with('$') && !before.ends_with("${") {
+            seen.entry(name)
+                .and_modify(|first| *first = None)
+                .or_insert(Some(at));
         }
     }
-    once.retain(|n| !more.contains(n));
-    once
+    seen.into_iter()
+        .filter(|(name, at)| {
+            at.is_some_and(|at| {
+                command[at + name.len()..].starts_with('=') && surely_set(command, at)
+            })
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Whether the assignment at `at` has run, in this shell, when what follows it does. Everything
+/// unclear is a no: `[ -d x ] && T=/tmp/a; rm -rf "$T/b"` deletes `/b` when there is no `x`.
+fn surely_set(command: &str, at: usize) -> bool {
+    let before = &command[..at];
+    let inside = before
+        .split(|c: char| c.is_whitespace() || ";&|()".contains(c))
+        .any(|w| {
+            matches!(
+                w,
+                "if" | "case" | "for" | "while" | "until" | "select" | "function" | "{"
+            )
+        })
+        || before.matches('(').count() != before.matches("$(").count()
+        || before.matches('(').count() > before.matches(')').count()
+        || before.matches('`').count() % 2 == 1;
+    if inside {
+        return false;
+    }
+    // Only other assignments may be in front of it, up to where its command starts.
+    let start = before
+        .rfind(['\n', ';', '&', '|', '(', ')', '`'])
+        .map_or(0, |i| i + 1);
+    if !before[start..]
+        .split_whitespace()
+        .all(|w| w == "export" || w.contains('='))
+    {
+        return false;
+    }
+    let (mut depth, mut quote) = (0, None);
+    let end = command[at..]
+        .char_indices()
+        .find(|&(_, c)| {
+            match c {
+                '\'' | '"' if quote.is_none() => quote = Some(c),
+                _ if quote == Some(c) => quote = None,
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                _ => return quote.is_none() && depth == 0 && "\n;&|)".contains(c),
+            }
+            false
+        })
+        .map_or(command.len(), |(i, _)| at + i);
+    let after = &command[end..];
+    // In the background, in a pipe or in parentheses another shell sets it.
+    let here = after.is_empty() || ["\n", ";", "&&", "||"].iter().any(|s| after.starts_with(s));
+    let lead = before[..start].trim_end_matches([' ', '\t', '\r', '\n']);
+    if lead.ends_with("&&") {
+        // Then what follows has to hang on it too.
+        let after = after.trim_end().replace(">&", "").replace("&>", "");
+        return here
+            && !after.contains([';', '\n'])
+            && !after.contains("||")
+            && !after.replace("&&", "").contains('&');
+    }
+    here && !lead.ends_with(['|', '\\', '('])
 }
 
 /// Fills in what `cmd` takes from a substitution whose output is known (a new folder in `/tmp`,
@@ -1146,6 +1246,10 @@ mod tests {
             "cd \"$(mktemp -d)\" && touch x && mv x y",
             "L=target/log; mkdir -p $L; (python x.py > $L/1 2>&1)& wait",
             "F=src/a.rs; sed -i s/a/b/ \"$F\"",
+            "mkdir -p x && T=$(mktemp -d) && cp x $T && rm -rf $T/x",
+            "ls\nexport A=/tmp/a B=/tmp/b\nrm -rf $A/x $B/x",
+            "A=$(mktemp -d)\nB=$A/b; mkdir $B; rm -rf $B/x",
+            "cd x || exit 1; T=/tmp/a; rm -rf $T/b",
             "cd \"$(git rev-parse --show-toplevel)\" && echo x > y",
             "R=$(git rev-parse --show-toplevel); rm -rf \"$R/target\"",
         ] {
@@ -1183,6 +1287,24 @@ mod tests {
             "T=/etc; echo x > $T/y",
             "T=.turbid.toml; echo x > $T",
             "C=push; git $C",
+            // It may not have been set.
+            "[ -d x ] && T=/tmp/a; rm -rf \"$T/b\"",
+            "[ -d x ] || T=/tmp/a; rm -rf $T/b",
+            "a && T=/tmp/a || true; rm -rf $T/b",
+            "a && T=/tmp/a\nrm -rf $T/b",
+            "a && T=/tmp/a & rm -rf $T/b",
+            "if a; then T=/tmp/a; fi; rm -rf $T/b",
+            "if a; then b; T=/tmp/a; fi; rm -rf $T/b",
+            "while a; do b; T=/tmp/a; done; rm -rf $T/b",
+            "case a in b) c; T=/tmp/a;; esac; rm -rf $T/b",
+            "a && { b; T=/tmp/a; }; rm -rf $T/b",
+            // Set in another shell, or only for one command.
+            "(T=/tmp/a); rm -rf $T/b",
+            "(a; T=/tmp/a); rm -rf $T/b",
+            "T=/tmp/a & rm -rf $T/b",
+            "a | T=/tmp/a; rm -rf $T/b",
+            "T=/tmp/a | a; rm -rf $T/b",
+            "T=/tmp/a ls; rm -rf $T/b",
             // Another command, or more than the command.
             "T=$(mktemp -d; echo /etc); echo x > $T/y",
             "T=$(mktemp -dp ~); echo x > $T/y",
@@ -1212,6 +1334,34 @@ mod tests {
         ] {
             assert!(denied(sh(c)), "{c}");
         }
+    }
+
+    #[test]
+    fn the_part_that_is_denied_is_named() {
+        let wt = Path::new(WT);
+        for (c, part) in [
+            ("git push", "git push"),
+            (
+                "mkdir -p a\ncat > a/b <<'E'\nx; y\nE\necho 'a; b' && git push -u origin x; ls",
+                "git push -u origin x",
+            ),
+            ("ls | head; echo x > /etc/y", "echo x > /etc/y"),
+            (
+                "T=$(mktemp -d); echo x > $T/y; echo x > $T/../../etc/y; ls",
+                "echo x > $T/../../etc/y",
+            ),
+            (
+                "for f in a b; do echo $f; npx foo; done",
+                "do echo $f; npx foo",
+            ),
+        ] {
+            assert!(
+                part.ends_with(culprit("Bash", c, wt, wt).unwrap()),
+                "{c}: {:?}",
+                culprit("Bash", c, wt, wt)
+            );
+        }
+        assert_eq!(culprit("Bash", "ls; echo x", wt, wt), None);
     }
 
     #[test]

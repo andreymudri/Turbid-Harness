@@ -5,7 +5,6 @@
 use super::{DraftPr, NETWORK_LIMIT, REMOTE};
 use anyhow::{Context as _, bail, ensure};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const FIELDS: &str = "url,state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
@@ -35,6 +34,8 @@ impl Default for Wait {
 #[derive(Debug, PartialEq)]
 enum Look {
     Ready,
+    /// Green, but the repository's rules do not allow the merge.
+    Blocked,
     Wait(String),
     Refuse(String),
 }
@@ -54,16 +55,23 @@ impl DraftPr {
             "the PR does not have the branch's latest commits; call open_draft_pr again, then merge_pr"
         );
         let base = pr["baseRefName"].as_str().unwrap_or_default().to_owned();
-        if let Some(b) = &self.base_branch
-            && self.remote_branches().await?.contains(b)
-        {
-            ensure!(
-                base == *b,
-                "the PR goes into {base}, not into {b}, where the run started; merging it is the user's to do"
+        // Without it, `gh` opened the PR against the default branch, which the user did not pick.
+        let on_remote = self.remote_branches().await?;
+        let Some(start) = self.base_branch.as_ref().filter(|b| on_remote.contains(*b)) else {
+            bail!(
+                "the run did not start from a branch that `{REMOTE}` has, so merging the PR into {base} is the user's to do"
             );
-        }
+        };
+        ensure!(
+            base == *start,
+            "the PR goes into {base}, not into {start}, where the run started; merging it is the user's to do"
+        );
         if passed.as_deref() != Some(head.as_str()) {
             self.gates().await?;
+            ensure!(
+                self.git(&["rev-parse", "HEAD"]).await? == head,
+                "the branch changed while the gates ran; call again"
+            );
             *passed = Some(head.clone());
         }
 
@@ -131,20 +139,35 @@ impl DraftPr {
 
     async fn wait_for_checks(&self, url: &str, head: &str, was_draft: bool) -> anyhow::Result<()> {
         let began = Instant::now();
+        // The checks of the last look, if it was green. A job that needs another is created only
+        // after that one ends, so green counts when the next look finds the same checks.
+        let mut green: Option<Value> = None;
         loop {
             let pr = self.look(url).await?;
             ensure!(
                 pr["headRefOid"] == head,
                 "someone pushed to the PR meanwhile, so it is not merged"
             );
-            let none = pr["statusCheckRollup"].as_array().is_none_or(Vec::is_empty);
+            let checks = &pr["statusCheckRollup"];
+            let none = checks.as_array().is_none_or(Vec::is_empty);
+            let settling = began.elapsed() < self.wait.settle;
+            let before = green.take();
             let what = match judge(&pr) {
                 Look::Refuse(why) => bail!("{why}"),
-                // Marking it ready can start checks of its own.
-                Look::Ready if (none || was_draft) && began.elapsed() < self.wait.settle => {
+                // A required check that has not started yet blocks too.
+                Look::Blocked if !settling => {
+                    bail!("the repository's rules block the merge: leave the PR open for a person")
+                }
+                Look::Blocked => "the repository's rules block the merge so far".to_owned(),
+                Look::Ready => {
+                    // Marking it ready can start checks of its own.
+                    let may_start = (none || was_draft) && settling;
+                    if !may_start && before.as_ref() == Some(checks) {
+                        return Ok(());
+                    }
+                    green = Some(checks.clone());
                     "checks may still start".to_owned()
                 }
-                Look::Ready => return Ok(()),
                 Look::Wait(what) => what,
             };
             ensure!(
@@ -197,17 +220,21 @@ fn judge(pr: &Value) -> Look {
     if text(pr, "state") != "OPEN" {
         return Look::Refuse("the PR is not open any more".to_owned());
     }
-    // A check that ran twice counts once, by its latest run.
-    let mut latest: BTreeMap<(String, String), &Value> = BTreeMap::new();
-    for c in pr["statusCheckRollup"].as_array().into_iter().flatten() {
-        let name = [text(c, "name"), text(c, "context")].concat();
-        let at = latest.entry((text(c, "workflowName"), name)).or_insert(c);
-        if text(c, "startedAt") >= text(at, "startedAt") {
-            *at = c;
-        }
-    }
+    let checks = || pr["statusCheckRollup"].as_array().into_iter().flatten();
+    let name = |c: &Value| [text(c, "name"), text(c, "context")].concat();
+    // A cancelled run does not count when the same check started again later. Any other run does:
+    // `on: [push, pull_request]` gives two with one name, and GitHub does not say which is which.
+    let replaced = |c: &Value| {
+        c["conclusion"] == "CANCELLED"
+            && checks().any(|o| {
+                name(o) == name(c)
+                    && o["workflowName"] == c["workflowName"]
+                    && text(o, "startedAt") > text(c, "startedAt")
+            })
+    };
     let (mut failed, mut pending) = (Vec::new(), Vec::new());
-    for ((_, name), c) in latest {
+    for c in checks().filter(|c| !replaced(c)) {
+        let name = name(c);
         // A check run has a status and a conclusion, a commit status only a state.
         let done = c["status"].is_null() || c["status"] == "COMPLETED";
         let result = if c["status"].is_null() {
@@ -253,9 +280,7 @@ fn judge(pr: &Value) -> Look {
         return Look::Wait("GitHub has not said yet whether it can be merged".to_owned());
     }
     if text(pr, "mergeStateStatus") == "BLOCKED" {
-        return Look::Refuse(
-            "the repository's rules block the merge: leave the PR open for a person".to_owned(),
-        );
+        return Look::Blocked;
     }
     Look::Ready
 }
@@ -279,6 +304,8 @@ mod tests {
     fn only_a_green_open_pr_is_ready() {
         let check = |status: &str, conclusion: &str, at: &str| json!({"name": "ci", "workflowName": "w", "startedAt": at, "status": status, "conclusion": conclusion});
         assert_eq!(judge(&pr(json!({}))), Look::Ready);
+        let blocked = json!({"mergeStateStatus": "BLOCKED"});
+        assert_eq!(judge(&pr(blocked)), Look::Blocked);
         // An earlier, cancelled run of the same check does not count.
         let twice = json!([
             check("COMPLETED", "SUCCESS", "2"),
@@ -287,6 +314,8 @@ mod tests {
         assert_eq!(judge(&pr(json!({"statusCheckRollup": twice}))), Look::Ready);
         for wait in [
             json!({"statusCheckRollup": [check("IN_PROGRESS", "", "2")]}),
+            // `on: [push, pull_request]`: two runs with one name, and the later one is green.
+            json!({"statusCheckRollup": [check("IN_PROGRESS", "", "1"), check("COMPLETED", "SUCCESS", "2")]}),
             json!({"statusCheckRollup": [{"context": "ext", "state": "PENDING"}]}),
             json!({"mergeable": "UNKNOWN"}),
         ] {
@@ -295,11 +324,11 @@ mod tests {
         for refuse in [
             json!({"statusCheckRollup": [check("COMPLETED", "FAILURE", "2")]}),
             json!({"statusCheckRollup": [check("COMPLETED", "CANCELLED", "2")]}),
+            json!({"statusCheckRollup": [check("COMPLETED", "FAILURE", "1"), check("COMPLETED", "SUCCESS", "2")]}),
             json!({"statusCheckRollup": [{"context": "ext", "state": "ERROR"}]}),
             json!({"mergeable": "CONFLICTING"}),
             json!({"reviewDecision": "REVIEW_REQUIRED"}),
             json!({"reviewDecision": "CHANGES_REQUESTED"}),
-            json!({"mergeStateStatus": "BLOCKED"}),
             json!({"state": "CLOSED"}),
         ] {
             assert!(
