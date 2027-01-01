@@ -108,6 +108,16 @@ pub(super) fn attached(s: &mut ChatState, route: &str) {
     }
 }
 
+/// Claude Code starts on `route`. A loop typed before the first launch said where the chat is was
+/// for the configured route, which may be local: choosing another one does not move it there.
+pub(super) fn relaunching(s: &mut ChatState, route: &str) {
+    if route != s.target_route()
+        && let Some(r) = &mut s.repeat
+    {
+        r.local.get_or_insert(true);
+    }
+}
+
 /// Nothing is running, waiting or being asked, so a round can go.
 fn free(s: &ChatState) -> bool {
     s.attached
@@ -157,7 +167,7 @@ pub(super) fn tick(s: &mut ChatState, fx: &mut Vec<Effect>) {
         if !r.told {
             r.told = true;
             s.transcript.notice(
-                "The loop was started on a local model, so nothing of it goes to Claude: it waits \
+                "The loop was started on a local model, or before the route was known, so nothing of it goes to Claude: it waits \
                  for a local route (/loop clear stops it)",
                 Level::Warn,
             );

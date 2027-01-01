@@ -1562,6 +1562,26 @@ fn a_loop_started_on_a_local_route_never_goes_to_claude() {
     assert_eq!(at(&mut s, 6), ["private"]);
 }
 
+/// Before the first launch lands, the configured route may still turn out to be a local one.
+#[test]
+fn a_loop_typed_before_the_route_is_known_stays_off_claude_after_a_switch() {
+    let mut s = ChatState::new(ChatTheme::plain(), "…");
+    s.routes = vec!["claude".into(), "local:qwen".into()];
+    send(&mut s, "/loop 1m private");
+    send(&mut s, "/route claude");
+    ready(&mut s, "claude");
+    assert!(at(&mut s, 5).is_empty());
+    send(&mut s, "/route local:qwen");
+    ready(&mut s, "local:qwen");
+    assert_eq!(at(&mut s, 6), ["private"]);
+
+    // Without a switch it goes where the configured route leads.
+    let mut s = ChatState::new(ChatTheme::plain(), "…");
+    send(&mut s, "/loop 1m check it");
+    ready(&mut s, "claude");
+    assert_eq!(at(&mut s, 0), ["check it"]);
+}
+
 #[test]
 fn turns_after_the_subscription_is_seen_and_after_clear_show_no_cost() {
     let mut s = on();

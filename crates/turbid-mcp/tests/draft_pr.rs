@@ -37,6 +37,10 @@ impl Env {
         let wt = d.join("wt");
         let remote = slashed(&d.join("remote.git"));
         git(&wt, &["remote", "add", "origin", &remote]);
+        // For the commits that no helper here makes: CI has no identity of its own.
+        git(&wt, &["config", "user.name", "t"]);
+        git(&wt, &["config", "user.email", "t@example.invalid"]);
+        git(&wt, &["config", "commit.gpgsign", "false"]);
         std::fs::write(wt.join("a.txt"), "a\n").unwrap();
         git(&wt, &["add", "."]);
         git(&wt, &["commit", "-qm", "base"]);
@@ -56,7 +60,7 @@ impl Env {
             d,
             "gh.sh",
             &format!(
-                "echo \"gh $*\" >> '{log}'; [ -f '{here}/logged-out' ] && echo 'not logged in' >&2 && exit 4\nif [ \"$1 $2\" = 'label list' ]; then cat '{here}/labels' 2>/dev/null || echo '[]'; elif [ \"$1 $2\" = 'issue list' ]; then cat '{here}/issues' 2>/dev/null || echo '[]'; elif [ \"$1\" = issue ]; then cat > '{here}/body'; echo https://h.example/issues/7; elif [ \"$1 $2\" = 'repo view' ]; then cat '{here}/repo'; elif [ \"$1 $2\" = 'pr view' ]; then cat '{here}/view'; [ -f '{here}/view2' ] && mv '{here}/view2' '{here}/view'; true; elif [ \"$1 $2\" = 'pr ready' ]; then true; elif [ \"$1 $2\" = 'pr merge' ]; then sed -i.bak 's/OPEN/MERGED/' '{here}/view'; elif [ \"$2\" = list ]; then cat '{here}/open' 2>/dev/null || echo '[]'; else cat > '{here}/body'; echo https://h.example/pull/1; fi"
+                "echo \"gh $*\" >> '{log}'; [ -f '{here}/logged-out' ] && echo 'not logged in' >&2 && exit 4\nif [ \"$1 $2\" = 'label list' ]; then cat '{here}/labels' 2>/dev/null || echo '[]'; elif [ \"$1 $2\" = 'issue list' ]; then cat '{here}/issues' 2>/dev/null || echo '[]'; elif [ \"$1\" = issue ]; then cat > '{here}/body'; echo https://h.example/issues/7; elif [ \"$1 $2\" = 'repo view' ]; then cat '{here}/repo'; elif [ \"$1 $2\" = 'pr view' ]; then cat '{here}/view'; [ -f '{here}/view2' ] && mv '{here}/view2' '{here}/view' && [ -f '{here}/view3' ] && mv '{here}/view3' '{here}/view2'; true; elif [ \"$1 $2\" = 'pr ready' ]; then true; elif [ \"$1 $2\" = 'pr merge' ]; then sed -i.bak 's/OPEN/MERGED/' '{here}/view'; elif [ \"$2\" = list ]; then cat '{here}/open' 2>/dev/null || echo '[]'; else cat > '{here}/body'; echo https://h.example/pull/1; fi"
             ),
         );
         let env = Self {
@@ -413,4 +417,46 @@ async fn does_not_merge_what_is_not_checked() {
     )
     .unwrap();
     env.leaves_open("where the run started").await;
+}
+
+/// `gh` opens such a PR against the default branch, which is not where the user was.
+#[tokio::test]
+async fn does_not_merge_when_the_start_branch_is_not_on_the_remote() {
+    for start in [None, Some("work".to_owned())] {
+        let mut env = Env::new();
+        env.open().await.unwrap();
+        env.pr("view", "SUCCESS", true);
+        env.run.base_branch = start;
+        env.leaves_open("the user's to do").await;
+        assert!(!env.log().contains("pr ready"), "{}", env.log());
+    }
+}
+
+/// Jobs that need others are created only after those end.
+#[tokio::test]
+async fn one_green_look_is_not_enough() {
+    let env = Env::new();
+    env.open().await.unwrap();
+    env.pr("view", "SUCCESS", false);
+    env.pr("view2", "SUCCESS", false);
+    let later = std::fs::read_to_string(env.path("view2")).unwrap().replace(
+        r#""statusCheckRollup":["#,
+        r#""statusCheckRollup":[{"name":"deploy","status":"COMPLETED","conclusion":"FAILURE"},"#,
+    );
+    // The first look is `merge`'s own; the script swaps the file in after it.
+    std::fs::write(env.path("view3"), later).unwrap();
+    env.leaves_open("deploy").await;
+}
+
+#[tokio::test]
+async fn does_not_merge_a_branch_that_moved_while_the_gates_ran() {
+    let mut env = Env::new();
+    env.pr("view", "SUCCESS", false);
+    env.run.passed = Default::default();
+    std::fs::write(
+        env.path("late"),
+        "echo y > late.txt; git add late.txt; git commit -qm late",
+    )
+    .unwrap();
+    env.leaves_open("changed while the gates ran").await;
 }

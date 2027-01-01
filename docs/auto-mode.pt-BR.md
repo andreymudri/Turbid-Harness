@@ -73,6 +73,7 @@ suposição que você deveria confirmar. A ferramenta tira o PR do rascunho, esp
 faz o merge na branch de onde você partiu, do jeito que o repositório permite. Ela recusa quando:
 
 - os gates não passaram nesse commit, ou o PR tem outros commits;
+- você não partiu de uma branch que existe no `origin`: nesse caso o PR vai para a branch padrão;
 - um check no GitHub falhou, foi cancelado ou ainda roda depois de 5 minutos (o Claude pode chamar de novo);
 - o PR tem conflito, precisa de revisão ou as regras do repositório o bloqueiam. Ela nunca usa `--admin`.
 
