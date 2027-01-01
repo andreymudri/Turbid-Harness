@@ -490,14 +490,20 @@ impl World {
             }
             Op::Later => self.tick(61_000),
             Op::Route(r) if idle_input => {
+                let unknown = self.s.target_route() == "…";
                 self.typed(&format!("/route {} ", ROUTES[usize::from(*r)]));
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
+                self.left_unknown(unknown);
             }
             Op::Clear if idle_input => {
                 self.typed("/clear ");
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
             }
-            Op::CtrlT if idle_input => self.key(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            Op::CtrlT if idle_input => {
+                let unknown = self.s.target_route() == "…";
+                self.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+                self.left_unknown(unknown);
+            }
             Op::Esc => self.key(KeyCode::Esc, KeyModifiers::NONE),
             Op::Rewind if idle_input => {
                 self.key(KeyCode::Esc, KeyModifiers::NONE);
@@ -599,6 +605,14 @@ impl World {
         }
     }
 
+    /// A switch before the first launch landed: what was typed until then was for the configured
+    /// route, which may have been local.
+    fn left_unknown(&mut self, was_unknown: bool) {
+        if was_unknown && self.s.target_route() != "…" {
+            self.tainted.values_mut().for_each(|local| *local = true);
+        }
+    }
+
     fn tick(&mut self, ms: u64) {
         self.now += ms;
         let now = self.now;
@@ -631,6 +645,8 @@ proptest! {
 const REPLAYS: &[&str] = &[
     // A loop started on a local route, then Claude.
     "[Resolve { ok: true, default_claude: false }, Ready, Loop, Result, Later, Route(0), Resolve { ok: true, default_claude: true }, Switched, Ready, Later, Later]",
+    // A loop typed before the first launch said which route it is on, then Claude.
+    "[Loop, Route(0), Resolve { ok: true, default_claude: true }, Switched, Ready, Later, Later]",
     // Two relaunches drained in turn, the later a fresh Claude chat: the old child's echo
     // must not count for the new conversation (old_line_kept looks at all of them).
     "[Resolve { ok: true, default_claude: true }, CtrlT, Resolve { ok: true, default_claude: false }, Say, Route(2), Resolve { ok: true, default_claude: true }, Route(0), Resolve { ok: true, default_claude: false }, Say, Switched, Echo, AddDir, Rewind]",
