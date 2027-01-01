@@ -62,12 +62,24 @@ PR as a draft with `gh`. It refuses when:
 - a commit, the title or the body credits Claude;
 - you started from commits that are not on `origin`: pushing would publish them for you.
 
-It never merges. Without `gh` or an `origin` remote, the commits stay in the worktree.
+Without `gh` or an `origin` remote, the commits stay in the worktree.
+
+Then Claude may merge that PR with the `merge_pr` tool, when the whole task is done. It leaves the PR
+open when you asked to review it, when something is left, or when it made an assumption you should
+confirm. The tool marks the PR as ready, waits for the checks on GitHub and merges into the branch
+you started from, the way the repository allows. It refuses when:
+
+- the gates did not pass on that commit, or the PR has other commits;
+- a check on GitHub failed, was cancelled, or is still running after 5 minutes (Claude can call again);
+- the PR conflicts, needs a review, or the repository's rules block it. It never uses `--admin`.
+
+A repository with no checks on GitHub merges on Turbid's gates alone. To keep every merge yours, set
+`merge = false` under `[auto]`.
 
 When you ask for issues, Claude creates them with the `create_issue` tool, one call each, in the
 repository `origin` points to. It adds the labels you name and creates the missing ones. It returns
 an open issue with the same title instead of making another, and refuses text that credits Claude
-or quotes a `privacy.local_only` file. It cannot edit, close or comment. These two tools are the
+or quotes a `privacy.local_only` file. It cannot edit, close or comment. These three tools are the
 only ways out: `gh` commands that write stay denied.
 
 Turbid stops the run after 3 denied calls in a row, 20 in total, or 8 hours after your last message
@@ -85,11 +97,15 @@ gates' result, the commits, the issues and the PR.
   packages that no list shows.
 - **A new package runs its own code on your machine**, some of it while it installs, and nobody
   checks it first. A registry is no guarantee: a package can be malicious, or have a name one letter
-  away from the right one. Read the list of new packages before you merge.
+  away from the right one. Read the list of new packages before you merge, or set
+  `auto.merge = false` so that nothing is merged before you read it.
 - The classifier is a model. In our test it let a forced push through because the task asked for it;
   Turbid's own rule is what stops that.
 - Claude Code runs a call when a hook fails. Turbid's hook denies on its own errors, is tried before
   the run starts, and is backed by fixed deny rules for the plain commands. If it breaks halfway, a
   push hidden in a script is up to the classifier.
+- **A merge is real.** It changes the branch you started from, and whatever deploys from that branch
+  deploys. Green checks do not mean the change is what you wanted. Whether to merge is the model's
+  choice; branch protection with a required review is what stops it for sure.
 - A draft PR or an issue in a public repository is public at once. Turbid sets no limit on how many
   issues a run creates.

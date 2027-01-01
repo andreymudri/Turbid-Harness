@@ -341,6 +341,7 @@ arquivo de repo pode baixar esses limites; para aumentar é preciso `turbid trus
 | `max_hours` | `8` | Horas desde a sua última mensagem; `turbid run --auto --max-hours N` define para um run |
 | `max_denials_in_a_row` | `3` | Chamadas negadas sem nenhuma permitida no meio |
 | `max_denials` | `20` | Chamadas negadas no run inteiro |
+| `merge` | `true` | O Claude pode fazer o merge do PR do próprio run depois que os gates e os checks no GitHub passam. Um arquivo de repo pode desligar; para religar é preciso `turbid trust` |
 
 ### `[self_repair]`
 

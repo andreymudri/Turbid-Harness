@@ -136,7 +136,7 @@ pub fn judge_from(tool: &str, input: &Value, worktree: &Path, cwd: &Path) -> Ver
 const RULES: &str = "changes the settings, hooks or gates of the run";
 const PUSH: &str = "pushes to a remote; use the open_draft_pr tool";
 const GITHUB: &str =
-    "changes something on GitHub; only the open_draft_pr and create_issue tools may";
+    "changes something on GitHub; only the open_draft_pr, merge_pr and create_issue tools may";
 const PUBLISH: &str = "publishes or deploys";
 const SENDS: &str = "sends data to another machine";
 const PACKAGE: &str = "installs outside the project, or runs a package without installing it";

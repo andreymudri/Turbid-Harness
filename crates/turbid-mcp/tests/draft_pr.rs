@@ -4,8 +4,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use turbid_core::platform::{Shell, shell, slashed};
-use turbid_mcp::draft_pr::{DraftPr, Program};
+use turbid_mcp::draft_pr::{DraftPr, Program, Wait};
 
 const BRANCH: &str = "turbid/x";
 
@@ -55,7 +56,7 @@ impl Env {
             d,
             "gh.sh",
             &format!(
-                "echo \"gh $*\" >> '{log}'; [ -f '{here}/logged-out' ] && echo 'not logged in' >&2 && exit 4\nif [ \"$1 $2\" = 'label list' ]; then cat '{here}/labels' 2>/dev/null || echo '[]'; elif [ \"$1 $2\" = 'issue list' ]; then cat '{here}/issues' 2>/dev/null || echo '[]'; elif [ \"$1\" = issue ]; then cat > '{here}/body'; echo https://h.example/issues/7; elif [ \"$2\" = list ]; then cat '{here}/open' 2>/dev/null || echo '[]'; else cat > '{here}/body'; echo https://h.example/pull/1; fi"
+                "echo \"gh $*\" >> '{log}'; [ -f '{here}/logged-out' ] && echo 'not logged in' >&2 && exit 4\nif [ \"$1 $2\" = 'label list' ]; then cat '{here}/labels' 2>/dev/null || echo '[]'; elif [ \"$1 $2\" = 'issue list' ]; then cat '{here}/issues' 2>/dev/null || echo '[]'; elif [ \"$1\" = issue ]; then cat > '{here}/body'; echo https://h.example/issues/7; elif [ \"$1 $2\" = 'repo view' ]; then cat '{here}/repo'; elif [ \"$1 $2\" = 'pr view' ]; then cat '{here}/view'; [ -f '{here}/view2' ] && mv '{here}/view2' '{here}/view'; true; elif [ \"$1 $2\" = 'pr ready' ]; then true; elif [ \"$1 $2\" = 'pr merge' ]; then sed -i.bak 's/OPEN/MERGED/' '{here}/view'; elif [ \"$2\" = list ]; then cat '{here}/open' 2>/dev/null || echo '[]'; else cat > '{here}/body'; echo https://h.example/pull/1; fi"
             ),
         );
         let env = Self {
@@ -67,7 +68,12 @@ impl Env {
                 remote: Some(remote),
                 turbid: gates,
                 gh,
-                busy: Default::default(),
+                wait: Wait {
+                    every: Duration::from_millis(10),
+                    settle: Duration::ZERO,
+                    limit: Duration::from_secs(20),
+                },
+                passed: Default::default(),
             },
             dir,
         };
@@ -124,6 +130,40 @@ impl Env {
             .open(title, body, &["secret/**".into()])
             .await
             .map_err(|e| format!("{e:#}"))
+    }
+    /// What GitHub says of the PR: its one check, with `conclusion` empty while it runs.
+    fn pr(&self, file: &str, conclusion: &str, draft: bool) {
+        let head = git(self.wt(), &["rev-parse", "HEAD"]);
+        let status = if conclusion.is_empty() {
+            "IN_PROGRESS"
+        } else {
+            "COMPLETED"
+        };
+        std::fs::write(
+            self.path(file),
+            format!(
+                r#"{{"state":"OPEN","isDraft":{draft},"headRefOid":"{head}","baseRefName":"main","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"","statusCheckRollup":[{{"name":"ci","status":"{status}","conclusion":"{conclusion}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(self.path("open"), r#"[{"url":"https://h.example/pull/1"}]"#).unwrap();
+        std::fs::write(
+            self.path("repo"),
+            r#"{"viewerDefaultMergeMethod":"SQUASH","squashMergeAllowed":false,"mergeCommitAllowed":false,"rebaseMergeAllowed":true}"#,
+        )
+        .unwrap();
+    }
+    async fn merge(&self) -> Result<String, String> {
+        self.run
+            .merge(&["secret/**".into()])
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+    /// It refuses and says why, and the PR stays open.
+    async fn leaves_open(&self, why: &str) {
+        let e = self.merge().await.unwrap_err();
+        assert!(e.contains(why), "{e}");
+        assert!(!self.log().contains("pr merge"), "{why}");
     }
     /// It refuses, says why, and nothing left the machine.
     async fn refuses(&self, why: &str) {
@@ -310,4 +350,67 @@ async fn refuses_an_issue_that_may_not_leave() {
     let e = env.run.create_issue("a", "x", &[]).await.unwrap_err();
     assert!(format!("{e:#}").contains("no `origin` remote"), "{e:#}");
     assert!(!env.log().contains("create"), "{}", env.log());
+}
+
+#[tokio::test]
+async fn merges_the_checked_commit_once_github_is_green() {
+    let env = Env::new();
+    env.open().await.unwrap();
+    env.pr("view", "", true);
+    env.pr("view2", "SUCCESS", false);
+    let out = env.merge().await.unwrap();
+    assert!(
+        out.contains("merged into main: https://h.example/pull/1"),
+        "{out}"
+    );
+    let log = env.log();
+    let head = git(env.wt(), &["rev-parse", "HEAD"]);
+    assert!(
+        log.contains("pr ready https://h.example/pull/1")
+            && log.contains(&format!(
+                "pr merge https://h.example/pull/1 --rebase --match-head-commit {head}"
+            )),
+        "{log}"
+    );
+    assert!(!log.contains("--admin"), "{log}");
+    // They passed on this commit when the PR was opened.
+    assert_eq!(log.matches("gates check").count(), 1, "{log}");
+}
+
+#[tokio::test]
+async fn does_not_merge_what_is_not_checked() {
+    let mut env = Env::new();
+    env.leaves_open("no open PR").await;
+
+    env.pr("view", "FAILURE", false);
+    env.leaves_open("did not pass on GitHub").await;
+
+    // Another server never saw the gates pass: they run again.
+    env.pr("view", "SUCCESS", false);
+    std::fs::write(env.path("red"), "").unwrap();
+    env.run.passed = Default::default();
+    env.leaves_open("a test failed").await;
+    std::fs::remove_file(env.path("red")).unwrap();
+
+    env.run.wait.limit = Duration::ZERO;
+    env.pr("view", "", false);
+    env.leaves_open("still running: ci").await;
+
+    env.pr("view", "SUCCESS", false);
+    env.write("loose.txt");
+    env.leaves_open("uncommitted").await;
+    std::fs::remove_file(env.wt().join("loose.txt")).unwrap();
+
+    // Committed after the push.
+    env.commit("c.txt", "Add c");
+    env.leaves_open("latest commits").await;
+
+    env.pr("view", "SUCCESS", false);
+    let view = std::fs::read_to_string(env.path("view")).unwrap();
+    std::fs::write(
+        env.path("view"),
+        view.replace(r#""baseRefName":"main""#, r#""baseRefName":"prod""#),
+    )
+    .unwrap();
+    env.leaves_open("where the run started").await;
 }

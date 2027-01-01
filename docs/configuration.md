@@ -333,6 +333,7 @@ limits; raising them needs `turbid trust`.
 | `max_hours` | `8` | Hours after your last message; `turbid run --auto --max-hours N` sets it for one run |
 | `max_denials_in_a_row` | `3` | Denied calls with no allowed one in between |
 | `max_denials` | `20` | Denied calls in the whole run |
+| `merge` | `true` | Claude may merge the run's own PR once the gates and the checks on GitHub pass. A repo file may turn it off; turning it back on needs `turbid trust` |
 
 ### `[self_repair]`
 

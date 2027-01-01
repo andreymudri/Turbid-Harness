@@ -1,6 +1,6 @@
-//! `open_draft_pr` and `create_issue`: the only ways an auto mode run reaches the outside. The
+//! `open_draft_pr`, `merge_pr` and `create_issue`: the only ways an auto mode run reaches the outside. The
 //! model does not push or run `gh`; it asks for these, and nothing is sent unless every check
-//! here passes. Never a merge, never a force push, never another branch than the run's own, never
+//! here passes. Never a merge that skips a check, never a force push, never another branch than the run's own, never
 //! a change to an issue or label that exists.
 
 use anyhow::{Context as _, bail, ensure};
@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use turbid_core::platform::DetachExt as _;
+
+mod merge;
+pub use merge::Wait;
 
 /// What `turbid run --auto` sets for its hook and for this server.
 pub const WORKTREE_ENV: &str = "TURBID_AUTO_WORKTREE";
@@ -45,8 +48,10 @@ pub struct DraftPr {
     pub remote: Option<String>,
     pub turbid: Program,
     pub gh: Program,
-    /// One at a time: two calls at once would both open a PR.
-    pub busy: tokio::sync::Mutex<()>,
+    pub wait: Wait,
+    /// The last commit the gates passed on. Held for a whole call: two at once would both open
+    /// a PR.
+    pub passed: tokio::sync::Mutex<Option<String>>,
 }
 
 impl DraftPr {
@@ -71,7 +76,8 @@ impl DraftPr {
             turbid: program(std::env::current_exe().context("could not find turbid itself")?),
             // Its full path: a `gh` in the worktree is not the user's.
             gh: program(which::which("gh").unwrap_or_else(|_| PathBuf::from("gh"))),
-            busy: tokio::sync::Mutex::new(()),
+            wait: Wait::default(),
+            passed: tokio::sync::Mutex::new(None),
         }))
     }
 
@@ -82,20 +88,10 @@ impl DraftPr {
         body: &str,
         local_only: &[String],
     ) -> anyhow::Result<String> {
-        let _one = self.busy.lock().await;
+        let mut passed = self.passed.lock().await;
         let title = checked(title, body)?;
         let head = self.commits(local_only).await?;
-        let Some(remote) = &self.remote else {
-            bail!("this repository has no `{REMOTE}` remote, so the commits stay in the worktree");
-        };
-        let now = self
-            .git(&["remote", "get-url", "--push", REMOTE])
-            .await
-            .unwrap_or_default();
-        ensure!(
-            now == *remote,
-            "`{REMOTE}` does not point where it did when the run started, so nothing was pushed"
-        );
+        let remote = self.same_remote().await?;
         let on_remote = self.remote_branches().await?;
         ensure!(
             !on_remote.is_empty(),
@@ -108,6 +104,7 @@ impl DraftPr {
             self.git(&["rev-parse", "HEAD"]).await? == head,
             "the branch changed while the gates ran; call again"
         );
+        *passed = Some(head.clone());
 
         // The checked commit, by name, so nothing committed since goes along.
         let refspec = format!("{head}:refs/heads/{}", self.branch);
@@ -126,7 +123,7 @@ impl DraftPr {
         );
         if let Some(url) = open {
             return Ok(format!(
-                "Pushed to the draft PR that was already open: {url}\nIts title and body are unchanged.\n{gates}"
+                "Pushed to the PR that was already open: {url}\nIts title and body are unchanged.\n{gates}"
             ));
         }
         let (worktree, base) = (self.worktree.clone(), self.base.clone());
@@ -172,7 +169,7 @@ impl DraftPr {
         body: &str,
         labels: &[String],
     ) -> anyhow::Result<String> {
-        let _one = self.busy.lock().await;
+        let _one = self.passed.lock().await;
         let title = checked(title, body)?;
         for l in labels {
             // `gh` splits `--label` at commas, and reads a leading `-` as an option.
