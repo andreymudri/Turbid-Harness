@@ -199,7 +199,13 @@ jobs:
           shared-key: check
           save-if: false
       - name: Install Ollama
-        run: curl -fsSL https://ollama.com/install.sh | sh
+        # Downloads fail now and then, which says nothing about this commit.
+        run: |
+          for i in 1 2 3; do
+            curl -fsSL -o "$RUNNER_TEMP/ollama.sh" https://ollama.com/install.sh && sh "$RUNNER_TEMP/ollama.sh" && exit 0
+            sleep $((i * 10))
+          done
+          exit 1
       - name: Start Ollama
         run: |
           nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
@@ -209,7 +215,12 @@ jobs:
           done
           curl -fsS http://127.0.0.1:11434/api/version
       - name: Pull the model
-        run: ollama pull "$TURBID_E2E_MODEL"
+        run: |
+          for i in 1 2 3; do
+            ollama pull "$TURBID_E2E_MODEL" && exit 0
+            sleep $((i * 10))
+          done
+          exit 1
       - name: Served context after /v1/messages
         env:
           TURBID_E2E_OLLAMA_URL: ${{ env.TURBID_E2E_OLLAMA }}

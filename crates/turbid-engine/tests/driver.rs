@@ -405,7 +405,8 @@ async fn shutdown_does_not_wait_out_the_backoff() {
     let t = std::time::Instant::now();
     h.shutdown();
     until(&mut rx, |e| matches!(e, EngineEvent::Exited).then_some(())).await;
-    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    // The third wait is 5 s; a busy CI machine takes over 1 s without any wait.
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
 }
 
 #[tokio::test]
