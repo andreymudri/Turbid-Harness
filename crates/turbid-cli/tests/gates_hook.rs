@@ -793,6 +793,39 @@ fn a_strict_check_fails_when_the_tests_did_not_run() {
     assert_eq!(code, 0, "{out}");
 }
 
+/// As a phase gate runs it: on a branch whose work is committed, after `main` moved on.
+#[test]
+fn a_diff_only_check_reads_what_the_branch_added_and_runs_no_tests() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.git(&["branch", "-M", "main"]);
+    env.git(&["switch", "-qc", "work"]);
+    let args = ["--diff-only", "--strict", "--merge-base", "--base", "main"];
+    let (code, out) = env.check(&args);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("nothing to check"), "{out}");
+    assert_eq!(env.check(&args[..1]).0, 0, "only --strict fails on it");
+
+    env.file("app/a.py", "import os  # noqa\n\ndef f():\n    return 1\n");
+    env.git(&["commit", "-qam", "bare noqa"]);
+    let (code, out) = env.check(&args);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("noqa"), "{out}");
+
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.git(&["commit", "-qam", "fixed"]);
+    // What came into main since is not the branch's.
+    env.git(&["switch", "-q", "main"]);
+    env.file("app/b.py", "import os  # noqa\n");
+    env.git(&["add", "-A"]);
+    env.git(&["commit", "-qm", "theirs"]);
+    env.git(&["switch", "-q", "work"]);
+    let (code, out) = env.check(&args);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("the diff passes (2 lines changed)"), "{out}");
+    assert_eq!(env.test_runs(), 0);
+}
+
 /// Auto mode installs Python tools in the worktree's `.venv`, which is on no `PATH`.
 #[test]
 fn a_strict_check_runs_the_tools_of_the_repos_virtual_environment() {
