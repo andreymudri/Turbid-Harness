@@ -652,6 +652,32 @@ fn stop_runs_the_tests_once_per_tree() {
     assert_eq!(env.test_runs(), 3, "the same tree ran the tests again");
 }
 
+/// Blocking again over files that did not change only repeats the blocks it gave up on.
+#[test]
+fn after_a_forced_release_the_same_files_are_not_checked_again() {
+    let env = Env::new();
+    env.fake_tests("");
+    env.bash("s1", "ls");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    env.flag("test_fail");
+    blocked(&env.stop("s1"));
+    blocked(&env.stop("s1"));
+    assert!(message(&env.stop("s1")).contains("released after 3 blocks"));
+    let (runs, events) = (env.test_runs(), env.events().len());
+    for _ in 0..2 {
+        let out = env.stop("s1");
+        assert_ne!(out["decision"], "block", "{out}");
+        assert!(message(&out).contains("has not changed since"), "{out}");
+    }
+    assert_eq!(env.test_runs(), runs);
+    assert_eq!(env.events().len(), events, "no task of its own");
+    assert_eq!(env.incidents().len(), 1);
+    // Any edit has it checked again.
+    env.file("app/a.py", "import os\n\ndef f():\n    return 3\n");
+    blocked(&env.stop("s1"));
+    assert_eq!(env.test_runs(), runs + 1);
+}
+
 #[test]
 fn stop_blocks_only_new_dead_code_and_duplication() {
     let env = Env::new();
@@ -741,6 +767,9 @@ fn the_reviewer_asks_once_per_task() {
     );
     // Following its advice changes the tree; the review does not ask again for this task.
     env.file("app/a.py", "def f():\n    return 2\n");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    // A question answered since: the same diff is not reviewed again.
     let out = env.stop("s1");
     assert_ne!(out["decision"], "block", "{out}");
     // The next task (after a release) is reviewed again.

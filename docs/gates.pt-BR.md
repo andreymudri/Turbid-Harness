@@ -95,7 +95,7 @@ See: app/a.py:1
 
 Depois de `gates.max_blocks` bloqueios seguidos (3 por padrão), o Stop passa mesmo assim, com um
 aviso e um incidente `gate_forced_release` (`turbid incidents`), então um gate nunca prende uma
-sessão.
+sessão. Enquanto nenhum arquivo muda, os próximos Stops não são checados de novo, e um aviso diz isso.
 
 O Stop compara com a árvore de trabalho de quando a sessão começou. Arquivos que já estavam lá,
 rastreados ou não, não contam como mudanças da sessão.
@@ -189,7 +189,8 @@ Uma revisão local só conta como achado quando cita um `arquivo:linha`; uma res
 cita nenhum passa, sejam quais forem as palavras.
 
 Uma revisão que acha algo bloqueia uma vez com as sugestões. O próximo Stop passa, mesmo depois
-das edições que a revisão pediu; a revisão volta a rodar depois que um Stop passa.
+das edições que a revisão pediu; depois que um Stop passa, a revisão volta a rodar quando os
+arquivos mudam.
 
 ## Fora do Claude Code
 

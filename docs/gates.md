@@ -91,7 +91,7 @@ See: app/a.py:1
 
 After `gates.max_blocks` blocks in a row (3 by default), the Stop goes through anyway with a
 warning and a `gate_forced_release` incident (`turbid incidents`), so a gate can never trap a
-session.
+session. Until a file changes, the next Stops are not checked again and say so.
 
 The Stop diffs against the working tree as it was when the session started. Files that were
 already there, tracked or not, are not counted as the session's changes.
@@ -184,7 +184,8 @@ A local review counts as a finding only when it names a `file:line`; an answer t
 passes, whatever its words.
 
 A review that finds something blocks once with its suggestions. The next Stop passes, even after
-the edits the review asked for; the review runs again after a Stop goes through.
+the edits the review asked for; after a Stop goes through, the review runs again once the files
+change.
 
 ## Outside Claude Code
 

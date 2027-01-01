@@ -73,6 +73,8 @@ pub(crate) struct SessionState {
     pub last_green_tree: Option<String>,
     /// The current task (until a Stop releases) had its simplification review.
     pub reviewed: bool,
+    /// The files as the last Stop that went through left them.
+    pub released: Option<Released>,
     /// The tree hash the findings baseline was taken on.
     pub baseline: Option<String>,
     /// A baseline command could not run: findings warn instead of blocking.
@@ -81,6 +83,14 @@ pub(crate) struct SessionState {
     pub skipped_warned: Vec<String>,
     /// Suite commands already noted as failing before the session.
     pub old_noted: Vec<String>,
+}
+
+/// What a Stop let through: on the same files the next one has nothing new to say.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Released {
+    pub tree: String,
+    /// What still failed, when the Stop gave up after `gates.max_blocks`.
+    pub failed: Option<String>,
 }
 
 /// Everything one hook call works with.
@@ -1206,6 +1216,10 @@ pub(crate) struct Outcome {
     pub old_failures: u32,
     /// Checks and tests that say nothing, because they did not run.
     pub unrun: Vec<String>,
+    /// The files that were checked.
+    pub tree: String,
+    /// Every check had its turn.
+    pub complete: bool,
 }
 
 /// The tree the diff is taken against: `rev` as a tree, the empty tree for a repo with no
@@ -1272,6 +1286,8 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, what: Checks) -> anyhow::Re
         },
         old_failures: 0,
         unrun: Vec::new(),
+        tree: tree.clone(),
+        complete: false,
     };
     let numstat: String = git(
         &ctx.repo,
@@ -1383,11 +1399,13 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, what: Checks) -> anyhow::Re
     if session
         && !touched.is_empty()
         && !ctx.state.reviewed
+        && ctx.state.released.as_ref().is_none_or(|r| r.tree != tree)
         && let Some(m) = review(ctx, &unified, &mut out.notes)
     {
         ctx.state.reviewed = true;
         out.failed = Some(("reviewer", m));
     }
+    out.complete = true;
     Ok(out)
 }
 
@@ -1747,6 +1765,17 @@ fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
     if !ctx.git {
         return Ok(None);
     }
+    if let Some(Released {
+        tree,
+        failed: Some(what),
+    }) = &ctx.state.released
+        && *tree == tree_hash(ctx)?
+    {
+        let note = format!(
+            "turbid gates: not checked. The code has not changed since the gates gave up on this: {what}"
+        );
+        return Ok(Some(json!({ "systemMessage": note })));
+    }
     let base = session_base(ctx)?;
     let outcome = stop_checks(ctx, &base, Checks::Session)?;
     let mut notes = outcome.notes;
@@ -1771,11 +1800,21 @@ fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
             let first_try = !ctx.state.ever_blocked;
             ctx.state.ever_blocked = false;
             ctx.state.reviewed = false;
+            if outcome.complete {
+                ctx.state.released = Some(Released {
+                    tree: outcome.tree.clone(),
+                    failed: None,
+                });
+            }
             event(ctx, "stop", gate, "release", extra(Some(first_try)));
         }
         StopVerdict::ForcedRelease(m) => {
             ctx.state.ever_blocked = false;
             ctx.state.reviewed = false;
+            ctx.state.released = Some(Released {
+                tree: outcome.tree.clone(),
+                failed: Some(m.what.clone()),
+            });
             event(ctx, "stop", gate, "forced_release", extra(Some(false)));
             let recorded = turbid_core::incident::IncidentLog::new(&ctx.paths.incidents_dir())
                 .record(
