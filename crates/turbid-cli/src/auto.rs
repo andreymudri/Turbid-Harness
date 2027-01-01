@@ -38,7 +38,8 @@ npm, crates.io), and into the project, never globally. Check the exact name firs
 the project's manifest. Write the manifest and install in separate commands.
 - Python packages go in a virtual environment: if the worktree has none, create it with `python -m \
 venv .venv`, install with `.venv/bin/python -m pip install` (`.venv/Scripts/python` on Windows), \
-and never commit it.
+and never commit it. The quality gates run the tools they find there: they need `pytest`, `pyright` \
+or `mypy`, so install one the project uses (`pytest` when it has tests).
 - Commit your work on the current branch. Never credit an AI in a commit, a title or a body.
 - When the task is done and committed, call the `open_draft_pr` tool. It runs the quality gates, \
 pushes and opens the draft PR; when it refuses, fix what it says.

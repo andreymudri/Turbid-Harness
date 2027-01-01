@@ -46,6 +46,7 @@ Claude may install what the task needs, new packages included, by name, with `pi
 - **Only into the project.** Global installs are denied. `pip` runs with `PIP_REQUIRE_VIRTUALENV`, so
   it refuses to install outside a virtual environment; Claude is told to create `.venv` in the
   worktree. When you start Turbid with a virtual environment active, a plain `pip` uses that one.
+  The gates use the tools installed in it (`pytest`, `pyright`, `ruff`).
 - **Listed.** The report and the draft PR name every package that is new to the project. `setup.py`
   and `setup.cfg` are not read for names: when one changed, the list says so.
 

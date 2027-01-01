@@ -47,6 +47,7 @@ conhece é negada.
   configurações do próprio gerenciador, como `.yarnrc` ou `pip.conf`.
 - **Só no projeto.** Instalações globais são negadas. O `pip` roda com `PIP_REQUIRE_VIRTUALENV` e se
   recusa a instalar fora de um ambiente virtual; o Claude é instruído a criar o `.venv` na worktree.
+  Os gates usam as ferramentas instaladas nele (`pytest`, `pyright`, `ruff`).
   Se você abrir o Turbid com um ambiente virtual ativo, um `pip` simples usa esse.
 - **Listados.** O relatório e o PR em rascunho citam todo pacote novo no projeto. Os nomes dentro de
   `setup.py` e `setup.cfg` não são lidos: quando um deles muda, a lista avisa.

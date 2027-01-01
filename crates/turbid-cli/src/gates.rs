@@ -541,10 +541,37 @@ fn quiet_job(cmd: &str) -> Command {
     }
 }
 
+/// The programs of the repo's Python virtual environment (`.venv`, else `venv`), if it has one.
+fn venv_bin(repo: &Path) -> Option<PathBuf> {
+    [".venv", "venv"]
+        .iter()
+        .map(|d| repo.join(d))
+        .find(|d| d.join("pyvenv.cfg").is_file())
+        .map(|d| d.join(if cfg!(windows) { "Scripts" } else { "bin" }))
+}
+
+/// Puts the repo's virtual environment first on the `PATH` of `c`, as activating it does.
+fn in_venv(c: &mut Command, repo: &Path) {
+    let Some(bin) = venv_bin(repo) else {
+        return;
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
+    // A folder whose name has the separator cannot be on a `PATH`.
+    if let Ok(path) = std::env::join_paths(dirs) {
+        c.env("PATH", path);
+        if let Some(venv) = bin.parent() {
+            c.env("VIRTUAL_ENV", venv);
+        }
+    }
+}
+
 /// Runs `cmd` with [`platform::shell`] in `repo`, under `nice -n 19` where there is one,
 /// killing its process group after `timeout`; stdout then stderr, the last 64 KB of each.
 pub(crate) fn run_cmd(repo: &Path, cmd: &str, timeout: Duration) -> anyhow::Result<Ran> {
-    let mut child = quiet_job(cmd)
+    let mut job = quiet_job(cmd);
+    in_venv(&mut job, repo);
+    let mut child = job
         .current_dir(repo)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -661,10 +688,16 @@ pub(crate) fn substitute(cmd: &str, file: Option<&str>, files: &[String]) -> Str
     out
 }
 
-/// Whether a program is installed: on `PATH`, or in the repo's `node_modules/.bin`.
+/// Whether a program is installed: on `PATH`, in the repo's `node_modules/.bin`, or in its
+/// virtual environment.
 pub(crate) fn has_tool(repo: &Path) -> impl Fn(&str) -> bool + '_ {
+    let venv = venv_bin(repo);
     move |name: &str| {
-        which::which(name).is_ok() || repo.join("node_modules/.bin").join(name).is_file()
+        which::which(name).is_ok()
+            || repo.join("node_modules/.bin").join(name).is_file()
+            || venv
+                .as_ref()
+                .is_some_and(|bin| which::which_in(name, Some(bin), repo).is_ok())
     }
 }
 
@@ -1370,8 +1403,13 @@ fn suite(
         if touched.iter().any(|f| lang::for_path(f) == Some(l))
             && !templates.iter().any(|(t, _)| *t == l)
         {
+            let hint = if l == lang::Lang::Python {
+                " (install pytest, pyright or mypy in the project's .venv)"
+            } else {
+                ""
+            };
             run.unrun
-                .push(format!("no check or test command for {l:?}"));
+                .push(format!("no check or test command for {l:?}{hint}"));
         }
     }
     for (l, template) in templates {
