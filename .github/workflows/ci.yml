@@ -13,6 +13,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Backtraces keep their lines; the rest of the debug info only makes debug builds and their
+  # caches slower.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -37,8 +40,14 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
   windows:
-    # The same checks on Windows, then the chat in a real pseudoconsole on a release build:
+    # The same checks on Windows, in parts that run at the same time: `app` and `rest` share the
+    # workspace's tests, and `terminal` runs the chat in a real pseudoconsole on a release build:
     # typing, pasting, the editor, its measured targets, and the privacy of a route switch.
+    name: windows (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [app, rest, terminal]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -58,10 +67,20 @@ jobs:
           toolchain: "1.97"
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins
-      - run: cargo test --locked --release --no-fail-fast -p turbid-chat --test pty_windows --test recover_pty --test perf --test real_launcher -- --include-ignored --test-threads=1 --nocapture
+        with:
+          key: ${{ matrix.part }}
+      - if: matrix.part == 'app'
+        run: cargo test --locked -p turbid-chat -p turbid-cli
+      - if: matrix.part == 'rest'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Everything `app` does not test, so a new crate is never left out.
+      - if: matrix.part == 'rest'
+        run: cargo test --locked --workspace --exclude turbid-chat --exclude turbid-cli
+      # The same packages in both commands: with others, cargo builds the crates again.
+      - if: matrix.part == 'terminal'
+        run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins --test pty_windows --test recover_pty --test perf --test real_launcher
+      - if: matrix.part == 'terminal'
+        run: cargo test --locked --release --no-fail-fast -p turbid-engine -p turbid-chat -p turbid-cli --test pty_windows --test recover_pty --test perf --test real_launcher -- --include-ignored --test-threads=1 --nocapture
   bench:
     # Performance regression gate: proxy overhead, daemon RSS growth and CLI startup against
     # bench/baseline.json (see bench/README.md).
@@ -112,10 +131,11 @@ jobs:
         with:
           toolchain: "1.97"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins
-      - run: cargo test --locked --release -p turbid-chat --test pty --test recover_pty --test perf --test theme_lint --test real_launcher -- --include-ignored --test-threads=1 --nocapture
+      # The same packages in every command: with others, cargo builds the crates again.
+      - run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins --test pty --test recover_pty --test perf --test theme_lint --test real_launcher --test privacy_model
+      - run: cargo test --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --test pty --test recover_pty --test perf --test theme_lint --test real_launcher -- --include-ignored --test-threads=1 --nocapture
       # The route-switch privacy model, far past the 3,000 sequences of the normal suite.
-      - run: cargo test --locked --release -p turbid-chat --test privacy_model
+      - run: cargo test --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --test privacy_model
         env:
           PROPTEST_CASES: "200000"
   deny:
