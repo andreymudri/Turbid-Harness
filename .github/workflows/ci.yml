@@ -13,6 +13,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Backtraces keep their lines; the rest of the debug info only makes debug builds and their
+  # caches slower.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+# Only main saves caches: a pull request can read those, no other branch can read its own, and
+# the repository has 10 GB for all of them.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -33,12 +38,20 @@ jobs:
           toolchain: "1.97"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
   windows:
-    # The same checks on Windows, then the chat in a real pseudoconsole on a release build:
+    # The same checks on Windows, in parts that run at the same time: `app` and `rest` share the
+    # workspace's tests, and `terminal` runs the chat in a real pseudoconsole on a release build:
     # typing, pasting, the editor, its measured targets, and the privacy of a route switch.
+    name: windows (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [app, rest, terminal]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -58,10 +71,21 @@ jobs:
           toolchain: "1.97"
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins
-      - run: cargo test --locked --release --no-fail-fast -p turbid-chat --test pty_windows --test recover_pty --test perf --test real_launcher -- --include-ignored --test-threads=1 --nocapture
+        with:
+          key: ${{ matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: matrix.part == 'app'
+        run: cargo test --locked -p turbid-chat -p turbid-cli
+      - if: matrix.part == 'rest'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Everything `app` does not test, so a new crate is never left out.
+      - if: matrix.part == 'rest'
+        run: cargo test --locked --workspace --exclude turbid-chat --exclude turbid-cli
+      # The same packages in both commands: with others, cargo builds the crates again.
+      - if: matrix.part == 'terminal'
+        run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins --test pty_windows --test recover_pty --test perf --test real_launcher
+      - if: matrix.part == 'terminal'
+        run: cargo test --locked --release --no-fail-fast -p turbid-engine -p turbid-chat -p turbid-cli --test pty_windows --test recover_pty --test perf --test real_launcher -- --include-ignored --test-threads=1 --nocapture
   bench:
     # Performance regression gate: proxy overhead, daemon RSS growth and CLI startup against
     # bench/baseline.json (see bench/README.md).
@@ -84,6 +108,8 @@ jobs:
           toolchain: "1.97"
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Startup is measured on the static musl build, the binary that ships.
       - run: cargo build --locked --release --target x86_64-unknown-linux-musl -p turbid-cli
       - run: cargo test --locked --release -p turbid-daemon --test bench -- --ignored --nocapture
@@ -112,10 +138,13 @@ jobs:
         with:
           toolchain: "1.97"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins
-      - run: cargo test --locked --release -p turbid-chat --test pty --test recover_pty --test perf --test theme_lint --test real_launcher -- --include-ignored --test-threads=1 --nocapture
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The same packages in every command: with others, cargo builds the crates again.
+      - run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins --test pty --test recover_pty --test perf --test theme_lint --test real_launcher --test privacy_model
+      - run: cargo test --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --test pty --test recover_pty --test perf --test theme_lint --test real_launcher -- --include-ignored --test-threads=1 --nocapture
       # The route-switch privacy model, far past the 3,000 sequences of the normal suite.
-      - run: cargo test --locked --release -p turbid-chat --test privacy_model
+      - run: cargo test --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --test privacy_model
         env:
           PROPTEST_CASES: "200000"
   deny:
@@ -164,9 +193,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.97"
+      # This job never runs on main, so it reads the cache of `check`, which builds the same crates.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: check
+          save-if: false
       - name: Install Ollama
-        run: curl -fsSL https://ollama.com/install.sh | sh
+        # Downloads fail now and then, which says nothing about this commit.
+        run: |
+          for i in 1 2 3; do
+            curl -fsSL -o "$RUNNER_TEMP/ollama.sh" https://ollama.com/install.sh && sh "$RUNNER_TEMP/ollama.sh" && exit 0
+            sleep $((i * 10))
+          done
+          exit 1
       - name: Start Ollama
         run: |
           nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
@@ -176,7 +215,12 @@ jobs:
           done
           curl -fsS http://127.0.0.1:11434/api/version
       - name: Pull the model
-        run: ollama pull "$TURBID_E2E_MODEL"
+        run: |
+          for i in 1 2 3; do
+            ollama pull "$TURBID_E2E_MODEL" && exit 0
+            sleep $((i * 10))
+          done
+          exit 1
       - name: Served context after /v1/messages
         env:
           TURBID_E2E_OLLAMA_URL: ${{ env.TURBID_E2E_OLLAMA }}
@@ -272,6 +316,9 @@ jobs:
           toolchain: "1.97"
       - if: steps.key.outputs.run == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: check
+          save-if: false
       - name: Install turbid, Claude Code and Ollama
         if: steps.key.outputs.run == 'true'
         run: |

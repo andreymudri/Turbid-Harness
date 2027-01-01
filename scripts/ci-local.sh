@@ -42,16 +42,18 @@ bench() {
 }
 
 chat_gates() {
+  # The same packages in every command, as in CI: with others, cargo builds the crates again.
+  local packages=(-p turbid-engine -p turbid-chat -p turbid-cli)
+  local terminal=(--test pty --test recover_pty --test perf --test theme_lint --test real_launcher)
   step "chat-gates: build"
-  "${cargo[@]}" build --locked -j "$jobs" --release \
-    -p turbid-engine -p turbid-chat -p turbid-cli --bins
-  step "chat-gates: pty, perf, theme lint, real launcher"
-  "${cargo[@]}" test --locked -j "$jobs" --release -p turbid-chat \
-    --test pty --test perf --test theme_lint --test real_launcher \
+  "${cargo[@]}" build --locked -j "$jobs" --release "${packages[@]}" \
+    --bins "${terminal[@]}" --test privacy_model
+  step "chat-gates: pty, recovery, perf, theme lint, real launcher"
+  "${cargo[@]}" test --locked -j "$jobs" --release "${packages[@]}" "${terminal[@]}" \
     -- --include-ignored --test-threads=1 --nocapture
   step "chat-gates: privacy model (200,000 cases)"
   PROPTEST_CASES=200000 "${cargo[@]}" test --locked -j "$jobs" --release \
-    -p turbid-chat --test privacy_model
+    "${packages[@]}" --test privacy_model
 }
 
 deny() {

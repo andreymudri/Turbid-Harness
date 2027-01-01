@@ -120,8 +120,8 @@ jobs:
           name: windows-binary
           path: target/x86_64-pc-windows-msvc/release/turbid.exe
           if-no-files-found: error
-  build:
-    needs: [plan, build-windows]
+  build-linux:
+    needs: plan
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -149,9 +149,35 @@ jobs:
           file "$bin"
           file "$bin" | grep -Eq 'static(ally|-pie) linked'
           test "$("$bin" --version)" = "turbid $VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-binary
+          path: target/x86_64-unknown-linux-musl/release/turbid
+          if-no-files-found: error
+  build:
+    # Both binaries in one package. Each is built on its own, at the same time.
+    needs: [plan, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Checkout (sha256 repo)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" fetch -q --depth=1 origin "$SHA"
+          git checkout -q FETCH_HEAD
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-binary
+          path: linux
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: windows-binary
@@ -159,8 +185,10 @@ jobs:
       - name: Pack
         run: |
           mkdir -p dist
-          scripts/npm-pack.sh "target/$TARGET/release/turbid" windows/turbid.exe dist
-          tar -C "target/$TARGET/release" -czf "dist/turbid-$VERSION-linux-x64.tar.gz" turbid
+          # An artifact does not keep the mode.
+          chmod 755 linux/turbid
+          scripts/npm-pack.sh linux/turbid windows/turbid.exe dist
+          tar -C linux -czf "dist/turbid-$VERSION-linux-x64.tar.gz" turbid
           (cd windows && zip -q "../dist/turbid-$VERSION-windows-x64.zip" turbid.exe)
           (cd dist && for f in "turbid-$VERSION-linux-x64.tar.gz" "turbid-$VERSION-windows-x64.zip"; do
             sha256sum "$f" > "$f.sha256"
