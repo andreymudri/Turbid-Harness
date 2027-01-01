@@ -1474,6 +1474,8 @@ pub async fn run(mut args: RunArgs, verbose: bool) -> anyhow::Result<ExitCode> {
             wt.path.display()
         )),
     };
+    // Windows does not delete the folder a program is in.
+    let _ = std::env::set_current_dir(&cwd);
     eprintln!("{}", wt.report(&wt.finish()));
     result
 }

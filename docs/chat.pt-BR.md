@@ -14,8 +14,16 @@ faixa testada (o `turbid doctor` confere: `>=2.1.346,<2.2`).
 branch `turbid/<nome>` (um nome `wt-…` aleatório quando nenhum é dado), criada a partir do
 `HEAD`. O chat, o Claude Code, o `/diff` e o `/review` rodam todos lá; a pasta tem um
 `.gitignore`, então o seu checkout fica limpo. Quando a execução termina, uma worktree sem
-mudanças, sem arquivos novos (nem ignorados) e sem commits novos é removida junto com o branch; qualquer outra fica, e o Turbid
-mostra o caminho, o branch e como removê-la.
+mudanças, sem arquivos novos e sem commits novos é removida junto com o branch; qualquer outra fica,
+e o Turbid mostra o caminho, o branch e como removê-la. Arquivos ignorados contam como novos, menos o
+que um build, uma execução de testes ou uma instalação faz de novo, como `target`, `node_modules` e
+`.venv`.
+
+As que ficam ocupam disco, muitas vezes com um build cada. O `turbid worktrees` lista as deste
+repositório, com o tamanho e o que você perderia. O `turbid worktrees clean` pergunta e então apaga só
+as que não têm nada a perder: nenhum arquivo seu sem commit ou ignorado, todos os commits num remoto,
+numa tag ou em outro branch, e nenhum chat do Turbid aberto nelas. Ele não enxerga outros programas,
+então feche-os antes. Depois de apagada, as conversas daquela worktree não podem mais ser continuadas.
 
 O `turbid run --auto` trabalha numa worktree assim sem ninguém presente
 ([auto-mode.pt-BR.md](auto-mode.pt-BR.md)).

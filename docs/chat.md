@@ -12,10 +12,16 @@ tested range (`turbid doctor` checks it: `>=2.1.346,<2.2`).
 `turbid run --worktree [name]` works in a new git worktree, `.turbid/worktrees/<name>` on the
 branch `turbid/<name>` (a random `wt-…` name when none is given), made from `HEAD`. The chat,
 Claude Code, `/diff` and `/review` all run there; the folder has a `.gitignore`, so your
-checkout stays clean. When the run ends, a worktree with no changes, no new files (ignored
-ones included) and no new commits is
-removed with its branch; any other is kept, and Turbid prints its path, its branch and how to
-remove it.
+checkout stays clean. When the run ends, a worktree with no changes, no new files and no new
+commits is removed with its branch; any other is kept, and Turbid prints its path, its branch and
+how to remove it. Ignored files count as new, except what a build, a test run or an install makes
+again, such as `target`, `node_modules` and `.venv`.
+
+Those that are kept take disk space, often with a build each. `turbid worktrees` lists the ones of
+this repository with their size and what you would lose. `turbid worktrees clean` asks, and then
+deletes only those with nothing to lose: no uncommitted or ignored files of yours, every commit on a
+remote, a tag or another branch, and no Turbid chat open in them. It cannot see other programs, so
+close those first. Once deleted, the chats of that worktree can no longer be continued.
 
 `turbid run --auto` works in such a worktree with nobody present ([auto-mode.md](auto-mode.md)).
 

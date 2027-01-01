@@ -321,6 +321,15 @@ impl Journal {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Every chat nobody closed, with its folder.
+    pub fn open_folders(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let mut st = self
+            .db
+            .prepare("SELECT chat, cwd FROM chats WHERE closed = 0")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Chat `new` takes over from `old`: its session and its unsent text, all or nothing.
     pub fn adopt(
         &self,
