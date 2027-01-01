@@ -1119,6 +1119,33 @@ const PLUGIN_FILES: [&str; 7] = [
     "commands/proposals.md",
 ];
 
+/// `npm install -g` leaves the daemon from before running.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_versions_daemon_is_named_by_run_and_doctor() {
+    for (version, told) in [("0.0.1", true), (env!("CARGO_PKG_VERSION"), false)] {
+        let env = Env::new();
+        env.write_user_config("[features]\nvault = false\ngpu_scheduler = false\n");
+        env.script("claude", "exit 0");
+        let status = json!({"daemon_version": version, "uptime_s": 1, "mode": "auto",
+            "auth": "subscription", "features": {}, "backends": [], "gpu_paused": null,
+            "repo_file": null});
+        let _daemon = fake_daemon(
+            &env,
+            Arc::new(move |m| match m {
+                Method::Status => Ok(status.clone()),
+                _ => Err("not here".into()),
+            }),
+        );
+        let out = run_async(env.cmd(&["run", "--", "-p", "hi"])).await;
+        let said = format!("{}{}", out.stdout(), out.stderr());
+        assert_eq!(said.contains("turbid daemon stop"), told, "{said}");
+        let out = run_async(env.cmd(&["doctor"])).await.stdout();
+        let line = out.lines().find(|l| l.contains("daemon: ")).unwrap();
+        assert_eq!(line.starts_with("warn"), told, "{out}");
+        assert_eq!(out.contains("turbid daemon stop"), told, "{out}");
+    }
+}
+
 #[tokio::test]
 async fn run_writes_the_bundled_plugin_and_passes_its_dir() {
     let env = Env::new();

@@ -44,6 +44,9 @@ informá-la e então para o daemon se ele estiver ocioso, para que o próximo `t
 socket do systemd) suba a versão nova. Um daemon ainda atendendo requisições continua rodando, com
 um aviso para rodar `turbid daemon stop` quando elas terminarem.
 
+Se você atualizar direto com `npm install -g`, o daemon antigo continua rodando. O `turbid run` e o
+`turbid doctor` avisam até você pará-lo.
+
 Ele só atualiza uma instalação do npm. Um binário compilado com `cargo install` não é tocado: o
 comando diz onde ele está e como trocar para o npm ou recompilar. Ele nunca roda `sudo`; quando o
 npm não consegue escrever na pasta global, ajuste o prefixo do npm.

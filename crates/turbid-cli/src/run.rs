@@ -1324,6 +1324,9 @@ pub async fn prepare_as(
         ctx.verbose,
     )
     .await?;
+    if daemon.is_none() {
+        notes.extend(old_daemon_note(paths).await);
+    }
     if let Some(key_env) = key_env {
         let haiku_model = if local.is_some() {
             // Never ask Anthropic anything in a local-only run; the name is only a label.
@@ -1605,6 +1608,20 @@ async fn answers(socket: &Path) -> bool {
     ControlClient::connect(socket.to_path_buf(), "turbid-run")
         .await
         .is_ok()
+}
+
+/// Said when the daemon that was already running is another version's, as after
+/// `npm install -g`: what is new in this one may not work with it.
+async fn old_daemon_note(paths: &Paths) -> Option<String> {
+    let client = crate::commands::try_connect(paths, "turbid-run", Duration::from_secs(2)).await?;
+    let theirs = client.status().await.ok()?.daemon_version;
+    let ours = env!("CARGO_PKG_VERSION");
+    (theirs != ours).then(|| {
+        format!(
+            "turbid: the daemon still runs {theirs}, and this is {ours}: {}",
+            crate::commands::RESTART_DAEMON
+        )
+    })
 }
 
 /// True when `status` is `turbid daemon` refusing to start because another daemon runs.
