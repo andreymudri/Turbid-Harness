@@ -78,7 +78,7 @@ impl Env {
                     limit: Duration::from_secs(20),
                 },
                 passed: Default::default(),
-                merged: Default::default(),
+                published: Default::default(),
             },
             dir,
         };
@@ -460,6 +460,89 @@ async fn does_not_merge_a_branch_that_moved_while_the_gates_ran() {
     )
     .unwrap();
     env.leaves_open("changed while the gates ran").await;
+}
+
+impl Env {
+    /// Someone pushes two commits to `main`: one that credits Claude and one that changes the
+    /// settings. This clone does not know them yet.
+    fn others_push(&self) -> String {
+        let (remote, clone) = (self.path("remote.git"), self.path("others"));
+        let d = self.dir.path();
+        git(d, &["clone", "-q", &slashed(&remote), &slashed(&clone)]);
+        for (file, message) in [
+            (
+                "o.txt",
+                "Other\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+            ),
+            (".turbid.toml", "Settings"),
+        ] {
+            std::fs::write(clone.join(file), "o\n").unwrap();
+            git(&clone, &["add", "-f", "."]);
+            git(&clone, &["commit", "-qm", message]);
+        }
+        git(&clone, &["push", "-q", "origin", "main"]);
+        git(&clone, &["rev-parse", "HEAD"])
+    }
+}
+
+/// What the start branch has on GitHub is not the run's, however it came into the branch.
+#[tokio::test]
+async fn commits_of_the_start_branch_are_not_the_runs() {
+    // Before the first commit, so nothing is merged.
+    let env = Env::new();
+    let main = env.others_push();
+    git(env.wt(), &["reset", "-q", "--hard", &env.run.base]);
+    git(env.wt(), &["pull", "-q", "--ff-only", "origin", "main"]);
+    env.refuses("no commits").await;
+    env.commit("c.txt", "Add c");
+    env.open().await.unwrap();
+    let base = format!("gates check --strict --base {main}");
+    assert!(env.log().contains(&base), "{}", env.log());
+
+    // After one.
+    let env = Env::new();
+    let main = env.others_push();
+    git(env.wt(), &["fetch", "-q", "origin"]);
+    git(env.wt(), &["merge", "-q", "--no-edit", "origin/main"]);
+    env.open().await.unwrap();
+    let base = format!("gates check --strict --base {main}");
+    assert!(env.log().contains(&base), "{}", env.log());
+}
+
+#[tokio::test]
+async fn a_merge_hides_nothing() {
+    // It drops what `main` did to the settings.
+    let env = Env::new();
+    env.others_push();
+    git(env.wt(), &["fetch", "-q", "origin"]);
+    git(
+        env.wt(),
+        &["merge", "-q", "-s", "ours", "--no-edit", "origin/main"],
+    );
+    env.refuses("auto mode may not change").await;
+
+    // It adds a file that neither side has.
+    let env = Env::new();
+    env.others_push();
+    git(env.wt(), &["fetch", "-q", "origin"]);
+    git(env.wt(), &["merge", "-q", "--no-commit", "origin/main"]);
+    env.write("secret/k.txt");
+    git(env.wt(), &["add", "-f", "."]);
+    git(env.wt(), &["commit", "-qm", "Merge"]);
+    env.refuses("privacy.local_only").await;
+
+    // The model can move the ref that says where `main` is on GitHub.
+    let env = Env::new();
+    env.commit(
+        "d.txt",
+        "Add d\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+    );
+    git(
+        env.wt(),
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    env.commit("e.txt", "Add e");
+    env.refuses("a commit credits Claude").await;
 }
 
 impl Env {

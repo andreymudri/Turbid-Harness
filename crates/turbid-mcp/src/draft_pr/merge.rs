@@ -120,10 +120,7 @@ impl DraftPr {
     /// Brings the start branch, with the PR in it, into the run's branch. After a squash the
     /// branch's own commits are not in there, and the next PR would have them all again.
     async fn follow(&self, start: &str) -> anyhow::Result<()> {
-        let fetch = self.git_command(&["fetch", "-q", "--no-tags", REMOTE, start]);
-        let fetched = self.run("git", fetch, None, Some(NETWORK_LIMIT)).await?;
-        ensure!(fetched.ok, "git fetch failed: {}", fetched.err);
-        let now = self.git(&["rev-parse", "FETCH_HEAD"]).await?;
+        let now = self.fetch(&format!("refs/heads/{start}")).await?;
         let message = format!("Merge {start} into {}", self.branch);
         let merge = ["merge", "-q", "--no-edit", "-m", &message, &now];
         if let Err(e) = self.git(&merge).await {
@@ -131,7 +128,6 @@ impl DraftPr {
             let _ = self.git(&["merge", "--abort"]).await;
             return Err(e.context("it conflicts with what others changed"));
         }
-        *self.merged.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
         Ok(())
     }
 

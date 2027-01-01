@@ -62,6 +62,9 @@ PR as a draft with `gh`. It refuses when:
 - a commit, the title or the body credits Claude;
 - you started from commits that are not on `origin`: pushing would publish them for you.
 
+Commits that the start branch already has on GitHub do not count, so Claude can bring its branch up
+to date with what others merged.
+
 Without `gh` or an `origin` remote, the commits stay in the worktree.
 
 Then Claude may merge that PR with the `merge_pr` tool, when the whole task is done. It leaves the PR

@@ -65,6 +65,9 @@ rascunho com o `gh`. Ela recusa quando:
 - um commit, o título ou o corpo dá crédito ao Claude;
 - você partiu de commits que não estão no `origin`: enviar publicaria esses commits por você.
 
+Não contam os commits que a branch de partida já tem no GitHub. Assim, o Claude pode atualizar a
+branch com o que outras pessoas mergearam.
+
 Sem o `gh` ou sem um remoto `origin`, os commits ficam na worktree.
 
 Depois, o Claude pode fazer o merge desse PR com a ferramenta `merge_pr`, quando a tarefa toda está

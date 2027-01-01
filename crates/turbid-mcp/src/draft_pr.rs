@@ -52,9 +52,9 @@ pub struct DraftPr {
     /// The last commit the gates passed on. Held for a whole call: two at once would both open
     /// a PR.
     pub passed: tokio::sync::Mutex<Option<String>>,
-    /// Where the start branch was after this run's last merge: what comes next starts there.
-    /// Kept here because the model can move any ref.
-    pub merged: std::sync::Mutex<Option<String>>,
+    /// The newest commit of the start branch on GitHub that this branch has: what is the run's own
+    /// starts there. Kept here because the model can move any ref.
+    pub published: std::sync::Mutex<Option<String>>,
 }
 
 impl DraftPr {
@@ -81,14 +81,44 @@ impl DraftPr {
             gh: program(which::which("gh").unwrap_or_else(|_| PathBuf::from("gh"))),
             wait: Wait::default(),
             passed: tokio::sync::Mutex::new(None),
-            merged: std::sync::Mutex::new(None),
+            published: std::sync::Mutex::new(None),
         }))
     }
 
     /// The commit that the next PR starts from.
     fn base(&self) -> String {
-        let merged = self.merged.lock().unwrap_or_else(|e| e.into_inner());
-        merged.clone().unwrap_or_else(|| self.base.clone())
+        let published = self.published.lock().unwrap_or_else(|e| e.into_inner());
+        published.clone().unwrap_or_else(|| self.base.clone())
+    }
+
+    /// Asks GitHub where the start branch is. A branch brought up to date with it also has what
+    /// others merged there, and none of that is the run's to answer for.
+    async fn find_base(&self) -> anyhow::Result<()> {
+        self.same_remote().await?;
+        let start = self.base_branch.iter().map(|b| format!("refs/heads/{b}"));
+        let mut theirs = Err(anyhow::anyhow!("no branch to ask for"));
+        // The PR goes into the default branch when GitHub does not have the start branch.
+        for from in start.chain(["HEAD".to_owned()]) {
+            theirs = self.fetch(&from).await;
+            if theirs.is_ok() {
+                break;
+            }
+        }
+        let common = self.git(&["merge-base", &theirs?, "HEAD"]).await?;
+        self.git(&["merge-base", "--is-ancestor", &self.base(), &common])
+            .await?;
+        *self.published.lock().unwrap_or_else(|e| e.into_inner()) = Some(common);
+        Ok(())
+    }
+
+    /// The commit that `from` is on the remote.
+    async fn fetch(&self, from: &str) -> anyhow::Result<String> {
+        // By its address: the one the run started with, which `git config` cannot change.
+        let remote = self.remote.as_deref().unwrap_or(REMOTE);
+        let fetch = self.git_command(&["fetch", "-q", "--no-tags", remote, from]);
+        let fetched = self.run("git", fetch, None, Some(NETWORK_LIMIT)).await?;
+        ensure!(fetched.ok, "git fetch failed: {}", fetched.err);
+        self.git(&["rev-parse", "FETCH_HEAD"]).await
     }
 
     /// Checks everything, pushes and opens the PR. The answer is for the model.
@@ -281,6 +311,8 @@ impl DraftPr {
             "there are uncommitted files; commit what belongs in the PR, remove the rest, and call again"
         );
         let head = self.git(&["rev-parse", "HEAD"]).await?;
+        // Without an answer everything since the start counts as the run's, which is stricter.
+        let _ = self.find_base().await;
         let base = self.base();
         let range = format!("{base}..{head}");
         self.git(&["merge-base", "--is-ancestor", &base, &head])
@@ -293,7 +325,7 @@ impl DraftPr {
                     .git(&["diff", "--name-only", &base, &head])
                     .await?
                     .is_empty(),
-            "there are no changes since the last PR was merged"
+            "there are no changes to open a PR with"
         );
 
         let text = self
@@ -304,18 +336,24 @@ impl DraftPr {
                 "a commit credits Claude (\"{line}\"); reword it without that line and call again"
             );
         }
-        // Every commit's files, not the final diff: a file added and then deleted is still pushed.
-        let files = self
+        // Every commit's files, not only the final diff: a file added and then deleted is still
+        // pushed. Of a merge, those that it took from neither side.
+        let each = self
             .git(&[
                 "log",
                 "--format=",
                 "--name-only",
                 "--no-renames",
-                "-m",
+                "-c",
                 "-z",
                 &range,
             ])
             .await?;
+        // A merge can also leave out what the start branch did to a file.
+        let whole = self
+            .git(&["diff", "--name-only", "--no-renames", "-z", &base, &head])
+            .await?;
+        let files = format!("{each}\0{whole}");
         for file in files.split(['\0', '\n']).filter(|f| !f.is_empty()) {
             ensure!(
                 !turbid_core::privacy::is_local_only(Path::new(file), local_only),
@@ -335,7 +373,7 @@ impl DraftPr {
             .git(&[
                 "for-each-ref",
                 "--contains",
-                &self.base(),
+                &self.base,
                 "--format=%(refname)",
                 &format!("refs/remotes/{REMOTE}/"),
             ])
