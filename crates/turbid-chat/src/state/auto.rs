@@ -305,6 +305,7 @@ pub(super) fn tool_result(
     let (tool, what) = called(s, id).unwrap_or_default();
     if is_error && let Some((_, why)) = text.split_once(OWN_DENIAL) {
         let why = why.split_once(". ").map_or(why, |(w, _)| w).to_owned();
+        let what = denied_part(s, id).unwrap_or(what);
         denied(s, id.to_owned(), &tool, &what, &why, fx);
         return;
     }
@@ -340,14 +341,25 @@ pub(super) fn tick(s: &mut ChatState, fx: &mut Vec<Effect>) {
     }
 }
 
-/// The turn ended: the run did too.
-pub(super) fn turn_ended(s: &mut ChatState, is_error: bool, fx: &mut Vec<Effect>) {
-    let why = if is_error {
-        "Claude ended with an error"
-    } else {
-        "Claude finished"
+/// The turn ended, with what Claude Code says went wrong, if anything: the run did too.
+pub(super) fn turn_ended(s: &mut ChatState, error: Option<&str>, fx: &mut Vec<Effect>) {
+    let why = match error.map(|e| e.lines().next().unwrap_or_default().trim()) {
+        None => "Claude finished".to_owned(),
+        Some("") => "Claude ended with an error".to_owned(),
+        Some(e) => format!(
+            "Claude ended with an error: {}",
+            crate::text::truncate(e, 200)
+        ),
     };
-    finish(s, why, fx);
+    finish(s, &why, fx);
+}
+
+/// The user interrupted the turn. Claude Code ends it as an error, which it is not.
+pub(super) fn interrupted(s: &mut ChatState) {
+    if let Some(run) = &mut s.auto.run {
+        run.stopped
+            .get_or_insert_with(|| "you stopped it".to_owned());
+    }
 }
 
 /// A message of Claude's. It may answer a user message that was waiting: a run of its own.
@@ -382,6 +394,15 @@ fn run(s: &mut ChatState) -> &mut Run {
 fn called(s: &mut ChatState, id: &str) -> Option<(String, String)> {
     let t = s.transcript.tool_mut(id)?;
     Some((t.name.clone(), named(&t.name, &t.input)))
+}
+
+/// The part of a command that Turbid's rules deny: its first line may have nothing to do with it.
+fn denied_part(s: &mut ChatState, id: &str) -> Option<String> {
+    let worktree = s.auto.support.as_ref().ok()?.worktree.clone();
+    let t = s.transcript.tool_mut(id)?;
+    let command = t.input.get("command").and_then(Value::as_str)?;
+    let part = turbid_core::command_risk::alone::culprit(&t.name, command, &worktree, &worktree)?;
+    Some(crate::text::truncate(&format!("{} {part}", t.name), 200))
 }
 
 fn named(tool: &str, input: &Value) -> String {

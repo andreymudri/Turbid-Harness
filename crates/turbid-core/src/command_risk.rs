@@ -174,16 +174,18 @@ fn assess_at(src: &str, outer: &Ctx, depth: u32) -> Assessment {
         ));
         return worst;
     };
-    let cmds = parse(tokens);
+    let mut cmds = parse(tokens);
     let mut ctx = outer.clone();
     let mut shells: Vec<Ctx> = Vec::new();
-    for (i, cmd) in cmds.iter().enumerate() {
-        for scope in &cmd.scopes {
+    for i in 0..cmds.len() {
+        for scope in &cmds[i].scopes {
             match scope {
                 Scope::Open => shells.push(ctx.clone()),
                 Scope::Close => ctx = shells.pop().unwrap_or(ctx),
             }
         }
+        alone::known_outputs(&mut cmds[i], &ctx, depth);
+        let cmd = &cmds[i];
         let words = cmd.words.iter().chain(cmd.redirs.iter().map(|(_, w)| w));
         for sub in words.flat_map(|w| &w.subs).chain(&cmd.body_subs) {
             worst.raise(assess_at(sub, &ctx, depth + 1));

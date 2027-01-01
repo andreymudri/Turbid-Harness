@@ -469,7 +469,8 @@ pub(super) fn on_line(s: &mut ChatState, line: Inbound, fx: &mut Vec<Effect>) {
             if s.focused == Some(false) || (s.focused.is_none() && long) {
                 fx.push(Effect::Notify("Claude finished".to_owned()));
             }
-            auto::turn_ended(s, r.is_error, fx);
+            let error = r.is_error.then(|| r.result.as_deref().unwrap_or_default());
+            auto::turn_ended(s, error, fx);
             if r.is_error
                 && let Some(text) = &r.result
             {
