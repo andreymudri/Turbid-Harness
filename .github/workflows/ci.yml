@@ -16,6 +16,8 @@ env:
   # Backtraces keep their lines; the rest of the debug info only makes debug builds and their
   # caches slower.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+# Only main saves caches: a pull request can read those, no other branch can read its own, and
+# the repository has 10 GB for all of them.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -36,6 +38,8 @@ jobs:
           toolchain: "1.97"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
@@ -69,6 +73,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: matrix.part == 'app'
         run: cargo test --locked -p turbid-chat -p turbid-cli
       - if: matrix.part == 'rest'
@@ -103,6 +108,8 @@ jobs:
           toolchain: "1.97"
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Startup is measured on the static musl build, the binary that ships.
       - run: cargo build --locked --release --target x86_64-unknown-linux-musl -p turbid-cli
       - run: cargo test --locked --release -p turbid-daemon --test bench -- --ignored --nocapture
@@ -131,6 +138,8 @@ jobs:
         with:
           toolchain: "1.97"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The same packages in every command: with others, cargo builds the crates again.
       - run: cargo build --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --bins --test pty --test recover_pty --test perf --test theme_lint --test real_launcher --test privacy_model
       - run: cargo test --locked --release -p turbid-engine -p turbid-chat -p turbid-cli --test pty --test recover_pty --test perf --test theme_lint --test real_launcher -- --include-ignored --test-threads=1 --nocapture
@@ -184,7 +193,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.97"
+      # This job never runs on main, so it reads the cache of `check`, which builds the same crates.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: check
+          save-if: false
       - name: Install Ollama
         run: curl -fsSL https://ollama.com/install.sh | sh
       - name: Start Ollama
@@ -292,6 +305,9 @@ jobs:
           toolchain: "1.97"
       - if: steps.key.outputs.run == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: check
+          save-if: false
       - name: Install turbid, Claude Code and Ollama
         if: steps.key.outputs.run == 'true'
         run: |
