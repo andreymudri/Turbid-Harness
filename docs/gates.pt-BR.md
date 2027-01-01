@@ -207,7 +207,23 @@ que o diff toca não tem nenhum dos dois, ou quando outra execução dos gates s
 Linters ausentes só são listados.
 
 Ele não tem sessão: nem revisão nem contagem de bloqueios. Os achados só são comparados quando
-existe uma base em cache da árvore base, por exemplo de uma sessão que começou nela.
+existe uma base em cache da árvore base, por exemplo de uma sessão que começou nela; sem ela, não são
+comparados, e nada avisa.
+
+O `--merge-base` compara com o commit em que a sua branch saiu de `--base`, para que o que outros
+puseram lá depois não conte como seu. O `--diff-only` lê o diff e não roda nada: os padrões proibidos,
+e os arquivos e o orçamento da tarefa. Levou 0,6 s neste repo. Com `--strict`, falha num diff
+vazio, que não prova nada.
+
+### Num phase gate do fleetmates
+
+O phase gate já roda seus comandos de check e de teste, numa worktree onde o trabalho está commitado.
+Acrescente o que ele não tem, os checks do diff, aos `checks` do `fleetmates.gate.json`:
+
+```json
+{ "name": "turbid-gates", "kind": "command",
+  "run": "turbid gates check --diff-only --strict --merge-base --base main" }
+```
 
 ## O que os gates fizeram
 

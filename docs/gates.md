@@ -201,7 +201,24 @@ turbid gates check --strict         # also fail when the checks could not run
 has neither, or when another gates run held the lock. Missing linters are only listed.
 
 It has no session: no review and no block counting. Findings are compared only when a cached
-baseline of the base tree exists, for example from a session that started on it.
+baseline of the base tree exists, for example from a session that started on it; without one they
+are not compared, and nothing says so.
+
+`--merge-base` diffs against the commit where your branch left `--base`, so what others added to it
+since is not taken for yours. `--diff-only` reads the diff and runs nothing: the forbidden patterns,
+and the files and budget of the task. It took 0.6 s on this repo. With `--strict` it fails on an
+empty diff, which proves nothing.
+
+### In a fleetmates phase gate
+
+The phase gate runs your check and test commands already, in a worktree where the work is
+committed. Add what it does not have, the checks on the diff, to the `checks` of
+`fleetmates.gate.json`:
+
+```json
+{ "name": "turbid-gates", "kind": "command",
+  "run": "turbid gates check --diff-only --strict --merge-base --base main" }
+```
 
 ## What the gates did
 

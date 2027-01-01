@@ -1243,17 +1243,33 @@ fn all_skipped(ctx: &Ctx) -> Vec<String> {
     skipped
 }
 
+/// What [`stop_checks`] is asked to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Checks {
+    /// The Stop of a session.
+    Session,
+    /// The same, with no session: no review.
+    All,
+    /// Only what the diff itself says: patterns, scope and budget.
+    Diff,
+}
+
 /// The Stop's checks in order, stopping at the first failure: forbidden patterns, the budget,
 /// check and tests (in a session, only when it changed something and the tree changed since
 /// the last green run), new findings in touched files, then (in a session) the reviewer once
 /// per task.
-pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::Result<Outcome> {
+pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, what: Checks) -> anyhow::Result<Outcome> {
+    let session = what == Checks::Session;
     let tree = tree_hash(ctx)?;
     let mut out = Outcome {
         failed: None,
         notes: Vec::new(),
         diff_lines: 0,
-        skipped: all_skipped(ctx),
+        skipped: if what == Checks::Diff {
+            Vec::new()
+        } else {
+            all_skipped(ctx)
+        },
         old_failures: 0,
         unrun: Vec::new(),
     };
@@ -1303,6 +1319,12 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, session: bool) -> anyhow::R
         &touched,
     ) {
         out.failed = Some(("budget", m));
+        return Ok(out);
+    }
+    if what == Checks::Diff {
+        if touched.is_empty() {
+            out.unrun.push("the diff is empty".into());
+        }
         return Ok(out);
     }
 
@@ -1726,7 +1748,7 @@ fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
         return Ok(None);
     }
     let base = session_base(ctx)?;
-    let outcome = stop_checks(ctx, &base, true)?;
+    let outcome = stop_checks(ctx, &base, Checks::Session)?;
     let mut notes = outcome.notes;
     notes.extend(skipped_note(ctx, outcome.skipped.clone()));
     let gate = outcome.failed.as_ref().map_or("all", |(g, _)| *g);
@@ -1794,9 +1816,21 @@ fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
     Ok((!answer.is_empty()).then_some(Value::Object(answer)))
 }
 
+/// The flags of `turbid gates check`.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckOptions {
+    pub strict: bool,
+    pub merge_base: bool,
+    pub diff_only: bool,
+}
+
 /// `turbid gates check`: the Stop's checks on the working tree against `base`, with no session
 /// (no reviewer, no block counting). Exit 1 on a block.
-pub fn check(base: &str, task: Option<PathBuf>, strict: bool) -> anyhow::Result<ExitCode> {
+pub fn check(
+    base: &str,
+    task: Option<PathBuf>,
+    options: &CheckOptions,
+) -> anyhow::Result<ExitCode> {
     let paths = Paths::resolve()?;
     let cwd = crate::commands::cwd()?;
     let cfg = crate::commands::load_config(&paths, &cwd)?.config;
@@ -1825,8 +1859,19 @@ pub fn check(base: &str, task: Option<PathBuf>, strict: bool) -> anyhow::Result<
         state: SessionState::default(),
         until: None,
     };
-    let base = base_tree(&ctx, base)?;
-    let outcome = stop_checks(&mut ctx, &base, false)?;
+    let left = if options.merge_base {
+        git(&ctx.repo, &["merge-base", base, "HEAD"])
+            .with_context(|| format!("{base} and HEAD have no commit in common"))?
+    } else {
+        base.to_owned()
+    };
+    let tree = base_tree(&ctx, left.trim())?;
+    let what = if options.diff_only {
+        Checks::Diff
+    } else {
+        Checks::All
+    };
+    let outcome = stop_checks(&mut ctx, &tree, what)?;
     for n in &outcome.notes {
         eprintln!("{n}");
     }
@@ -1844,7 +1889,18 @@ pub fn check(base: &str, task: Option<PathBuf>, strict: bool) -> anyhow::Result<
             println!("{m}");
             Ok(ExitCode::from(1))
         }
-        None if strict && !outcome.unrun.is_empty() => {
+        None if options.diff_only && !outcome.unrun.is_empty() => {
+            println!("gates: nothing to check: no change since {base}");
+            Ok(ExitCode::from(u8::from(options.strict)))
+        }
+        None if options.diff_only => {
+            println!(
+                "gates: the diff passes ({} lines changed); no check, test or linter ran",
+                outcome.diff_lines
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        None if options.strict && !outcome.unrun.is_empty() => {
             println!("gates: not checked: {}", outcome.unrun.join("; "));
             Ok(ExitCode::from(1))
         }

@@ -8,6 +8,7 @@
         { "name": "fmt", "kind": "command", "run": "cargo fmt --all -- --check" },
         { "name": "clippy", "kind": "command", "run": "cargo clippy --workspace --all-targets -- -D warnings" },
         { "name": "test", "kind": "command", "run": "cargo test --workspace" },
+        { "name": "turbid-gates", "kind": "command", "run": "cargo run -q --locked -p turbid-cli -- gates check --diff-only --strict --merge-base --base main" },
         { "name": "fileset", "kind": "fileset" },
         { "name": "ownership", "kind": "ownership" },
         { "name": "review", "kind": "agent", "agent": "tm-reviewer", "scope": "run", "blockOn": ["high"] }
