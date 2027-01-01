@@ -2320,6 +2320,18 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
         };
         items.push(("goal", vec![(Span::styled(text, style), Some(Click::Goal))]));
     }
+    if let Some(r) = &s.repeat {
+        items.push((
+            "loop",
+            vec![(
+                Span::styled(
+                    format!(" ↻ loop {} ", crate::state::span(r.every_ms)),
+                    t.seg_mode.patch(t.base.ok),
+                ),
+                Some(Click::Loop),
+            )],
+        ));
+    }
     // Narrow: the hints matter more than the meter.
     if w >= 100 {
         match context_window(s) {

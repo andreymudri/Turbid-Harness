@@ -79,6 +79,11 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
         "Copy the last answer (or the Nth latest) to the clipboard",
     ),
     (
+        "loop",
+        "[interval] <message> | clear",
+        "Send a message again and again (every 10m) until /loop clear",
+    ),
+    (
         "export",
         "[file]",
         "Write the conversation to a Markdown file",

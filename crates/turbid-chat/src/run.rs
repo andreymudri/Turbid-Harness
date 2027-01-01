@@ -1169,6 +1169,7 @@ pub async fn run(opts: ChatOptions) -> anyhow::Result<()> {
             let wait = save_due.map_or(wait, |t| {
                 wait.min(t.saturating_duration_since(Instant::now()))
             });
+            let wait = state.loop_due_in(now()).map_or(wait, |d| wait.min(d));
             let mut effects = Vec::new();
             tokio::select! {
                 k = keys.recv() => match k {

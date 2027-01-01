@@ -19,8 +19,10 @@ use turbid_tui::theme::ChatTheme;
 
 mod auto;
 mod engine;
+mod repeat;
 mod route;
 pub use auto::{AUTO, Auto, AutoOptions};
+pub use repeat::{Repeat, span};
 
 pub use engine::until;
 use engine::*;
@@ -244,6 +246,8 @@ pub enum Click {
     Context,
     /// An item of the `/` or `@` menu.
     Menu(usize),
+    /// The status bar's loop block: say what it sends.
+    Loop,
     /// A file or URL to open.
     Open(String),
     /// Copy the `nth` code block of the answer at `block`.
@@ -683,6 +687,8 @@ pub struct ChatState {
     pub auto: Auto,
     /// A conversation a crash interrupted: Enter on the empty input of a fresh chat reopens it.
     pub offer: Option<crate::recover::Interrupted>,
+    /// The running `/loop`: only `/loop clear` ends it.
+    pub repeat: Option<Repeat>,
     /// The one being reopened, until its launch attaches. Its old chat holds its text till then.
     recovering: Option<crate::recover::Interrupted>,
     /// The route this run starts on: `local:<backend>` with `--local` or a local pin.
@@ -883,6 +889,7 @@ impl ChatState {
             gates: false,
             auto: Auto::new(Err("Auto mode is not available here".to_owned())),
             offer: None,
+            repeat: None,
             recovering: None,
             default_route: "claude".to_owned(),
             sessions: Vec::new(),
@@ -1018,6 +1025,11 @@ impl ChatState {
     }
 
     /// Whether the screen changes on its own (spinner, quit hint), so the loop keeps ticking.
+    /// How long from `now_ms` until a `/loop` round is due, when nothing else holds it.
+    pub fn loop_due_in(&self, now_ms: u64) -> Option<std::time::Duration> {
+        repeat::wake_at(self).map(|at| std::time::Duration::from_millis(at.saturating_sub(now_ms)))
+    }
+
     pub fn animating(&self) -> bool {
         self.busy
             || self.logo_moving()
@@ -1257,6 +1269,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             s.now_ms = now;
             s.transcript.tick(now);
             auto::tick(s, &mut fx);
+            repeat::tick(s, &mut fx);
             if let Some(at) = s.quit_armed
                 && now.saturating_sub(at) > QUIT_WINDOW_MS
             {
@@ -1318,6 +1331,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
             s.attached = true;
             s.ever_attached = true;
             auto::attached(s);
+            repeat::attached(s, &route);
             s.pending_route = None;
             s.transcript.local = maybe_local(&route);
             s.transcript.session_started();
@@ -1982,7 +1996,7 @@ Ctrl+C clear, interrupt, then twice to quit · Ctrl+D quit · Shift+Tab permissi
 PgUp/PgDn scroll · Ctrl+Z suspend · ↑ edit the queued message, or an earlier one · @ attach a file · !command runs it here and sends its \
 output with the next message.\n\
 Commands: /model, /permissions, /resume, /route claude|local[:backend], /clear, /memory, \
-/add-dir, /copy, /fork, /rename, /review [ref], /recap, /btw, /handoff, /diff, /stats, /export, /status, /hooks, /rewind, /help, /exit or /quit; any other /command goes to Claude Code (built-ins, \
+/add-dir, /copy, /loop [interval] <message>, /loop clear, /fork, /rename, /review [ref], /recap, /btw, /handoff, /diff, /stats, /export, /status, /hooks, /rewind, /help, /exit or /quit; any other /command goes to Claude Code (built-ins, \
 your commands, plugin skills).\n\
 Privacy: switching from a local route to Claude starts a fresh session; nothing from the local \
 session is sent.";
@@ -2086,6 +2100,7 @@ fn native(s: &mut ChatState, name: &str, args: &str, fx: &mut Vec<Effect>) {
             markdown: crate::parity::export(&s.transcript),
         }),
         "copy" => copy_answer(s, args.trim(), fx),
+        "loop" => repeat::command(s, args, fx),
         "fork" => fork(s, fx),
         "rename" => rename(s, args.trim(), fx),
         "review" => {
@@ -2975,6 +2990,7 @@ fn click(s: &mut ChatState, c: Click, fx: &mut Vec<Effect>) {
             s.transcript.toggle(start);
         }
         Click::Detail => s.transcript.toggle_detail(),
+        Click::Loop => repeat::show(s),
         Click::CopyCode { block, nth } => {
             let code = match s.transcript.blocks.get(block).map(|b| &b.kind) {
                 Some(Kind::Assistant { text, .. }) => crate::markdown::code_block(text, nth),

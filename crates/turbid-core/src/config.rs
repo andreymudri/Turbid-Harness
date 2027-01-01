@@ -2005,7 +2005,7 @@ route = ["/tmp/x"]
             problems.iter().any(|p| p.contains("chat.keys.find")),
             "{problems:?}"
         );
-        assert_eq!(Config::default().chat.status_items.len(), 8);
+        assert_eq!(Config::default().chat.status_items.len(), 9);
     }
 
     #[test]

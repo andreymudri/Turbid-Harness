@@ -1473,6 +1473,95 @@ fn result(cost: f64) -> Msg {
     )
 }
 
+const MIN: u64 = 60_000;
+
+fn at(s: &mut ChatState, min: u64) -> Vec<String> {
+    update(s, Msg::Tick(min * MIN))
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::Send(o) => Some(o.text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ready(s: &mut ChatState, route: &str) {
+    update(
+        s,
+        Msg::Attached {
+            route: route.into(),
+            notes: vec![],
+        },
+    );
+    update(s, Msg::Engine(EngineEvent::Switched));
+    update(s, Msg::Engine(EngineEvent::Ready(Box::default())));
+}
+
+/// Claude's answers, an interrupt, `/clear` and another `/loop` leave it running.
+#[test]
+fn only_loop_clear_ends_a_loop() {
+    let mut s = on();
+    send(&mut s, "/loop 5m check it");
+    assert!(s.busy, "the first round goes at once");
+    assert!(text(&draw(&mut s, 120, 24)).contains("loop 5m"));
+    // A round longer than the interval: the next one counts from its end.
+    assert!(at(&mut s, 7).is_empty());
+    update(&mut s, result(0.1));
+    assert!(at(&mut s, 7).is_empty());
+    assert_eq!(
+        s.loop_due_in(8 * MIN),
+        Some(std::time::Duration::from_secs(240))
+    );
+    assert!(at(&mut s, 11).is_empty());
+    assert_eq!(at(&mut s, 12), ["check it"]);
+    // Interrupted: still there, a whole interval later.
+    update(&mut s, key(KeyCode::Esc));
+    update(&mut s, result(0.1));
+    assert!(at(&mut s, 13).is_empty());
+    send(&mut s, "/loop 1m other");
+    assert!(at(&mut s, 17).is_empty());
+    assert_eq!(at(&mut s, 18), ["check it"]);
+    update(&mut s, result(0.1));
+    at(&mut s, 18);
+    // A fresh session: it waits for it, then goes on. What is being typed stays.
+    send(&mut s, "/clear");
+    assert!(at(&mut s, 30).is_empty());
+    ready(&mut s, "claude");
+    for c in "draft".chars() {
+        update(&mut s, key(KeyCode::Char(c)));
+    }
+    assert_eq!(at(&mut s, 30), ["check it"]);
+    assert_eq!(s.input.text(), "draft");
+    s.input.take();
+    update(&mut s, result(0.1));
+    send(&mut s, "/loop clear");
+    assert!(s.repeat.is_none() && s.loop_due_in(0).is_none());
+    assert!(at(&mut s, 500).is_empty());
+}
+
+#[test]
+fn a_loop_started_on_a_local_route_never_goes_to_claude() {
+    let mut s = on();
+    send(&mut s, "/route local:qwen");
+    ready(&mut s, "local:qwen");
+    send(&mut s, "/loop 1m private");
+    update(&mut s, result(0.0));
+    at(&mut s, 0);
+    send(&mut s, "/route claude");
+    ready(&mut s, "claude");
+    assert!(at(&mut s, 5).is_empty());
+    let waits = s.transcript.blocks.iter().any(|b| {
+        matches!(&b.kind, turbid_chat::transcript::Kind::Notice { text, .. }
+            if text.contains("waits for a local route"))
+    });
+    assert!(waits);
+    // Nothing to wake up for until the route changes.
+    assert!(s.loop_due_in(5 * MIN).is_none());
+    send(&mut s, "/route local:qwen");
+    ready(&mut s, "local:qwen");
+    assert_eq!(at(&mut s, 6), ["private"]);
+}
+
 #[test]
 fn turns_after_the_subscription_is_seen_and_after_clear_show_no_cost() {
     let mut s = on();
