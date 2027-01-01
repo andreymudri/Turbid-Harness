@@ -358,6 +358,40 @@ fn the_draft_pr_is_in_the_report() {
     assert!(md.contains("Ended: Claude finished"), "{md}");
 }
 
+/// Claude Code ends an interrupted turn as an error, like one that failed.
+#[test]
+fn the_report_tells_an_interrupt_from_an_error() {
+    let failed = |s: &mut ChatState, result: Value| {
+        let end = json!({"type": "result", "subtype": "error_during_execution",
+            "is_error": true, "result": result});
+        report(&line(s, end)).unwrap()
+    };
+    let mut s = running();
+    bash(&mut s, "a");
+    assert!(interrupts(&key(&mut s, KeyCode::Esc)));
+    let md = failed(&mut s, Value::Null);
+    assert!(md.contains("- Ended: you stopped it\n"), "{md}");
+
+    let mut s = running();
+    let md = failed(&mut s, json!("API Error: 529 overloaded\nmore"));
+    assert!(
+        md.contains("- Ended: Claude ended with an error: API Error: 529 overloaded\n"),
+        "{md}"
+    );
+    let mut s = running();
+    let md = failed(&mut s, Value::Null);
+    assert!(md.contains("- Ended: Claude ended with an error\n"), "{md}");
+
+    // What stopped it first is the reason.
+    let mut s = running();
+    for id in ["a", "b", "c"] {
+        classifier(&mut s, id);
+    }
+    key(&mut s, KeyCode::Esc);
+    let md = failed(&mut s, Value::Null);
+    assert!(md.contains("3 calls in a row were denied"), "{md}");
+}
+
 #[test]
 fn a_merge_is_in_the_report() {
     for (text, is_error, want) in [

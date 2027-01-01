@@ -2787,6 +2787,7 @@ fn rewind(_s: &mut ChatState, uuid: &str, fx: &mut Vec<Effect>) {
 
 fn interrupt(s: &mut ChatState, fx: &mut Vec<Effect>) {
     fx.push(Effect::Control(ControlOut::Interrupt));
+    auto::interrupted(s);
     s.transcript.notice("Interrupted by you", Level::Info);
 }
 

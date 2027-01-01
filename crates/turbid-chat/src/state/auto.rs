@@ -341,14 +341,25 @@ pub(super) fn tick(s: &mut ChatState, fx: &mut Vec<Effect>) {
     }
 }
 
-/// The turn ended: the run did too.
-pub(super) fn turn_ended(s: &mut ChatState, is_error: bool, fx: &mut Vec<Effect>) {
-    let why = if is_error {
-        "Claude ended with an error"
-    } else {
-        "Claude finished"
+/// The turn ended, with what Claude Code says went wrong, if anything: the run did too.
+pub(super) fn turn_ended(s: &mut ChatState, error: Option<&str>, fx: &mut Vec<Effect>) {
+    let why = match error.map(|e| e.lines().next().unwrap_or_default().trim()) {
+        None => "Claude finished".to_owned(),
+        Some("") => "Claude ended with an error".to_owned(),
+        Some(e) => format!(
+            "Claude ended with an error: {}",
+            crate::text::truncate(e, 200)
+        ),
     };
-    finish(s, why, fx);
+    finish(s, &why, fx);
+}
+
+/// The user interrupted the turn. Claude Code ends it as an error, which it is not.
+pub(super) fn interrupted(s: &mut ChatState) {
+    if let Some(run) = &mut s.auto.run {
+        run.stopped
+            .get_or_insert_with(|| "you stopped it".to_owned());
+    }
 }
 
 /// A message of Claude's. It may answer a user message that was waiting: a run of its own.
