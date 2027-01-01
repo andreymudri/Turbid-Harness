@@ -22,12 +22,62 @@ pub fn render(
     first: &[Span<'static>],
     rest: &[Span<'static>],
 ) -> Vec<Line<'static>> {
+    lay_out(Renderer::new(theme, width), md, width, first, rest)
+}
+
+/// [`render`] without a gutter, each code block with its copy button (see [`has_copy`]).
+pub fn render_answer(md: &str, width: usize, theme: &ChatTheme) -> Vec<Line<'static>> {
+    lay_out(Renderer::answer(theme, width), md, width, &[], &[])
+}
+
+/// The button at the right end of a code block's first row. No other line ends in a span like
+/// it: wrapped text loses its trailing spaces.
+pub const COPY: &str = " copy ";
+
+/// Whether `line` is the first row of a code block, with its copy button.
+pub fn has_copy(line: &Line<'_>) -> bool {
+    line.spans.last().is_some_and(|s| s.content == COPY)
+}
+
+/// The code of the `nth` code block of `md` (from 0, in the order drawn), as written and
+/// without the newlines at its end, so pasting a command does not run it.
+pub fn code_block(md: &str, nth: usize) -> Option<String> {
+    let mut code = Parser::new_ext(md, OPTIONS)
+        .skip_while({
+            let mut seen = 0;
+            move |ev| {
+                if matches!(ev, Event::Start(Tag::CodeBlock(_))) {
+                    seen += 1;
+                }
+                seen <= nth
+            }
+        })
+        .skip(1)
+        .take_while(|ev| !matches!(ev, Event::End(TagEnd::CodeBlock)))
+        .peekable();
+    code.peek()?;
+    let code: String = code
+        .filter_map(|ev| match ev {
+            Event::Text(t) => Some(t.into_string()),
+            _ => None,
+        })
+        .collect();
+    Some(code.trim_end_matches(['\n', '\r']).to_owned())
+}
+
+fn lay_out(
+    mut r: Renderer<'_>,
+    md: &str,
+    width: usize,
+    first: &[Span<'static>],
+    rest: &[Span<'static>],
+) -> Vec<Line<'static>> {
     let gutter = first
         .iter()
         .map(|s| crate::text::width(&s.content))
         .sum::<usize>()
         .max(rest.iter().map(|s| crate::text::width(&s.content)).sum());
-    let mut r = Renderer::new(theme, width.saturating_sub(gutter).max(8));
+    r.width = width.saturating_sub(gutter).max(8);
     for ev in Parser::new_ext(md, OPTIONS) {
         r.event(ev);
     }
@@ -117,7 +167,7 @@ impl Stream {
     }
 }
 
-/// What `render(md, width, theme, &[], &[])` returns, for a text that only ever grows between
+/// What `render_answer(md, width, theme)` returns, for a text that only ever grows between
 /// calls: top-level blocks that are closed (the parser started another one on a complete line
 /// after them) are laid out once and kept in `cache`, so a frame costs the open block, not the
 /// whole text. Link reference definitions kept so far resolve the references after them; one
@@ -160,7 +210,7 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
     if cache.whole {
         return Streamed {
             kept: 0,
-            tail: render(md, width, theme, &[], &[]),
+            tail: render_answer(md, width, theme),
             reset,
         };
     }
@@ -195,7 +245,7 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
         cache.whole = true;
         return Streamed {
             kept: 0,
-            tail: render(md, width, theme, &[], &[]),
+            tail: render_answer(md, width, theme),
             reset,
         };
     }
@@ -205,7 +255,7 @@ pub fn render_stream(cache: &mut Stream, md: &str, width: usize, theme: &ChatThe
     // right after a definition still read as part of its paragraph.
     let defs_end = found.iter().map(|(end, ..)| *end).max().unwrap_or(0);
     // Every top-level block ends in a blank line, so what comes next starts as a text does.
-    let mut r = Renderer::new(theme, width);
+    let mut r = Renderer::answer(theme, width);
     let mut depth = 0usize;
     let mut cut: Option<(usize, usize)> = None;
     for (ev, range) in parser.into_offset_iter() {
@@ -309,6 +359,8 @@ struct Renderer<'t> {
     code: Option<(String, String)>,
     table: Option<Table>,
     link: Option<String>,
+    /// Code blocks get a copy button.
+    copy: bool,
 }
 
 impl<'t> Renderer<'t> {
@@ -325,6 +377,14 @@ impl<'t> Renderer<'t> {
             code: None,
             table: None,
             link: None,
+            copy: false,
+        }
+    }
+
+    fn answer(theme: &'t ChatTheme, width: usize) -> Self {
+        Self {
+            copy: true,
+            ..Self::new(theme, width)
         }
     }
 
@@ -615,15 +675,25 @@ impl<'t> Renderer<'t> {
         } else {
             format!(" {lang}")
         };
-        if !label.is_empty() {
+        if self.copy || !label.is_empty() {
             // The language on the block's own first row, so it reads as part of the block.
-            let full = ind + inner + 2;
-            let used = ind + width(&label) + 1;
-            self.out.push(Line::from(vec![
+            let button = if self.copy { COPY } else { "" };
+            let room = inner + 2 - width(button);
+            let label = if self.copy {
+                truncate(&label, room)
+            } else {
+                label
+            };
+            let pad = room.saturating_sub(width(&label));
+            let mut row = vec![
                 Span::raw(" ".repeat(ind)),
                 Span::styled(label, base.patch(self.theme.base.dim)),
-                Span::styled(" ".repeat(full.saturating_sub(used) + 1), base),
-            ]));
+                Span::styled(" ".repeat(pad), base),
+            ];
+            if self.copy {
+                row.push(Span::styled(button, base.patch(self.theme.base.key)));
+            }
+            self.out.push(Line::from(row));
         }
         for pieces in highlight::lines(code.trim_end_matches('\n'), lang, self.theme, base) {
             let first = vec![Span::raw(" ".repeat(ind)), Span::styled("  ", base)];
@@ -830,7 +900,7 @@ mod tests {
                 let f = render_stream(&mut cache, part, width, &theme);
                 let mut got = cache.lines()[..f.kept].to_vec();
                 got.extend(f.tail);
-                let want = render(part, width, &theme, &[], &[]);
+                let want = render_answer(part, width, &theme);
                 proptest::prop_assert_eq!(plain(&got), plain(&want), "text {:?}", part);
                 if at == md.len() {
                     break;
@@ -849,7 +919,7 @@ mod tests {
             let f = render_stream(&mut cache, md, 40, &t);
             let mut got = cache.lines()[..f.kept].to_vec();
             got.extend(f.tail);
-            assert_eq!(text(&got), text(&render(md, 40, &t, &[], &[])), "{md:?}");
+            assert_eq!(text(&got), text(&render_answer(md, 40, &t)), "{md:?}");
         }
     }
 
@@ -862,7 +932,7 @@ mod tests {
             got.extend(f.tail);
             assert_eq!(
                 plain(&got),
-                plain(&render(part, width, &t, &[], &[])),
+                plain(&render_answer(part, width, &t)),
                 "{part:?}"
             );
         }
@@ -924,7 +994,7 @@ mod tests {
             got.extend(f.tail);
             assert_eq!(
                 plain(&got),
-                plain(&render(&md[..i], 8, &t, &[], &[])),
+                plain(&render_answer(&md[..i], 8, &t)),
                 "{:?}",
                 &md[..i]
             );

@@ -64,6 +64,8 @@ struct Run {
     said: Vec<(Option<String>, String)>,
     /// What `open_draft_pr` last answered.
     pr: Option<String>,
+    /// What `merge_pr` last answered, and whether it merged.
+    merge: Option<(String, bool)>,
     /// The links `create_issue` gave.
     issues: Vec<String>,
     /// Why Turbid stopped it.
@@ -185,6 +187,7 @@ impl Run {
             questions: Vec::new(),
             said: Vec::new(),
             pr: None,
+            merge: None,
             issues: Vec::new(),
             stopped: None,
         }
@@ -307,6 +310,10 @@ pub(super) fn tool_result(
     }
     if tool.ends_with("__open_draft_pr") {
         run(s).pr = Some(text.to_owned());
+    }
+    if tool.ends_with("__merge_pr") {
+        let merged = !is_error && text.starts_with("PR merged");
+        run(s).merge = Some((text.to_owned(), merged));
     }
     if tool.ends_with("__create_issue")
         && !is_error
@@ -433,14 +440,20 @@ pub(super) fn finish(s: &mut ChatState, why: &str, fx: &mut Vec<Effect>) {
     let why = run.stopped.as_deref().unwrap_or(why);
     let mins = s.now_ms.saturating_sub(run.began_ms) / 60_000;
     let time = format!("{} h {:02} min", mins / 60, mins % 60);
-    let link = run.pr.as_deref().and_then(|t| {
+    let answer = match &run.merge {
+        Some((t, true)) => Some(t.as_str()),
+        _ => run.pr.as_deref(),
+    };
+    let link = answer.and_then(|t| {
         t.split_whitespace()
             .find(|w| w.starts_with("https://") && !t.contains("nothing was pushed"))
     });
+    let merged = run.merge.as_ref().is_some_and(|(_, m)| *m);
     let mut md = format!(
-        "# Auto mode: {}\n\n- Ended: {why}\n- Time: {time}\n- Denied calls: {}\n- Draft PR: {}\n",
+        "# Auto mode: {}\n\n- Ended: {why}\n- Time: {time}\n- Denied calls: {}\n- {}: {}\n",
         o.branch,
         run.denied.len(),
+        if merged { "Merged PR" } else { "Draft PR" },
         link.unwrap_or("none"),
     );
     if !run.issues.is_empty() {
@@ -474,11 +487,15 @@ pub(super) fn finish(s: &mut ChatState, why: &str, fx: &mut Vec<Effect>) {
             .as_deref()
             .unwrap_or("Claude did not ask for a draft PR, so the final gates check did not run.")
     ));
+    if let Some((answer, _)) = &run.merge {
+        md.push_str(&format!("\n## Merge\n\n{answer}\n"));
+    }
     fx.push(Effect::AutoReport {
         options: o.clone(),
         markdown: md,
     });
-    let pr = link.map_or_else(String::new, |l| format!(" · draft PR {l}"));
+    let kind = if merged { "merged" } else { "draft" };
+    let pr = link.map_or_else(String::new, |l| format!(" · {kind} PR {l}"));
     s.transcript.notice(
         format!(
             "Auto mode: {why} · {time} · {} denied{pr}",

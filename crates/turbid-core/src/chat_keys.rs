@@ -7,7 +7,7 @@ use std::fmt;
 
 /// Every status bar item, in the default order.
 pub const STATUS_ITEMS: &[&str] = &[
-    "route", "model", "mode", "goal", "context", "usage", "activity", "hints",
+    "route", "model", "mode", "goal", "loop", "context", "usage", "activity", "hints",
 ];
 
 /// Every remappable chat action, with its default key and what it does.

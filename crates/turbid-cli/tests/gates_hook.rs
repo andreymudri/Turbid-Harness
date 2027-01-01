@@ -793,6 +793,42 @@ fn a_strict_check_fails_when_the_tests_did_not_run() {
     assert_eq!(code, 0, "{out}");
 }
 
+/// Auto mode installs Python tools in the worktree's `.venv`, which is on no `PATH`.
+#[test]
+fn a_strict_check_runs_the_tools_of_the_repos_virtual_environment() {
+    let env = Env::new();
+    env.write_user_config("[gates]\nreviewer = \"off\"\n");
+    env.file(".gitignore", ".venv/\n");
+    env.file("app/a.py", "import os\n\ndef f():\n    return 2\n");
+    let (code, out) = env.check(&["--strict"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("no check or test command for Python") && out.contains(".venv"),
+        "{out}"
+    );
+    env.file(".venv/pyvenv.cfg", "");
+    let bin = env
+        .repo()
+        .join(".venv")
+        .join(if cfg!(windows) { "Scripts" } else { "bin" });
+    std::fs::create_dir_all(&bin).unwrap();
+    let d = env.dir.path().display();
+    common::script(
+        &bin.join("pytest"),
+        &format!(
+            "#!/bin/sh\necho run >> {d}/test_runs\n\
+             if [ -f {d}/test_fail ]; then echo 'FAILED tests/test_a.py::test_f'; exit 1; fi\n"
+        ),
+    );
+    let (code, out) = env.check(&["--strict"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(env.test_runs(), 1);
+    env.flag("test_fail");
+    let (code, out) = env.check(&["--strict"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("FAILED tests/test_a.py::test_f"), "{out}");
+}
+
 impl Env {
     fn turbid(&self, args: &[&str]) -> String {
         let out = Command::new(BIN)

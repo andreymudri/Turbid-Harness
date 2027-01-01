@@ -315,6 +315,53 @@ fn links_and_paths_are_clickable_and_underlined() {
     assert_eq!(fx, vec![Effect::Open("https://example.com/x".into())]);
 }
 
+/// Each code block of an answer has a button that copies its code as written: no indent, no
+/// wrapping, no newline at the end.
+#[test]
+fn a_code_block_has_a_button_that_copies_it() {
+    let mut s = on();
+    send(&mut s, "how?");
+    let long = format!("echo {}", "word ".repeat(40).trim_end());
+    let text = format!(
+        "Run:\n\n```sh\n{long}\n```\n\n- or\n\n  ```\n  if x:\n      y\n  ```\n\nthe text copy \n\n    indented\n"
+    );
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "a1", "content": [{"type": "text", "text": text}]}}),
+        ),
+    );
+    let b = draw(&mut s, 80, 40);
+    let buttons: Vec<_> = s
+        .hits
+        .iter()
+        .filter(|h| matches!(h.click, Click::CopyCode { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(buttons.len(), 3, "{buttons:?}");
+    for (h, want) in buttons
+        .iter()
+        .zip([long.as_str(), "if x:\n    y", "indented"])
+    {
+        let shown: String = (h.x..h.x + h.w).map(|x| b[(x, h.y)].symbol()).collect();
+        assert_eq!(shown, " copy ");
+        let fx = click(&mut s, &h.click);
+        assert_eq!(fx, vec![Effect::Copy(want.into())]);
+        assert!(s.flash.as_ref().is_some_and(|f| f.0.starts_with("copied ")));
+    }
+    // With the first button scrolled out of view, the others still copy their own code.
+    let b = draw(&mut s, 80, 16);
+    let left = s
+        .hits
+        .iter()
+        .filter(|h| matches!(h.click, Click::CopyCode { .. }))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(!left.is_empty() && left.len() < 3, "{left:?} {b:?}");
+    let fx = click(&mut s, &left[left.len() - 1].click);
+    assert_eq!(fx, vec![Effect::Copy("indented".into())]);
+}
+
 #[test]
 fn link_detection_skips_words_and_dotfiles() {
     let got: Vec<String> = view::links("a.b end. ~/x/.env 1.5 ./run.sh (crates/a/b.rs) http://")
@@ -1424,6 +1471,95 @@ fn result(cost: f64) -> Msg {
         "duration_ms": 1000, "num_turns": 1, "total_cost_usd": cost, "session_id": "s1",
         "result": "ok", "usage": {"input_tokens": 1, "output_tokens": 1}}),
     )
+}
+
+const MIN: u64 = 60_000;
+
+fn at(s: &mut ChatState, min: u64) -> Vec<String> {
+    update(s, Msg::Tick(min * MIN))
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::Send(o) => Some(o.text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ready(s: &mut ChatState, route: &str) {
+    update(
+        s,
+        Msg::Attached {
+            route: route.into(),
+            notes: vec![],
+        },
+    );
+    update(s, Msg::Engine(EngineEvent::Switched));
+    update(s, Msg::Engine(EngineEvent::Ready(Box::default())));
+}
+
+/// Claude's answers, an interrupt, `/clear` and another `/loop` leave it running.
+#[test]
+fn only_loop_clear_ends_a_loop() {
+    let mut s = on();
+    send(&mut s, "/loop 5m check it");
+    assert!(s.busy, "the first round goes at once");
+    assert!(text(&draw(&mut s, 120, 24)).contains("loop 5m"));
+    // A round longer than the interval: the next one counts from its end.
+    assert!(at(&mut s, 7).is_empty());
+    update(&mut s, result(0.1));
+    assert!(at(&mut s, 7).is_empty());
+    assert_eq!(
+        s.loop_due_in(8 * MIN),
+        Some(std::time::Duration::from_secs(240))
+    );
+    assert!(at(&mut s, 11).is_empty());
+    assert_eq!(at(&mut s, 12), ["check it"]);
+    // Interrupted: still there, a whole interval later.
+    update(&mut s, key(KeyCode::Esc));
+    update(&mut s, result(0.1));
+    assert!(at(&mut s, 13).is_empty());
+    send(&mut s, "/loop 1m other");
+    assert!(at(&mut s, 17).is_empty());
+    assert_eq!(at(&mut s, 18), ["check it"]);
+    update(&mut s, result(0.1));
+    at(&mut s, 18);
+    // A fresh session: it waits for it, then goes on. What is being typed stays.
+    send(&mut s, "/clear");
+    assert!(at(&mut s, 30).is_empty());
+    ready(&mut s, "claude");
+    for c in "draft".chars() {
+        update(&mut s, key(KeyCode::Char(c)));
+    }
+    assert_eq!(at(&mut s, 30), ["check it"]);
+    assert_eq!(s.input.text(), "draft");
+    s.input.take();
+    update(&mut s, result(0.1));
+    send(&mut s, "/loop clear");
+    assert!(s.repeat.is_none() && s.loop_due_in(0).is_none());
+    assert!(at(&mut s, 500).is_empty());
+}
+
+#[test]
+fn a_loop_started_on_a_local_route_never_goes_to_claude() {
+    let mut s = on();
+    send(&mut s, "/route local:qwen");
+    ready(&mut s, "local:qwen");
+    send(&mut s, "/loop 1m private");
+    update(&mut s, result(0.0));
+    at(&mut s, 0);
+    send(&mut s, "/route claude");
+    ready(&mut s, "claude");
+    assert!(at(&mut s, 5).is_empty());
+    let waits = s.transcript.blocks.iter().any(|b| {
+        matches!(&b.kind, turbid_chat::transcript::Kind::Notice { text, .. }
+            if text.contains("waits for a local route"))
+    });
+    assert!(waits);
+    // Nothing to wake up for until the route changes.
+    assert!(s.loop_due_in(5 * MIN).is_none());
+    send(&mut s, "/route local:qwen");
+    ready(&mut s, "local:qwen");
+    assert_eq!(at(&mut s, 6), ["private"]);
 }
 
 #[test]

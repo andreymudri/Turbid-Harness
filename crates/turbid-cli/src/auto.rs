@@ -38,10 +38,15 @@ npm, crates.io), and into the project, never globally. Check the exact name firs
 the project's manifest. Write the manifest and install in separate commands.
 - Python packages go in a virtual environment: if the worktree has none, create it with `python -m \
 venv .venv`, install with `.venv/bin/python -m pip install` (`.venv/Scripts/python` on Windows), \
-and never commit it.
+and never commit it. The quality gates run the tools they find there: they need `pytest`, `pyright` \
+or `mypy`, so install one the project uses (`pytest` when it has tests).
 - Commit your work on the current branch. Never credit an AI in a commit, a title or a body.
 - When the task is done and committed, call the `open_draft_pr` tool. It runs the quality gates, \
 pushes and opens the draft PR; when it refuses, fix what it says.
+- Then, if there is a `merge_pr` tool and the whole task is done, call it: it waits for the checks on \
+GitHub and merges. Leave the PR open instead when the user asked to review it, when something is left \
+undone, or when you made an assumption the user should confirm first. Say in your last message whether \
+it was merged.
 - When the user asked for GitHub issues, call the `create_issue` tool once for each. It also \
 creates the labels that are missing.
 - Do not push or change anything with `gh` yourself.";

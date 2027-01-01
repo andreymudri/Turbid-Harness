@@ -47,6 +47,7 @@ conhece é negada.
   configurações do próprio gerenciador, como `.yarnrc` ou `pip.conf`.
 - **Só no projeto.** Instalações globais são negadas. O `pip` roda com `PIP_REQUIRE_VIRTUALENV` e se
   recusa a instalar fora de um ambiente virtual; o Claude é instruído a criar o `.venv` na worktree.
+  Os gates usam as ferramentas instaladas nele (`pytest`, `pyright`, `ruff`).
   Se você abrir o Turbid com um ambiente virtual ativo, um `pip` simples usa esse.
 - **Listados.** O relatório e o PR em rascunho citam todo pacote novo no projeto. Os nomes dentro de
   `setup.py` e `setup.cfg` não são lidos: quando um deles muda, a lista avisa.
@@ -64,12 +65,24 @@ rascunho com o `gh`. Ela recusa quando:
 - um commit, o título ou o corpo dá crédito ao Claude;
 - você partiu de commits que não estão no `origin`: enviar publicaria esses commits por você.
 
-Ela nunca faz merge. Sem o `gh` ou sem um remoto `origin`, os commits ficam na worktree.
+Sem o `gh` ou sem um remoto `origin`, os commits ficam na worktree.
+
+Depois, o Claude pode fazer o merge desse PR com a ferramenta `merge_pr`, quando a tarefa toda está
+pronta. Ele deixa o PR aberto quando você pediu para revisar, quando falta algo ou quando fez uma
+suposição que você deveria confirmar. A ferramenta tira o PR do rascunho, espera os checks no GitHub e
+faz o merge na branch de onde você partiu, do jeito que o repositório permite. Ela recusa quando:
+
+- os gates não passaram nesse commit, ou o PR tem outros commits;
+- um check no GitHub falhou, foi cancelado ou ainda roda depois de 5 minutos (o Claude pode chamar de novo);
+- o PR tem conflito, precisa de revisão ou as regras do repositório o bloqueiam. Ela nunca usa `--admin`.
+
+Num repositório sem checks no GitHub, valem só os gates do Turbid. Para que todo merge seja seu, use
+`merge = false` em `[auto]`.
 
 Quando você pede issues, o Claude as cria com a ferramenta `create_issue`, uma chamada para cada, no
 repositório do `origin`. Ela põe os labels que você indicar e cria os que faltam. Se já há uma issue
 aberta com o mesmo título, devolve essa em vez de criar outra, e recusa texto que dá crédito ao
-Claude ou cita um arquivo de `privacy.local_only`. Ela não edita, não fecha nem comenta. Essas duas
+Claude ou cita um arquivo de `privacy.local_only`. Ela não edita, não fecha nem comenta. Essas três
 ferramentas são as únicas saídas: comandos do `gh` que escrevem continuam negados.
 
 O Turbid para o run depois de 3 chamadas negadas seguidas, 20 no total ou 8 horas desde a sua última
@@ -88,11 +101,15 @@ relatou, o resultado dos gates, os commits, as issues e o PR.
   ou instalar pacotes que nenhuma lista mostra.
 - **Um pacote novo roda código próprio na sua máquina**, parte dele já na instalação, e ninguém
   confere antes. Estar num registro não é garantia: o pacote pode ser malicioso, ou ter um nome a uma
-  letra do certo. Leia a lista de pacotes novos antes do merge.
+  letra do certo. Leia a lista de pacotes novos antes do merge, ou use `auto.merge = false`
+  para que nada entre antes de você ler.
 - O classificador é um modelo. No nosso teste ele deixou passar um push forçado porque a tarefa pedia;
   quem barra isso é a regra do Turbid.
 - O Claude Code executa a chamada quando um hook falha. O hook do Turbid nega nos próprios erros, é
   testado antes de o run começar e tem por trás regras fixas de negação para os comandos simples. Se
   ele quebrar no meio, um push escondido num script fica por conta do classificador.
+- **O merge é de verdade.** Ele muda a branch de onde você partiu, e o que faz deploy a partir dela faz
+  deploy. Checks verdes não querem dizer que a mudança é a que você queria. Quem decide fazer o merge é
+  o modelo; o que impede com certeza é uma proteção de branch que exija revisão.
 - Um PR em rascunho ou uma issue num repositório público é público na hora. O Turbid não limita
   quantas issues um run cria.

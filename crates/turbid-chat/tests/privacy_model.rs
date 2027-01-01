@@ -34,6 +34,10 @@ use turbid_tui::theme::ChatTheme;
 enum Op {
     /// Type a message and press Enter.
     Say,
+    /// `/loop clear`, then a new `/loop`.
+    Loop,
+    /// Long enough for the loop's next round.
+    Later,
     Route(u8),
     CtrlT,
     Clear,
@@ -72,6 +76,8 @@ enum Op {
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         4 => Just(Op::Say),
+        1 => Just(Op::Loop),
+        2 => Just(Op::Later),
         2 => (0u8..3).prop_map(Op::Route),
         1 => Just(Op::CtrlT),
         1 => Just(Op::Clear),
@@ -471,6 +477,18 @@ impl World {
                 self.typed(&format!("{token} hello"));
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
             }
+            Op::Loop if idle_input => {
+                self.said += 1;
+                let token = format!("l{}", self.said);
+                let target = self.s.target_route();
+                let local = target != "…" && maybe_local(target);
+                self.tainted.insert(token.clone(), local);
+                self.typed("/loop clear ");
+                self.key(KeyCode::Enter, KeyModifiers::NONE);
+                self.typed(&format!("/loop 1m {token} hello"));
+                self.key(KeyCode::Enter, KeyModifiers::NONE);
+            }
+            Op::Later => self.tick(61_000),
             Op::Route(r) if idle_input => {
                 self.typed(&format!("/route {} ", ROUTES[usize::from(*r)]));
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
@@ -611,6 +629,8 @@ proptest! {
 /// reproducing their case whenever [`op`] changes, these never do. Each line is a sequence as
 /// proptest prints it; the file's `# shrinks to ops = [...]` comments are replayed too.
 const REPLAYS: &[&str] = &[
+    // A loop started on a local route, then Claude.
+    "[Resolve { ok: true, default_claude: false }, Ready, Loop, Result, Later, Route(0), Resolve { ok: true, default_claude: true }, Switched, Ready, Later, Later]",
     // Two relaunches drained in turn, the later a fresh Claude chat: the old child's echo
     // must not count for the new conversation (old_line_kept looks at all of them).
     "[Resolve { ok: true, default_claude: true }, CtrlT, Resolve { ok: true, default_claude: false }, Say, Route(2), Resolve { ok: true, default_claude: true }, Route(0), Resolve { ok: true, default_claude: false }, Say, Switched, Echo, AddDir, Rewind]",
@@ -652,6 +672,8 @@ fn parse_ops(text: &str) -> Vec<Op> {
         };
         ops.push(match one {
             "Say" => Op::Say,
+            "Loop" => Op::Loop,
+            "Later" => Op::Later,
             "CtrlT" => Op::CtrlT,
             "Clear" => Op::Clear,
             "Esc" => Op::Esc,

@@ -81,7 +81,8 @@ pub struct TurbidMcp {
     client: String,
     /// Where `browse` saves files, which it may also send.
     saved_files: Option<std::path::PathBuf>,
-    /// Set in an auto mode run, the only place `open_draft_pr` and `create_issue` exist.
+    /// Set in an auto mode run, the only place `open_draft_pr`, `merge_pr` and `create_issue`
+    /// exist.
     draft_pr: Option<Arc<DraftPr>>,
 }
 
@@ -195,7 +196,7 @@ impl TurbidMcp {
         Ok(out)
     }
 
-    /// Offer `open_draft_pr` and `create_issue` for this auto mode run.
+    /// Offer `open_draft_pr`, `merge_pr` and `create_issue` for this auto mode run.
     pub fn with_draft_pr(mut self, run: Option<DraftPr>) -> Self {
         self.draft_pr = run.map(Arc::new);
         self
@@ -290,6 +291,9 @@ impl TurbidMcp {
         }
         if self.draft_pr.is_some() {
             tools.push(draft_pr_tool());
+            if self.resolved.config.auto.merge {
+                tools.push(merge_tool());
+            }
             tools.push(issue_tool());
         }
         if !self.agents_on() {
@@ -878,6 +882,11 @@ impl TurbidMcp {
                     return self.open_draft_pr(run, &args).await;
                 }
             }
+            "merge_pr" if self.resolved.config.auto.merge => {
+                if let Some(run) = &self.draft_pr {
+                    return run.merge(&self.resolved.config.privacy.local_only).await;
+                }
+            }
             "create_issue" => {
                 if let Some(run) = &self.draft_pr {
                     return self.create_issue(run, &args).await;
@@ -1111,6 +1120,17 @@ fn draft_pr_tool() -> Tool {
             },
             "required": ["title", "body"]
         })),
+    )
+}
+
+fn merge_tool() -> Tool {
+    Tool::new(
+        "merge_pr",
+        "Merge the pull request of this auto mode run into the branch the run started from. Call \
+         open_draft_pr first. It marks the PR as ready, waits for the checks on GitHub, and \
+         merges only when all of them pass and the repository's rules allow it; otherwise it \
+         says why. Do not call it when the user wants to review or merge the PR.",
+        schema(json!({"type": "object", "properties": {}})),
     )
 }
 

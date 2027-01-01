@@ -980,6 +980,25 @@ impl Transcript {
         (out, top_visible)
     }
 
+    /// Which code block of the answer at `block` has its copy button on line `line`, as last
+    /// laid out.
+    pub fn copy_button(&self, block: usize, line: usize) -> Option<usize> {
+        let b = self.blocks.get(block)?;
+        let Kind::Assistant { .. } = b.kind else {
+            return None;
+        };
+        let (_, _, _, lines) = b.cache.as_ref()?;
+        if !markdown::has_copy(lines.get(line)?) {
+            return None;
+        }
+        Some(
+            lines[..line]
+                .iter()
+                .filter(|l| markdown::has_copy(l))
+                .count(),
+        )
+    }
+
     /// The line under unit `k`: blank before a new turn or around notices, the rail inside a
     /// turn.
     fn gap(&self, units: &[Unit], k: usize, theme: &ChatTheme) -> Option<Line<'static>> {
@@ -1516,7 +1535,7 @@ fn draw(
         }
         Kind::Assistant { text, streaming } => {
             let mut lines = if depth == 0 {
-                markdown::render(text, width.saturating_sub(1), theme, &[], &[])
+                markdown::render_answer(text, width.saturating_sub(1), theme)
             } else {
                 markdown::render(
                     text,

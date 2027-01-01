@@ -32,7 +32,7 @@ expression: text(&b)
 ┃
 ┃ │ a quoted line
 ┃
-┃  rust
+┃  rust                                                                   copy
 ┃   fn main() {
 ┃       println!("hi");
 ┃   }

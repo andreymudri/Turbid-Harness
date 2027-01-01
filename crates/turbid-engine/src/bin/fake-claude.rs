@@ -106,7 +106,9 @@ fn record(log: Option<&PathBuf>, v: &Value) {
             .append(true)
             .open(path)
     {
-        let _ = writeln!(f, "{v}");
+        // In one write: a process that ends between the line and its break would join it to the
+        // next one's first line.
+        let _ = f.write_all(format!("{v}\n").as_bytes());
     }
 }
 

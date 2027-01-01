@@ -341,6 +341,7 @@ arquivo de repo pode baixar esses limites; para aumentar é preciso `turbid trus
 | `max_hours` | `8` | Horas desde a sua última mensagem; `turbid run --auto --max-hours N` define para um run |
 | `max_denials_in_a_row` | `3` | Chamadas negadas sem nenhuma permitida no meio |
 | `max_denials` | `20` | Chamadas negadas no run inteiro |
+| `merge` | `true` | O Claude pode fazer o merge do PR do próprio run depois que os gates e os checks no GitHub passam. Um arquivo de repo pode desligar; para religar é preciso `turbid trust` |
 
 ### `[self_repair]`
 
@@ -388,7 +389,7 @@ O chat do `turbid run`.
 | Chave | Padrão | Significado |
 | --- | --- | --- |
 | `recap_after_min` | `15` | Minutos longe do terminal depois dos quais, na volta, um modelo local resume onde a sessão parou (`/recap`). `0` desliga |
-| `status_items` | `["route", "model", "mode", "goal", "context", "usage", "activity", "hints"]` | Quais itens a barra de status mostra, nesta ordem. Uma lista definida antes de `goal` existir precisa incluí-lo para mostrar o `/goal` ativo. Sem `hints`, as dicas de teclas somem; uma dica sobre o que uma tecla faz agora (pedido de permissão, saída) continua aparecendo. Item desconhecido ou repetido é erro |
+| `status_items` | `["route", "model", "mode", "goal", "loop", "context", "usage", "activity", "hints"]` | Quais itens a barra de status mostra, nesta ordem. Uma lista definida antes de `goal` ou `loop` existirem precisa incluí-los para mostrar o `/goal` ou o `/loop` ativo. Sem `hints`, as dicas de teclas somem; uma dica sobre o que uma tecla faz agora (pedido de permissão, saída) continua aparecendo. Item desconhecido ou repetido é erro |
 
 `[chat.keys]` move ações do chat para outras teclas. Cada tecla é `[ctrl+][alt+][shift+]<tecla>`,
 onde `<tecla>` é um caractere, `f1`–`f12`, `tab`, `space`, `home`, `end`, `pageup` ou `pagedown`:

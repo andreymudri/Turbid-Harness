@@ -464,16 +464,21 @@ async fn handle(shared: Arc<Shared>, stream: Stream) {
                     Err(e) => err(id, RpcErrorCode::BadRequest, e),
                 }
             }
-            Method::BrowserAttach if shared.browser.full() => err(
-                id,
-                RpcErrorCode::BadRequest,
-                "too many browsers are connected",
-            ),
             Method::BrowserAttach => {
+                let Some(joined) = shared.browser.join() else {
+                    let full = "too many browsers are connected";
+                    if send(&mut w, &err(id, RpcErrorCode::BadRequest, full))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                };
                 if send(&mut w, &ok(id, Value::Null)).await.is_ok() {
                     // An open browser is no reason to keep an idle daemon running.
                     drop(client_guard);
-                    shared.browser.attach(lines, w).await;
+                    shared.browser.attach(joined, lines, w).await;
                 }
                 return;
             }

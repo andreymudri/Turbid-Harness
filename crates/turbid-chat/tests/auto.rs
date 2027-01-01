@@ -359,6 +359,28 @@ fn the_draft_pr_is_in_the_report() {
 }
 
 #[test]
+fn a_merge_is_in_the_report() {
+    for (text, is_error, want) in [
+        (
+            "PR merged into main: https://h.example/pull/1",
+            false,
+            "- Merged PR: https://h.example/pull/1",
+        ),
+        (
+            "these checks did not pass on GitHub: ci",
+            true,
+            "- Draft PR:",
+        ),
+    ] {
+        let mut s = running();
+        call(&mut s, "m", "mcp__turbid__merge_pr", json!({}));
+        result(&mut s, "m", text, is_error);
+        let md = report(&end(&mut s)).unwrap();
+        assert!(md.contains(want) && md.contains(text), "{md}");
+    }
+}
+
+#[test]
 fn the_issues_are_in_the_report() {
     let mut s = running();
     for (id, text, is_error) in [

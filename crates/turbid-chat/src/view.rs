@@ -563,7 +563,7 @@ fn line_text(l: &Line<'_>) -> String {
     l.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
-/// Clickable parts of the transcript as drawn: links and paths, "… more lines", and the
+/// Clickable parts of the transcript as drawn: copy buttons, links and paths, "… more lines", and the
 /// heads of tool groups and folds.
 fn transcript_hits(s: &mut ChatState, lines: &[Line<'static>], r: Rect) {
     let foldables = s.transcript.foldables();
@@ -571,6 +571,20 @@ fn transcript_hits(s: &mut ChatState, lines: &[Line<'static>], r: Rect) {
     let owners = s.transcript.owners.clone();
     for (row, line) in lines.iter().enumerate() {
         let y = r.y + u16::try_from(row).unwrap_or(0);
+        if crate::markdown::has_copy(line)
+            && let Some(Some((block, j))) = owners.get(row).copied()
+            && let Some(nth) = s.transcript.copy_button(block, j)
+        {
+            let w = width(crate::markdown::COPY);
+            s.hits.push(Hit {
+                x: r.x + u16::try_from(line.width() - w).unwrap_or(u16::MAX),
+                y,
+                w: u16::try_from(w).unwrap_or(0),
+                h: 1,
+                click: Click::CopyCode { block, nth },
+            });
+            continue;
+        }
         let text = line_text(line);
         for (x0, x1, target) in links(&text) {
             s.hits.push(Hit {
@@ -2305,6 +2319,18 @@ fn status_line(s: &ChatState, w: usize) -> (Line<'static>, Vec<(u16, u16, Click)
             (" ◎ goal ".to_owned(), t.seg_mode.patch(t.base.ok))
         };
         items.push(("goal", vec![(Span::styled(text, style), Some(Click::Goal))]));
+    }
+    if let Some(r) = &s.repeat {
+        items.push((
+            "loop",
+            vec![(
+                Span::styled(
+                    format!(" ↻ loop {} ", crate::state::span(r.every_ms)),
+                    t.seg_mode.patch(t.base.ok),
+                ),
+                Some(Click::Loop),
+            )],
+        ));
     }
     // Narrow: the hints matter more than the meter.
     if w >= 100 {
