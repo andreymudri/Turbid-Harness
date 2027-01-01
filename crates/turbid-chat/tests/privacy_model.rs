@@ -154,6 +154,8 @@ struct World {
     local_requests: BTreeSet<String>,
     /// `!` commands running: epoch, command, token in their output.
     shells: Vec<(u64, String, String)>,
+    /// Typed before the first launch said which route the chat is on.
+    unplaced: Vec<String>,
     log: Vec<String>,
 }
 
@@ -179,6 +181,7 @@ impl World {
             local_uuids: BTreeSet::new(),
             local_requests: BTreeSet::new(),
             shells: Vec::new(),
+            unplaced: Vec::new(),
             log: Vec::new(),
         };
         // `run.rs` starts the first launch on the configured route before any key.
@@ -469,20 +472,14 @@ impl World {
             Op::Say if idle_input => {
                 self.said += 1;
                 let token = format!("m{}", self.said);
-                // Before the first launch attaches, the chat shows a placeholder: the message goes
-                // wherever the configured route turns out to be, which the launcher decides.
-                let target = self.s.target_route();
-                let local = target != "…" && maybe_local(target);
-                self.tainted.insert(token.clone(), local);
+                self.typed_here(&token);
                 self.typed(&format!("{token} hello"));
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
             }
             Op::Loop if idle_input => {
                 self.said += 1;
                 let token = format!("l{}", self.said);
-                let target = self.s.target_route();
-                let local = target != "…" && maybe_local(target);
-                self.tainted.insert(token.clone(), local);
+                self.typed_here(&token);
                 self.typed("/loop clear ");
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
                 self.typed(&format!("/loop 1m {token} hello"));
@@ -490,14 +487,20 @@ impl World {
             }
             Op::Later => self.tick(61_000),
             Op::Route(r) if idle_input => {
+                let unknown = self.s.target_route() == "…";
                 self.typed(&format!("/route {} ", ROUTES[usize::from(*r)]));
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
+                self.left_unknown(unknown);
             }
             Op::Clear if idle_input => {
                 self.typed("/clear ");
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
             }
-            Op::CtrlT if idle_input => self.key(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            Op::CtrlT if idle_input => {
+                let unknown = self.s.target_route() == "…";
+                self.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+                self.left_unknown(unknown);
+            }
             Op::Esc => self.key(KeyCode::Esc, KeyModifiers::NONE),
             Op::Rewind if idle_input => {
                 self.key(KeyCode::Esc, KeyModifiers::NONE);
@@ -552,9 +555,7 @@ impl World {
             Op::Bang if idle_input => {
                 self.said += 1;
                 let token = format!("b{}", self.said);
-                let target = self.s.target_route();
-                let local = target != "…" && maybe_local(target);
-                self.tainted.insert(token.clone(), local);
+                self.typed_here(&token);
                 self.typed(&format!("!echo {token}"));
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
             }
@@ -572,9 +573,7 @@ impl World {
             Op::AddDir if idle_input => {
                 self.said += 1;
                 let token = format!("d{}", self.said);
-                let target = self.s.target_route();
-                let local = target != "…" && maybe_local(target);
-                self.tainted.insert(token.clone(), local);
+                self.typed_here(&token);
                 self.typed(&format!("/add-dir /tmp/{token} "));
                 self.key(KeyCode::Enter, KeyModifiers::NONE);
             }
@@ -596,6 +595,28 @@ impl World {
             }
             Op::TakeOffer if idle_input => self.key(KeyCode::Enter, KeyModifiers::NONE),
             _ => {}
+        }
+    }
+
+    /// `token` is typed for the route the chat is on. Before the first launch attaches, that is a
+    /// placeholder: it goes wherever the configured route turns out to be, which the launcher
+    /// decides.
+    fn typed_here(&mut self, token: &str) {
+        let target = self.s.target_route();
+        if target == "…" {
+            self.unplaced.push(token.to_owned());
+        }
+        let local = target != "…" && maybe_local(target);
+        self.tainted.insert(token.to_owned(), local);
+    }
+
+    /// A switch before the first launch landed: what was typed for the configured route may have
+    /// been for a local one.
+    fn left_unknown(&mut self, was_unknown: bool) {
+        if was_unknown && self.s.target_route() != "…" {
+            for token in self.unplaced.drain(..) {
+                self.tainted.insert(token, true);
+            }
         }
     }
 
@@ -631,6 +652,8 @@ proptest! {
 const REPLAYS: &[&str] = &[
     // A loop started on a local route, then Claude.
     "[Resolve { ok: true, default_claude: false }, Ready, Loop, Result, Later, Route(0), Resolve { ok: true, default_claude: true }, Switched, Ready, Later, Later]",
+    // A loop typed before the first launch said which route it is on, then Claude.
+    "[Loop, Route(0), Resolve { ok: true, default_claude: true }, Switched, Ready, Later, Later]",
     // Two relaunches drained in turn, the later a fresh Claude chat: the old child's echo
     // must not count for the new conversation (old_line_kept looks at all of them).
     "[Resolve { ok: true, default_claude: true }, CtrlT, Resolve { ok: true, default_claude: false }, Say, Route(2), Resolve { ok: true, default_claude: true }, Route(0), Resolve { ok: true, default_claude: false }, Say, Switched, Echo, AddDir, Rewind]",

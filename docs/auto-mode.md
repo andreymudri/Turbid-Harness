@@ -70,6 +70,7 @@ confirm. The tool marks the PR as ready, waits for the checks on GitHub and merg
 you started from, the way the repository allows. It refuses when:
 
 - the gates did not pass on that commit, or the PR has other commits;
+- you did not start from a branch that `origin` has: the PR then goes into the default branch;
 - a check on GitHub failed, was cancelled, or is still running after 5 minutes (Claude can call again);
 - the PR conflicts, needs a review, or the repository's rules block it. It never uses `--admin`.
 
