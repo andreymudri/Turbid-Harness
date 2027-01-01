@@ -509,7 +509,13 @@ fn write_report(o: &crate::state::AutoOptions, mut markdown: String) -> anyhow::
             )
     };
     let or_none = |s: String| if s.is_empty() { "none".to_owned() } else { s };
-    let commits = git(&["log", "--oneline", &format!("{}..HEAD", o.base)]);
+    // After `merge_pr` the branch also holds what others merged, which is not this run's.
+    let commits = git(&[
+        "log",
+        "--first-parent",
+        "--oneline",
+        &format!("{}..HEAD", o.base),
+    ]);
     let left = git(&["status", "--short"]);
     let packages = turbid_core::manifests::added(&o.worktree, &o.base)
         .map_or_else(|_| "(could not be listed)".to_owned(), |l| l.join("\n"));

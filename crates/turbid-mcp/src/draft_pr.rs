@@ -52,6 +52,9 @@ pub struct DraftPr {
     /// The last commit the gates passed on. Held for a whole call: two at once would both open
     /// a PR.
     pub passed: tokio::sync::Mutex<Option<String>>,
+    /// Where the start branch was after this run's last merge: what comes next starts there.
+    /// Kept here because the model can move any ref.
+    pub merged: std::sync::Mutex<Option<String>>,
 }
 
 impl DraftPr {
@@ -78,7 +81,14 @@ impl DraftPr {
             gh: program(which::which("gh").unwrap_or_else(|_| PathBuf::from("gh"))),
             wait: Wait::default(),
             passed: tokio::sync::Mutex::new(None),
+            merged: std::sync::Mutex::new(None),
         }))
+    }
+
+    /// The commit that the next PR starts from.
+    fn base(&self) -> String {
+        let merged = self.merged.lock().unwrap_or_else(|e| e.into_inner());
+        merged.clone().unwrap_or_else(|| self.base.clone())
     }
 
     /// Checks everything, pushes and opens the PR. The answer is for the model.
@@ -126,7 +136,7 @@ impl DraftPr {
                 "Pushed to the PR that was already open: {url}\nIts title and body are unchanged.\n{gates}"
             ));
         }
-        let (worktree, base) = (self.worktree.clone(), self.base.clone());
+        let (worktree, base) = (self.worktree.clone(), self.base());
         let packages =
             tokio::task::spawn_blocking(move || turbid_core::manifests::added(&worktree, &base))
                 .await?;
@@ -271,11 +281,20 @@ impl DraftPr {
             "there are uncommitted files; commit what belongs in the PR, remove the rest, and call again"
         );
         let head = self.git(&["rev-parse", "HEAD"]).await?;
-        let range = format!("{}..{head}", self.base);
-        self.git(&["merge-base", "--is-ancestor", &self.base, &head])
+        let base = self.base();
+        let range = format!("{base}..{head}");
+        self.git(&["merge-base", "--is-ancestor", &base, &head])
             .await
             .context("the branch no longer contains the commit the run started from")?;
-        ensure!(head != self.base, "there are no commits to open a PR with");
+        ensure!(head != base, "there are no commits to open a PR with");
+        ensure!(
+            base == self.base
+                || !self
+                    .git(&["diff", "--name-only", &base, &head])
+                    .await?
+                    .is_empty(),
+            "there are no changes since the last PR was merged"
+        );
 
         let text = self
             .git(&["log", "--format=%an <%ae>%n%cn <%ce>%n%B", &range])
@@ -316,7 +335,7 @@ impl DraftPr {
             .git(&[
                 "for-each-ref",
                 "--contains",
-                &self.base,
+                &self.base(),
                 "--format=%(refname)",
                 &format!("refs/remotes/{REMOTE}/"),
             ])
@@ -362,7 +381,7 @@ impl DraftPr {
     /// Runs the gates here: the end of a turn is no proof that they passed.
     async fn gates(&self) -> anyhow::Result<String> {
         let mut c = command(&self.turbid);
-        c.args(["gates", "check", "--strict", "--base", &self.base]);
+        c.args(["gates", "check", "--strict", "--base", &self.base()]);
         let ran = self.run("the quality gates", c, None, None).await?;
         ensure!(
             ran.ok,

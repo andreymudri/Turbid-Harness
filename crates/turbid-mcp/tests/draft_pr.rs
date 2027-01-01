@@ -37,6 +37,10 @@ impl Env {
         let wt = d.join("wt");
         let remote = slashed(&d.join("remote.git"));
         git(&wt, &["remote", "add", "origin", &remote]);
+        // For the commits that the server makes.
+        git(&wt, &["config", "user.name", "t"]);
+        git(&wt, &["config", "user.email", "t@example.invalid"]);
+        git(&wt, &["config", "commit.gpgsign", "false"]);
         std::fs::write(wt.join("a.txt"), "a\n").unwrap();
         git(&wt, &["add", "."]);
         git(&wt, &["commit", "-qm", "base"]);
@@ -56,7 +60,7 @@ impl Env {
             d,
             "gh.sh",
             &format!(
-                "echo \"gh $*\" >> '{log}'; [ -f '{here}/logged-out' ] && echo 'not logged in' >&2 && exit 4\nif [ \"$1 $2\" = 'label list' ]; then cat '{here}/labels' 2>/dev/null || echo '[]'; elif [ \"$1 $2\" = 'issue list' ]; then cat '{here}/issues' 2>/dev/null || echo '[]'; elif [ \"$1\" = issue ]; then cat > '{here}/body'; echo https://h.example/issues/7; elif [ \"$1 $2\" = 'repo view' ]; then cat '{here}/repo'; elif [ \"$1 $2\" = 'pr view' ]; then cat '{here}/view'; [ -f '{here}/view2' ] && mv '{here}/view2' '{here}/view' && [ -f '{here}/view3' ] && mv '{here}/view3' '{here}/view2'; true; elif [ \"$1 $2\" = 'pr ready' ]; then true; elif [ \"$1 $2\" = 'pr merge' ]; then sed -i.bak 's/OPEN/MERGED/' '{here}/view'; elif [ \"$2\" = list ]; then cat '{here}/open' 2>/dev/null || echo '[]'; else cat > '{here}/body'; echo https://h.example/pull/1; fi"
+                "echo \"gh $*\" >> '{log}'; [ -f '{here}/logged-out' ] && echo 'not logged in' >&2 && exit 4\nif [ \"$1 $2\" = 'label list' ]; then cat '{here}/labels' 2>/dev/null || echo '[]'; elif [ \"$1 $2\" = 'issue list' ]; then cat '{here}/issues' 2>/dev/null || echo '[]'; elif [ \"$1\" = issue ]; then cat > '{here}/body'; echo https://h.example/issues/7; elif [ \"$1 $2\" = 'repo view' ]; then cat '{here}/repo'; elif [ \"$1 $2\" = 'pr view' ]; then cat '{here}/view'; [ -f '{here}/view2' ] && mv '{here}/view2' '{here}/view' && [ -f '{here}/view3' ] && mv '{here}/view3' '{here}/view2'; true; elif [ \"$1 $2\" = 'pr ready' ]; then true; elif [ \"$1 $2\" = 'pr merge' ]; then [ -f '{here}/onmerge' ] && sh '{here}/onmerge' >&2; sed -i.bak 's/OPEN/MERGED/' '{here}/view'; elif [ \"$2\" = list ]; then cat '{here}/open' 2>/dev/null || echo '[]'; else cat > '{here}/body'; echo https://h.example/pull/1; fi"
             ),
         );
         let env = Self {
@@ -74,6 +78,7 @@ impl Env {
                     limit: Duration::from_secs(20),
                 },
                 passed: Default::default(),
+                merged: Default::default(),
             },
             dir,
         };
@@ -455,4 +460,73 @@ async fn does_not_merge_a_branch_that_moved_while_the_gates_ran() {
     )
     .unwrap();
     env.leaves_open("changed while the gates ran").await;
+}
+
+impl Env {
+    /// GitHub squashes the branch into `main`, where someone else then changes `file`.
+    fn squashes(&self, file: &str) {
+        let (remote, clone) = (
+            slashed(&self.path("remote.git")),
+            slashed(&self.path("github")),
+        );
+        std::fs::write(
+            self.path("onmerge"),
+            format!(
+                "set -e\ngit clone -q '{remote}' '{clone}'\ncd '{clone}'\ngit config user.name O\ngit config user.email o@example.com\n\
+                 git merge -q --squash origin/{BRANCH}\ngit commit -qm 'Add b (#1)'\necho other > {file}\ngit add .\n\
+                 git commit -qm 'Other work' -m 'Co-Authored-By: Claude <noreply@anthropic.com>'\ngit push -q origin main\n"
+            ),
+        )
+        .unwrap();
+    }
+}
+
+/// A run can go on after its PR is merged. The next one has only what is new.
+#[tokio::test]
+async fn the_next_pr_after_a_squash_has_only_the_new_work() {
+    let env = Env::new();
+    env.open().await.unwrap();
+    env.pr("view", "SUCCESS", false);
+    env.squashes("other.txt");
+    let out = env.merge().await.unwrap();
+    assert!(out.contains("merged into main"), "{out}");
+    std::fs::remove_file(env.path("open")).unwrap();
+
+    let e = env.open().await.unwrap_err();
+    assert!(e.contains("no changes"), "{e}");
+
+    env.commit("c.txt", "Add c");
+    env.open().await.unwrap();
+    let main = git(&env.path("remote.git"), &["rev-parse", "main"]);
+    let pushed = env.pushed().unwrap();
+    assert_eq!(
+        git(
+            env.wt(),
+            &["diff", "--name-only", &format!("{main}...{pushed}")]
+        ),
+        "c.txt"
+    );
+    assert!(
+        env.log()
+            .contains(&format!("gates check --strict --base {main}")),
+        "{}",
+        env.log()
+    );
+}
+
+/// It merged, and says that this branch cannot go on; the worktree stays as it was.
+#[tokio::test]
+async fn a_merge_that_cannot_come_back_leaves_the_branch_alone() {
+    let env = Env::new();
+    env.open().await.unwrap();
+    env.pr("view", "SUCCESS", false);
+    env.squashes("b.txt");
+    let head = git(env.wt(), &["rev-parse", "HEAD"]);
+    let out = env.merge().await.unwrap();
+    assert!(
+        out.starts_with("PR merged into main") && out.contains("new run"),
+        "{out}"
+    );
+    assert_eq!(git(env.wt(), &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(env.wt(), &["status", "--porcelain"]), "");
 }

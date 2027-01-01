@@ -74,6 +74,9 @@ you started from, the way the repository allows. It refuses when:
 - a check on GitHub failed, was cancelled, or is still running after 5 minutes (Claude can call again);
 - the PR conflicts, needs a review, or the repository's rules block it. It never uses `--admin`.
 
+After a merge, the run's branch takes the start branch back in, so a later PR of the same run, as with
+`/loop`, has only the new work. When that conflicts, the tool says so and more work needs a new run.
+
 A repository with no checks on GitHub merges on Turbid's gates alone. To keep every merge yours, set
 `merge = false` under `[auto]`.
 

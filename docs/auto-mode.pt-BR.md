@@ -77,6 +77,10 @@ faz o merge na branch de onde você partiu, do jeito que o repositório permite.
 - um check no GitHub falhou, foi cancelado ou ainda roda depois de 5 minutos (o Claude pode chamar de novo);
 - o PR tem conflito, precisa de revisão ou as regras do repositório o bloqueiam. Ela nunca usa `--admin`.
 
+Depois do merge, a branch da execução recebe de volta a branch de partida. Assim, um PR seguinte da
+mesma execução, como no `/loop`, só tem o trabalho novo. Se isso der conflito, a ferramenta avisa, e
+mais trabalho precisa de uma execução nova.
+
 Num repositório sem checks no GitHub, valem só os gates do Turbid. Para que todo merge seja seu, use
 `merge = false` em `[auto]`.
 
