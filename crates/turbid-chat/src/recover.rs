@@ -95,6 +95,19 @@ fn running(dir: &Path, chat: &str) -> bool {
     }
 }
 
+/// Whether a running chat works in `dir` or below it.
+pub fn in_use(journal: &Path, dir: &Path) -> anyhow::Result<bool> {
+    if !journal.exists() {
+        return Ok(false);
+    }
+    let real = |p: &Path| turbid_core::fsutil::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let (dir, locks) = (real(dir), lock_dir(journal));
+    Ok(Journal::open(journal)?
+        .open_folders()?
+        .iter()
+        .any(|(chat, cwd)| real(Path::new(cwd)).starts_with(&dir) && running(&locks, chat)))
+}
+
 /// Remove the locks of chats that ended. One younger than a day stays: its chat may have made
 /// the file and not locked it yet.
 fn sweep(dir: &Path, now: SystemTime) {

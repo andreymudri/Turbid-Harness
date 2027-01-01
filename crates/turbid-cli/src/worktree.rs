@@ -1,15 +1,38 @@
 //! `turbid run --worktree [name]`: the run works in a new git worktree at
 //! `<repo>/.turbid/worktrees/<name>`, on the branch `turbid/<name>`. A worktree left with no
-//! changes and no new commits is removed at the end; any other is kept.
+//! changes and no new commits is removed at the end; any other is kept, and `turbid worktrees`
+//! lists those and removes the ones with nothing to lose.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode, Stdio};
+use turbid_core::paths::Paths;
 use turbid_core::platform::native;
 
 use anyhow::Context as _;
 
 /// Where the worktrees go, under the repository's top folder.
 const DIR: &str = ".turbid/worktrees";
+
+/// Ignored folders that a build, a test run or an install makes again.
+const MADE_AGAIN: &[&str] = &[
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".gradle",
+];
 
 /// A worktree this run made.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +136,21 @@ pub fn plan(cwd: &Path, name: &str) -> anyhow::Result<(PathBuf, PathBuf, String)
     ))
 }
 
+/// The folder of the main checkout that `cwd`, in a Turbid worktree, stands for. The daemon works
+/// from there: it outlives the run, and on Windows nothing deletes the folder a program is in.
+pub fn main_folder(cwd: &Path) -> Option<PathBuf> {
+    let worktree = cwd
+        .ancestors()
+        .find(|a| a.parent().is_some_and(|p| p.ends_with(DIR)))?;
+    let top = worktree.ancestors().nth(3)?;
+    let same = top.join(cwd.strip_prefix(worktree).ok()?);
+    Some(if same.is_dir() {
+        same
+    } else {
+        top.to_path_buf()
+    })
+}
+
 /// Creates the worktree from `HEAD`.
 pub fn create(cwd: &Path, name: &str) -> anyhow::Result<Worktree> {
     let (top, path, branch) = plan(cwd, name)?;
@@ -160,6 +198,244 @@ pub fn create(cwd: &Path, name: &str) -> anyhow::Result<Worktree> {
     })
 }
 
+/// The files of a worktree that its removal would lose: the uncommitted ones, then the ignored
+/// ones that no build makes again.
+fn own_files(path: &Path) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    // `-z`: names as they are, and a rename's old name in an entry of its own.
+    let status = git(path, &["status", "--porcelain", "--ignored", "-z"])?;
+    let (mut changed, mut ignored) = (Vec::new(), Vec::new());
+    for entry in status.split('\0').filter(|e| !e.is_empty()) {
+        match entry.strip_prefix("!! ") {
+            Some(f) if made_again(f) => {}
+            Some(f) => ignored.push(f.to_owned()),
+            None => changed.push(entry.to_owned()),
+        }
+    }
+    Ok((changed, ignored))
+}
+
+fn made_again(file: &str) -> bool {
+    match file.strip_suffix('/') {
+        Some(dir) => {
+            let name = dir.rsplit('/').next().unwrap_or(dir);
+            MADE_AGAIN.contains(&name) || name.ends_with(".egg-info")
+        }
+        None => file.ends_with(".pyc") || file.rsplit('/').next() == Some(".coverage"),
+    }
+}
+
+/// Deletes the folder of a worktree and what git knows of it; its branch stays.
+fn delete(top: &Path, path: &Path) -> anyhow::Result<()> {
+    // Renamed first: on Windows that fails while a program works in it, before anything is
+    // lost. Not `git worktree remove`, which stops at paths too long for it.
+    let mut gone = path.as_os_str().to_owned();
+    gone.push(".removing");
+    let gone = PathBuf::from(gone);
+    std::fs::rename(path, &gone)
+        .with_context(|| format!("could not move {}; is it in use?", path.display()))?;
+    let p = path.to_string_lossy().into_owned();
+    if let Err(e) = git(top, &["worktree", "remove", "--force", &p]) {
+        let _ = std::fs::rename(&gone, path);
+        return Err(e);
+    }
+    let long = turbid_core::fsutil::canonicalize(&gone).unwrap_or_else(|_| gone.clone());
+    std::fs::remove_dir_all(long)
+        .with_context(|| format!("could not delete all of {}", gone.display()))
+}
+
+/// `turbid worktrees`.
+#[derive(Debug, clap::Subcommand)]
+pub enum WorktreesCmd {
+    /// List this repository's Turbid worktrees and what each would lose (the default)
+    List,
+    /// Delete those with nothing to lose, with their branches
+    Clean {
+        /// Do not ask first
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// A worktree of an earlier run.
+struct Found {
+    path: PathBuf,
+    /// `turbid/<name>`, when it is still on that branch.
+    branch: Option<String>,
+    /// Why it has to stay.
+    keep: Option<String>,
+    bytes: u64,
+}
+
+pub fn worktrees(action: Option<WorktreesCmd>) -> anyhow::Result<ExitCode> {
+    let cwd = crate::commands::cwd()?;
+    let journal = Paths::resolve()?.data_dir.join("chat.db");
+    let (top, ..) = plan(&cwd, "x")?;
+    let found = find(&top, &cwd, &journal)?;
+    if found.is_empty() {
+        println!("No Turbid worktrees in {}", top.join(DIR).display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    for w in &found {
+        println!(
+            "{:>9}  {}  {}",
+            size(w.bytes),
+            w.path.file_name().unwrap_or_default().to_string_lossy(),
+            w.keep.as_deref().unwrap_or("nothing to lose")
+        );
+    }
+    let free: Vec<&Found> = found.iter().filter(|w| w.keep.is_none()).collect();
+    let total = size(free.iter().map(|w| w.bytes).sum());
+    let Some(WorktreesCmd::Clean { yes }) = action else {
+        if !free.is_empty() {
+            println!(
+                "\n`turbid worktrees clean` deletes {} ({total}).",
+                free.len()
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    if free.is_empty() {
+        println!("\nNothing to delete.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let question = format!(
+        "\nDelete the {} with nothing to lose ({total}) and their branches? Close what still works in them first.",
+        free.len()
+    );
+    if !yes && !crate::commands::confirm(&question) {
+        return Ok(ExitCode::from(1));
+    }
+    let mut failed = false;
+    for w in free {
+        // Asked again: the question may have waited for long.
+        let done = match what_keeps(&top, &w.path, &cwd, &journal)? {
+            Some(why) => Err(anyhow::anyhow!("{why}")),
+            None => delete(&top, &w.path).and_then(|()| match &w.branch {
+                Some(b) => git(&top, &["branch", "-D", b]).map(drop),
+                None => Ok(()),
+            }),
+        };
+        match done {
+            Ok(()) => println!("deleted {}", w.path.display()),
+            Err(e) => {
+                failed = true;
+                eprintln!("kept {}: {e:#}", w.path.display());
+            }
+        }
+    }
+    Ok(ExitCode::from(u8::from(failed)))
+}
+
+/// The worktrees under [`DIR`] that git knows.
+fn find(top: &Path, cwd: &Path, journal: &Path) -> anyhow::Result<Vec<Found>> {
+    let real = |p: &Path| turbid_core::fsutil::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dir = real(&top.join(DIR));
+    let list = git(top, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut found = Vec::new();
+    for entry in list.split("\0\0") {
+        let field = |name: &str| entry.split('\0').find_map(|l| l.strip_prefix(name));
+        let Some(path) = field("worktree ").map(native) else {
+            continue;
+        };
+        if real(&path).parent() != Some(&dir) || !path.is_dir() {
+            continue;
+        }
+        let own = format!(
+            "turbid/{}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let locked = entry.split('\0').any(|l| l.starts_with("locked"));
+        found.push(Found {
+            branch: (field("branch refs/heads/") == Some(&own)).then_some(own),
+            keep: if locked {
+                Some("locked with `git worktree lock`".to_owned())
+            } else {
+                what_keeps(top, &path, cwd, journal)?
+            },
+            bytes: 0,
+            path,
+        });
+    }
+    // They can have hundreds of thousands of files each.
+    std::thread::scope(|s| {
+        for w in &mut found {
+            s.spawn(|| w.bytes = bytes_in(&w.path));
+        }
+    });
+    Ok(found)
+}
+
+/// Why the worktree at `path` has to stay, if it does.
+fn what_keeps(
+    top: &Path,
+    path: &Path,
+    cwd: &Path,
+    journal: &Path,
+) -> anyhow::Result<Option<String>> {
+    let real = |p: &Path| turbid_core::fsutil::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if real(cwd).starts_with(real(path)) {
+        return Ok(Some("you are in it".to_owned()));
+    }
+    if turbid_chat::recover::in_use(journal, path)? {
+        return Ok(Some("a chat is open in it".to_owned()));
+    }
+    let (changed, ignored) = own_files(path)?;
+    if !changed.is_empty() {
+        return Ok(Some(format!("{} uncommitted files", changed.len())));
+    }
+    let head = git(path, &["rev-parse", "HEAD"])?;
+    // The branches of the other worktrees do not count: they may go too.
+    let only_here = git(
+        top,
+        &[
+            "rev-list",
+            "--count",
+            &head,
+            "--not",
+            "--remotes",
+            "--tags",
+            "--exclude=turbid/*",
+            "--branches",
+        ],
+    )?;
+    if only_here != "0" {
+        return Ok(Some(format!(
+            "{only_here} commits that no remote and no other branch has"
+        )));
+    }
+    Ok((!ignored.is_empty()).then(|| {
+        let more = if ignored.len() > 3 { ", …" } else { "" };
+        let some = ignored.iter().take(3).cloned().collect::<Vec<_>>();
+        format!("ignored files: {}{more}", some.join(", "))
+    }))
+}
+
+fn bytes_in(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            // Of the link, not of what it points to.
+            match e.metadata() {
+                Ok(m) if m.is_dir() => dirs.push(e.path()),
+                Ok(m) => total += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+fn size(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss, reason = "shown with one decimal")]
+    let mb = bytes as f64 / 1e6;
+    if mb >= 1000.0 {
+        format!("{:.1} GB", mb / 1000.0)
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+
 impl Worktree {
     /// The folder to work in: the same subfolder of the worktree as `cwd` is of the
     /// repository, when it exists there, else the worktree's top.
@@ -176,9 +452,9 @@ impl Worktree {
 
     /// Removes the worktree and its branch when nothing changed in it; keeps it otherwise.
     pub fn finish(&self) -> anyhow::Result<Outcome> {
-        let status = git(&self.path, &["status", "--porcelain", "--ignored"])?;
+        let (changed, ignored) = own_files(&self.path)?;
         let head = git(&self.path, &["rev-parse", "HEAD"])?;
-        if !status.is_empty() {
+        if !changed.is_empty() || !ignored.is_empty() {
             return Ok(Outcome::Kept(
                 "it has uncommitted or ignored files".to_owned(),
             ));
@@ -186,8 +462,7 @@ impl Worktree {
         if head != self.base {
             return Ok(Outcome::Kept(format!("{} has new commits", self.branch)));
         }
-        let p = self.path.to_string_lossy().into_owned();
-        git(&self.top, &["worktree", "remove", &p])?;
+        delete(&self.top, &self.path)?;
         git(&self.top, &["branch", "-D", &self.branch])?;
         Ok(Outcome::Removed)
     }
@@ -201,7 +476,8 @@ impl Worktree {
             ),
             Ok(Outcome::Kept(why)) => format!(
                 "turbid: kept the worktree {} on branch {} ({why}).\n\
-                 Merge the branch, or remove both with: git worktree remove --force {} && git branch -D {}",
+                 Merge the branch, or remove both with: git worktree remove --force {} && git branch -D {}\n\
+                 `turbid worktrees` lists those that earlier runs left.",
                 self.path.display(),
                 self.branch,
                 self.path.display(),
@@ -322,6 +598,19 @@ mod tests {
     }
 
     #[test]
+    fn the_daemon_works_outside_the_worktree() {
+        let dir = repo();
+        let wt = create(dir.path(), "x").unwrap();
+        assert_eq!(main_folder(&wt.path).unwrap(), wt.top);
+        assert_eq!(
+            main_folder(&wt.path.join("sub")).unwrap(),
+            wt.top.join("sub")
+        );
+        assert_eq!(main_folder(&wt.path.join("new")).unwrap(), wt.top);
+        assert_eq!(main_folder(&wt.top.join("sub")), None);
+    }
+
+    #[test]
     fn a_changed_worktree_is_kept() {
         let dir = repo();
         let wt = create(dir.path(), "busy").unwrap();
@@ -370,6 +659,33 @@ mod tests {
             wt.path.join("run.log").exists(),
             "an ignored file is not deleted"
         );
+    }
+
+    #[test]
+    fn a_build_alone_does_not_keep_a_worktree() {
+        let dir = repo();
+        std::fs::write(dir.path().join(".gitignore"), "target\n*.pyc\n").unwrap();
+        git_t(dir.path(), &["add", ".gitignore"]);
+        git_t(dir.path(), &["commit", "-qm", "ignore builds"]);
+        let wt = create(dir.path(), "built").unwrap();
+        // Longer than Windows' old limit, as a build's paths are in a worktree.
+        let deep = wt
+            .path
+            .join("target")
+            .join("d".repeat(100))
+            .join("e".repeat(100));
+        let deep = turbid_core::fsutil::canonicalize(&wt.path)
+            .unwrap()
+            .join(deep.strip_prefix(&wt.path).unwrap());
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("x.o"), "x").unwrap();
+        std::fs::write(wt.path.join("sub/a.pyc"), "x").unwrap();
+        assert_eq!(wt.finish().unwrap(), Outcome::Removed);
+        let left: Vec<_> = std::fs::read_dir(dir.path().join(DIR))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [".gitignore"]);
     }
 
     #[test]

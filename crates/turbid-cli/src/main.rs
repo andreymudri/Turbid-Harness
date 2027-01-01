@@ -117,6 +117,11 @@ enum Command {
         #[command(subcommand)]
         action: GatesCmd,
     },
+    /// List the worktrees that `run --worktree` left, or delete those with nothing to lose
+    Worktrees {
+        #[command(subcommand)]
+        action: Option<worktree::WorktreesCmd>,
+    },
     /// Set up the browser extension that lets Claude use your Chrome
     Navigate {
         #[command(subcommand)]
@@ -289,9 +294,13 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Daemon { action: None }) => {
             let paths = Paths::resolve()?;
             let listener = turbid_daemon::listener_from_env()?;
+            let start_dir = commands::cwd()?;
+            if let Some(main) = worktree::main_folder(&start_dir) {
+                let _ = std::env::set_current_dir(main);
+            }
             turbid_daemon::run(turbid_daemon::DaemonOptions {
                 paths,
-                start_dir: commands::cwd()?,
+                start_dir,
                 listener,
                 gpu: None,
                 backends: None,
@@ -322,6 +331,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Command::Gates {
             action: GatesCmd::Report { days },
         }) => gates::report(days),
+        Some(Command::Worktrees { action }) => worktree::worktrees(action),
         Some(Command::Navigate { action }) => navigate::run(action).await,
         Some(Command::Update { check }) => update::run(check).await,
         Some(Command::Mcp) => {
