@@ -1017,7 +1017,8 @@ fn take_suite_baseline(
             && let Some(why) = failures::machine(&ran.output)
         {
             notes.push(format!(
-                "turbid gates: {why}, so `{}` has no baseline and its failures will block",
+                "turbid gates: {}, so `{}` has no baseline and its failures will block",
+                why.what(),
                 short(&cmd)
             ));
             out.incomplete.push(template);
@@ -1231,7 +1232,7 @@ pub(crate) struct Outcome {
     pub tree: String,
     /// Every check had its turn.
     pub complete: bool,
-    /// It failed for want of disk or memory, which says nothing about the code.
+    /// It failed for a reason that says nothing about the code, such as a full disk.
     pub machine: bool,
 }
 
@@ -1427,7 +1428,7 @@ pub(crate) fn stop_checks(ctx: &mut Ctx, base: &str, what: Checks) -> anyhow::Re
 /// What the suite did at a Stop.
 struct SuiteRun {
     failed: Option<Message>,
-    /// `failed` is for want of disk or memory.
+    /// `failed` says nothing about the code.
     machine: bool,
     /// Failure lines that were already there on the baseline tree.
     old: u32,
@@ -1497,10 +1498,11 @@ fn suite(
                 if let Some(why) = failures::machine(&ran.output) {
                     run.machine = true;
                     run.failed = Some(Message::new(
-                        format!("`{}` could not finish: {why}", short(&cmd)),
-                        "this says nothing about the code, so do not change it for this. Free what \
-                         this task used (such as the build output of this worktree), or say in your \
-                         answer that the checks could not run",
+                        format!("`{}` could not finish: {}", short(&cmd), why.what()),
+                        format!(
+                            "{}. Or say in your answer that the checks could not run",
+                            why.instead()
+                        ),
                         ran.tail(10),
                     ));
                     return Ok(run);
@@ -1815,7 +1817,7 @@ fn stop(ctx: &mut Ctx) -> anyhow::Result<Option<Value>> {
         None => StopStep::AllGreen,
     };
     let blocks_before = ctx.state.blocks;
-    // What the machine lacks, Claude often cannot give it: it hears of it once.
+    // Claude often cannot help what the machine lacks: it hears of it once.
     let max_blocks = if outcome.machine {
         ctx.cfg.gates.max_blocks.min(2)
     } else {

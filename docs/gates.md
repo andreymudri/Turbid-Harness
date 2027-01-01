@@ -154,8 +154,8 @@ on the same tree runs it again for the baseline. When several first calls arrive
 Code runs a turn's read-only Bash calls in parallel), one takes the baseline and the others wait
 for it.
 
-When the disk or the memory runs out and no test failed, the block says so instead of asking for a
-fix, and it blocks only once: the next Stop goes through with "not checked". `gates check --strict`
+When the disk or the memory runs out, or the compiler or linker crashes, and no test failed, the
+block says so instead of asking for a fix, and it blocks only once: the next Stop goes through with "not checked". `gates check --strict`
 still fails, and such a run is never used as a baseline.
 
 When pytest stopped at collection on the untouched tree (collection errors, and no test passed or
