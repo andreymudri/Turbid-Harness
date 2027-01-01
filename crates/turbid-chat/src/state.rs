@@ -246,6 +246,11 @@ pub enum Click {
     Menu(usize),
     /// A file or URL to open.
     Open(String),
+    /// Copy the `nth` code block of the answer at `block`.
+    CopyCode {
+        block: usize,
+        nth: usize,
+    },
     /// The right column's thinking box: show it whole or not.
     Thinking,
     /// The status bar's goal block or the goal box: show the goal whole, or say it in the
@@ -1586,12 +1591,7 @@ pub fn update(s: &mut ChatState, msg: Msg) -> Vec<Effect> {
                     let text = sel.text(&s.screen);
                     s.screen.clear();
                     if !text.trim().is_empty() {
-                        let n = text.chars().count();
-                        s.flash = Some((
-                            format!("copied {n} character{}", if n == 1 { "" } else { "s" }),
-                            s.now_ms + 3_000,
-                        ));
-                        fx.push(Effect::Copy(text));
+                        copy_text(s, text, &mut fx);
                     }
                     s.selection = Some(sel);
                 } else {
@@ -2253,6 +2253,16 @@ fn fork(s: &mut ChatState, fx: &mut Vec<Effect>) {
         "Forked: this conversation goes on in a new session; the original is still in /resume",
         Level::Info,
     );
+}
+
+/// Copies `text`; the status bar says how much.
+fn copy_text(s: &mut ChatState, text: String, fx: &mut Vec<Effect>) {
+    let n = text.chars().count();
+    s.flash = Some((
+        format!("copied {n} character{}", if n == 1 { "" } else { "s" }),
+        s.now_ms + 3_000,
+    ));
+    fx.push(Effect::Copy(text));
 }
 
 /// `/copy [N]`: the Nth latest answer (1: the last), as the Markdown it arrived in.
@@ -2965,6 +2975,15 @@ fn click(s: &mut ChatState, c: Click, fx: &mut Vec<Effect>) {
             s.transcript.toggle(start);
         }
         Click::Detail => s.transcript.toggle_detail(),
+        Click::CopyCode { block, nth } => {
+            let code = match s.transcript.blocks.get(block).map(|b| &b.kind) {
+                Some(Kind::Assistant { text, .. }) => crate::markdown::code_block(text, nth),
+                _ => None,
+            };
+            if let Some(code) = code.filter(|c| !c.is_empty()) {
+                copy_text(s, code, fx);
+            }
+        }
         Click::Route => native(s, "route", "", fx),
         Click::Model => native(s, "model", "", fx),
         Click::Mode => cycle_mode(s, fx),

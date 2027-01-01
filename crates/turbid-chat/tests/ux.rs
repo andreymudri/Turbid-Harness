@@ -315,6 +315,53 @@ fn links_and_paths_are_clickable_and_underlined() {
     assert_eq!(fx, vec![Effect::Open("https://example.com/x".into())]);
 }
 
+/// Each code block of an answer has a button that copies its code as written: no indent, no
+/// wrapping, no newline at the end.
+#[test]
+fn a_code_block_has_a_button_that_copies_it() {
+    let mut s = on();
+    send(&mut s, "how?");
+    let long = format!("echo {}", "word ".repeat(40).trim_end());
+    let text = format!(
+        "Run:\n\n```sh\n{long}\n```\n\n- or\n\n  ```\n  if x:\n      y\n  ```\n\nthe text copy \n\n    indented\n"
+    );
+    update(
+        &mut s,
+        line(
+            json!({"type": "assistant", "message": {"id": "a1", "content": [{"type": "text", "text": text}]}}),
+        ),
+    );
+    let b = draw(&mut s, 80, 40);
+    let buttons: Vec<_> = s
+        .hits
+        .iter()
+        .filter(|h| matches!(h.click, Click::CopyCode { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(buttons.len(), 3, "{buttons:?}");
+    for (h, want) in buttons
+        .iter()
+        .zip([long.as_str(), "if x:\n    y", "indented"])
+    {
+        let shown: String = (h.x..h.x + h.w).map(|x| b[(x, h.y)].symbol()).collect();
+        assert_eq!(shown, " copy ");
+        let fx = click(&mut s, &h.click);
+        assert_eq!(fx, vec![Effect::Copy(want.into())]);
+        assert!(s.flash.as_ref().is_some_and(|f| f.0.starts_with("copied ")));
+    }
+    // With the first button scrolled out of view, the others still copy their own code.
+    let b = draw(&mut s, 80, 16);
+    let left = s
+        .hits
+        .iter()
+        .filter(|h| matches!(h.click, Click::CopyCode { .. }))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(!left.is_empty() && left.len() < 3, "{left:?} {b:?}");
+    let fx = click(&mut s, &left[left.len() - 1].click);
+    assert_eq!(fx, vec![Effect::Copy("indented".into())]);
+}
+
 #[test]
 fn link_detection_skips_words_and_dotfiles() {
     let got: Vec<String> = view::links("a.b end. ~/x/.env 1.5 ./run.sh (crates/a/b.rs) http://")

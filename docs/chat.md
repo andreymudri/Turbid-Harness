@@ -89,6 +89,10 @@ status bar the route opens the route picker, the model opens `/model`, the mode 
 URL in the browser and a file in `$VISUAL` or `$EDITOR` (at its line when the path says
 `file.rs:42` and the editor takes `+N`). A click acts when the button comes up without moving.
 
+**Copying code.** Each code block of an answer has a `copy` button at the right of its first row: a
+click copies the code as it was written, without the indent, the line wrapping or the newline at
+the end.
+
 **Selecting text.** Drag over the conversation (or the right column) to select: the selection
 shows reversed and is copied when the button comes up, through the terminal (OSC 52) and
 `wl-copy` or `xclip` when present; the status bar says how much was copied. Ctrl+C right

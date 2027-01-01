@@ -93,6 +93,10 @@ medidor de contexto abre `/context`. Caminhos de arquivo e URLs nas respostas
 ficam sublinhados: um clique abre a URL no navegador e o arquivo no `$VISUAL` ou `$EDITOR` (na
 linha, quando o caminho diz `arquivo.rs:42` e o editor aceita `+N`). Um clique age quando o botão sobe sem mover.
 
+**Copiar código.** Cada bloco de código de uma resposta tem um botão `copy` à direita da primeira
+linha: um clique copia o código como foi escrito, sem o recuo, as quebras de linha da tela nem a
+quebra de linha final.
+
 **Selecionar texto.** Arraste sobre a conversa (ou a coluna da direita) para selecionar: a seleção
 aparece invertida e é copiada quando o botão sobe, pelo terminal (OSC 52) e pelo `wl-copy` ou
 `xclip` quando existem; a barra de status diz quanto foi copiado. Ctrl+C logo depois de
