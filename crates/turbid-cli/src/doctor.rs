@@ -1175,6 +1175,14 @@ async fn check_daemon(report: &mut Report, paths: &Paths) -> Option<StatusReport
         None => None,
     };
     match &status {
+        Some(s) if s.daemon_version != env!("CARGO_PKG_VERSION") => report.add(
+            Finding::warn(format!(
+                "daemon: {} still runs, but this turbid is {}",
+                s.daemon_version,
+                env!("CARGO_PKG_VERSION")
+            ))
+            .hint(commands::RESTART_DAEMON),
+        ),
         Some(s) => report.add(Finding::ok(format!(
             "daemon: {} running on {} for {}",
             s.daemon_version,

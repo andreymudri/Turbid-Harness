@@ -43,6 +43,9 @@ reports it, and then stops the daemon if it is idle, so the next `turbid run` (o
 socket) starts the new version. A daemon still serving requests is left running, with a note to
 run `turbid daemon stop` once they finish.
 
+If you update with `npm install -g` yourself, the old daemon goes on running. `turbid run` and
+`turbid doctor` say so until you stop it.
+
 It only updates an npm install. A binary built with `cargo install` is left alone: the command
 says where it is and how to switch to npm or rebuild. It never runs `sudo`; when npm cannot
 write its global folder, fix npm's prefix instead.

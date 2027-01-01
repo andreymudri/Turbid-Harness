@@ -2049,6 +2049,10 @@ fn print_shadow_run(run: &ShadowRun) {
     }
 }
 
+/// What to do about a daemon from before an update. It is not stopped for the user: another
+/// session can be using it.
+pub(crate) const RESTART_DAEMON: &str = "close the other turbid sessions and run `turbid daemon stop`; the next `turbid run` starts the new version";
+
 pub async fn daemon_stop() -> anyhow::Result<ExitCode> {
     let style = Style::detect();
     let paths = Paths::resolve()?;
