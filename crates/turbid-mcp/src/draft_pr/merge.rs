@@ -101,12 +101,34 @@ impl DraftPr {
         // With a merge queue, `gh` ends well before the merge.
         let state = self.look(&url).await.map(|v| v["state"].clone());
         if state.is_ok_and(|s| s == "MERGED") {
-            Ok(format!("PR merged into {base}: {url}"))
+            let next = match self.follow(start).await {
+                Ok(()) => format!(
+                    "This branch now has {base} as it is after the merge; more work here goes into a new PR."
+                ),
+                Err(e) => format!(
+                    "This branch could not take {base} back in ({e:#}), so more work needs a new run."
+                ),
+            };
+            Ok(format!("PR merged into {base}: {url}\n{next}"))
         } else {
             Ok(format!(
                 "GitHub accepted the merge but has not finished it (a merge queue?): {url}"
             ))
         }
+    }
+
+    /// Brings the start branch, with the PR in it, into the run's branch. After a squash the
+    /// branch's own commits are not in there, and the next PR would have them all again.
+    async fn follow(&self, start: &str) -> anyhow::Result<()> {
+        let now = self.fetch(&format!("refs/heads/{start}")).await?;
+        let message = format!("Merge {start} into {}", self.branch);
+        let merge = ["merge", "-q", "--no-edit", "-m", &message, &now];
+        if let Err(e) = self.git(&merge).await {
+            // Without a merge to abort, nothing changed.
+            let _ = self.git(&["merge", "--abort"]).await;
+            return Err(e.context("it conflicts with what others changed"));
+        }
+        Ok(())
     }
 
     /// `origin`, if it still points where it did when the run started.

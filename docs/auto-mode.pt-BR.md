@@ -65,6 +65,9 @@ rascunho com o `gh`. Ela recusa quando:
 - um commit, o título ou o corpo dá crédito ao Claude;
 - você partiu de commits que não estão no `origin`: enviar publicaria esses commits por você.
 
+Não contam os commits que a branch de partida já tem no GitHub. Assim, o Claude pode atualizar a
+branch com o que outras pessoas mergearam.
+
 Sem o `gh` ou sem um remoto `origin`, os commits ficam na worktree.
 
 Depois, o Claude pode fazer o merge desse PR com a ferramenta `merge_pr`, quando a tarefa toda está
@@ -76,6 +79,10 @@ faz o merge na branch de onde você partiu, do jeito que o repositório permite.
 - você não partiu de uma branch que existe no `origin`: nesse caso o PR vai para a branch padrão;
 - um check no GitHub falhou, foi cancelado ou ainda roda depois de 5 minutos (o Claude pode chamar de novo);
 - o PR tem conflito, precisa de revisão ou as regras do repositório o bloqueiam. Ela nunca usa `--admin`.
+
+Depois do merge, a branch da execução recebe de volta a branch de partida. Assim, um PR seguinte da
+mesma execução, como no `/loop`, só tem o trabalho novo. Se isso der conflito, a ferramenta avisa, e
+mais trabalho precisa de uma execução nova.
 
 Num repositório sem checks no GitHub, valem só os gates do Turbid. Para que todo merge seja seu, use
 `merge = false` em `[auto]`.

@@ -62,6 +62,9 @@ PR as a draft with `gh`. It refuses when:
 - a commit, the title or the body credits Claude;
 - you started from commits that are not on `origin`: pushing would publish them for you.
 
+Commits that the start branch already has on GitHub do not count, so Claude can bring its branch up
+to date with what others merged.
+
 Without `gh` or an `origin` remote, the commits stay in the worktree.
 
 Then Claude may merge that PR with the `merge_pr` tool, when the whole task is done. It leaves the PR
@@ -73,6 +76,9 @@ you started from, the way the repository allows. It refuses when:
 - you did not start from a branch that `origin` has: the PR then goes into the default branch;
 - a check on GitHub failed, was cancelled, or is still running after 5 minutes (Claude can call again);
 - the PR conflicts, needs a review, or the repository's rules block it. It never uses `--admin`.
+
+After a merge, the run's branch takes the start branch back in, so a later PR of the same run, as with
+`/loop`, has only the new work. When that conflicts, the tool says so and more work needs a new run.
 
 A repository with no checks on GitHub merges on Turbid's gates alone. To keep every merge yours, set
 `merge = false` under `[auto]`.
