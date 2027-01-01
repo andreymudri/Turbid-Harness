@@ -37,6 +37,10 @@ impl Env {
         let wt = d.join("wt");
         let remote = slashed(&d.join("remote.git"));
         git(&wt, &["remote", "add", "origin", &remote]);
+        // For the commits that no helper here makes: CI has no identity of its own.
+        git(&wt, &["config", "user.name", "t"]);
+        git(&wt, &["config", "user.email", "t@example.invalid"]);
+        git(&wt, &["config", "commit.gpgsign", "false"]);
         std::fs::write(wt.join("a.txt"), "a\n").unwrap();
         git(&wt, &["add", "."]);
         git(&wt, &["commit", "-qm", "base"]);
