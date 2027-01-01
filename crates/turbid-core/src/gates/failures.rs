@@ -53,6 +53,27 @@ pub fn stopped_before_tests(output: &str) -> bool {
         .is_some_and(|c| c[1].contains("error") && !RAN_TESTS.is_match(&c[1]))
 }
 
+/// What the machine lacked, when `output` says that this is why the run failed. Not when a test
+/// failed too: that one may be about the code, or only print such a message.
+pub fn machine(output: &str) -> Option<&'static str> {
+    const SIGNS: [(&str, &str); 8] = [
+        ("No space left on device", "the disk is full"),
+        ("not enough space on the disk", "the disk is full"),
+        ("(os error 112)", "the disk is full"),
+        ("LNK1180", "the disk is full"),
+        ("Cannot allocate memory", "the machine ran out of memory"),
+        ("paging file is too small", "the machine ran out of memory"),
+        ("(os error 1455)", "the machine ran out of memory"),
+        ("LNK1102", "the machine ran out of memory"),
+    ];
+    let clean = strip_ansi(output);
+    if clean.lines().any(|l| failed_test(l.trim())) {
+        return None;
+    }
+    let (_, what) = SIGNS.iter().find(|(sign, _)| clean.contains(sign))?;
+    Some(what)
+}
+
 /// The normalized failure lines of `output`: the first tool pattern that matches anything
 /// (pytest, then mypy and pyright, then cargo), else the generic error lines. Colour codes are
 /// stripped first, so `--color=yes` output matches like plain output.
@@ -160,6 +181,14 @@ fn closing(l: &str, open: usize) -> Option<usize> {
 
 fn pytest(l: &str) -> bool {
     l.starts_with("FAILED ") || l.starts_with("ERROR ")
+}
+
+/// A line that names a failed test: pytest, cargo, Go, then Jest and Vitest.
+fn failed_test(l: &str) -> bool {
+    pytest(l)
+        || (l.starts_with("test ") && l.ends_with("FAILED"))
+        || l.starts_with("--- FAIL")
+        || l.starts_with("FAIL ")
 }
 
 fn typecheck(l: &str) -> bool {
@@ -279,6 +308,31 @@ mod tests {
             lines(out),
             v(&["FAILED tests/t.py::test_a", "ERROR tests/u.py"])
         );
+    }
+
+    /// Lines of real runs.
+    #[test]
+    fn a_full_disk_is_not_a_failure_of_the_code() {
+        let windows = "error: failed to write query cache to `C:\\t\\query-cache.bin`: There is not \
+                       enough space on the disk. (os error 112)\n\
+                       error: the compiler unexpectedly panicked. This is a bug\n\
+                       error: could not compile `server` (test \"limits\")\n";
+        assert_eq!(machine(windows), Some("the disk is full"));
+        let linux = "error: failed to write /t/x.rmeta: No space left on device (os error 28)\n";
+        assert_eq!(machine(linux), Some("the disk is full"));
+        let memory = "error: couldn't read x: The paging file is too small for this operation to \
+                      complete. (os error 1455)\n";
+        assert_eq!(machine(memory), Some("the machine ran out of memory"));
+        // A test that failed may be about the code.
+        for test in [
+            "test store::full ... FAILED",
+            "FAILED tests/t.py::test_full - OSError",
+            "--- FAIL: TestFull (0.00s)",
+            "FAIL  src/store.test.ts",
+        ] {
+            assert_eq!(machine(&format!("{linux}{test}\n")), None, "{test}");
+        }
+        assert_eq!(machine("error[E0425]: cannot find value `x`\n"), None);
     }
 
     #[test]

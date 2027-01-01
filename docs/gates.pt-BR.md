@@ -159,6 +159,10 @@ próxima sessão na mesma árvore roda o comando de novo para a base. Quando vá
 chamadas chegam juntas (o Claude Code roda em paralelo as chamadas de Bash só de leitura de um
 turno), uma tira a base e as outras esperam por ela.
 
+Quando falta disco ou memória e nenhum teste falhou, o bloqueio diz isso em vez de pedir uma correção,
+e só bloqueia uma vez: o Stop seguinte passa com "not checked". O `gates check --strict` continua
+falhando, e essa execução nunca vira baseline.
+
 Quando o pytest parou na coleta na árvore intocada (erros de coleta, e nenhum teste passou ou
 falhou), a base não tem como dizer quais testes falhavam antes. Um teste que falha no Stop então
 não bloqueia: todo Stop que o vê o cita numa nota, para o modelo conferir. Um erro de coleta novo

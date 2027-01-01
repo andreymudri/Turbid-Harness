@@ -678,6 +678,32 @@ fn after_a_forced_release_the_same_files_are_not_checked_again() {
     assert_eq!(env.test_runs(), runs + 1);
 }
 
+/// With a full disk nothing compiles, and no change to the code helps.
+#[test]
+fn a_full_disk_blocks_once_and_is_not_blamed_on_the_code() {
+    const FULL: &str = "error: failed to write x.rmeta: No space left on device (os error 28)\n\
+                        error: could not compile `x` (test \"t\")\n";
+    let env = Env::new();
+    env.fake_tests("");
+    // The baseline is taken with the disk full already.
+    env.test_out(FULL);
+    env.edit_a("import os\n\ndef f():\n    return 2\n");
+    let reason = blocked(&env.stop("s1")).to_string();
+    assert!(reason.contains("the disk is full"), "{reason}");
+    assert!(!reason.contains("fix the code"), "{reason}");
+    let out = env.stop("s1");
+    assert_ne!(out["decision"], "block", "{out}");
+    assert!(message(&out).contains("not checked"), "{out}");
+    assert!(env.incidents().is_empty());
+    let (code, said) = env.check(&["--strict"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("the disk is full"), "{said}");
+    // With room again the same files are checked, and what fails is new.
+    env.test_out("error: could not compile `x` (test \"t\")\n");
+    let reason = blocked(&env.stop("s1")).to_string();
+    assert!(reason.contains("fix the code"), "{reason}");
+}
+
 #[test]
 fn stop_blocks_only_new_dead_code_and_duplication() {
     let env = Env::new();
