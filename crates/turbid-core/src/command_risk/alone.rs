@@ -133,6 +133,41 @@ pub fn judge_from(tool: &str, input: &Value, worktree: &Path, cwd: &Path) -> Ver
     }
 }
 
+/// The part of `command` that [`judge_from`] denies it for: the shortest beginning it denies with
+/// the same words, without what came before. For people to read, never for a decision.
+pub fn culprit<'a>(tool: &str, command: &'a str, worktree: &Path, cwd: &Path) -> Option<&'a str> {
+    /// A command with more parts than this is shown from its start.
+    const MOST: usize = 300;
+    let why =
+        |text: &str| match judge_from(tool, &serde_json::json!({ "command": text }), worktree, cwd)
+        {
+            Verdict::Deny(why) => Some(why),
+            _ => None,
+        };
+    let whole = why(command)?;
+    let ends: Vec<usize> = command
+        .match_indices(['\n', ';', '&', '|'])
+        .map(|(at, _)| at)
+        .chain([command.len()])
+        .collect();
+    if ends.len() > MOST {
+        return None;
+    }
+    let mut start = 0;
+    for end in ends {
+        match why(&command[..end]) {
+            Some(w) if w == whole => {
+                let part = command[start..end].trim_matches([' ', '\t', '\r', '\n', ';', '&', '|']);
+                return (!part.is_empty()).then_some(part);
+            }
+            // A cut inside quotes or a here-document does not parse, and is denied for that.
+            Some(_) => {}
+            None => start = end,
+        }
+    }
+    None
+}
+
 const RULES: &str = "changes the settings, hooks or gates of the run";
 const PUSH: &str = "pushes to a remote; use the open_draft_pr tool";
 const GITHUB: &str =
@@ -1005,6 +1040,30 @@ mod tests {
         ] {
             assert_eq!(sh(c), Verdict::Pass, "{c}");
         }
+    }
+
+    #[test]
+    fn the_part_that_is_denied_is_named() {
+        let wt = Path::new(WT);
+        for (c, part) in [
+            ("git push", "git push"),
+            (
+                "mkdir -p a\ncat > a/b <<'E'\nx; y\nE\necho 'a; b' && git push -u origin x; ls",
+                "git push -u origin x",
+            ),
+            ("ls | head; echo x > /etc/y", "echo x > /etc/y"),
+            (
+                "for f in a b; do echo $f; npx foo; done",
+                "do echo $f; npx foo",
+            ),
+        ] {
+            assert!(
+                part.ends_with(culprit("Bash", c, wt, wt).unwrap()),
+                "{c}: {:?}",
+                culprit("Bash", c, wt, wt)
+            );
+        }
+        assert_eq!(culprit("Bash", "ls; echo x", wt, wt), None);
     }
 
     #[test]

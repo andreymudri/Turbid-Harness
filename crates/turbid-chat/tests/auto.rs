@@ -380,6 +380,25 @@ fn a_merge_is_in_the_report() {
     }
 }
 
+/// The first line of a script says nothing about why it was denied.
+#[test]
+fn the_report_names_the_denied_part_of_a_command() {
+    let mut s = running();
+    call(
+        &mut s,
+        "b",
+        "Bash",
+        json!({"command": "mkdir -p out\necho 'a; b' > out/x && git push -u origin x; ls"}),
+    );
+    let text = "Turbid auto mode: pushes to a remote; use the open_draft_pr tool. Nobody is here to allow it.";
+    result(&mut s, "b", text, true);
+    let md = report(&end(&mut s)).unwrap();
+    assert!(
+        md.contains("- Bash git push -u origin x: pushes to a remote"),
+        "{md}"
+    );
+}
+
 #[test]
 fn the_issues_are_in_the_report() {
     let mut s = running();
